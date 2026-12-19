@@ -82,6 +82,33 @@ export interface FolderChangeWatchItem {
   updatedAt: number;
 }
 
+export interface FolderHandoffFileEntry {
+  relPath: string;
+  guestPath: string;
+  kind: 'added' | 'modified' | 'deleted';
+  binary: boolean;
+  redacted: boolean;
+  sizeBytes?: number;
+  lineStats?: { added: number; removed: number };
+  excerpt?: string;
+}
+
+export interface FolderHandoffBrief {
+  generatedAt: number;
+  folders: Array<{
+    grantId: string;
+    mountName: string;
+    guestRoot: string;
+    addedCount: number;
+    modifiedCount: number;
+    deletedCount: number;
+    skippedGit: boolean;
+    entries: FolderHandoffFileEntry[];
+  }>;
+  totalChangedCount: number;
+  promptText: string;
+}
+
 export interface HostVolumeInfo {
   name: string;
   path: string;

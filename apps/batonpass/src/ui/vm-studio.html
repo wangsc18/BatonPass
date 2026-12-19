@@ -200,7 +200,10 @@
             <h2 id="sec-folders-title">2. 共享文件夹访问控制（热生效）<span class="folder-radar-summary hidden" id="folder-radar-summary"></span></h2>
             <p class="panel-desc">运行中增删或切换只读/读写立即生效（零重启），映射到虚拟 macOS 的 <code>/Volumes/My Shared Files</code>。系统盘、用户主目录、<code>~/.ssh</code>、钥匙串与浏览器数据永久硬拦截。</p>
           </div>
-          <button class="btn primary" id="btn-add-folder" type="button">+ 授权文件夹</button>
+          <div class="panel-head-actions">
+            <button class="btn amber small hidden" id="btn-handoff-all" type="button" title="汇总全部有改动的 RW 共享文件夹，生成可直接粘贴给虚拟 macOS 内 Agent 的脱敏交接摘要">🤝 交接摘要</button>
+            <button class="btn primary" id="btn-add-folder" type="button">+ 授权文件夹</button>
+          </div>
         </div>
 
         <!-- 快照还原 Diff 确认抽屉 -->
@@ -212,8 +215,24 @@
           <div class="diff-summary" id="diff-summary"></div>
           <pre class="diff-files" id="diff-files"></pre>
           <div class="diff-actions">
+            <button class="btn sky small" id="btn-diff-handoff" type="button" title="把这批改动生成脱敏交接摘要粘贴给 Agent，保留你的修改">🤝 交接摘要</button>
             <button class="btn ghost small" id="btn-diff-cancel" type="button">取消</button>
             <button class="btn amber small" id="btn-diff-confirm" type="button">确认还原（自动留撤销备份）</button>
+          </div>
+        </div>
+
+        <!-- 共享文件夹交接摘要抽屉（BatonPass Handoff Context，#147） -->
+        <div class="diff-drawer handoff-drawer hidden" id="handoff-drawer">
+          <div class="diff-head">
+            <strong id="handoff-title">🤝 Agent 交接摘要（BatonPass Handoff Context）</strong>
+            <span class="diff-git-badge handoff-badge" id="handoff-meta">已脱敏 · /Volumes/My Shared Files/</span>
+          </div>
+          <div class="diff-summary" id="handoff-summary"></div>
+          <pre class="diff-files handoff-preview" id="handoff-preview"></pre>
+          <div class="diff-actions">
+            <button class="btn ghost small" id="btn-handoff-cancel" type="button">取消</button>
+            <button class="btn sky small" id="btn-handoff-copy-only" type="button">📋 仅复制摘要</button>
+            <button class="btn primary small" id="btn-handoff-copy-baseline" type="button">📋 复制并设为新基线（推荐）</button>
           </div>
         </div>
 

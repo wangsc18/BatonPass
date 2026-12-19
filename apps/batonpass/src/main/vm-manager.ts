@@ -5,10 +5,11 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BrowserWindow, dialog, ipcMain, screen, type IpcMainInvokeEvent } from 'electron';
+import { BrowserWindow, clipboard, dialog, ipcMain, screen, type IpcMainInvokeEvent } from 'electron';
 import type {
   FolderAccessMode,
   FolderChangeWatchItem,
+  FolderHandoffBrief,
   SharedFolderGrant,
   VmAutoPlan,
   VmDiskSnapshotMeta,
@@ -21,11 +22,14 @@ import type {
 } from '@batonpass/protocol';
 import {
   ApfsFolderTimeMachine,
+  buildFolderHandoffBrief,
+  buildMultiFolderHandoffBrief,
   computeVmAutoPlan,
   DEFAULT_VM_STORAGE_ROOT,
   FolderGrantStore,
   SharedFolderChangeRadar,
   VmDiskSnapshotManager,
+  type FolderHandoffBuildInput,
 } from '@batonpass/core';
 import { BATONPASS_UI_ORIGIN } from './protocol-scheme.js';
 import {
@@ -168,6 +172,7 @@ export class VmManager {
   private vmControlToken: string | null = null;
   private rpcSeq = 1;
   private vmSnapshotBusy = false;
+  private folderHandoffBusy = false;
   private shuttingDown = false;
 
   constructor(opts: VmManagerOptions = {}) {
@@ -1371,9 +1376,95 @@ export class VmManager {
         };
       }
 
+      case 'vm.folder_handoff_brief': {
+        const grantId =
+          typeof req?.grantId === 'string' && req.grantId.trim() ? req.grantId.trim() : undefined;
+        const { brief } = this.computeFolderHandoffBrief(grantId);
+        return { ok: true, brief };
+      }
+
+      case 'vm.folder_handoff_copy': {
+        const markSynced = Boolean(req?.markSynced);
+        if (markSynced && this.folderHandoffBusy) {
+          return { ok: false, error: '正在创建交接基线快照，请稍候' };
+        }
+        const grantId =
+          typeof req?.grantId === 'string' && req.grantId.trim() ? req.grantId.trim() : undefined;
+        const { brief, grantsToBaseline } = this.computeFolderHandoffBrief(grantId);
+        // Strictly human-triggered Studio button copy of main-process redacted promptText (NEVER trusts raw renderer text)
+        clipboard.writeText(brief.promptText);
+
+        let baselinedCount = 0;
+        if (markSynced && grantsToBaseline.length > 0) {
+          this.folderHandoffBusy = true;
+          try {
+            for (const g of grantsToBaseline) {
+              const snap = await this.timeMachine.createSnapshot(g, '交接基线');
+              this.folderStore.recordSnapshot(g.id, snap.snapshotId, snap.createdAt);
+              baselinedCount += 1;
+            }
+            this.syncFolderRadar();
+            this.folderRadar.refreshNow();
+            await this.syncHudInfoToRunningVm();
+            this.emitStateUpdate();
+          } finally {
+            this.folderHandoffBusy = false;
+          }
+        }
+        return {
+          ok: true,
+          brief,
+          baselinedCount,
+          payload: this.buildStudioPayload(),
+        };
+      }
+
       default:
         return { ok: false, error: `Unknown VM Studio action: "${action}"` };
     }
+  }
+
+  private computeFolderHandoffBrief(grantId?: string): {
+    brief: FolderHandoffBrief;
+    grantsToBaseline: SharedFolderGrant[];
+  } {
+    if (grantId) {
+      const grant = this.requireRwGrant(grantId);
+      const snaps = this.timeMachine.listSnapshots(grant.id);
+      const targetSnap =
+        (grant.lastSnapshotId ? snaps.find((s) => s.snapshotId === grant.lastSnapshotId) : null) ??
+        snaps[0] ??
+        null;
+      if (!targetSnap) {
+        throw new Error(`目录「${grant.mountName}」尚未创建 APFS 快照，请先点击「📸 快照」建立基线`);
+      }
+      const diff = this.timeMachine.previewDiff(grant.hostPath, targetSnap.snapshotPath);
+      const brief = buildFolderHandoffBrief({
+        grant,
+        diff,
+        snapshotPath: targetSnap.snapshotPath,
+      });
+      return { brief, grantsToBaseline: [grant] };
+    }
+
+    const items: FolderHandoffBuildInput[] = [];
+    for (const grant of this.folderStore.list()) {
+      if (!grant.enabled || grant.mode !== 'rw' || !grant.lastSnapshotId) continue;
+      const snaps = this.timeMachine.listSnapshots(grant.id);
+      const targetSnap =
+        snaps.find((s) => s.snapshotId === grant.lastSnapshotId) ?? snaps[0] ?? null;
+      if (!targetSnap) continue;
+      const diff = this.timeMachine.previewDiff(grant.hostPath, targetSnap.snapshotPath);
+      const changedCount = diff.added.length + diff.modified.length + diff.deleted.length;
+      if (changedCount > 0) {
+        items.push({ grant, diff, snapshotPath: targetSnap.snapshotPath });
+      }
+    }
+    if (items.length === 0) {
+      throw new Error('当前没有待交接的共享文件夹改动（所有已开启的 RW 目录均与最新快照一致）');
+    }
+    const brief = buildMultiFolderHandoffBrief(items);
+    return { brief, grantsToBaseline: items.map((i) => i.grant) };
   }
 
   private requireRwGrant(id: string): SharedFolderGrant {

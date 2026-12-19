@@ -65,6 +65,7 @@
   const vmSnapList = document.getElementById('vm-snap-list');
 
   const folderRadarSummary = document.getElementById('folder-radar-summary');
+  const btnHandoffAll = document.getElementById('btn-handoff-all');
   const btnAddFolder = document.getElementById('btn-add-folder');
   const folderEmpty = document.getElementById('folder-empty');
   const folderList = document.getElementById('folder-list');
@@ -74,8 +75,18 @@
   const diffGitBadge = document.getElementById('diff-git-badge');
   const diffSummary = document.getElementById('diff-summary');
   const diffFiles = document.getElementById('diff-files');
+  const btnDiffHandoff = document.getElementById('btn-diff-handoff');
   const btnDiffCancel = document.getElementById('btn-diff-cancel');
   const btnDiffConfirm = document.getElementById('btn-diff-confirm');
+
+  const handoffDrawer = document.getElementById('handoff-drawer');
+  const handoffTitle = document.getElementById('handoff-title');
+  const handoffMeta = document.getElementById('handoff-meta');
+  const handoffSummary = document.getElementById('handoff-summary');
+  const handoffPreview = document.getElementById('handoff-preview');
+  const btnHandoffCancel = document.getElementById('btn-handoff-cancel');
+  const btnHandoffCopyOnly = document.getElementById('btn-handoff-copy-only');
+  const btnHandoffCopyBaseline = document.getElementById('btn-handoff-copy-baseline');
 
   const STATE_LABELS = {
     not_installed: '未部署',
@@ -93,6 +104,7 @@
   let lastPayload = null;
   let pendingRestore = null; // { grantId, snapshotId }
   let pendingVmSnapRestore = null; // { snapshotId, label }
+  let pendingHandoff = null; // { grantId?: string }
   let lastProgressSample = null; // { ts, bytes }
   let smoothedBps = 0;
 
@@ -141,6 +153,57 @@
   function hideVmSnapDrawer() {
     pendingVmSnapRestore = null;
     vmSnapDrawer?.classList.add('hidden');
+  }
+
+  function hideHandoffDrawer() {
+    pendingHandoff = null;
+    handoffDrawer?.classList.add('hidden');
+  }
+
+  async function openFolderHandoffDrawer(grantId) {
+    if (typeof api.getFolderHandoffBrief !== 'function') {
+      showBanner('当前运行实例暂未加载交接摘要模块，请重启最新编译版本后使用', 'error');
+      return;
+    }
+    hideBanner();
+    const res = await api.getFolderHandoffBrief(grantId);
+    if (!res?.ok || !res.brief) {
+      showBanner(res?.error || '生成交接摘要失败', 'error');
+      return;
+    }
+    const brief = res.brief;
+    pendingHandoff = grantId ? { grantId } : {};
+    const foldersCount = Array.isArray(brief.folders) ? brief.folders.length : 0;
+    const totalChanged = typeof brief.totalChangedCount === 'number' ? brief.totalChangedCount : 0;
+    const redactedCount = Array.isArray(brief.folders)
+      ? brief.folders.reduce(
+          (acc, f) => acc + (Array.isArray(f.entries) ? f.entries.filter((e) => e.redacted).length : 0),
+          0,
+        )
+      : 0;
+    if (handoffTitle) {
+      handoffTitle.textContent =
+        grantId && foldersCount === 1 && brief.folders[0]?.mountName
+          ? `🤝 交接摘要 ·「${brief.folders[0].mountName}」`
+          : `🤝 Agent 交接摘要（${foldersCount} 个共享目录）`;
+    }
+    if (handoffMeta) {
+      handoffMeta.textContent =
+        redactedCount > 0
+          ? `已自动脱敏 ${redactedCount} 项敏感文件 · /Volumes/My Shared Files/`
+          : '已脱敏密钥 · 映射至 /Volumes/My Shared Files/';
+    }
+    if (handoffSummary) {
+      handoffSummary.textContent =
+        totalChanged > 0
+          ? `共检测到 ${totalChanged} 处文件改动。复制后直接粘贴到虚拟 macOS 内的 ChatGPT / Skydive / Claude 对话框即可同步你的修改；选「复制并设为新基线」会立即打一份毫秒 APFS 快照，后续 Agent 改坏可一键回滚到此刻。`
+          : '当前共享目录与最新快照一致（0 处改动），仍可复制确认摘要。';
+    }
+    if (handoffPreview) {
+      handoffPreview.textContent = typeof brief.promptText === 'string' ? brief.promptText : '';
+    }
+    hideDiffDrawer();
+    handoffDrawer?.classList.remove('hidden');
   }
 
   async function openFolderRestorePreview(grant) {
@@ -453,6 +516,14 @@
         pill.title = '点击查看实时文件差异并一键还原到最近快照';
         pill.addEventListener('click', () => void openFolderRestorePreview(grant));
         nameRow.appendChild(pill);
+
+        const handoffBtn = document.createElement('button');
+        handoffBtn.type = 'button';
+        handoffBtn.className = 'folder-handoff-btn';
+        handoffBtn.textContent = '🤝 交接摘要';
+        handoffBtn.title = '生成脱敏交接摘要，直接粘贴给虚拟 macOS 内的 Agent';
+        handoffBtn.addEventListener('click', () => void openFolderHandoffDrawer(grant.id));
+        nameRow.appendChild(handoffBtn);
       }
 
       const pathEl = document.createElement('div');
@@ -718,6 +789,14 @@
         folderRadarSummary.classList.add('hidden');
       }
     }
+    if (btnHandoffAll) {
+      if (totalChanged > 0) {
+        btnHandoffAll.textContent = `🤝 交接摘要 (${totalChanged})`;
+        btnHandoffAll.classList.remove('hidden');
+      } else {
+        btnHandoffAll.classList.add('hidden');
+      }
+    }
 
     const busyVm = busyInstall || st === 'running' || st === 'paused' || st === 'starting' || st === 'suspending';
     renderVmSnapshots(vmSnapshots, Boolean(avail.canSnapshotVm), busyVm);
@@ -919,6 +998,44 @@
       );
     }
   });
+
+  btnHandoffAll?.addEventListener('click', () => void openFolderHandoffDrawer());
+
+  btnDiffHandoff?.addEventListener('click', () => {
+    const grantId = pendingRestore?.grantId;
+    void openFolderHandoffDrawer(grantId);
+  });
+
+  btnHandoffCancel?.addEventListener('click', hideHandoffDrawer);
+
+  async function executeCopyHandoff(markSynced) {
+    if (!pendingHandoff || typeof api.copyFolderHandoffBrief !== 'function') return;
+    const grantId = pendingHandoff.grantId;
+    if (btnHandoffCopyOnly) btnHandoffCopyOnly.disabled = true;
+    if (btnHandoffCopyBaseline) btnHandoffCopyBaseline.disabled = true;
+    const res = await api.copyFolderHandoffBrief({
+      ...(grantId ? { grantId } : {}),
+      markSynced: Boolean(markSynced),
+    });
+    if (btnHandoffCopyOnly) btnHandoffCopyOnly.disabled = false;
+    if (btnHandoffCopyBaseline) btnHandoffCopyBaseline.disabled = false;
+    if (!res?.ok) {
+      showBanner(res?.error || '复制交接摘要失败', 'error');
+      return;
+    }
+    hideHandoffDrawer();
+    if (markSynced) {
+      showBanner(
+        `已复制交接摘要到剪贴板，并为 ${res.baselinedCount ?? 1} 个目录打下「交接基线」APFS 快照（改动徽章已归零）`,
+        'success',
+      );
+    } else {
+      showBanner('已复制脱敏交接摘要到剪贴板 — 直接粘贴给虚拟 macOS 内的 Agent 即可', 'success');
+    }
+  }
+
+  btnHandoffCopyOnly?.addEventListener('click', () => void executeCopyHandoff(false));
+  btnHandoffCopyBaseline?.addEventListener('click', () => void executeCopyHandoff(true));
 
   btnDiffCancel?.addEventListener('click', hideDiffDrawer);
   btnDiffConfirm?.addEventListener('click', async () => {

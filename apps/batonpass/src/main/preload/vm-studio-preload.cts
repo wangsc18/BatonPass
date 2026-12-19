@@ -135,6 +135,19 @@ contextBridge.exposeInMainWorld('__batonpassVmStudio', {
       snapshotId,
     });
   },
+  getFolderHandoffBrief(grantId?: string) {
+    return ipcRenderer.invoke('batonpass:vm:invoke', {
+      action: 'vm.folder_handoff_brief',
+      ...(typeof grantId === 'string' && grantId ? { grantId } : {}),
+    });
+  },
+  copyFolderHandoffBrief(opts?: { grantId?: string; markSynced?: boolean }) {
+    return ipcRenderer.invoke('batonpass:vm:invoke', {
+      action: 'vm.folder_handoff_copy',
+      ...(typeof opts?.grantId === 'string' && opts.grantId ? { grantId: opts.grantId } : {}),
+      markSynced: Boolean(opts?.markSynced),
+    });
+  },
   onState(cb: (payload: unknown) => void) {
     ipcRenderer.on('batonpass:vm:state', (_ev, payload) => cb(payload));
   },

@@ -939,3 +939,49 @@ h2 {
   gap: 6px;
   flex-shrink: 0;
 }
+
+.panel-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.handoff-drawer {
+  background: rgba(12, 34, 58, 0.72);
+  border-color: rgba(56, 189, 248, 0.5);
+}
+
+.handoff-badge {
+  background: rgba(14, 165, 233, 0.22);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #bae6fd;
+}
+
+.handoff-preview {
+  max-height: 200px;
+  line-height: 1.55;
+  user-select: text;
+}
+
+.folder-handoff-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 189, 248, 0.65);
+  background: rgba(14, 165, 233, 0.22);
+  color: #e0f2fe;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.folder-handoff-btn:hover {
+  background: rgba(14, 165, 233, 0.42);
+  border-color: rgba(125, 211, 252, 0.9);
+  color: #ffffff;
+}

@@ -328,7 +328,7 @@ test('VM Studio enforces protocol-scheme whitelist, strict CSP, env-only VM toke
   // 4. SeatManager (BatonPassBackend exposed to MCP) MUST NEVER expose VM or folder-grant methods!
   const seatMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'seat-manager.ts'), 'utf8');
   assert.ok(
-    !/FolderGrantStore|ApfsFolderTimeMachine|VmDiskSnapshotManager|SharedFolderChangeRadar|VmManager|vm\.set_folders|vm\.snapshot_|startInstall/.test(
+    !/FolderGrantStore|ApfsFolderTimeMachine|VmDiskSnapshotManager|SharedFolderChangeRadar|buildFolderHandoffBrief|VmManager|vm\.set_folders|vm\.snapshot_|vm\.folder_handoff_|startInstall/.test(
       seatMgrSrc,
     ),
     'SeatManager / MCP backend must have ZERO VM or folder-grant exposure',
@@ -576,6 +576,29 @@ test('VM Studio opens strictly above Glass/Mini-HUD (modal-panel) and exposes ad
   const glassJs = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.js'), 'utf8');
   assert.match(glassJs, /vmFolderChangedCount/);
   assert.match(glassJs, /🖥 macOS · \$\{changed\}/);
+
+  // #147 VM shared-folder handoff brief IPC, human-only clipboard copy, baseline snapshot & UI controls
+  assert.match(vmMgrSrc, /case 'vm\.folder_handoff_brief':/);
+  assert.match(vmMgrSrc, /case 'vm\.folder_handoff_copy':/);
+  assert.match(vmMgrSrc, /clipboard\.writeText\(brief\.promptText\)/);
+  assert.match(vmMgrSrc, /createSnapshot\(g,\s*'交接基线'\)/);
+  assert.match(vmMgrSrc, /private folderHandoffBusy = false;/);
+
+  const studioPreload = fs.readFileSync(
+    path.join(appRoot, 'src', 'main', 'preload', 'vm-studio-preload.cts'),
+    'utf8',
+  );
+  assert.match(studioPreload, /action:\s*'vm\.folder_handoff_brief'/);
+  assert.match(studioPreload, /action:\s*'vm\.folder_handoff_copy'/);
+
+  assert.match(studioHtml, /id="btn-handoff-all"/);
+  assert.match(studioHtml, /id="btn-diff-handoff"/);
+  assert.match(studioHtml, /id="handoff-drawer"/);
+  assert.match(studioHtml, /id="handoff-preview"/);
+  assert.match(studioHtml, /id="btn-handoff-copy-only"/);
+  assert.match(studioHtml, /id="btn-handoff-copy-baseline"/);
+  assert.match(studioJs, /folder-handoff-btn/);
+  assert.match(studioJs, /handoffPreview\.textContent/);
 
   const clampedNan = validateVmCustomConfig(
     { cpuCount: Number.NaN, memoryGb: Number.POSITIVE_INFINITY, diskGb: 'evil' },
