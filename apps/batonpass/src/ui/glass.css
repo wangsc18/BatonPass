@@ -242,6 +242,30 @@ body[data-hold="true"] {
   color: #ffffff;
 }
 
+.win-pin-btn {
+  padding: 2px 6px;
+  font-size: 11px;
+  line-height: 1.2;
+  opacity: 0.55;
+  filter: grayscale(0.75);
+  transition: opacity 120ms ease, filter 120ms ease, background 120ms ease, border-color 120ms ease;
+}
+
+.win-pin-btn:hover {
+  opacity: 0.9;
+  filter: none;
+  background: rgba(56, 189, 248, 0.22);
+  border-color: rgba(56, 189, 248, 0.55);
+}
+
+.win-pin-btn.pinned {
+  opacity: 1;
+  filter: none;
+  border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(14, 165, 233, 0.22);
+  color: #e0f2fe;
+}
+
 .win-vm-btn {
   padding: 2px 8px;
   font-size: 11px;

@@ -16,6 +16,7 @@
   const btnReload = document.getElementById('btn-reload');
   const btnTakeover = document.getElementById('btn-takeover');
   const btnHandoff = document.getElementById('btn-handoff');
+  const btnPin = document.getElementById('btn-pin');
   const btnVmStudio = document.getElementById('btn-vm-studio');
   const btnMini = document.getElementById('btn-mini');
   const btnHide = document.getElementById('btn-hide');
@@ -212,6 +213,12 @@
     if (btnReload) btnReload.disabled = !isHuman;
     if (btnTakeover) btnTakeover.disabled = st === 'Human' || st === 'TakingOver';
     if (btnHandoff) btnHandoff.disabled = st !== 'Human' && st !== 'Paused';
+    if (btnPin) {
+      const pinned = snapshot.pinnedOnTop !== false;
+      btnPin.classList.toggle('pinned', pinned);
+      btnPin.setAttribute('aria-pressed', pinned ? 'true' : 'false');
+      btnPin.title = pinned ? '已置顶，点击取消置顶' : '未置顶，点击恢复置顶';
+    }
     if (btnMini) btnMini.disabled = hasHold;
     if (btnHide) btnHide.disabled = hasHold;
 
@@ -230,6 +237,7 @@
   btnReload?.addEventListener('click', () => window.__batonpassGlass?.history('reload'));
   btnTakeover?.addEventListener('click', () => window.__batonpassGlass?.requestTakeover());
   btnHandoff?.addEventListener('click', () => window.__batonpassGlass?.requestHandoff());
+  btnPin?.addEventListener('click', () => window.__batonpassGlass?.togglePin());
   btnVmStudio?.addEventListener('click', () => window.__batonpassGlass?.openVmStudio());
   btnMini?.addEventListener('click', () => window.__batonpassGlass?.enterMini());
   btnHide?.addEventListener('click', () => window.__batonpassGlass?.hideWindow());

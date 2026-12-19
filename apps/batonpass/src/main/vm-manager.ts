@@ -5,7 +5,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BrowserWindow, dialog, ipcMain, type IpcMainInvokeEvent } from 'electron';
+import { BrowserWindow, dialog, ipcMain, screen, type IpcMainInvokeEvent } from 'electron';
 import type {
   FolderAccessMode,
   SharedFolderGrant,
@@ -25,17 +25,26 @@ import {
 } from '@batonpass/core';
 import { BATONPASS_UI_ORIGIN } from './protocol-scheme.js';
 import {
+  buildVmConfigOptions,
   buildVmRpcRequestLine,
   computeAllowedVmStorageDirs,
   computeVmActionAvailability,
+  computeVmConfigEditMode,
   inspectVmBundleOnDisk,
   isVmStudioSenderAllowed,
+  matchVmConfigPreset,
   parseVmHostNdjsonLine,
   parseVmRpcResponseLine,
   resolveVmBinaryPaths,
   toVmProgress,
+  updateVmBundleConfigOnDisk,
+  validateVmCustomConfig,
   type VmActionAvailability,
   type VmBinaryPaths,
+  type VmConfigEditMode,
+  type VmConfigOptionsPayload,
+  type VmPresetKey,
+  type VmSelectedConfig,
 } from './vm-studio-state.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -48,6 +57,9 @@ export interface VmStudioPayload {
   profile: VmHostProfile | null;
   restoreImage: VmRestoreImageInfo | null;
   plan: VmAutoPlan | null;
+  configOptions: VmConfigOptionsPayload;
+  selectedConfig: VmSelectedConfig;
+  configEditMode: VmConfigEditMode;
   availability: VmActionAvailability;
   vmHostBinaryReady: boolean;
   cloneBinaryReady: boolean;
@@ -121,6 +133,8 @@ export class VmManager {
   private profile: VmHostProfile | null = null;
   private restoreImage: VmRestoreImageInfo | null = null;
   private plan: VmAutoPlan | null = null;
+  private selectedConfig: VmSelectedConfig | null = null;
+  private userCustomizedConfig = false;
   private storageDir: string = DEFAULT_VM_STORAGE_ROOT;
   /** Set ONLY when user explicitly selects a storage directory in Studio; null lets computeVmAutoPlan auto-route to external APFS SSD when internal disk is low (#111 #1). */
   private userSelectedStorageDir: string | null = null;
@@ -230,12 +244,72 @@ export class VmManager {
     }
   }
 
+  private resolveEffectiveSelectedConfig(
+    disk: ReturnType<typeof inspectVmBundleOnDisk>,
+    options: VmConfigOptionsPayload,
+  ): VmSelectedConfig {
+    const GIB = 1024 ** 3;
+    const balanced = options.presets.find((p) => p.id === 'balanced') ?? options.presets[0]!;
+    if (disk.installed) {
+      const cpuCount = disk.cpuCount ?? balanced.cpuCount;
+      const memoryBytes = disk.memoryBytes ?? balanced.memoryBytes;
+      const memoryGb = Math.max(4, Math.round(memoryBytes / GIB));
+      const diskSizeBytes = disk.diskProvisionedBytes || balanced.diskSizeBytes;
+      const diskGb = Math.max(32, Math.round(diskSizeBytes / GIB));
+      // When installed (disk locked), match preset by CPU & RAM so preset pills highlight accurately
+      const matchedByCpuMem = options.presets.find(
+        (p) => p.cpuCount === cpuCount && p.memoryGb === memoryGb,
+      );
+      return {
+        preset: matchedByCpuMem?.id ?? 'custom',
+        cpuCount,
+        memoryGb,
+        memoryBytes,
+        diskGb,
+        diskSizeBytes,
+      };
+    }
+
+    if (this.selectedConfig && this.userCustomizedConfig) {
+      const clamped = validateVmCustomConfig(
+        {
+          ...(this.selectedConfig.preset !== 'custom'
+            ? { preset: this.selectedConfig.preset }
+            : {
+                cpuCount: this.selectedConfig.cpuCount,
+                memoryGb: this.selectedConfig.memoryGb,
+                diskGb: this.selectedConfig.diskGb,
+              }),
+        },
+        this.profile,
+        this.restoreImage,
+        this.plan,
+      );
+      this.selectedConfig = clamped;
+      return clamped;
+    }
+
+    const initial: VmSelectedConfig = {
+      preset: 'balanced',
+      cpuCount: balanced.cpuCount,
+      memoryGb: balanced.memoryGb,
+      memoryBytes: balanced.memoryBytes,
+      diskGb: balanced.diskGb,
+      diskSizeBytes: balanced.diskSizeBytes,
+    };
+    this.selectedConfig = initial;
+    return initial;
+  }
+
   buildStudioPayload(): VmStudioPayload {
     const vmDir = this.getVmDir();
     const disk = inspectVmBundleOnDisk(vmDir);
     const plan = this.plan;
-    const cpuCount = disk.cpuCount ?? plan?.cpuCount ?? 4;
-    const memoryBytes = disk.memoryBytes ?? plan?.memoryBytes ?? 6 * 1024 ** 3;
+    const configOptions = buildVmConfigOptions(this.profile, plan, this.restoreImage);
+    const selectedConfig = this.resolveEffectiveSelectedConfig(disk, configOptions);
+    const configEditMode = computeVmConfigEditMode(this.state, disk.installed, disk.hasSavedState);
+    const cpuCount = selectedConfig.cpuCount;
+    const memoryBytes = selectedConfig.memoryBytes;
     const folders = this.folderStore.list();
 
     const vm: VmStatusSnapshot = {
@@ -245,7 +319,7 @@ export class VmManager {
       storageDir: this.storageDir,
       vmDir,
       diskUsedBytes: disk.diskUsedBytes,
-      diskProvisionedBytes: disk.diskProvisionedBytes || (plan?.diskSizeBytes ?? 0),
+      diskProvisionedBytes: disk.diskProvisionedBytes || selectedConfig.diskSizeBytes,
       hasSavedState: disk.hasSavedState,
       cpuCount,
       memoryBytes,
@@ -270,27 +344,46 @@ export class VmManager {
       profile: this.profile,
       restoreImage: this.restoreImage,
       plan,
+      configOptions,
+      selectedConfig,
+      configEditMode,
       availability,
       vmHostBinaryReady: this.binaries.vmHostExists,
       cloneBinaryReady: this.binaries.cloneExists,
     };
   }
 
-  /** Opens or focuses the human-only trusted VM Studio window. Never triggers IPSW download automatically. */
+  /** Opens or focuses the human-only trusted VM Studio window strictly above floating Glass/Mini-HUD (`modal-panel`, #123 #1). Never triggers IPSW download automatically. */
   async openStudioWindow(): Promise<void> {
     this.installIpcHandlers();
 
     if (this.studioWindow && !this.studioWindow.isDestroyed()) {
       if (this.studioWindow.isMinimized()) this.studioWindow.restore();
+      this.studioWindow.setAlwaysOnTop(true, 'modal-panel');
       this.studioWindow.show();
       this.studioWindow.focus();
+      this.studioWindow.moveTop();
       this.emitStateUpdate();
       return;
     }
 
+    let winWidth = 900;
+    let winHeight = 740;
+    let winX: number | undefined;
+    let winY: number | undefined;
+    try {
+      const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()) ?? screen.getPrimaryDisplay();
+      const wa = display.workArea;
+      winWidth = Math.min(900, Math.max(740, wa.width - 40));
+      winHeight = Math.min(740, Math.max(560, wa.height - 40));
+      winX = wa.x + Math.round((wa.width - winWidth) / 2);
+      winY = wa.y + Math.round((wa.height - winHeight) / 2);
+    } catch {}
+
     const win = new BrowserWindow({
-      width: 880,
-      height: 700,
+      width: winWidth,
+      height: winHeight,
+      ...(winX !== undefined && winY !== undefined ? { x: winX, y: winY } : {}),
       minWidth: 740,
       minHeight: 560,
       title: 'BatonPass · 隔离 macOS 与文件夹授权控制台',
@@ -305,6 +398,8 @@ export class VmManager {
     });
 
     this.studioWindow = win;
+    // Keep VM Studio strictly above floating GlassWindowHost / MiniHudHost (NSModalPanelWindowLevel = 8 > floating = 3)
+    win.setAlwaysOnTop(true, 'modal-panel');
     // Defense-in-depth navigation & popup lock on trusted VM Studio window (#111 #2)
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     win.webContents.on('will-navigate', (ev, url) => {
@@ -325,8 +420,10 @@ export class VmManager {
 
     await win.loadURL(`${BATONPASS_UI_ORIGIN}/vm-studio.html`);
     if (!win.isDestroyed()) {
+      win.setAlwaysOnTop(true, 'modal-panel');
       win.show();
       win.focus();
+      win.moveTop();
     }
 
     // Run fast local-only preflight on first open (strictly NO IPSW download)
@@ -403,6 +500,66 @@ export class VmManager {
     return this.buildStudioPayload();
   }
 
+  /**
+   * Updates VM resource config (`preset` or custom `{ cpuCount, memoryGb, diskGb }`, #123 #2).
+   * - Before install (`not_installed` / `error`): updates CPU, RAM, and sparse disk size for upcoming `install`.
+   * - After install when `stopped`: atomically updates ONLY `cpuCount` & `memoryBytes` in `<vmDir>/vm-config.json`
+   *   (disk cap stays locked; takes effect on next start).
+   * - While installing / running / paused / suspended: strictly rejected.
+   */
+  setVmConfig(input: {
+    preset?: unknown;
+    cpuCount?: unknown;
+    memoryGb?: unknown;
+    diskGb?: unknown;
+  }): VmStudioPayload {
+    const vmDir = this.getVmDir();
+    const disk = inspectVmBundleOnDisk(vmDir);
+    const editMode = computeVmConfigEditMode(this.state, disk.installed, disk.hasSavedState);
+    if (editMode === 'locked' || this.installProc || this.vmProc) {
+      throw new Error('请先关机后再修改虚拟机 CPU / 内存配置');
+    }
+
+    const validated = validateVmCustomConfig(input, this.profile, this.restoreImage, this.plan);
+    const options = buildVmConfigOptions(this.profile, this.plan, this.restoreImage);
+
+    if (editMode === 'all') {
+      this.selectedConfig = validated;
+      this.userCustomizedConfig = true;
+      this.emitStateUpdate();
+      return this.buildStudioPayload();
+    }
+
+    // Installed & stopped: atomically update ONLY cpuCount & memoryBytes in vm-config.json; lock disk size
+    const updated = updateVmBundleConfigOnDisk(vmDir, {
+      cpuCount: validated.cpuCount,
+      memoryBytes: validated.memoryBytes,
+    });
+    const GIB = 1024 ** 3;
+    const lockedDiskBytes = disk.diskProvisionedBytes || updated.diskSizeBytes || validated.diskSizeBytes;
+    const lockedDiskGb = Math.max(32, Math.round(lockedDiskBytes / GIB));
+    const preferredPreset: VmPresetKey | undefined =
+      input.preset === 'eco' || input.preset === 'balanced' || input.preset === 'performance'
+        ? input.preset
+        : undefined;
+    const matchedPreset =
+      options.presets.find((p) => p.id === preferredPreset && p.cpuCount === updated.cpuCount && p.memoryGb === validated.memoryGb)?.id ??
+      options.presets.find((p) => p.cpuCount === updated.cpuCount && p.memoryGb === validated.memoryGb)?.id ??
+      matchVmConfigPreset({ cpuCount: updated.cpuCount, memoryGb: validated.memoryGb, diskGb: lockedDiskGb }, options.presets, preferredPreset);
+
+    this.selectedConfig = {
+      preset: matchedPreset,
+      cpuCount: updated.cpuCount,
+      memoryGb: validated.memoryGb,
+      memoryBytes: updated.memoryBytes,
+      diskGb: lockedDiskGb,
+      diskSizeBytes: lockedDiskBytes,
+    };
+    this.userCustomizedConfig = true;
+    this.emitStateUpdate();
+    return this.buildStudioPayload();
+  }
+
   /** Starts user-initiated one-click macOS VM installation (or from local `.ipsw`). */
   async startInstall(localIpswPath?: string): Promise<VmStudioPayload> {
     if (!this.binaries.vmHostExists) {
@@ -435,9 +592,21 @@ export class VmManager {
     }
     fs.mkdirSync(vmDir, { recursive: true, mode: 0o700 });
 
-    const cpu = Math.max(2, Math.round(this.plan.cpuCount));
-    const memMb = Math.max(4096, Math.round(this.plan.memoryBytes / (1024 * 1024)));
-    const diskGb = Math.max(32, Math.round(this.plan.diskSizeBytes / (1024 ** 3)));
+    const options = buildVmConfigOptions(this.profile, this.plan, this.restoreImage);
+    const effectiveCfg = this.resolveEffectiveSelectedConfig(inspectVmBundleOnDisk(vmDir), options);
+    const clampedCfg = validateVmCustomConfig(
+      {
+        cpuCount: effectiveCfg.cpuCount,
+        memoryGb: effectiveCfg.memoryGb,
+        diskGb: effectiveCfg.diskGb,
+      },
+      this.profile,
+      this.restoreImage,
+      this.plan,
+    );
+    const cpu = Math.max(2, Math.round(clampedCfg.cpuCount));
+    const memMb = Math.max(4096, Math.round(clampedCfg.memoryBytes / (1024 * 1024)));
+    const diskGb = Math.max(40, Math.round(clampedCfg.diskSizeBytes / (1024 ** 3)));
     const args = [
       'install',
       '--vm-dir',
@@ -817,6 +986,16 @@ export class VmManager {
           return { ok: false, error: 'Missing storageDir' };
         }
         const payload = this.setStorageDir(req.storageDir);
+        return { ok: true, payload };
+      }
+
+      case 'vm.set_config': {
+        const payload = this.setVmConfig({
+          preset: req?.preset,
+          cpuCount: req?.cpuCount,
+          memoryGb: req?.memoryGb,
+          diskGb: req?.diskGb,
+        });
         return { ok: true, payload };
       }
 

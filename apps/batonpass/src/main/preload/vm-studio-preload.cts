@@ -17,6 +17,20 @@ contextBridge.exposeInMainWorld('__batonpassVmStudio', {
       storageDir,
     });
   },
+  setVmConfig(config: {
+    preset?: 'eco' | 'balanced' | 'performance';
+    cpuCount?: number;
+    memoryGb?: number;
+    diskGb?: number;
+  }) {
+    return ipcRenderer.invoke('batonpass:vm:invoke', {
+      action: 'vm.set_config',
+      ...(config.preset ? { preset: config.preset } : {}),
+      ...(typeof config.cpuCount === 'number' ? { cpuCount: config.cpuCount } : {}),
+      ...(typeof config.memoryGb === 'number' ? { memoryGb: config.memoryGb } : {}),
+      ...(typeof config.diskGb === 'number' ? { diskGb: config.diskGb } : {}),
+    });
+  },
   pickLocalIpsw() {
     return ipcRenderer.invoke('batonpass:vm:invoke', { action: 'pick_local_ipsw' });
   },

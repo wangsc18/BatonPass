@@ -12,6 +12,7 @@ import {
   MINI_HUD_WIDTH,
   normalizeCursorRatio,
 } from '../src/main/window-mode.js';
+import { deriveTrayDisplay } from '../src/main/tray-state.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const appRoot = path.resolve(__dirname, '..');
@@ -196,4 +197,65 @@ test('Mini-HUD & invisible background parking enforce strict security, IPC, and 
   const glassJsSrc = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.js'), 'utf8');
   assert.match(glassJsSrc, /btnMini\.disabled = hasHold/);
   assert.match(glassJsSrc, /btnHide\.disabled = hasHold/);
+});
+
+test('Full glass window exposes controllable always-on-top pin toggle without affecting Mini-HUD (#123 #1)', () => {
+  // 1. GlassWindowHost supports initial alwaysOnTop and setPinnedOnTop(pinned)
+  const glassHostSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'glass-window-host.ts'), 'utf8');
+  assert.match(glassHostSrc, /setPinnedOnTop\(pinned:\s*boolean\)/);
+  assert.match(glassHostSrc, /this\.window\.setAlwaysOnTop\(true,\s*'floating'\)/);
+  assert.match(glassHostSrc, /this\.window\.setAlwaysOnTop\(false\)/);
+
+  // 2. SeatManager defaults pinnedOnTop=true, respects it in revealGlassWindowSync, and wires toggle_pin IPC
+  const mgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'seat-manager.ts'), 'utf8');
+  assert.match(mgrSrc, /private pinnedOnTop = true;/);
+  assert.match(mgrSrc, /setGlassAlwaysOnTop\(pinned:\s*boolean\)/);
+  assert.match(mgrSrc, /isGlassAlwaysOnTop\(\):\s*boolean/);
+  assert.match(mgrSrc, /host\.setPinnedOnTop\(this\.pinnedOnTop\)/);
+  assert.match(mgrSrc, /action === 'toggle_pin'/);
+  assert.match(mgrSrc, /pinnedOnTop:\s*this\.pinnedOnTop/);
+
+  // 3. Glass UI & preload expose 📌 pin button next to VM Studio button
+  const glassHtml = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.html'), 'utf8');
+  assert.match(glassHtml, /id="btn-pin"/);
+  const pinPos = glassHtml.indexOf('id="btn-pin"');
+  const vmPos = glassHtml.indexOf('id="btn-vm-studio"');
+  assert.ok(pinPos > 0 && vmPos > pinPos, '📌 pin button must sit to the left of 🖥 macOS button');
+
+  const glassJs = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.js'), 'utf8');
+  assert.match(glassJs, /window\.__batonpassGlass\?\.togglePin\(\)/);
+  assert.match(glassJs, /已置顶，点击取消置顶/);
+  assert.match(glassJs, /未置顶，点击恢复置顶/);
+
+  const glassPreload = fs.readFileSync(
+    path.join(appRoot, 'src', 'main', 'preload', 'glass-preload.cts'),
+    'utf8',
+  );
+  assert.match(glassPreload, /action:\s*'toggle_pin'/);
+
+  // 4. Tray state & host sync checkbox for full glass window pin
+  const pinnedTray = deriveTrayDisplay({
+    policyMode: 'open-web',
+    seatCount: 1,
+    pendingHoldCount: 0,
+    displayMode: 'full',
+    glassPinnedOnTop: true,
+    mcpReady: true,
+  });
+  assert.equal(pinnedTray.glassPinnedChecked, true);
+
+  const unpinnedTray = deriveTrayDisplay({
+    policyMode: 'open-web',
+    seatCount: 1,
+    pendingHoldCount: 0,
+    displayMode: 'full',
+    glassPinnedOnTop: false,
+    mcpReady: true,
+  });
+  assert.equal(unpinnedTray.glassPinnedChecked, false);
+
+  const trayHostSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'tray-host.ts'), 'utf8');
+  assert.match(trayHostSrc, /完整玻璃窗始终置顶/);
+  assert.match(trayHostSrc, /type:\s*'checkbox'/);
+  assert.match(trayHostSrc, /onToggleGlassPinned/);
 });

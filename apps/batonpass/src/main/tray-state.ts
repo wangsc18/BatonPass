@@ -7,6 +7,7 @@ export interface TraySeatSummary {
   seatCount: number;
   pendingHoldCount: number;
   displayMode: GlassDisplayMode;
+  glassPinnedOnTop?: boolean;
   mcpReady: boolean;
   vmState?: VmLifecycleState;
   vmWindowMode?: VmWindowMode;
@@ -24,6 +25,7 @@ export interface TrayDerivedDisplay {
   miniModeChecked: boolean;
   hiddenModeChecked: boolean;
   miniModeEnabled: boolean;
+  glassPinnedChecked: boolean;
 }
 
 /**
@@ -72,5 +74,6 @@ export function deriveTrayDisplay(summary: TraySeatSummary): TrayDerivedDisplay 
     miniModeChecked: summary.displayMode === 'mini',
     hiddenModeChecked: summary.displayMode === 'hidden',
     miniModeEnabled: summary.seatCount > 0 && summary.pendingHoldCount === 0,
+    glassPinnedChecked: summary.glassPinnedOnTop !== false,
   };
 }

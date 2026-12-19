@@ -42,7 +42,7 @@
             <div class="hw-sub" id="hw-os">—</div>
           </div>
           <div class="hw-card">
-            <div class="hw-label">自动适配分配</div>
+            <div class="hw-label">当前目标分配</div>
             <div class="hw-val" id="hw-plan">—</div>
             <div class="hw-sub" id="hw-disk-plan">—</div>
           </div>
@@ -50,6 +50,33 @@
             <div class="hw-label">官方匹配镜像</div>
             <div class="hw-val" id="hw-image">按需查询 Apple 官方镜像</div>
             <div class="hw-sub" id="hw-image-sub">仅在点击一键部署或查询时联网</div>
+          </div>
+        </div>
+
+        <!-- 虚拟机资源配置：3 档一键预设 + CPU / 内存 / 稀疏磁盘自定义 -->
+        <div class="config-panel" id="vm-config-panel">
+          <div class="config-head">
+            <span class="field-label">虚拟机配置档位</span>
+            <div class="preset-group" id="vm-preset-group" role="group" aria-label="虚拟机预设档位">
+              <button class="preset-btn" id="btn-preset-eco" data-preset="eco" type="button">🪶 极致省内存</button>
+              <button class="preset-btn active" id="btn-preset-balanced" data-preset="balanced" type="button">⚡ 均衡推荐</button>
+              <button class="preset-btn" id="btn-preset-performance" data-preset="performance" type="button">🚀 高性能</button>
+            </div>
+            <span class="config-hint" id="vm-config-hint">稀疏盘按实际写入占用，初始 0 B</span>
+          </div>
+          <div class="config-selects">
+            <label class="cfg-field" for="cfg-cpu-select">
+              <span class="cfg-label">CPU 核数</span>
+              <select class="select-input compact" id="cfg-cpu-select"></select>
+            </label>
+            <label class="cfg-field" for="cfg-mem-select">
+              <span class="cfg-label">内存大小</span>
+              <select class="select-input compact" id="cfg-mem-select"></select>
+            </label>
+            <label class="cfg-field" for="cfg-disk-select">
+              <span class="cfg-label">稀疏磁盘上限</span>
+              <select class="select-input compact" id="cfg-disk-select"></select>
+            </label>
           </div>
         </div>
 

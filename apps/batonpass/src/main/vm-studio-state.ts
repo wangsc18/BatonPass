@@ -1,8 +1,12 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
+  VmAutoPlan,
+  VmHostProfile,
   VmLifecycleState,
   VmProgressInfo,
+  VmRestoreImageInfo,
   VmWindowMode,
 } from '@batonpass/protocol';
 
@@ -459,4 +463,379 @@ export function computeAllowedVmStorageDirs(
     }
   }
   return allowed;
+}
+
+const GIB = 1024 ** 3;
+const DEFAULT_DISK_GB_CANDIDATES = [40, 48, 64, 80, 96, 128] as const;
+const DEFAULT_MEMORY_GB_CANDIDATES = [4, 6, 8, 10, 12, 16, 24, 32] as const;
+const DEFAULT_CPU_CANDIDATES = [2, 3, 4, 6, 8, 10, 12] as const;
+
+export type VmPresetKey = 'eco' | 'balanced' | 'performance';
+export type VmConfigPresetId = VmPresetKey | 'custom';
+export type VmConfigEditMode = 'all' | 'cpu_mem_only' | 'locked';
+
+export interface VmPresetOption {
+  id: VmPresetKey;
+  label: string;
+  description: string;
+  cpuCount: number;
+  memoryGb: number;
+  memoryBytes: number;
+  diskGb: number;
+  diskSizeBytes: number;
+}
+
+export interface VmSelectedConfig {
+  preset: VmConfigPresetId;
+  cpuCount: number;
+  memoryGb: number;
+  memoryBytes: number;
+  diskGb: number;
+  diskSizeBytes: number;
+}
+
+export interface VmConfigOptionsPayload {
+  presets: VmPresetOption[];
+  cpuOptions: number[];
+  memoryGbOptions: number[];
+  diskGbOptions: number[];
+  minCpu: number;
+  maxCpu: number;
+  minMemoryGb: number;
+  maxMemoryGb: number;
+  minDiskGb: number;
+  maxDiskGb: number;
+}
+
+function clampInt(val: number, min: number, max: number): number {
+  const rounded = Math.round(val);
+  if (!Number.isFinite(rounded)) return min;
+  return Math.max(min, Math.min(max, rounded));
+}
+
+function uniqueSortedNumbers(values: Iterable<number>): number[] {
+  return [...new Set([...values].filter((v) => Number.isFinite(v)))].sort((a, b) => a - b);
+}
+
+/**
+ * Dynamically builds hardware-adaptive VM presets (`eco` / `balanced` / `performance`) and legal
+ * CPU / Memory / Sparse Disk dropdown options from live host hardware (`VmHostProfile`), `VmAutoPlan`,
+ * and Apple's `VZMacOSRestoreImage` minimums — zero hardcoded machine assumptions (#123 #2).
+ */
+export function buildVmConfigOptions(
+  profile: VmHostProfile | null | undefined,
+  plan: VmAutoPlan | null | undefined,
+  restoreImage?: VmRestoreImageInfo | null,
+): VmConfigOptionsPayload {
+  const hostCores = Math.max(2, Math.floor(profile?.cpuCores || 8));
+  const hostRamBytes = Math.max(8 * GIB, profile?.memoryBytes || 16 * GIB);
+  const hostRamGb = Math.max(8, Math.round(hostRamBytes / GIB));
+
+  const minCpu = Math.max(
+    2,
+    Math.min(hostCores, Math.ceil(restoreImage?.minimumSupportedCPUCount ?? 2)),
+  );
+  const maxCpu = Math.max(minCpu, Math.min(12, hostCores));
+
+  const minMemoryGb = Math.max(
+    4,
+    Math.ceil((restoreImage?.minimumSupportedMemorySize ?? 4 * GIB) / GIB),
+  );
+  const maxMemoryGb = Math.max(
+    minMemoryGb,
+    Math.min(32, Math.floor(Math.max(minMemoryGb * GIB, hostRamBytes - 2 * GIB) / GIB)),
+  );
+
+  const minDiskGb = 40;
+  const maxDiskGb = 128;
+
+  const balancedCpu = clampInt(plan?.cpuCount ?? Math.min(4, maxCpu), minCpu, maxCpu);
+  const balancedMemGb = clampInt(
+    Math.round((plan?.memoryBytes ?? Math.min(6, maxMemoryGb) * GIB) / GIB),
+    minMemoryGb,
+    maxMemoryGb,
+  );
+  const balancedDiskGb = clampInt(
+    Math.round((plan?.diskSizeBytes ?? 64 * GIB) / GIB),
+    minDiskGb,
+    maxDiskGb,
+  );
+
+  const ecoCpu = clampInt(Math.max(minCpu, Math.min(4, Math.floor(hostCores / 2))), minCpu, maxCpu);
+  const ecoMemGb = minMemoryGb;
+  const ecoDiskGb = clampInt(48, minDiskGb, maxDiskGb);
+
+  const perfCpu = clampInt(
+    Math.min(hostCores, Math.max(balancedCpu, Math.min(8, Math.max(minCpu, hostCores - 2)))),
+    minCpu,
+    maxCpu,
+  );
+  // High-performance RAM: <= hostRam - 4 GB, >= minMemoryGb, <= 16 GB (yields 4 GB on 8 GB Mac, 8 GB on 16 GB Mac, 12 GB on 24 GB Mac, 16 GB on 32+ GB Mac)
+  const perfMemTarget = Math.min(
+    16,
+    Math.max(balancedMemGb, Math.floor(hostRamGb / 2)),
+    Math.max(minMemoryGb, hostRamGb - 4),
+  );
+  const perfMemGb = clampInt(perfMemTarget, minMemoryGb, maxMemoryGb);
+  const perfDiskGb = clampInt(Math.min(128, Math.max(80, balancedDiskGb)), minDiskGb, maxDiskGb);
+
+  const presets: VmPresetOption[] = [
+    {
+      id: 'eco',
+      label: '🪶 极致省内存',
+      description: '轻载省内存，给宿主机留出最大余量',
+      cpuCount: ecoCpu,
+      memoryGb: ecoMemGb,
+      memoryBytes: ecoMemGb * GIB,
+      diskGb: ecoDiskGb,
+      diskSizeBytes: ecoDiskGb * GIB,
+    },
+    {
+      id: 'balanced',
+      label: '⚡ 均衡推荐',
+      description: '按本机硬件自动推荐的黄金均衡配比',
+      cpuCount: balancedCpu,
+      memoryGb: balancedMemGb,
+      memoryBytes: balancedMemGb * GIB,
+      diskGb: balancedDiskGb,
+      diskSizeBytes: balancedDiskGb * GIB,
+    },
+    {
+      id: 'performance',
+      label: '🚀 高性能',
+      description: '更多核数与内存，适合并行编译/重型桌面任务',
+      cpuCount: perfCpu,
+      memoryGb: perfMemGb,
+      memoryBytes: perfMemGb * GIB,
+      diskGb: perfDiskGb,
+      diskSizeBytes: perfDiskGb * GIB,
+    },
+  ];
+
+  const cpuOptions = uniqueSortedNumbers([
+    ...DEFAULT_CPU_CANDIDATES.filter((c) => c >= minCpu && c <= maxCpu),
+    minCpu,
+    balancedCpu,
+    ecoCpu,
+    perfCpu,
+  ]);
+  const memoryGbOptions = uniqueSortedNumbers([
+    ...DEFAULT_MEMORY_GB_CANDIDATES.filter((m) => m >= minMemoryGb && m <= maxMemoryGb),
+    minMemoryGb,
+    balancedMemGb,
+    ecoMemGb,
+    perfMemGb,
+  ]);
+  const diskGbOptions = uniqueSortedNumbers([
+    ...DEFAULT_DISK_GB_CANDIDATES.filter((d) => d >= minDiskGb && d <= maxDiskGb),
+    balancedDiskGb,
+    ecoDiskGb,
+    perfDiskGb,
+  ]);
+
+  return {
+    presets,
+    cpuOptions,
+    memoryGbOptions,
+    diskGbOptions,
+    minCpu,
+    maxCpu,
+    minMemoryGb,
+    maxMemoryGb,
+    minDiskGb,
+    maxDiskGb,
+  };
+}
+
+/**
+ * Matches `(cpuCount, memoryGb, diskGb)` against generated presets, preferring `preferredPreset` if it matches.
+ */
+export function matchVmConfigPreset(
+  cfg: { cpuCount: number; memoryGb: number; diskGb: number },
+  presets: readonly VmPresetOption[],
+  preferredPreset?: VmPresetKey,
+): VmConfigPresetId {
+  if (preferredPreset) {
+    const p = presets.find((item) => item.id === preferredPreset);
+    if (p && p.cpuCount === cfg.cpuCount && p.memoryGb === cfg.memoryGb && p.diskGb === cfg.diskGb) {
+      return p.id;
+    }
+  }
+  // Prefer 'balanced' first when tiers overlap (e.g. 8 GB Mac), then 'eco', then 'performance'
+  const order: VmPresetKey[] = ['balanced', 'eco', 'performance'];
+  for (const key of order) {
+    const p = presets.find((item) => item.id === key);
+    if (p && p.cpuCount === cfg.cpuCount && p.memoryGb === cfg.memoryGb && p.diskGb === cfg.diskGb) {
+      return p.id;
+    }
+  }
+  return 'custom';
+}
+
+/**
+ * Strictly validates and clamps untrusted renderer VM config input (`preset` or `{ cpuCount, memoryGb, diskGb }`)
+ * against host hardware & restore-image bounds (#123 #2). Never trusts raw numeric input.
+ */
+export function validateVmCustomConfig(
+  input: {
+    preset?: unknown;
+    cpuCount?: unknown;
+    memoryGb?: unknown;
+    diskGb?: unknown;
+  },
+  profile: VmHostProfile | null | undefined,
+  restoreImage?: VmRestoreImageInfo | null,
+  plan?: VmAutoPlan | null,
+): VmSelectedConfig {
+  const options = buildVmConfigOptions(profile, plan, restoreImage);
+  const balanced = options.presets.find((p) => p.id === 'balanced') ?? options.presets[0]!;
+
+  const requestedPreset: VmPresetKey | undefined =
+    input.preset === 'eco' || input.preset === 'balanced' || input.preset === 'performance'
+      ? input.preset
+      : undefined;
+
+  if (requestedPreset) {
+    const matched = options.presets.find((p) => p.id === requestedPreset) ?? balanced;
+    return {
+      preset: matched.id,
+      cpuCount: matched.cpuCount,
+      memoryGb: matched.memoryGb,
+      memoryBytes: matched.memoryBytes,
+      diskGb: matched.diskGb,
+      diskSizeBytes: matched.diskSizeBytes,
+    };
+  }
+
+  const rawCpu = typeof input.cpuCount === 'number' && Number.isFinite(input.cpuCount) ? input.cpuCount : balanced.cpuCount;
+  const rawMem = typeof input.memoryGb === 'number' && Number.isFinite(input.memoryGb) ? input.memoryGb : balanced.memoryGb;
+  const rawDisk = typeof input.diskGb === 'number' && Number.isFinite(input.diskGb) ? input.diskGb : balanced.diskGb;
+
+  const cpuCount = clampInt(rawCpu, options.minCpu, options.maxCpu);
+  const memoryGb = clampInt(rawMem, options.minMemoryGb, options.maxMemoryGb);
+  const diskGb = clampInt(rawDisk, options.minDiskGb, options.maxDiskGb);
+
+  const preset = matchVmConfigPreset({ cpuCount, memoryGb, diskGb }, options.presets);
+  return {
+    preset,
+    cpuCount,
+    memoryGb,
+    memoryBytes: memoryGb * GIB,
+    diskGb,
+    diskSizeBytes: diskGb * GIB,
+  };
+}
+
+/**
+ * Determines which VM config fields are editable in the current lifecycle state:
+ * - Not installed (`not_installed` / `error`): `'all'` (CPU + RAM + sparse disk)
+ * - Installed & `stopped`: `'cpu_mem_only'` (CPU + RAM editable; sparse disk locked)
+ * - Installing / running / paused / suspended / transitioning: `'locked'`
+ */
+export function computeVmConfigEditMode(
+  state: VmLifecycleState,
+  installed: boolean,
+  hasSavedState = false,
+): VmConfigEditMode {
+  if (!installed) {
+    return state === 'not_installed' || state === 'error' ? 'all' : 'locked';
+  }
+  if (hasSavedState) {
+    return 'locked';
+  }
+  return state === 'stopped' ? 'cpu_mem_only' : 'locked';
+}
+
+/**
+ * Safely and atomically updates ONLY `cpuCount` and `memoryBytes` inside `<vmDir>/vm-config.json`
+ * when the VM is installed and stopped (#123 #2).
+ * Enforces: non-symlink directory, `O_NOFOLLOW` + `fstat` regular owned `<= 64 KiB` file,
+ * preserves all other fields (including `diskSizeBytes`), atomic `0o600` temp file + `fsync` + `rename`.
+ */
+export function updateVmBundleConfigOnDisk(
+  vmDir: string,
+  patch: { cpuCount: number; memoryBytes: number },
+): { cpuCount: number; memoryBytes: number; diskSizeBytes: number } {
+  if (!Number.isFinite(patch.cpuCount) || !Number.isFinite(patch.memoryBytes)) {
+    throw new Error('Refusing non-finite VM CPU or memory configuration');
+  }
+  const dirSt = fs.lstatSync(vmDir);
+  if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
+    throw new Error(`Refusing unsafe symlink or non-directory VM bundle path: ${vmDir}`);
+  }
+  if (typeof process.getuid === 'function' && dirSt.uid !== process.getuid()) {
+    throw new Error(`VM bundle directory is not owned by current user: ${vmDir}`);
+  }
+
+  const cfgPath = path.join(vmDir, 'vm-config.json');
+  let readFd: number | null = null;
+  let existingObj: Record<string, unknown>;
+  try {
+    readFd = fs.openSync(cfgPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    const st = fs.fstatSync(readFd);
+    if (!st.isFile()) {
+      throw new Error(`vm-config.json is not a regular file: ${cfgPath}`);
+    }
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+      throw new Error(`vm-config.json is not owned by current user: ${cfgPath}`);
+    }
+    if (st.size > 64 * 1024) {
+      throw new Error(`vm-config.json exceeds 64 KiB safety limit: ${cfgPath}`);
+    }
+    const parsed = JSON.parse(fs.readFileSync(readFd, 'utf8')) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('vm-config.json must contain a JSON object');
+    }
+    existingObj = parsed as Record<string, unknown>;
+  } finally {
+    if (readFd !== null) {
+      try { fs.closeSync(readFd); } catch {}
+    }
+  }
+
+  const cpuCount = Math.max(2, Math.round(patch.cpuCount));
+  const memoryBytes = Math.max(4 * GIB, Math.round(patch.memoryBytes));
+  const nextObj: Record<string, unknown> = {
+    ...existingObj,
+    cpuCount,
+    memoryBytes,
+  };
+  const payload = JSON.stringify(nextObj, null, 2) + '\n';
+
+  const tmpName = `.vm-config.json.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  const tmpPath = path.join(vmDir, tmpName);
+  let writeFd: number | null = null;
+  try {
+    writeFd = fs.openSync(
+      tmpPath,
+      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0),
+      0o600,
+    );
+    fs.writeFileSync(writeFd, payload, 'utf8');
+    fs.fchmodSync(writeFd, 0o600);
+    fs.fsyncSync(writeFd);
+    fs.closeSync(writeFd);
+    writeFd = null;
+
+    const preRename = fs.lstatSync(cfgPath);
+    if (preRename.isSymbolicLink() || !preRename.isFile()) {
+      throw new Error(`Refusing to overwrite symlink or non-regular file: ${cfgPath}`);
+    }
+    if (typeof process.getuid === 'function' && preRename.uid !== process.getuid()) {
+      throw new Error(`Refusing to overwrite foreign-owned vm-config.json: ${cfgPath}`);
+    }
+    fs.renameSync(tmpPath, cfgPath);
+  } catch (err) {
+    if (writeFd !== null) {
+      try { fs.closeSync(writeFd); } catch {}
+    }
+    try { fs.unlinkSync(tmpPath); } catch {}
+    throw err;
+  }
+
+  const diskSizeBytes =
+    typeof existingObj.diskSizeBytes === 'number' && existingObj.diskSizeBytes > 0
+      ? existingObj.diskSizeBytes
+      : 0;
+  return { cpuCount, memoryBytes, diskSizeBytes };
 }

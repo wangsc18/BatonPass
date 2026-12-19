@@ -21,6 +21,14 @@
   const btnFetchImage = document.getElementById('btn-fetch-image');
   const warningsList = document.getElementById('warnings-list');
 
+  const btnPresetEco = document.getElementById('btn-preset-eco');
+  const btnPresetBalanced = document.getElementById('btn-preset-balanced');
+  const btnPresetPerformance = document.getElementById('btn-preset-performance');
+  const vmConfigHint = document.getElementById('vm-config-hint');
+  const cfgCpuSelect = document.getElementById('cfg-cpu-select');
+  const cfgMemSelect = document.getElementById('cfg-mem-select');
+  const cfgDiskSelect = document.getElementById('cfg-disk-select');
+
   const deployBox = document.getElementById('deploy-box');
   const btnInstallAuto = document.getElementById('btn-install-auto');
   const btnInstallIpsw = document.getElementById('btn-install-ipsw');
@@ -143,6 +151,79 @@
       storageSelect.appendChild(el);
     }
     storageSelect.disabled = busy || options.length === 0;
+  }
+
+  function populateNumericSelect(selectEl, values, selectedVal, formatLabel) {
+    if (!selectEl) return;
+    selectEl.textContent = '';
+    const list = Array.isArray(values) ? [...values] : [];
+    if (typeof selectedVal === 'number' && Number.isFinite(selectedVal) && !list.includes(selectedVal)) {
+      list.push(selectedVal);
+      list.sort((a, b) => a - b);
+    }
+    for (const v of list) {
+      const opt = document.createElement('option');
+      opt.value = String(v);
+      opt.textContent = formatLabel(v);
+      if (v === selectedVal) opt.selected = true;
+      selectEl.appendChild(opt);
+    }
+  }
+
+  function renderVmConfigControls(configOptions, selectedConfig, editMode) {
+    const presetButtons = [
+      { key: 'eco', el: btnPresetEco },
+      { key: 'balanced', el: btnPresetBalanced },
+      { key: 'performance', el: btnPresetPerformance },
+    ];
+    const presets = Array.isArray(configOptions?.presets) ? configOptions.presets : [];
+    const activePreset = selectedConfig?.preset || 'balanced';
+    const isLocked = editMode === 'locked';
+    const isDiskLocked = editMode !== 'all';
+
+    for (const item of presetButtons) {
+      if (!item.el) continue;
+      const meta = presets.find((p) => p.id === item.key);
+      if (meta) {
+        item.el.textContent = meta.label;
+        item.el.title = `${meta.description}（${meta.cpuCount} vCPU · ${meta.memoryGb} GB 内存 · ${meta.diskGb} GB 稀疏盘）`;
+      }
+      item.el.classList.toggle('active', activePreset === item.key);
+      item.el.disabled = isLocked;
+    }
+
+    populateNumericSelect(
+      cfgCpuSelect,
+      configOptions?.cpuOptions,
+      selectedConfig?.cpuCount,
+      (v) => `${v} vCPU`,
+    );
+    populateNumericSelect(
+      cfgMemSelect,
+      configOptions?.memoryGbOptions,
+      selectedConfig?.memoryGb,
+      (v) => `${v} GB 内存`,
+    );
+    populateNumericSelect(
+      cfgDiskSelect,
+      configOptions?.diskGbOptions,
+      selectedConfig?.diskGb,
+      (v) => `${v} GB 稀疏盘`,
+    );
+
+    if (cfgCpuSelect) cfgCpuSelect.disabled = isLocked;
+    if (cfgMemSelect) cfgMemSelect.disabled = isLocked;
+    if (cfgDiskSelect) cfgDiskSelect.disabled = isDiskLocked;
+
+    if (vmConfigHint) {
+      if (editMode === 'locked') {
+        vmConfigHint.textContent = '请先关机后再修改 CPU / 内存';
+      } else if (editMode === 'cpu_mem_only') {
+        vmConfigHint.textContent = '关机态可改 CPU / 内存（下次启动生效），磁盘上限已锁定';
+      } else {
+        vmConfigHint.textContent = '稀疏盘按实际写入占用，初始 0 B';
+      }
+    }
   }
 
   function renderFolders(folders, vmBusy) {
@@ -319,9 +400,14 @@
       stateBadge.textContent = STATE_LABELS[st] || st;
     }
 
+    const selectedConfig = payload.selectedConfig || null;
+    const configOptions = payload.configOptions || null;
+    const configEditMode = payload.configEditMode || 'all';
+
     if (diskPill) {
       if (st === 'not_installed' || st === 'downloading' || st === 'installing') {
-        diskPill.textContent = plan ? `规划稀疏盘 ${fmtBytes(plan.diskSizeBytes)}` : '待探测';
+        const targetDiskBytes = selectedConfig?.diskSizeBytes ?? plan?.diskSizeBytes ?? 0;
+        diskPill.textContent = targetDiskBytes > 0 ? `规划稀疏盘 ${fmtBytes(targetDiskBytes)}` : '待探测';
       } else {
         diskPill.textContent = `磁盘占用 ${fmtBytes(vm.diskUsedBytes)} / ${fmtBytes(vm.diskProvisionedBytes)}`;
       }
@@ -338,7 +424,18 @@
     }
 
     if (hwPlan && hwDiskPlan) {
-      if (plan) {
+      if (selectedConfig) {
+        const presetTag =
+          selectedConfig.preset === 'eco'
+            ? '极致省内存'
+            : selectedConfig.preset === 'balanced'
+              ? '均衡推荐'
+              : selectedConfig.preset === 'performance'
+                ? '高性能'
+                : '自定义';
+        hwPlan.textContent = `${selectedConfig.cpuCount} vCPU · ${selectedConfig.memoryGb} GB 内存`;
+        hwDiskPlan.textContent = `稀疏盘 ${selectedConfig.diskGb} GB · ${presetTag}`;
+      } else if (plan) {
         hwPlan.textContent = `${plan.cpuCount} vCPU · ${fmtBytes(plan.memoryBytes)} 内存`;
         hwDiskPlan.textContent = `稀疏盘 ${fmtBytes(plan.diskSizeBytes)} · ${plan.recommended ? '配置充裕' : '建议留意告警'}`;
       } else {
@@ -346,6 +443,8 @@
         hwDiskPlan.textContent = '—';
       }
     }
+
+    renderVmConfigControls(configOptions, selectedConfig, configEditMode);
 
     if (hwImage && hwImageSub) {
       if (restoreImage) {
@@ -473,6 +572,36 @@
     const res = await api.setStorageDir(dir);
     if (!res?.ok) showBanner(res?.error || '切换存储目录失败', 'error');
   });
+
+  async function applyPreset(preset) {
+    hideBanner();
+    const res = await api.setVmConfig({ preset });
+    if (!res?.ok) {
+      showBanner(res?.error || '切换虚拟机配置档位失败', 'error');
+    } else if (lastPayload?.vmInstalled) {
+      showBanner('已更新虚拟机 CPU / 内存配置，下次启动生效', 'success');
+    }
+  }
+
+  async function applyCustomSelects() {
+    hideBanner();
+    const cpuCount = Number(cfgCpuSelect?.value);
+    const memoryGb = Number(cfgMemSelect?.value);
+    const diskGb = Number(cfgDiskSelect?.value);
+    const res = await api.setVmConfig({ cpuCount, memoryGb, diskGb });
+    if (!res?.ok) {
+      showBanner(res?.error || '更新虚拟机配置失败', 'error');
+    } else if (lastPayload?.vmInstalled) {
+      showBanner('已保存新的 CPU / 内存配置，下次启动生效', 'success');
+    }
+  }
+
+  btnPresetEco?.addEventListener('click', () => void applyPreset('eco'));
+  btnPresetBalanced?.addEventListener('click', () => void applyPreset('balanced'));
+  btnPresetPerformance?.addEventListener('click', () => void applyPreset('performance'));
+  cfgCpuSelect?.addEventListener('change', () => void applyCustomSelects());
+  cfgMemSelect?.addEventListener('change', () => void applyCustomSelects());
+  cfgDiskSelect?.addEventListener('change', () => void applyCustomSelects());
 
   btnInstallAuto?.addEventListener('click', async () => {
     hideBanner();

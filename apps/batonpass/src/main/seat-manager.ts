@@ -165,6 +165,7 @@ export class SeatManager implements BatonPassBackend {
   private creatingMiniHudPromise: Promise<MiniHudHost> | null = null;
   private savedMiniHudPosition: WindowPoint | null = null;
   private displayMode: GlassDisplayMode = 'hidden';
+  private pinnedOnTop = true;
   private miniPreviewTimer: ReturnType<typeof setInterval> | null = null;
   private miniPreviewInFlight = false;
   private readonly hostByGlassWcId = new Map<number, GlassWindowHost>();
@@ -374,6 +375,10 @@ export class SeatManager implements BatonPassBackend {
         this.onOpenVmStudio?.();
         return;
       }
+      if (action === 'toggle_pin') {
+        this.setGlassAlwaysOnTop(!this.pinnedOnTop);
+        return;
+      }
       if (action === 'switch_tab' && typeof payload?.seatId === 'string') {
         this.switchActiveTab(host, payload.seatId);
         return;
@@ -524,6 +529,28 @@ export class SeatManager implements BatonPassBackend {
     return this.displayMode;
   }
 
+  isGlassAlwaysOnTop(): boolean {
+    return this.pinnedOnTop;
+  }
+
+  setGlassAlwaysOnTop(pinned: boolean): boolean {
+    this.pinnedOnTop = Boolean(pinned);
+    const host = this.primaryHost;
+    if (host && !host.closed && !host.window.isDestroyed()) {
+      host.pinnedOnTop = this.pinnedOnTop;
+      if (this.displayMode === 'full') {
+        host.setPinnedOnTop(this.pinnedOnTop);
+      }
+      const activeId = host.coordinator.getActiveSeatId();
+      const activeSeat = activeId ? this.seats.get(activeId) : undefined;
+      if (activeSeat && !activeSeat.closed) {
+        this.pushGlassState(activeSeat);
+      }
+    }
+    this.emitTraySummary();
+    return this.pinnedOnTop;
+  }
+
   getTraySummary(): TraySeatSummary {
     let seatCount = 0;
     let pendingHoldCount = 0;
@@ -538,6 +565,7 @@ export class SeatManager implements BatonPassBackend {
       seatCount,
       pendingHoldCount,
       displayMode: seatCount === 0 ? 'hidden' : this.displayMode,
+      glassPinnedOnTop: this.pinnedOnTop,
       mcpReady: this.mcpReady,
     };
   }
@@ -570,7 +598,7 @@ export class SeatManager implements BatonPassBackend {
 
   private revealGlassWindowSync(host: GlassWindowHost): void {
     if (host.closed || host.window.isDestroyed()) return;
-    host.window.setAlwaysOnTop(true, 'floating');
+    host.setPinnedOnTop(this.pinnedOnTop);
     host.window.setIgnoreMouseEvents(false);
     host.window.setOpacity(1);
     host.window.showInactive();
@@ -1542,6 +1570,7 @@ export class SeatManager implements BatonPassBackend {
       windowPosition: { x: winX, y: winY },
       windowSize: this.windowSize,
       resizable: true,
+      alwaysOnTop: this.pinnedOnTop,
       onResize: (h, bounds) => {
         for (const id of h.coordinator.getTabOrder()) {
           const s = this.seats.get(id);
@@ -1972,6 +2001,7 @@ export class SeatManager implements BatonPassBackend {
       ...floor,
       activeSeatId: activeSeat.seatId,
       policyMode,
+      pinnedOnTop: this.pinnedOnTop,
       tabs,
       quickSites: this.quickSites,
       isBlankTab,

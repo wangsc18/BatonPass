@@ -367,6 +367,9 @@ async function main(): Promise<void> {
           void seatManager.setDisplayMode(mode);
         }
       },
+      onToggleGlassPinned: (pinned) => {
+        seatManager?.setGlassAlwaysOnTop(pinned);
+      },
       onNewTab: (url) => {
         void seatManager?.openQuickTab(url);
       },

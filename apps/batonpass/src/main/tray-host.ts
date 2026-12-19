@@ -11,6 +11,7 @@ export interface BatonPassTrayHostOptions {
   initialSummary: TraySeatSummary;
   mcpConfigJson: string;
   onSetDisplayMode: (mode: GlassDisplayMode) => void;
+  onToggleGlassPinned?: (pinned: boolean) => void;
   onNewTab: (url?: string) => void;
   onOpenVmStudio?: () => void;
   onVmQuickAction?: (action: 'pause' | 'resume' | 'mini' | 'full' | 'suspend') => void;
@@ -107,6 +108,12 @@ export class BatonPassTrayHost {
         checked: display.hiddenModeChecked,
         enabled: this.summary.pendingHoldCount === 0,
         click: () => this.opts.onSetDisplayMode('hidden'),
+      },
+      {
+        label: '完整玻璃窗始终置顶',
+        type: 'checkbox',
+        checked: display.glassPinnedChecked,
+        click: (menuItem) => this.opts.onToggleGlassPinned?.(Boolean(menuItem.checked)),
       },
       { type: 'separator' },
       {

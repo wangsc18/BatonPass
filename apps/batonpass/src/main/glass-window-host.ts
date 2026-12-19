@@ -24,6 +24,7 @@ export interface CreateGlassWindowHostOptions {
   windowPosition: { x: number; y: number };
   windowSize: { width: number; height: number };
   resizable?: boolean;
+  alwaysOnTop?: boolean;
   onResize: (host: GlassWindowHost, bounds: ViewportBounds) => void;
   onWindowClosed: (host: GlassWindowHost) => void;
 }
@@ -52,14 +53,17 @@ function preloadPath(filename: string): string {
 export class GlassWindowHost {
   readonly window: BrowserWindow;
   readonly coordinator: TabWindowCoordinator;
+  pinnedOnTop: boolean;
   closed = false;
 
-  private constructor(win: BrowserWindow, arbiter: FloorArbiter) {
+  private constructor(win: BrowserWindow, arbiter: FloorArbiter, pinnedOnTop: boolean) {
     this.window = win;
     this.coordinator = new TabWindowCoordinator(arbiter);
+    this.pinnedOnTop = pinnedOnTop;
   }
 
   static async create(opts: CreateGlassWindowHostOptions): Promise<GlassWindowHost> {
+    const initialPinned = opts.alwaysOnTop ?? true;
     const win = new BrowserWindow({
       type: 'panel',
       show: false,
@@ -76,7 +80,7 @@ export class GlassWindowHost {
       visualEffectState: 'active',
       focusable: false,
       hasShadow: false,
-      alwaysOnTop: true,
+      alwaysOnTop: initialPinned,
       webPreferences: {
         preload: preloadPath('glass-preload.cjs'),
         sandbox: true,
@@ -92,7 +96,11 @@ export class GlassWindowHost {
     win.webContents.on('did-fail-load', (_ev, code, desc, url) => {
       console.error(`[batonpass:glass] did-fail-load (${code} ${desc}) url=${url}`);
     });
-    win.setAlwaysOnTop(true, 'floating');
+    if (initialPinned) {
+      win.setAlwaysOnTop(true, 'floating');
+    } else {
+      win.setAlwaysOnTop(false);
+    }
 
     try {
       await withTimeout(win.loadURL(`${BATONPASS_UI_ORIGIN}/glass.html`), 8000, 'load glass.html');
@@ -104,7 +112,7 @@ export class GlassWindowHost {
     // Show inactive (NEVER steals OS focus!)
     win.showInactive();
 
-    const host = new GlassWindowHost(win, opts.arbiter);
+    const host = new GlassWindowHost(win, opts.arbiter, initialPinned);
     win.on('resize', () => {
       if (host.closed || win.isDestroyed()) return;
       opts.onResize(host, host.getViewportBounds());
@@ -116,6 +124,16 @@ export class GlassWindowHost {
       }
     });
     return host;
+  }
+
+  setPinnedOnTop(pinned: boolean): void {
+    this.pinnedOnTop = Boolean(pinned);
+    if (this.closed || this.window.isDestroyed()) return;
+    if (this.pinnedOnTop) {
+      this.window.setAlwaysOnTop(true, 'floating');
+    } else {
+      this.window.setAlwaysOnTop(false);
+    }
   }
 
   getViewportBounds(): ViewportBounds {

@@ -5,9 +5,11 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  buildVmConfigOptions,
   buildVmRpcRequestLine,
   computeAllowedVmStorageDirs,
   computeVmActionAvailability,
+  computeVmConfigEditMode,
   externalVolumeVmStorageDir,
   formatVmLifecycleLabel,
   inspectVmBundleOnDisk,
@@ -16,6 +18,8 @@ import {
   parseVmRpcResponseLine,
   resolveVmBinaryPaths,
   toVmProgress,
+  updateVmBundleConfigOnDisk,
+  validateVmCustomConfig,
 } from '../src/main/vm-studio-state.js';
 import { computeVmAutoPlan, DEFAULT_VM_STORAGE_ROOT } from '@batonpass/core';
 
@@ -393,6 +397,163 @@ test('inspectVmBundleOnDisk rejects half-installed bundles and symlinks (#111 #4
       fs.symlinkSync(path.join(tmpDir, 'vm-config.json'), path.join(symDir, 'vm-config.json'));
       const sym = inspectVmBundleOnDisk(symDir);
       assert.equal(sym.installed, false, 'Symlinked vm-config.json must be rejected');
+    } finally {
+      fs.rmSync(symDir, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('VM Studio opens strictly above Glass/Mini-HUD (modal-panel) and exposes adaptive presets & safe clamping (#123)', () => {
+  // 1. VM Studio window layering & modal dialog parenting (#123 #1)
+  const vmMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'vm-manager.ts'), 'utf8');
+  assert.match(vmMgrSrc, /setAlwaysOnTop\(true,\s*'modal-panel'\)/);
+  assert.match(vmMgrSrc, /\.moveTop\(\)/);
+  assert.match(vmMgrSrc, /dialog\.showOpenDialog\(this\.studioWindow,/);
+  assert.match(vmMgrSrc, /case 'vm\.set_config':/);
+
+  // 2. Dynamic 3-tier presets & legal options across 8 GB / 16 GB / 32 GB Macs (#123 #2)
+  const GIB = 1024 ** 3;
+  const mac16Profile = {
+    arch: 'arm64',
+    osVersion: '15.4',
+    cpuCores: 10,
+    memoryBytes: 16 * GIB,
+    freeDiskBytes: 80 * GIB,
+    virtualizationSupported: true,
+    swiftAvailable: true,
+    volumes: [{ name: 'Macintosh HD', path: '/', freeBytes: 80 * GIB, isExternal: false, isApfs: true }],
+  };
+  const plan16 = computeVmAutoPlan(mac16Profile);
+  const opts16 = buildVmConfigOptions(mac16Profile, plan16, null);
+  const eco16 = opts16.presets.find((p) => p.id === 'eco')!;
+  const bal16 = opts16.presets.find((p) => p.id === 'balanced')!;
+  const perf16 = opts16.presets.find((p) => p.id === 'performance')!;
+  assert.equal(eco16.cpuCount, 4);
+  assert.equal(eco16.memoryGb, 4);
+  assert.equal(eco16.diskGb, 48);
+  assert.equal(bal16.cpuCount, plan16.cpuCount);
+  assert.equal(bal16.memoryGb, Math.round(plan16.memoryBytes / GIB));
+  assert.equal(perf16.cpuCount, 8);
+  assert.equal(perf16.memoryGb, 8);
+  assert.equal(perf16.diskGb, 80);
+  assert.ok(opts16.cpuOptions.includes(4) && opts16.cpuOptions.includes(8));
+  assert.ok(opts16.memoryGbOptions.includes(4) && opts16.memoryGbOptions.includes(6) && opts16.memoryGbOptions.includes(8));
+  assert.ok(!opts16.memoryGbOptions.includes(16), '16 GB Mac must not offer 16 GB VM RAM');
+  assert.deepEqual(opts16.diskGbOptions, [40, 48, 64, 80, 96, 128]);
+
+  const mac8Profile = {
+    ...mac16Profile,
+    cpuCores: 8,
+    memoryBytes: 8 * GIB,
+  };
+  const plan8 = computeVmAutoPlan(mac8Profile);
+  const opts8 = buildVmConfigOptions(mac8Profile, plan8, null);
+  assert.equal(opts8.presets.find((p) => p.id === 'eco')?.memoryGb, 4);
+  assert.equal(opts8.presets.find((p) => p.id === 'performance')?.memoryGb, 4);
+  assert.ok(opts8.maxMemoryGb <= 6);
+
+  const mac32Profile = {
+    ...mac16Profile,
+    cpuCores: 12,
+    memoryBytes: 32 * GIB,
+    freeDiskBytes: 200 * GIB,
+  };
+  const plan32 = computeVmAutoPlan(mac32Profile);
+  const opts32 = buildVmConfigOptions(mac32Profile, plan32, null);
+  assert.equal(opts32.presets.find((p) => p.id === 'performance')?.memoryGb, 16);
+
+  // 3. validateVmCustomConfig strictly clamps untrusted / out-of-bounds renderer input
+  const clampedHigh = validateVmCustomConfig(
+    { cpuCount: 999, memoryGb: 512, diskGb: 9999 },
+    mac16Profile,
+    null,
+    plan16,
+  );
+  assert.equal(clampedHigh.cpuCount, opts16.maxCpu);
+  assert.equal(clampedHigh.memoryGb, opts16.maxMemoryGb);
+  assert.equal(clampedHigh.diskGb, opts16.maxDiskGb);
+
+  const clampedLow = validateVmCustomConfig(
+    { cpuCount: -5, memoryGb: 1, diskGb: 10 },
+    mac16Profile,
+    null,
+    plan16,
+  );
+  assert.equal(clampedLow.cpuCount, opts16.minCpu);
+  assert.equal(clampedLow.memoryGb, opts16.minMemoryGb);
+  assert.equal(clampedLow.diskGb, opts16.minDiskGb);
+
+  const clampedNan = validateVmCustomConfig(
+    { cpuCount: Number.NaN, memoryGb: Number.POSITIVE_INFINITY, diskGb: 'evil' },
+    mac16Profile,
+    null,
+    plan16,
+  );
+  assert.equal(clampedNan.cpuCount, bal16.cpuCount);
+  assert.equal(clampedNan.memoryGb, bal16.memoryGb);
+  assert.equal(clampedNan.diskGb, bal16.diskGb);
+
+  // 4. Lifecycle edit modes: all -> cpu_mem_only (stopped) -> locked (running/paused/suspended)
+  assert.equal(computeVmConfigEditMode('not_installed', false), 'all');
+  assert.equal(computeVmConfigEditMode('downloading', false), 'locked');
+  assert.equal(computeVmConfigEditMode('stopped', true), 'cpu_mem_only');
+  assert.equal(computeVmConfigEditMode('stopped', true, true), 'locked', 'Present state.vzsave must hard-lock config edits');
+  assert.equal(computeVmConfigEditMode('running', true), 'locked');
+  assert.equal(computeVmConfigEditMode('paused', true), 'locked');
+  assert.equal(computeVmConfigEditMode('suspended', true), 'locked');
+
+  // 5. Stopped-state atomic vm-config.json update preserves diskSizeBytes & other fields, enforces 0600, rejects symlinks
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-vm-cfg-edit-'));
+  try {
+    const cfgPath = path.join(tmpDir, 'vm-config.json');
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        vmId: 'default-macos',
+        name: 'BatonPass Isolated macOS',
+        cpuCount: 4,
+        memoryBytes: 6 * GIB,
+        diskSizeBytes: 64 * GIB,
+        macosVersion: '15.4.0',
+        buildVersion: '24E100',
+        installedAt: 1700000000000,
+      }),
+      { mode: 0o600 },
+    );
+
+    const updated = updateVmBundleConfigOnDisk(tmpDir, {
+      cpuCount: 8,
+      memoryBytes: 8 * GIB,
+    });
+    assert.equal(updated.cpuCount, 8);
+    assert.equal(updated.memoryBytes, 8 * GIB);
+    assert.equal(updated.diskSizeBytes, 64 * GIB);
+
+    const st = fs.lstatSync(cfgPath);
+    assert.equal(st.mode & 0o777, 0o600, 'Updated vm-config.json must stay 0600');
+    const saved = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as Record<string, unknown>;
+    assert.equal(saved.cpuCount, 8);
+    assert.equal(saved.memoryBytes, 8 * GIB);
+    assert.equal(saved.diskSizeBytes, 64 * GIB, 'diskSizeBytes must stay locked and untouched');
+    assert.equal(saved.vmId, 'default-macos');
+    assert.equal(saved.buildVersion, '24E100');
+
+    // Non-finite patch values must be rejected before writing JSON
+    assert.throws(
+      () => updateVmBundleConfigOnDisk(tmpDir, { cpuCount: Number.NaN, memoryBytes: 4 * GIB }),
+      /non-finite/i,
+    );
+
+    // Symlinked vm-config.json MUST be refused!
+    const symDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-vm-cfg-sym-'));
+    try {
+      fs.symlinkSync(cfgPath, path.join(symDir, 'vm-config.json'));
+      assert.throws(
+        () => updateVmBundleConfigOnDisk(symDir, { cpuCount: 4, memoryBytes: 4 * GIB }),
+        /ELOOP|symlink|regular/i,
+      );
     } finally {
       fs.rmSync(symDir, { recursive: true, force: true });
     }
