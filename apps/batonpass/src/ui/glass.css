@@ -645,8 +645,9 @@ body[data-state="Reconciling"] .guide-text {
 }
 
 .macos-pill[data-vm-state="running"] { background: #0284c7; }
+.macos-pill[data-vm-state="human"] { background: #d97706; }
 .macos-pill[data-vm-state="paused"],
-.macos-pill[data-vm-state="suspended"] { background: #d97706; }
+.macos-pill[data-vm-state="suspended"] { background: #ea580c; }
 .macos-pill[data-vm-state="starting"],
 .macos-pill[data-vm-state="downloading"],
 .macos-pill[data-vm-state="installing"],
@@ -654,6 +655,20 @@ body[data-state="Reconciling"] .guide-text {
 .macos-pill[data-vm-state="error"] { background: #dc2626; }
 .macos-pill[data-vm-state="stopped"],
 .macos-pill[data-vm-state="not_installed"] { background: #475569; }
+
+.tb-divider {
+  width: 1px;
+  height: 16px;
+  background: rgba(255, 255, 255, 0.16);
+  margin: 0 2px;
+  flex-shrink: 0;
+}
+
+.ctrl-btn.handoff-ready:not(:disabled) {
+  border-color: rgba(56, 189, 248, 0.72);
+  background: rgba(14, 165, 233, 0.28);
+  color: #f0f9ff;
+}
 
 .macos-spec-label {
   font-size: 11px;

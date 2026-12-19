@@ -254,6 +254,8 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
   private(set) var isPinned: Bool = true
   private(set) var isDocked: Bool = false
   private(set) var isDockVisible: Bool = false
+  private(set) var isHumanControl: Bool = false
+  private var humanControlManaged: Bool = false
   private var wasDockedBeforeMini: Bool = false
   private var isBorderlessChrome: Bool = false
   private var lastDockedCocoaRect: NSRect?
@@ -264,6 +266,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
 
   private let onWindowModeChanged: (VmWindowMode, Bool) -> Void
   private let onPinChanged: (Bool) -> Void
+  private let onHumanControlChanged: (Bool) -> Void
   private let onHudAction: (VmHudAction) -> Void
 
   private static let fullHudHeight: CGFloat = 36
@@ -322,6 +325,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
     initialFolderCount: Int = 0,
     onWindowModeChanged: @escaping (VmWindowMode, Bool) -> Void,
     onPinChanged: @escaping (Bool) -> Void,
+    onHumanControlChanged: @escaping (Bool) -> Void,
     onHudAction: @escaping (VmHudAction) -> Void
   ) {
     self.windowTitle = title
@@ -329,6 +333,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
     self.activeFolderCount = max(0, initialFolderCount)
     self.onWindowModeChanged = onWindowModeChanged
     self.onPinChanged = onPinChanged
+    self.onHumanControlChanged = onHumanControlChanged
     self.onHudAction = onHudAction
 
     let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 80, y: 80, width: 1440, height: 900)
@@ -508,6 +513,50 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
     }
   }
 
+  /// Toggles explicit Human Takeover (`active == true`) vs Agent Handback (`active == false`).
+  /// Never calls `orderOut` or hides the panel on handback — zero visual flicker.
+  @discardableResult
+  func setHumanControl(_ active: Bool, notify: Bool) -> Bool {
+    var effective = false
+    runOnMainSync {
+      self.humanControlManaged = true
+      effective = self.applyHumanControlOnMain(active, notify: notify)
+    }
+    return effective
+  }
+
+  /// Async reset safe to call from `vmQueue` without ever nesting `vmQueue -> main.sync`.
+  func resetHumanControlAsync() {
+    DispatchQueue.main.async {
+      _ = self.applyHumanControlOnMain(false, notify: false)
+    }
+  }
+
+  private func applyHumanControlOnMain(_ active: Bool, notify: Bool) -> Bool {
+    let currentlyVisible = self.isDocked ? self.isDockVisible : (self.mode != .hidden)
+    let nextActive = active && currentlyVisible && self.mode != .mini
+    let changed = (self.isHumanControl != nextActive)
+    self.isHumanControl = nextActive
+
+    if nextActive {
+      self.panel.allowKey = true
+      self.vmView.capturesSystemKeys = true
+      self.panel.orderFrontRegardless()
+      self.panel.makeKey()
+      self.panel.makeFirstResponder(self.vmView)
+    } else {
+      self.vmView.capturesSystemKeys = false
+      self.panel.allowKey = false
+      self.panel.resignKey()
+    }
+
+    self.refreshHudControls()
+    if notify && changed {
+      self.onHumanControlChanged(nextActive)
+    }
+    return nextActive
+  }
+
   func applyDockFrame(
     docked: Bool,
     visible: Bool,
@@ -645,7 +694,8 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
       if let rect = cocoaRect, panel.frame != rect {
         panel.setFrame(rect, display: true, animate: false)
       }
-      panel.allowKey = true
+      panel.allowKey = isHumanControl
+      vmView.capturesSystemKeys = isHumanControl
       panel.ignoresMouseEvents = false
       panel.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 1.0)
       let desiredLevel = isPinned ? Self.dockedPinnedWindowLevel : .normal
@@ -664,7 +714,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
       if let rect = cocoaRect, panel.frame != rect {
         panel.setFrame(rect, display: false, animate: false)
       }
-      panel.allowKey = false
+      _ = applyHumanControlOnMain(false, notify: true)
       panel.ignoresMouseEvents = true
       panel.level = .normal
       panel.alphaValue = 0.0
@@ -702,7 +752,8 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
       } else {
         mode = .full
         setBorderlessChrome(false, resizable: true)
-        panel.allowKey = true
+        panel.allowKey = humanControlManaged ? isHumanControl : true
+        vmView.capturesSystemKeys = isHumanControl
         panel.ignoresMouseEvents = false
         panel.level = isPinned ? .floating : .normal
         panel.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 1.0)
@@ -724,7 +775,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
       let x = round(max(screenFrame.minX, screenFrame.maxX - Self.miniWidth - Self.miniMargin))
       let y = round(max(screenFrame.minY, screenFrame.maxY - Self.miniHeight - Self.miniMargin))
       let miniRect = NSRect(x: x, y: y, width: Self.miniWidth, height: Self.miniHeight)
-      panel.allowKey = false
+      _ = applyHumanControlOnMain(false, notify: true)
       panel.ignoresMouseEvents = false
       panel.level = isPinned ? .floating : .normal
       panel.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 1.0)
@@ -738,7 +789,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
       } else {
         // Invisible background parking: keeps VM display active & unthrottled without stealing clicks or focus
         mode = .hidden
-        panel.allowKey = false
+        _ = applyHumanControlOnMain(false, notify: true)
         panel.ignoresMouseEvents = true
         panel.level = .normal
         panel.alphaValue = 0.0
@@ -760,14 +811,23 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
     let isMini = (mode == .mini)
     statusLabel.font = NSFont.systemFont(ofSize: isMini ? 10.5 : 11.5, weight: .semibold)
 
-    // 1. Status dot + label
+    // 1. Status dot + label (cyan ● 运行中 vs amber ○ 人类接管)
     switch vmState {
     case "running":
-      statusDot.layer?.backgroundColor = NSColor(calibratedRed: 0.20, green: 0.83, blue: 0.60, alpha: 1.0).cgColor
-      statusLabel.stringValue = isMini ? "运行" : "运行中"
+      if isHumanControl {
+        statusDot.layer?.backgroundColor = NSColor(calibratedRed: 0.98, green: 0.75, blue: 0.14, alpha: 1.0).cgColor
+        statusLabel.stringValue = isMini ? "接管" : "○ 人类接管"
+      } else {
+        statusDot.layer?.backgroundColor = NSColor(calibratedRed: 0.13, green: 0.83, blue: 0.93, alpha: 1.0).cgColor
+        statusLabel.stringValue = isMini ? "运行" : "● 运行中"
+      }
     case "paused":
       statusDot.layer?.backgroundColor = NSColor(calibratedRed: 0.98, green: 0.75, blue: 0.14, alpha: 1.0).cgColor
-      statusLabel.stringValue = isMini ? "冻结" : "⏸ 已冻结"
+      if isHumanControl {
+        statusLabel.stringValue = isMini ? "接管" : "○ 人类接管"
+      } else {
+        statusLabel.stringValue = isMini ? "冻结" : "⏸ 已冻结"
+      }
     case "suspending":
       statusDot.layer?.backgroundColor = NSColor(calibratedRed: 0.65, green: 0.55, blue: 0.98, alpha: 1.0).cgColor
       statusLabel.stringValue = isMini ? "挂起" : "💤 挂起中"

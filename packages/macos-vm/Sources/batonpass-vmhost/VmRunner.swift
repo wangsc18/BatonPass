@@ -20,6 +20,7 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
   private var isPinned: Bool = true
   private var isDocked: Bool = false
   private var isDockVisible: Bool = false
+  private var isHumanControl: Bool = false
   private var activeFolders: [ValidatedFolderShare]
   private var activeFolderCount: Int = 0
   private var pendingChangeCount: Int = 0
@@ -147,6 +148,12 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
         guard let self = self else { return }
         self.vmQueue.async {
           self.isPinned = nextPinned
+        }
+      },
+      onHumanControlChanged: { [weak self] nextHumanControl in
+        guard let self = self else { return }
+        self.vmQueue.async {
+          self.isHumanControl = nextHumanControl
         }
       },
       onHudAction: { [weak self] action in
@@ -419,12 +426,16 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
   // MARK: - VZVirtualMachineDelegate
 
   func guestDidStop(_ virtualMachine: VZVirtualMachine) {
+    isHumanControl = false
+    panel?.resetHumanControlAsync()
     setState("stopped")
     emitStateEvent(message: "guest_stopped")
     finishAndExit(code: 0)
   }
 
   func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
+    isHumanControl = false
+    panel?.resetHumanControlAsync()
     setState("error")
     JsonEmitter.shared.emit([
       "event": "error",
@@ -688,6 +699,31 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
       vmQueue.sync { self.isPinned = pinned }
       return .success(["ok": true, "pinned": pinned])
 
+    case "vm.set_human_control":
+      guard let active = ControlServer.parseJsonBool(params["active"]) else {
+        return .failure(code: -32602, message: "vm.set_human_control requires boolean params.active")
+      }
+      if active {
+        let gate: (allowed: Bool, state: String) = vmQueue.sync {
+          let ok = !self.shuttingDown
+            && !self.suspendInFlight
+            && (self.currentState == "running" || self.currentState == "paused")
+          return (ok, self.currentState)
+        }
+        guard gate.allowed else {
+          return .failure(
+            code: -32003,
+            message: "VM cannot enable human control in current state (\(gate.state))"
+          )
+        }
+      }
+      guard let panelCtrl = panel else {
+        return .failure(code: -32001, message: "VM panel not initialized")
+      }
+      let effective = panelCtrl.setHumanControl(active, notify: false)
+      vmQueue.sync { self.isHumanControl = effective }
+      return .success(["ok": true, "humanControl": effective])
+
     default:
       return .failure(code: -32601, message: "Method not found: \(method)")
     }
@@ -714,6 +750,7 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
       "docked": isDocked,
       "dockVisible": isDockVisible,
       "pinned": isPinned,
+      "humanControl": isHumanControl,
       "activeFolderCount": activeFolderCount,
       "pendingChangeCount": pendingChangeCount,
       "folders": activeFolders.map {
@@ -764,6 +801,8 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
         return
       }
       self.suspendInFlight = true
+      self.isHumanControl = false
+      self.panel?.resetHumanControlAsync()
       self.setState("suspending")
       self.emitStateEvent(message: "saving_state")
 
@@ -839,6 +878,8 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
 
   private func performStop(force: Bool) -> RpcResponse {
     return performAsyncVmOp { vm, done in
+      self.isHumanControl = false
+      self.panel?.resetHumanControlAsync()
       if force {
         guard vm.canStop else {
           self.setState("stopped")

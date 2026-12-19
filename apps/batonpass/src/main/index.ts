@@ -218,6 +218,9 @@ async function main(): Promise<void> {
       onRequestActivateMacosSurface: () => {
         void seatManager?.activateMacosSurface({ revealWindow: true });
       },
+      onRequestRestoreHostFocus: () => {
+        void seatManager?.restoreHostFocusIfIdle();
+      },
     });
     vmManager.installIpcHandlers();
   }

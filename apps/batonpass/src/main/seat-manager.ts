@@ -101,6 +101,8 @@ export interface GlassVmDisplaySnapshot {
   installed: boolean;
   hasSavedState: boolean;
   docked: boolean;
+  humanTakeover: boolean;
+  handoffNotice?: string | null;
   activeFolderCount: number;
   folderChangedCount: number;
   macosVersion?: string;
@@ -119,7 +121,9 @@ export type GlassVmUiActionKind =
   | 'suspend_vm'
   | 'stop_vm'
   | 'detach_vm'
-  | 'redock_vm';
+  | 'redock_vm'
+  | 'takeover'
+  | 'handoff';
 
 export interface GlassDockViewportEvent {
   activeSurface: GlassSurfaceKind;
@@ -138,6 +142,8 @@ const VALID_GLASS_VM_UI_ACTIONS = new Set<GlassVmUiActionKind>([
   'stop_vm',
   'detach_vm',
   'redock_vm',
+  'takeover',
+  'handoff',
 ]);
 
 export interface SeatManagerOptions {
@@ -447,6 +453,9 @@ export class SeatManager implements BatonPassBackend {
         VALID_GLASS_VM_UI_ACTIONS.has(payload.vmAction as GlassVmUiActionKind)
       ) {
         const vmAct = payload.vmAction as GlassVmUiActionKind;
+        if (vmAct === 'takeover') {
+          void this.captureHostFrontAppIfExternal();
+        }
         if (vmAct === 'open_studio') {
           this.onOpenVmStudio?.();
         } else {
@@ -2299,6 +2308,7 @@ export class SeatManager implements BatonPassBackend {
   }
 
   private hasAnyActiveHumanOrHoldSeat(): boolean {
+    if (this.vmDisplay?.humanTakeover) return true;
     for (const s of this.seats.values()) {
       if (s.closed) continue;
       if (s.activeCommitTxId !== null) return true;
@@ -2344,7 +2354,8 @@ export class SeatManager implements BatonPassBackend {
     }
   }
 
-  private async restoreHostFocusIfIdle(): Promise<void> {
+  /** Returns OS foreground focus back to the user's prior external host app when idle (zero TCC). */
+  async restoreHostFocusIfIdle(): Promise<void> {
     if (process.platform !== 'darwin') return;
     if (!this.lastHostFrontPid || this.lastHostFrontPid === process.pid) return;
     if (this.hasAnyActiveHumanOrHoldSeat()) return;

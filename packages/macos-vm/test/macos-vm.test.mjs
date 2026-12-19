@@ -296,21 +296,23 @@ test('native VM HUD topbar & UDS RPC contracts (vm.set_hud_info, vm.set_pin, ui_
   assert.match(glassSrc, /vmView\.topAnchor\.constraint\(equalTo:\s*hudBar\.bottomAnchor\)/);
   assert.match(glassSrc, /performDrag\(with:\s*event\)/);
 
-  // RPC + stdout NDJSON event contracts & HUD/RPC transition mutual exclusion (#134, #140, #154)
+  // RPC + stdout NDJSON event contracts & HUD/RPC transition mutual exclusion (#134, #140, #154, #164)
   assert.match(runnerSrc, /case\s+"vm\.set_hud_info":/);
   assert.match(runnerSrc, /case\s+"vm\.set_pin":/);
   assert.match(runnerSrc, /case\s+"vm\.set_dock_frame":/);
+  assert.match(runnerSrc, /case\s+"vm\.set_human_control":/);
   assert.match(runnerSrc, /"event":\s*"ui_action"/);
   assert.match(runnerSrc, /"action":\s*"open_studio"/);
   assert.match(runnerSrc, /"action":\s*"redock"/);
   assert.match(runnerSrc, /"action":\s*"expand_from_mini"/);
   assert.match(runnerSrc, /"docked":\s*isDocked/);
+  assert.match(runnerSrc, /"humanControl":\s*isHumanControl/);
   const mutexGuards = runnerSrc.match(/!self\.shuttingDown\s*&&\s*!self\.suspendInFlight\s*&&\s*!self\.pauseToggleInFlight/g) ?? [];
   assert.ok(mutexGuards.length >= 3, `Expected unified transition mutex guard in pause/resume/suspend, found ${mutexGuards.length}`);
   assert.match(ctlSrc, /CFBooleanGetTypeID\(\)/);
   assert.match(ctlSrc, /parseJsonFiniteDouble/);
 
-  // Docked viewport coordinate transform, level hierarchy, borderless chrome, and redock HUD (#154)
+  // Docked viewport coordinate transform, level hierarchy, borderless chrome, redock & human takeover HUD (#154, #164)
   assert.match(glassSrc, /electronDipToCocoaRect/);
   assert.match(glassSrc, /NSWindow\.Level\.floating\.rawValue \+ 1/);
   assert.match(glassSrc, /minDockWidth:\s*Double\s*=\s*160/);
@@ -319,6 +321,12 @@ test('native VM HUD topbar & UDS RPC contracts (vm.set_hud_info, vm.set_pin, ui_
   assert.match(glassSrc, /panel\.hasShadow\s*=\s*false/);
   assert.match(glassSrc, /↙ 贴回主窗/);
   assert.match(glassSrc, /onHudAction\(\.expandFromMini\)/);
+  assert.match(glassSrc, /○ 人类接管/);
+  assert.match(glassSrc, /● 运行中/);
+  assert.match(glassSrc, /capturesSystemKeys\s*=\s*true/);
+  assert.match(glassSrc, /capturesSystemKeys\s*=\s*false/);
+  assert.match(glassSrc, /makeFirstResponder\(self\.vmView\)/);
+  assert.match(glassSrc, /resignKey\(\)/);
 
   // Target vmhost binary must carry com.apple.security.virtualization entitlement
   const entOut = execFileSync('codesign', ['-d', '--entitlements', '-', vmhostBin], {

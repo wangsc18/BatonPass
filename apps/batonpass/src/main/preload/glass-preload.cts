@@ -32,7 +32,9 @@ contextBridge.exposeInMainWorld('__batonpassGlass', {
       | 'suspend_vm'
       | 'stop_vm'
       | 'detach_vm'
-      | 'redock_vm',
+      | 'redock_vm'
+      | 'takeover'
+      | 'handoff',
   ) {
     ipcRenderer.send('batonpass:glass:action', { action: 'vm_action', vmAction });
   },

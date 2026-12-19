@@ -98,6 +98,7 @@ export interface VmManagerOptions {
   onSummaryChange?: (summary: VmSummaryForTray) => void;
   onDisplaySnapshotChange?: (snapshot: GlassVmDisplaySnapshot) => void;
   onRequestActivateMacosSurface?: () => void;
+  onRequestRestoreHostFocus?: () => void;
 }
 
 function preloadPath(filename: string): string {
@@ -155,6 +156,7 @@ export class VmManager {
   private readonly onSummaryChange?: (summary: VmSummaryForTray) => void;
   private readonly onDisplaySnapshotChange?: (snapshot: GlassVmDisplaySnapshot) => void;
   private readonly onRequestActivateMacosSurface?: () => void;
+  private readonly onRequestRestoreHostFocus?: () => void;
 
   private studioWindow: BrowserWindow | null = null;
   private ipcInstalled = false;
@@ -171,6 +173,10 @@ export class VmManager {
   private state: VmLifecycleState = 'not_installed';
   private windowMode: VmWindowMode = 'full';
   private vmDocked = true;
+  private vmHumanTakeover = false;
+  private vmHandoffNotice: string | null = null;
+  private vmHandoffNoticeTimer: ReturnType<typeof setTimeout> | null = null;
+  private vmTakeoverOpBusy = false;
   private lastHostDockCtx: GlassDockViewportEvent | null = null;
   private dockSyncInFlight = false;
   private pendingDockPayload: VmDockFramePayload | null = null;
@@ -199,6 +205,7 @@ export class VmManager {
     this.onSummaryChange = opts.onSummaryChange;
     this.onDisplaySnapshotChange = opts.onDisplaySnapshotChange;
     this.onRequestActivateMacosSurface = opts.onRequestActivateMacosSurface;
+    this.onRequestRestoreHostFocus = opts.onRequestRestoreHostFocus;
     this.folderStore = new FolderGrantStore();
     this.timeMachine = new ApfsFolderTimeMachine({
       cloneBinaryPath: this.binaries.cloneBin,
@@ -281,6 +288,8 @@ export class VmManager {
       installed: disk.installed,
       hasSavedState: disk.hasSavedState,
       docked: this.vmDocked,
+      humanTakeover: this.vmHumanTakeover,
+      handoffNotice: this.vmHandoffNotice,
       activeFolderCount,
       folderChangedCount: this.folderRadar.getTotalChangedCount(),
       ...(disk.macosVersion ? { macosVersion: disk.macosVersion } : {}),
@@ -295,6 +304,35 @@ export class VmManager {
         : null,
       errorMessage: this.errorMessage,
     };
+  }
+
+  private setVmHandoffNotice(msg: string | null, autoClearMs = 9_000): void {
+    if (this.vmHandoffNoticeTimer) {
+      clearTimeout(this.vmHandoffNoticeTimer);
+      this.vmHandoffNoticeTimer = null;
+    }
+    this.vmHandoffNotice = msg;
+    if (msg && autoClearMs > 0) {
+      this.vmHandoffNoticeTimer = setTimeout(() => {
+        this.vmHandoffNoticeTimer = null;
+        if (this.vmHandoffNotice === msg) {
+          this.vmHandoffNotice = null;
+          this.emitStateUpdate();
+        }
+      }, autoClearMs);
+      this.vmHandoffNoticeTimer.unref?.();
+    }
+  }
+
+  private async setVmHumanControlRpc(active: boolean): Promise<void> {
+    if (!this.vmProc || (this.state !== 'running' && this.state !== 'paused')) {
+      return;
+    }
+    try {
+      await this.sendVmRpc('vm.set_human_control', { active }, 3_000);
+    } catch {
+      // Older batonpass-vmhost builds without vm.set_human_control fail gracefully
+    }
   }
 
   private emitStateUpdate(): void {
@@ -878,6 +916,8 @@ export class VmManager {
     this.vmControlSockDir = sockDir;
     this.vmControlSockPath = sockPath;
     this.vmControlToken = token;
+    this.vmHumanTakeover = false;
+    this.setVmHandoffNotice(null);
     this.lastSentDockKey = null;
     this.pendingDockPayload = null;
     this.errorMessage = null;
@@ -969,6 +1009,8 @@ export class VmManager {
       if (this.vmProc === child) {
         this.vmProc = null;
       }
+      this.vmHumanTakeover = false;
+      this.setVmHandoffNotice(null);
       this.lastSentDockKey = null;
       this.pendingDockPayload = null;
       this.cleanupControlSockDir();
@@ -1118,6 +1160,11 @@ export class VmManager {
   }
 
   async suspendVm(): Promise<VmStudioPayload> {
+    if (this.vmHumanTakeover) {
+      this.vmHumanTakeover = false;
+      await this.setVmHumanControlRpc(false);
+    }
+    this.setVmHandoffNotice(null);
     this.state = 'suspending';
     this.emitStateUpdate();
     await this.sendVmRpc('vm.suspend', {}, 45_000);
@@ -1125,6 +1172,11 @@ export class VmManager {
   }
 
   async stopVm(force = false): Promise<VmStudioPayload> {
+    if (this.vmHumanTakeover) {
+      this.vmHumanTakeover = false;
+      await this.setVmHumanControlRpc(false);
+    }
+    this.setVmHandoffNotice(null);
     await this.sendVmRpc('vm.stop', { force }, 15_000);
     return this.buildStudioPayload();
   }
@@ -1156,6 +1208,13 @@ export class VmManager {
     if (!this.vmDocked) {
       // Standalone popped-out VM window manages its own geometry independently
       return;
+    }
+
+    // Automatically release human keyboard capture when switching back to Web tab or hiding/minimizing glass (#164)
+    if (this.vmHumanTakeover && (ctx.activeSurface !== 'macos' || ctx.displayMode !== 'full')) {
+      this.vmHumanTakeover = false;
+      void this.setVmHumanControlRpc(false);
+      this.emitStateUpdate();
     }
 
     // Main glass entered 'mini' while on 🖥 macOS tab -> hand off to native 380x240 VM PiP HUD
@@ -1281,7 +1340,92 @@ export class VmManager {
     this.emitStateUpdate();
   }
 
-  /** Handles human-only toolbar/card actions dispatched from the main Glass window's 🖥 macOS tab (#154). */
+  /**
+   * Human takes over keyboard/mouse & system shortcut capture on the running/paused virtual macOS (#164).
+   * Automatically creates an APFS millisecond baseline snapshot for any enabled RW shared folder lacking one.
+   */
+  async takeoverVm(): Promise<void> {
+    if (this.vmTakeoverOpBusy) return;
+    if (!this.vmProc || (this.state !== 'running' && this.state !== 'paused')) {
+      return;
+    }
+    this.vmTakeoverOpBusy = true;
+    try {
+      this.setVmHandoffNotice(null);
+      this.vmHumanTakeover = true;
+      this.emitStateUpdate();
+      await this.setVmHumanControlRpc(true);
+
+      // Ensure every active RW shared folder has an APFS baseline so handoff captures edits cleanly
+      const rwGrantsMissingBaseline = this.folderStore
+        .list()
+        .filter((g) => g.enabled && g.mode === 'rw' && !g.lastSnapshotId);
+      let createdBaseline = false;
+      for (const g of rwGrantsMissingBaseline) {
+        try {
+          const snap = await this.timeMachine.createSnapshot(g, '接管基线');
+          this.folderStore.recordSnapshot(g.id, snap.snapshotId, snap.createdAt);
+          createdBaseline = true;
+        } catch (err) {
+          console.error(
+            `[batonpass:vm] baseline snapshot on takeover skipped for ${g.mountName}:`,
+            err instanceof Error ? err.message : err,
+          );
+        }
+      }
+      if (createdBaseline) {
+        this.syncFolderRadar();
+        this.emitStateUpdate();
+      }
+    } finally {
+      this.vmTakeoverOpBusy = false;
+    }
+  }
+
+  /**
+   * Human hands control back to the Agent inside virtual macOS (#164):
+   * - Releases keyboard capture without hiding or flickering the VM display;
+   * - Auto-resumes VM if paused;
+   * - Returns OS focus cleanly back to the user's prior foreground app;
+   * - Immediately scans shared folders via FSEvents radar and notifies if edits are ready for Handoff Brief.
+   */
+  async handoffVm(): Promise<void> {
+    if (this.vmTakeoverOpBusy) return;
+    if (!this.vmProc || (this.state !== 'running' && this.state !== 'paused')) {
+      return;
+    }
+    this.vmTakeoverOpBusy = true;
+    try {
+      this.vmHumanTakeover = false;
+      await this.setVmHumanControlRpc(false);
+
+      if (this.state === 'paused') {
+        await this.resumeVm().catch((err) => {
+          console.error(
+            '[batonpass:vm] auto-resume on handoff failed:',
+            err instanceof Error ? err.message : err,
+          );
+        });
+      }
+
+      this.syncFolderRadar();
+      this.folderRadar.refreshNow();
+      const changed = this.folderRadar.getTotalChangedCount();
+      await this.syncHudInfoToRunningVm();
+
+      this.setVmHandoffNotice(
+        changed > 0
+          ? `已交还 · 检测到共享目录有 ${changed} 处改动，可点工具栏【🤝 交接摘要】同步给 Agent`
+          : '已交还给 Agent 继续运行（不抢宿主机焦点）',
+      );
+      this.emitStateUpdate();
+      this.onRequestRestoreHostFocus?.();
+    } finally {
+      this.vmTakeoverOpBusy = false;
+    }
+  }
+
+  /** Handles human-only toolbar/card actions dispatched from the main Glass window's 🖥 macOS tab (#154 / #164). */
   async handleGlassVmAction(action: GlassVmUiActionKind): Promise<void> {
     try {
       switch (action) {
@@ -1312,6 +1456,12 @@ export class VmManager {
           break;
         case 'redock_vm':
           await this.redockVmToMainGlass();
+          break;
+        case 'takeover':
+          await this.takeoverVm();
+          break;
+        case 'handoff':
+          await this.handoffVm();
           break;
       }
     } catch (err) {
@@ -1740,6 +1890,8 @@ export class VmManager {
   /** Gracefully stops folder watchers, running VM/install child process, and removes private UDS control dirs. */
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
+    this.vmHumanTakeover = false;
+    this.setVmHandoffNotice(null);
     try {
       this.folderRadar.stopAll();
     } catch {}

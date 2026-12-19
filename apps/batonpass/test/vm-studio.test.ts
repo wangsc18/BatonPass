@@ -12,6 +12,7 @@ import {
   computeVmActionAvailability,
   computeVmConfigEditMode,
   computeVmDockScreenRect,
+  computeVmTakeoverUiState,
   electronDipRectToCocoaRect,
   externalVolumeVmStorageDir,
   formatVmLifecycleLabel,
@@ -785,4 +786,71 @@ test('Docked macOS tab computes exact Electron->Cocoa screen geometry, coalesces
   assert.match(glassPreload, /action:\s*'select_surface'/);
   assert.match(glassPreload, /action:\s*'vm_action'/);
   assert.ok(!/innerHTML/i.test(glassJs), 'glass.js must never use innerHTML');
+});
+
+test('macOS tab Takeover / Handoff state machine, vm.set_human_control RPC, APFS baseline & focus return (#164)', () => {
+  // 1. Pure UI state machine across running/paused/stopped/suspended
+  assert.deepEqual(computeVmTakeoverUiState('running', false), {
+    frameState: 'Agent',
+    pillText: '● AGENT',
+    pillState: 'running',
+    canTakeover: true,
+    canHandoff: false,
+  });
+  assert.deepEqual(computeVmTakeoverUiState('running', true), {
+    frameState: 'Human',
+    pillText: '○ YOU',
+    pillState: 'human',
+    canTakeover: false,
+    canHandoff: true,
+  });
+  assert.deepEqual(computeVmTakeoverUiState('paused', false), {
+    frameState: 'Paused',
+    pillText: '⏸ PAUSED',
+    pillState: 'paused',
+    canTakeover: true,
+    canHandoff: true,
+  });
+  assert.deepEqual(computeVmTakeoverUiState('paused', true), {
+    frameState: 'Human',
+    pillText: '○ YOU · 已冻结',
+    pillState: 'human',
+    canTakeover: false,
+    canHandoff: true,
+  });
+  for (const inactive of ['not_installed', 'stopped', 'suspended', 'starting', 'error'] as const) {
+    const ui = computeVmTakeoverUiState(inactive, false);
+    assert.equal(ui.canTakeover, false);
+    assert.equal(ui.canHandoff, false);
+  }
+
+  // 2. VmManager takeover/handoff lifecycle, vm.set_human_control RPC, RW baseline snapshot & focus return
+  const vmMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'vm-manager.ts'), 'utf8');
+  assert.match(vmMgrSrc, /private vmHumanTakeover = false;/);
+  assert.match(vmMgrSrc, /private vmTakeoverOpBusy = false;/);
+  assert.match(vmMgrSrc, /sendVmRpc\('vm\.set_human_control',\s*\{\s*active\s*\}/);
+  assert.match(vmMgrSrc, /async takeoverVm\(\)/);
+  assert.match(vmMgrSrc, /async handoffVm\(\)/);
+  assert.match(vmMgrSrc, /createSnapshot\(g,\s*'接管基线'\)/);
+  assert.match(vmMgrSrc, /this\.folderRadar\.refreshNow\(\)/);
+  assert.match(vmMgrSrc, /this\.onRequestRestoreHostFocus\?\.\(\)/);
+  assert.match(vmMgrSrc, /case 'takeover':/);
+  assert.match(vmMgrSrc, /case 'handoff':/);
+
+  // 3. SeatManager whitelists takeover/handoff, protects lastHostFrontPid during VM takeover, keeps 0 MCP exposure
+  const seatMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'seat-manager.ts'), 'utf8');
+  assert.match(seatMgrSrc, /'takeover'/);
+  assert.match(seatMgrSrc, /'handoff'/);
+  assert.match(seatMgrSrc, /if \(this\.vmDisplay\?\.humanTakeover\) return true;/);
+  assert.match(seatMgrSrc, /async restoreHostFocusIfIdle\(\):\s*Promise<void>/);
+
+  // 4. Glass UI exposes #btn-vm-takeover & #btn-vm-handoff unified with Web tab border states
+  const glassHtml = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.html'), 'utf8');
+  const glassJs = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.js'), 'utf8');
+  assert.match(glassHtml, /id="btn-vm-takeover"/);
+  assert.match(glassHtml, /id="btn-vm-handoff"/);
+  assert.match(glassJs, /vmAction\('takeover'\)/);
+  assert.match(glassJs, /vmAction\('handoff'\)/);
+  assert.match(glassJs, /document\.body\.dataset\.state = isHuman \? 'Human'/);
+  assert.ok(!/innerHTML/i.test(glassJs));
 });

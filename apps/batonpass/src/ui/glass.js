@@ -19,6 +19,8 @@
   const btnMacosDetach = document.getElementById('btn-macos-detach');
   const btnMacosRedock = document.getElementById('btn-macos-redock');
   const btnMacosSettings = document.getElementById('btn-macos-settings');
+  const btnVmTakeover = document.getElementById('btn-vm-takeover');
+  const btnVmHandoff = document.getElementById('btn-vm-handoff');
   const macosStage = document.getElementById('macos-stage');
   const macosCardIcon = document.getElementById('macos-card-icon');
   const macosCardTitle = document.getElementById('macos-card-title');
@@ -90,11 +92,17 @@
 
   function buildMacosGuideText(vm) {
     if (!vm) return '隔离 macOS 虚拟桌面 — 点击按钮一键部署或管理共享文件夹';
+    if (vm.handoffNotice) {
+      return vm.handoffNotice;
+    }
+    if (vm.humanTakeover && (vm.state === 'running' || vm.state === 'paused')) {
+      return '已由你接管隔离 macOS — 键鼠与系统快捷键直通虚拟 macOS；改完点右上角【交还】同步给 Agent 并还回焦点';
+    }
     if (vm.state === 'running' && vm.docked) {
-      return '隔离 macOS 已无缝贴合主玻璃窗 — 切回 Web 标签后台仍持续运行；共享目录位于 /Volumes/My Shared Files';
+      return 'Agent 正在隔离 macOS 后台运行（不抢宿主机焦点）— 点右上角【接管】获取完整键鼠与快捷键控制';
     }
     if (vm.state === 'paused') {
-      return '隔离 macOS 已冻结（0 CPU 占用）— 点击顶栏【▶ 恢复】立即继续，或【💤 挂起】释放全部内存';
+      return '隔离 macOS 已冻结（0 CPU 占用）— 点【接管】手动接管，或点【交还】自动恢复 Agent 运行';
     }
     if (vm.state === 'running' && !vm.docked) {
       return '隔离 macOS 正在独立窗口中运行 — 点击【↙ 贴回主窗】随时回到主玻璃窗标签页';
@@ -103,7 +111,7 @@
       return '隔离 macOS 已挂起至磁盘（释放全部内存）— 点击【⚡ 秒级恢复挂起现场】立即恢复';
     }
     if (vm.state === 'stopped') {
-      return '隔离 macOS 已关机 — 点击【▶ 启动隔离 macOS】直接在此标签页内开机，或点【⚙️ 设置与母盘】打 APFS 干净母盘';
+      return '隔离 macOS 已关机 — 点击【▶ 启动隔离 macOS】直接在此标签页内开机，或点【⚙️ 设置】打 APFS 干净母盘';
     }
     return '隔离 macOS 硬件级沙箱 — 仅你授权的单个工作文件夹可见，零 MCP 控制暴露';
   }
@@ -137,15 +145,36 @@
 
     const vst = vm.state || 'not_installed';
     const isRunningOrPaused = vst === 'running' || vst === 'paused';
+    const isHuman = Boolean(vm.humanTakeover) && isRunningOrPaused;
     const isDockedLive = Boolean(vm.docked) && isRunningOrPaused;
     const changed = typeof vm.folderChangedCount === 'number' && vm.folderChangedCount > 0
       ? Math.floor(vm.folderChangedCount)
       : 0;
     const folderCount = typeof vm.activeFolderCount === 'number' ? Math.max(0, Math.floor(vm.activeFolderCount)) : 0;
 
+    // Unify glass glowing frame border with Web tab semantics: cyan (Agent) / warm amber (Human) / orange (Paused) (#164)
+    document.body.dataset.state = isHuman ? 'Human' : (vst === 'paused' ? 'Paused' : 'Agent');
+    document.body.dataset.hold = 'false';
+
     if (macosStatusPill) {
-      macosStatusPill.dataset.vmState = vst;
-      macosStatusPill.textContent = VM_STATUS_LABELS[vst] || vst;
+      if (vst === 'running') {
+        macosStatusPill.dataset.vmState = isHuman ? 'human' : 'running';
+        macosStatusPill.textContent = isHuman ? '○ YOU' : '● AGENT';
+      } else if (vst === 'paused') {
+        macosStatusPill.dataset.vmState = isHuman ? 'human' : 'paused';
+        macosStatusPill.textContent = isHuman ? '○ YOU · 已冻结' : '⏸ PAUSED';
+      } else {
+        macosStatusPill.dataset.vmState = vst;
+        macosStatusPill.textContent = VM_STATUS_LABELS[vst] || vst;
+      }
+    }
+    if (btnVmTakeover) {
+      btnVmTakeover.disabled = !isRunningOrPaused || isHuman;
+    }
+    if (btnVmHandoff) {
+      const canHandoff = isRunningOrPaused && (isHuman || vst === 'paused');
+      btnVmHandoff.disabled = !canHandoff;
+      btnVmHandoff.classList.toggle('handoff-ready', canHandoff);
     }
     if (macosSpecLabel) {
       const parts = [];
@@ -479,6 +508,8 @@
   btnMacosDetach?.addEventListener('click', () => window.__batonpassGlass?.vmAction('detach_vm'));
   btnMacosRedock?.addEventListener('click', () => window.__batonpassGlass?.vmAction('redock_vm'));
   btnMacosSettings?.addEventListener('click', () => window.__batonpassGlass?.vmAction('open_studio'));
+  btnVmTakeover?.addEventListener('click', () => window.__batonpassGlass?.vmAction('takeover'));
+  btnVmHandoff?.addEventListener('click', () => window.__batonpassGlass?.vmAction('handoff'));
   btnStagePrimary?.addEventListener('click', () => {
     if (stagePrimaryAction) {
       window.__batonpassGlass?.vmAction(stagePrimaryAction);

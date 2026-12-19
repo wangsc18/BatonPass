@@ -993,3 +993,73 @@ export function buildVmDockFramePayload(ctx: {
     pinnedOnTop: ctx.pinnedOnTop,
   };
 }
+
+export interface VmTakeoverUiState {
+  frameState: 'Agent' | 'Human' | 'Paused';
+  pillText: string;
+  pillState: string;
+  canTakeover: boolean;
+  canHandoff: boolean;
+}
+
+/**
+ * Pure UI state derivation for the 🖥 macOS tab's unified Takeover / Handoff buttons & glass border (#164).
+ */
+export function computeVmTakeoverUiState(
+  vmState: VmLifecycleState,
+  humanTakeover: boolean,
+): VmTakeoverUiState {
+  if (vmState === 'running') {
+    if (humanTakeover) {
+      return {
+        frameState: 'Human',
+        pillText: '○ YOU',
+        pillState: 'human',
+        canTakeover: false,
+        canHandoff: true,
+      };
+    }
+    return {
+      frameState: 'Agent',
+      pillText: '● AGENT',
+      pillState: 'running',
+      canTakeover: true,
+      canHandoff: false,
+    };
+  }
+  if (vmState === 'paused') {
+    if (humanTakeover) {
+      return {
+        frameState: 'Human',
+        pillText: '○ YOU · 已冻结',
+        pillState: 'human',
+        canTakeover: false,
+        canHandoff: true,
+      };
+    }
+    return {
+      frameState: 'Paused',
+      pillText: '⏸ PAUSED',
+      pillState: 'paused',
+      canTakeover: true,
+      canHandoff: true,
+    };
+  }
+  const inactiveLabels: Record<string, string> = {
+    not_installed: '○ 未部署',
+    downloading: '⬇ 下载镜像中…',
+    installing: '⚙ 安装中…',
+    stopped: '⏹ 已关机',
+    starting: '⟳ 启动中…',
+    suspending: '💤 挂起中…',
+    suspended: '💤 已挂起',
+    error: '⚠ 异常',
+  };
+  return {
+    frameState: 'Agent',
+    pillText: inactiveLabels[vmState] ?? vmState,
+    pillState: vmState,
+    canTakeover: false,
+    canHandoff: false,
+  };
+}
