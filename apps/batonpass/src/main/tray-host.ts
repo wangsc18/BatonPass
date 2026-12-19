@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { clipboard, Menu, nativeImage, Tray, type MenuItemConstructorOptions } from 'electron';
-import type { SeatPolicyMode } from '@batonpass/protocol';
+import type { SeatPolicyMode, VmWindowMode } from '@batonpass/protocol';
 import { deriveTrayDisplay, type TraySeatSummary } from './tray-state.js';
 import type { GlassDisplayMode } from './window-mode.js';
 
@@ -12,6 +12,8 @@ export interface BatonPassTrayHostOptions {
   mcpConfigJson: string;
   onSetDisplayMode: (mode: GlassDisplayMode) => void;
   onNewTab: (url?: string) => void;
+  onOpenVmStudio?: () => void;
+  onVmQuickAction?: (action: 'pause' | 'resume' | 'mini' | 'full' | 'suspend') => void;
   onSwitchPolicyMode: (mode: SeatPolicyMode) => void;
   onRestart: () => void;
   onQuit: () => void;
@@ -52,10 +54,40 @@ export class BatonPassTrayHost {
     this.tray.setTitle(display.title);
     this.tray.setToolTip(display.tooltip);
 
+    const vmQuickItems: MenuItemConstructorOptions[] = [];
+    if (this.opts.onOpenVmStudio) {
+      vmQuickItems.push({
+        label: display.vmMenuLabel,
+        click: () => this.opts.onOpenVmStudio?.(),
+      });
+      if (display.vmActive && this.opts.onVmQuickAction) {
+        const vmWinMode: VmWindowMode = this.summary.vmWindowMode ?? 'full';
+        vmQuickItems.push({
+          label: '隔离 macOS 快捷控制',
+          submenu: [
+            {
+              label: display.vmPaused ? '▶ 继续运行隔离 macOS' : '⏸ 冻结隔离 macOS',
+              click: () => this.opts.onVmQuickAction?.(display.vmPaused ? 'resume' : 'pause'),
+            },
+            {
+              label: vmWinMode === 'mini' ? '🖥 展开隔离 macOS 完整窗口' : '⊟ 隔离 macOS 迷你浮窗',
+              click: () => this.opts.onVmQuickAction?.(vmWinMode === 'mini' ? 'full' : 'mini'),
+            },
+            {
+              label: '💤 挂起隔离 macOS（省内存）',
+              click: () => this.opts.onVmQuickAction?.('suspend'),
+            },
+          ],
+        });
+      }
+      vmQuickItems.push({ type: 'separator' });
+    }
+
     const template: MenuItemConstructorOptions[] = [
       { label: display.statusLine, enabled: false },
       { label: display.mcpLine, enabled: false },
       { type: 'separator' },
+      ...vmQuickItems,
       {
         label: '显示完整玻璃窗',
         type: 'radio',

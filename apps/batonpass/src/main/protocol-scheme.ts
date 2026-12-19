@@ -19,6 +19,9 @@ const ALLOWED_FILES: Record<string, string> = {
   '/mini-hud.html': 'text/html; charset=utf-8',
   '/mini-hud.css': 'text/css; charset=utf-8',
   '/mini-hud.js': 'text/javascript; charset=utf-8',
+  '/vm-studio.html': 'text/html; charset=utf-8',
+  '/vm-studio.css': 'text/css; charset=utf-8',
+  '/vm-studio.js': 'text/javascript; charset=utf-8',
 };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));

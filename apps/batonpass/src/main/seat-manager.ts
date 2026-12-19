@@ -100,6 +100,7 @@ export interface SeatManagerOptions {
   windowSize?: { width: number; height: number };
   uaProfile?: ChromeUserAgentProfile;
   onTraySummaryChange?: (summary: TraySeatSummary) => void;
+  onOpenVmStudio?: () => void;
 }
 
 const MAX_SEATS_DEFAULT = 8;
@@ -156,6 +157,7 @@ export class SeatManager implements BatonPassBackend {
   private readonly windowSize: { width: number; height: number };
   private readonly uaProfile?: ChromeUserAgentProfile;
   private readonly onTraySummaryChange?: (summary: TraySeatSummary) => void;
+  private readonly onOpenVmStudio?: () => void;
 
   private primaryHost: GlassWindowHost | null = null;
   private creatingHostPromise: Promise<GlassWindowHost> | null = null;
@@ -186,6 +188,7 @@ export class SeatManager implements BatonPassBackend {
     this.windowSize = opts.windowSize ?? { width: DEFAULT_GLASS_WIDTH, height: DEFAULT_GLASS_HEIGHT };
     this.uaProfile = opts.uaProfile;
     this.onTraySummaryChange = opts.onTraySummaryChange;
+    this.onOpenVmStudio = opts.onOpenVmStudio;
 
     this.approvalManager = new ApprovalManager({
       onTransactionResolved: (tx) => {
@@ -365,6 +368,10 @@ export class SeatManager implements BatonPassBackend {
       }
       if (action === 'hide_window') {
         void this.setDisplayMode('hidden');
+        return;
+      }
+      if (action === 'open_vm_studio') {
+        this.onOpenVmStudio?.();
         return;
       }
       if (action === 'switch_tab' && typeof payload?.seatId === 'string') {

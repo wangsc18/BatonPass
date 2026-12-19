@@ -2,6 +2,7 @@
 node_modules/
 dist/
 *.tsbuildinfo
+packages/macos-vm/bin/
 
 # Packaging & release artifacts
 apps/batonpass/release/

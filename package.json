@@ -11,7 +11,10 @@
     "node": ">=22.12.0"
   },
   "scripts": {
+    "setup": "npm run setup:electron && npm run build && npm run app:install",
     "setup:electron": "node node_modules/electron/install.js",
+    "setup:vm": "node packages/macos-vm/scripts/build-vmhost.mjs",
+    "vm:setup": "node packages/macos-vm/scripts/vm-setup-cli.mjs",
     "build": "npm run build --workspaces --if-present",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",

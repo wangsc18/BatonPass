@@ -16,6 +16,9 @@ contextBridge.exposeInMainWorld('__batonpassGlass', {
   hideWindow() {
     ipcRenderer.send('batonpass:glass:action', { action: 'hide_window' });
   },
+  openVmStudio() {
+    ipcRenderer.send('batonpass:glass:action', { action: 'open_vm_studio' });
+  },
   switchTab(seatId: string) {
     ipcRenderer.send('batonpass:glass:action', { action: 'switch_tab', seatId });
   },

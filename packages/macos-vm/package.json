@@ -1,0 +1,17 @@
+{
+  "name": "@batonpass/macos-vm",
+  "version": "0.1.0-alpha.0",
+  "private": true,
+  "type": "module",
+  "description": "Native macOS Virtualization.framework VM host and APFS clonefile helper for BatonPass",
+  "dependencies": {
+    "@batonpass/core": "0.1.0-alpha.0",
+    "@batonpass/protocol": "0.1.0-alpha.0"
+  },
+  "scripts": {
+    "build": "node ./scripts/build-vmhost.mjs",
+    "build:nosign": "node ./scripts/build-vmhost.mjs --no-sign",
+    "test": "node --test test/*.test.mjs",
+    "vm:setup": "node ./scripts/vm-setup-cli.mjs"
+  }
+}

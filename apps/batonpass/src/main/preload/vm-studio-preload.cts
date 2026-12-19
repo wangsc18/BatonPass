@@ -1,0 +1,108 @@
+import { contextBridge, ipcRenderer } from 'electron';
+
+// Human-only trusted VM Studio preload bridge (zero MCP exposure, zero token access, #107)
+contextBridge.exposeInMainWorld('__batonpassVmStudio', {
+  getState() {
+    return ipcRenderer.invoke('batonpass:vm:invoke', { action: 'get_state' });
+  },
+  refreshPreflight(fetchRestoreInfo = false) {
+    return ipcRenderer.invoke('batonpass:vm:invoke', {
+      action: 'refresh_preflight',
+      fetchRestoreInfo: Boolean(fetchRestoreInfo),
+    });
+  },
+  setStorageDir(storageDir: string) {
+    return ipcRenderer.invoke('batonpass:vm:invoke', {
+      action: 'set_storage_dir',
+      storageDir,
+    });
+  },
+  pickLocalIpsw() {
+    return ipcRenderer.invoke('batonpass:vm:invoke', { action: 'pick_local_ipsw' });
+  },
+  startInstall(localIpswPath?: string) {
+    return ipcRenderer.invoke('batonpass:vm:invoke', {
+      action: 'start_install',
+      ...(localIpswPath ? { localIpswPath } : {}),
+    });
+  },
+  cancelInstall() {
+    return ipcRenderer.invoke('batonpass:vm:invoke', { action: 'cancel_install' });
+  },
+  vmStart() {
+    return ipcRenderer.invoke('batonpass:vm:invoke', { action: 'vm_start' });
+  },
+  vmPause() {
+    return ipcRenderer.invoke('batonpass:vm:invoke', { action: 'vm_pause' });
+  },
+  vmResume() {
+    return ipcRenderer.invoke('batonpass:vm:invoke', { action: 'vm_resume' });
+  },
+  vmSuspend() {
+    return ipcRenderer.invoke('batonpass:vm:invoke', { action: 'vm_suspend' });
+  },
+  vmStop(force = false) {
+    return ipcRenderer.invoke('batonpass:vm:invoke', {
+      action: 'vm_stop',
+      force: Boolean(force),
+    });
+  },
+  vmWindowMode(mode: 'full' | 'mini' | 'hidden') {
+    return ipcRenderer.invoke('batonpass:vm:invoke', {
+      action: 'vm_window_mode',
+      mode,
+    });
+  },
+  vmReveal() {
+    return ipcRenderer.invoke('batonpass:vm:invoke', { action: 'vm_reveal' });
+  },
+  pickAndAddFolder(defaultMode: 'ro' | 'rw' = 'ro') {
+    return ipcRenderer.invoke('batonpass:vm:invoke', {
+      action: 'pick_and_add_folder',
+      mode: defaultMode === 'rw' ? 'rw' : 'ro',
+    });
+  },
+  setFolderMode(id: string, mode: 'ro' | 'rw') {
+    return ipcRenderer.invoke('batonpass:vm:invoke', {
+      action: 'set_folder_mode',
+      id,
+      mode: mode === 'rw' ? 'rw' : 'ro',
+    });
+  },
+  setFolderEnabled(id: string, enabled: boolean) {
+    return ipcRenderer.invoke('batonpass:vm:invoke', {
+      action: 'set_folder_enabled',
+      id,
+      enabled: Boolean(enabled),
+    });
+  },
+  removeFolder(id: string) {
+    return ipcRenderer.invoke('batonpass:vm:invoke', {
+      action: 'remove_folder',
+      id,
+    });
+  },
+  createSnapshot(id: string, label?: string) {
+    return ipcRenderer.invoke('batonpass:vm:invoke', {
+      action: 'create_snapshot',
+      id,
+      ...(label ? { label } : {}),
+    });
+  },
+  previewRestore(id: string) {
+    return ipcRenderer.invoke('batonpass:vm:invoke', {
+      action: 'preview_restore',
+      id,
+    });
+  },
+  restoreSnapshot(id: string, snapshotId: string) {
+    return ipcRenderer.invoke('batonpass:vm:invoke', {
+      action: 'restore_snapshot',
+      id,
+      snapshotId,
+    });
+  },
+  onState(cb: (payload: unknown) => void) {
+    ipcRenderer.on('batonpass:vm:state', (_ev, payload) => cb(payload));
+  },
+});

@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:;">
+  <title>BatonPass · 隔离 macOS 与文件夹授权控制台</title>
+  <link rel="stylesheet" href="vm-studio.css">
+</head>
+<body>
+  <div class="studio-shell">
+    <header class="studio-header">
+      <div class="brand">
+        <span class="brand-hex">⬡</span>
+        <div>
+          <h1>隔离 macOS &amp; 文件夹权限控制台</h1>
+          <p class="subtitle">Apple Virtualization.framework 硬件级隔离 · 热控共享目录 · 原生 APFS 毫秒时光机（仅限人类控制，零 MCP 暴露）</p>
+        </div>
+      </div>
+      <div class="header-right">
+        <span class="vm-state-badge" id="vm-state-badge" data-state="not_installed">未部署</span>
+        <button class="btn ghost small" id="btn-refresh" type="button" title="重新探测本机硬件与官方匹配镜像">刷新探测</button>
+      </div>
+    </header>
+
+    <div class="banner hidden" id="banner" role="alert">
+      <span class="banner-text" id="banner-text"></span>
+      <button class="banner-close" id="btn-banner-close" type="button" aria-label="关闭提示">×</button>
+    </div>
+
+    <main class="studio-body">
+      <!-- 区域 1：傻瓜式一键自动部署 & 虚拟机控制 -->
+      <section class="panel" aria-labelledby="sec-vm-title">
+        <div class="panel-head">
+          <h2 id="sec-vm-title">1. 隔离 macOS 虚拟机</h2>
+          <span class="disk-pill" id="disk-pill">尚未探测</span>
+        </div>
+
+        <div class="hw-grid" id="hw-grid">
+          <div class="hw-card">
+            <div class="hw-label">宿主机硬件</div>
+            <div class="hw-val" id="hw-host">探测中…</div>
+            <div class="hw-sub" id="hw-os">—</div>
+          </div>
+          <div class="hw-card">
+            <div class="hw-label">自动适配分配</div>
+            <div class="hw-val" id="hw-plan">—</div>
+            <div class="hw-sub" id="hw-disk-plan">—</div>
+          </div>
+          <div class="hw-card">
+            <div class="hw-label">官方匹配镜像</div>
+            <div class="hw-val" id="hw-image">按需查询 Apple 官方镜像</div>
+            <div class="hw-sub" id="hw-image-sub">仅在点击一键部署或查询时联网</div>
+          </div>
+        </div>
+
+        <div class="storage-row" id="storage-row">
+          <label class="field-label" for="storage-select">镜像与稀疏盘存储位置</label>
+          <select class="select-input" id="storage-select"></select>
+          <button class="btn ghost small" id="btn-fetch-image" type="button">查询官方镜像版本</button>
+        </div>
+
+        <ul class="warnings-list hidden" id="warnings-list"></ul>
+
+        <!-- 未安装：一键自动部署 -->
+        <div class="deploy-box" id="deploy-box">
+          <div class="deploy-actions">
+            <button class="btn primary large" id="btn-install-auto" type="button">一键自动下载并部署隔离 macOS</button>
+            <button class="btn ghost" id="btn-install-ipsw" type="button" title="如果你已预先下载好 Apple Restore.ipsw，可直接选用">使用本地 IPSW 安装…</button>
+          </div>
+          <p class="deploy-note" id="deploy-note">
+            自动拉取与本机兼容的 Apple 官方 macOS Restore 镜像（支持断点续传与系统代理），创建稀疏虚拟磁盘并在安装完成后自动清理临时 IPSW。
+          </p>
+        </div>
+
+        <!-- 下载/安装双阶段实时进度条 -->
+        <div class="progress-box hidden" id="progress-box">
+          <div class="progress-head">
+            <span class="progress-phase" id="progress-phase">准备中…</span>
+            <span class="progress-stats" id="progress-stats">0%</span>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" id="progress-fill"></div>
+          </div>
+          <div class="progress-foot">
+            <span class="progress-msg" id="progress-msg">正在连接 Apple 官方服务器…</span>
+            <button class="btn danger small" id="btn-cancel-install" type="button">取消（保留断点续传）</button>
+          </div>
+        </div>
+
+        <!-- 已安装：运行控制工具栏 -->
+        <div class="vm-controls hidden" id="vm-controls">
+          <div class="vm-ctrl-primary">
+            <button class="btn primary" id="btn-vm-start" type="button">▶ 启动隔离 macOS</button>
+            <button class="btn amber hidden" id="btn-vm-pause" type="button">⏸ 冻结</button>
+            <button class="btn primary hidden" id="btn-vm-resume" type="button">▶ 继续运行</button>
+            <button class="btn sky" id="btn-vm-mini" type="button">⊟ 迷你浮窗</button>
+            <button class="btn ghost" id="btn-vm-full" type="button">🖥 完整窗口</button>
+            <button class="btn ghost" id="btn-vm-hide" type="button">— 后台隐藏</button>
+            <button class="btn purple" id="btn-vm-suspend" type="button">💤 挂起省内存</button>
+            <button class="btn danger" id="btn-vm-stop" type="button">⏹ 关机</button>
+          </div>
+          <div class="vm-ctrl-hint" id="vm-ctrl-hint">
+            虚拟 macOS 运行在非激活 NSPanel 中，绝不抢宿主机焦点；支持随时冻结、挂起到磁盘释放全部内存。
+          </div>
+        </div>
+      </section>
+
+      <!-- 区域 2：共享文件夹实时热控 + APFS 毫秒时光机 -->
+      <section class="panel" aria-labelledby="sec-folders-title">
+        <div class="panel-head">
+          <div>
+            <h2 id="sec-folders-title">2. 共享文件夹访问控制（热生效）</h2>
+            <p class="panel-desc">运行中增删或切换只读/读写立即生效（零重启），映射到虚拟 macOS 的 <code>/Volumes/My Shared Files</code>。系统盘、用户主目录、<code>~/.ssh</code>、钥匙串与浏览器数据永久硬拦截。</p>
+          </div>
+          <button class="btn primary" id="btn-add-folder" type="button">+ 授权文件夹</button>
+        </div>
+
+        <!-- 快照还原 Diff 确认抽屉 -->
+        <div class="diff-drawer hidden" id="diff-drawer">
+          <div class="diff-head">
+            <strong id="diff-title">确认还原文件夹快照</strong>
+            <span class="diff-git-badge" id="diff-git-badge">.git 目录受保护（跳过）</span>
+          </div>
+          <div class="diff-summary" id="diff-summary"></div>
+          <pre class="diff-files" id="diff-files"></pre>
+          <div class="diff-actions">
+            <button class="btn ghost small" id="btn-diff-cancel" type="button">取消</button>
+            <button class="btn amber small" id="btn-diff-confirm" type="button">确认还原（自动留撤销备份）</button>
+          </div>
+        </div>
+
+        <div class="folder-empty hidden" id="folder-empty">
+          尚未授权任何宿主机文件夹 — 虚拟 macOS 默认对宿主机文件系统 <strong>100% 不可见</strong>。点击右上角「+ 授权文件夹」按需开放单个工作目录。
+        </div>
+
+        <ul class="folder-list" id="folder-list"></ul>
+      </section>
+    </main>
+  </div>
+  <script src="vm-studio.js"></script>
+</body>
+</html>

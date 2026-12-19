@@ -1,0 +1,1052 @@
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { BrowserWindow, dialog, ipcMain, type IpcMainInvokeEvent } from 'electron';
+import type {
+  FolderAccessMode,
+  SharedFolderGrant,
+  VmAutoPlan,
+  VmHostProfile,
+  VmLifecycleState,
+  VmProgressInfo,
+  VmRestoreImageInfo,
+  VmStatusSnapshot,
+  VmWindowMode,
+} from '@batonpass/protocol';
+import {
+  ApfsFolderTimeMachine,
+  computeVmAutoPlan,
+  DEFAULT_VM_STORAGE_ROOT,
+  FolderGrantStore,
+} from '@batonpass/core';
+import { BATONPASS_UI_ORIGIN } from './protocol-scheme.js';
+import {
+  buildVmRpcRequestLine,
+  computeAllowedVmStorageDirs,
+  computeVmActionAvailability,
+  inspectVmBundleOnDisk,
+  isVmStudioSenderAllowed,
+  parseVmHostNdjsonLine,
+  parseVmRpcResponseLine,
+  resolveVmBinaryPaths,
+  toVmProgress,
+  type VmActionAvailability,
+  type VmBinaryPaths,
+} from './vm-studio-state.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULT_VM_ID = 'default-macos';
+const DEFAULT_VM_NAME = 'BatonPass Isolated macOS';
+
+export interface VmStudioPayload {
+  vm: VmStatusSnapshot;
+  vmInstalled: boolean;
+  profile: VmHostProfile | null;
+  restoreImage: VmRestoreImageInfo | null;
+  plan: VmAutoPlan | null;
+  availability: VmActionAvailability;
+  vmHostBinaryReady: boolean;
+  cloneBinaryReady: boolean;
+}
+
+export interface VmSummaryForTray {
+  state: VmLifecycleState;
+  windowMode: VmWindowMode;
+}
+
+export interface VmManagerOptions {
+  workspaceRoot?: string;
+  onSummaryChange?: (summary: VmSummaryForTray) => void;
+}
+
+function preloadPath(filename: string): string {
+  return path.join(__dirname, 'preload', filename);
+}
+
+function execFileJson(
+  bin: string,
+  args: string[],
+  timeoutMs = 20_000,
+): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    execFile(bin, args, { timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024 }, (err, stdout, stderr) => {
+      const trimmed = stdout.trim();
+      if (trimmed.startsWith('{')) {
+        try {
+          resolve(JSON.parse(trimmed) as Record<string, unknown>);
+          return;
+        } catch {}
+      }
+      if (err) {
+        reject(new Error(stderr.trim() || err.message));
+        return;
+      }
+      reject(new Error(`Unexpected non-JSON output from ${path.basename(bin)}`));
+    });
+  });
+}
+
+function buildFallbackHostProfile(): VmHostProfile {
+  return {
+    arch: process.arch,
+    osVersion: os.release(),
+    cpuCores: Math.max(1, os.cpus().length),
+    memoryBytes: os.totalmem(),
+    freeDiskBytes: 0,
+    virtualizationSupported: process.platform === 'darwin' && process.arch === 'arm64',
+    swiftAvailable: false,
+    volumes: [],
+  };
+}
+
+/**
+ * Coordinates Apple `Virtualization.framework` isolated macOS VM lifecycle, hot-controlled
+ * VirtioFS shared folders, APFS `clonefile` snapshots, and the trusted VM Studio window.
+ *
+ * Security boundary: 100% human-only surface (NEVER wired to `BatonPassIpcServer` or MCP).
+ */
+export class VmManager {
+  private readonly binaries: VmBinaryPaths;
+  private readonly folderStore: FolderGrantStore;
+  private readonly timeMachine: ApfsFolderTimeMachine;
+  private readonly onSummaryChange?: (summary: VmSummaryForTray) => void;
+
+  private studioWindow: BrowserWindow | null = null;
+  private ipcInstalled = false;
+
+  private profile: VmHostProfile | null = null;
+  private restoreImage: VmRestoreImageInfo | null = null;
+  private plan: VmAutoPlan | null = null;
+  private storageDir: string = DEFAULT_VM_STORAGE_ROOT;
+  /** Set ONLY when user explicitly selects a storage directory in Studio; null lets computeVmAutoPlan auto-route to external APFS SSD when internal disk is low (#111 #1). */
+  private userSelectedStorageDir: string | null = null;
+
+  private state: VmLifecycleState = 'not_installed';
+  private windowMode: VmWindowMode = 'full';
+  private progress: VmProgressInfo | null = null;
+  private errorMessage: string | null = null;
+
+  private installProc: ChildProcess | null = null;
+  private installCancelled = false;
+  private lastPickedIpswPath: string | null = null;
+
+  private vmProc: ChildProcess | null = null;
+  private vmControlSockDir: string | null = null;
+  private vmControlSockPath: string | null = null;
+  private vmControlToken: string | null = null;
+  private rpcSeq = 1;
+  private shuttingDown = false;
+
+  constructor(opts: VmManagerOptions = {}) {
+    this.binaries = resolveVmBinaryPaths({
+      workspaceRoot: opts.workspaceRoot,
+      moduleDir: __dirname,
+    });
+    this.onSummaryChange = opts.onSummaryChange;
+    this.folderStore = new FolderGrantStore();
+    this.timeMachine = new ApfsFolderTimeMachine({
+      cloneBinaryPath: this.binaries.cloneBin,
+    });
+    this.refreshInstalledDiskState();
+  }
+
+  installIpcHandlers(): void {
+    if (this.ipcInstalled) return;
+    this.ipcInstalled = true;
+
+    ipcMain.handle('batonpass:vm:invoke', async (event: IpcMainInvokeEvent, raw: unknown) => {
+      const allowed = isVmStudioSenderAllowed({
+        senderId: event.sender.id,
+        expectedSenderId:
+          this.studioWindow && !this.studioWindow.isDestroyed()
+            ? this.studioWindow.webContents.id
+            : null,
+        isMainFrame: Boolean(
+          this.studioWindow &&
+            !this.studioWindow.isDestroyed() &&
+            event.senderFrame === this.studioWindow.webContents.mainFrame,
+        ),
+        frameUrl: event.senderFrame?.url ?? '',
+        trustedOrigin: BATONPASS_UI_ORIGIN,
+      });
+      if (!allowed) {
+        return { ok: false, error: 'Unauthorized VM Studio IPC caller' };
+      }
+
+      try {
+        return await this.handleStudioInvoke(raw as Record<string, unknown> | null);
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    });
+  }
+
+  getSummaryForTray(): VmSummaryForTray {
+    return {
+      state: this.state,
+      windowMode: this.windowMode,
+    };
+  }
+
+  private emitStateUpdate(): void {
+    const payload = this.buildStudioPayload();
+    if (this.studioWindow && !this.studioWindow.isDestroyed()) {
+      try {
+        this.studioWindow.webContents.send('batonpass:vm:state', payload);
+      } catch {}
+    }
+    try {
+      this.onSummaryChange?.(this.getSummaryForTray());
+    } catch {}
+  }
+
+  private getVmDir(): string {
+    return path.join(this.storageDir, DEFAULT_VM_ID);
+  }
+
+  private refreshInstalledDiskState(): void {
+    if (
+      this.state === 'downloading' ||
+      this.state === 'installing' ||
+      this.state === 'starting' ||
+      this.state === 'running' ||
+      this.state === 'paused' ||
+      this.state === 'suspending'
+    ) {
+      return;
+    }
+    const info = inspectVmBundleOnDisk(this.getVmDir());
+    if (info.installed) {
+      this.state = info.hasSavedState ? 'suspended' : 'stopped';
+    } else {
+      this.state = 'not_installed';
+    }
+  }
+
+  buildStudioPayload(): VmStudioPayload {
+    const vmDir = this.getVmDir();
+    const disk = inspectVmBundleOnDisk(vmDir);
+    const plan = this.plan;
+    const cpuCount = disk.cpuCount ?? plan?.cpuCount ?? 4;
+    const memoryBytes = disk.memoryBytes ?? plan?.memoryBytes ?? 6 * 1024 ** 3;
+    const folders = this.folderStore.list();
+
+    const vm: VmStatusSnapshot = {
+      state: this.state,
+      vmId: DEFAULT_VM_ID,
+      name: DEFAULT_VM_NAME,
+      storageDir: this.storageDir,
+      vmDir,
+      diskUsedBytes: disk.diskUsedBytes,
+      diskProvisionedBytes: disk.diskProvisionedBytes || (plan?.diskSizeBytes ?? 0),
+      hasSavedState: disk.hasSavedState,
+      cpuCount,
+      memoryBytes,
+      ...(disk.macosVersion ? { macosVersion: disk.macosVersion } : {}),
+      windowMode: this.windowMode,
+      progress: this.progress,
+      folders,
+      errorMessage: this.errorMessage,
+    };
+
+    const availability = computeVmActionAvailability({
+      state: this.state,
+      hasSavedState: disk.hasSavedState,
+      vmHostBinaryReady: this.binaries.vmHostExists,
+      virtualizationSupported: Boolean(this.profile?.virtualizationSupported ?? false),
+      hasInstalledImage: disk.installed,
+    });
+
+    return {
+      vm,
+      vmInstalled: disk.installed,
+      profile: this.profile,
+      restoreImage: this.restoreImage,
+      plan,
+      availability,
+      vmHostBinaryReady: this.binaries.vmHostExists,
+      cloneBinaryReady: this.binaries.cloneExists,
+    };
+  }
+
+  /** Opens or focuses the human-only trusted VM Studio window. Never triggers IPSW download automatically. */
+  async openStudioWindow(): Promise<void> {
+    this.installIpcHandlers();
+
+    if (this.studioWindow && !this.studioWindow.isDestroyed()) {
+      if (this.studioWindow.isMinimized()) this.studioWindow.restore();
+      this.studioWindow.show();
+      this.studioWindow.focus();
+      this.emitStateUpdate();
+      return;
+    }
+
+    const win = new BrowserWindow({
+      width: 880,
+      height: 700,
+      minWidth: 740,
+      minHeight: 560,
+      title: 'BatonPass · 隔离 macOS 与文件夹授权控制台',
+      backgroundColor: '#0b1222',
+      show: false,
+      webPreferences: {
+        preload: preloadPath('vm-studio-preload.cjs'),
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+      },
+    });
+
+    this.studioWindow = win;
+    // Defense-in-depth navigation & popup lock on trusted VM Studio window (#111 #2)
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    win.webContents.on('will-navigate', (ev, url) => {
+      if (!url.startsWith(`${BATONPASS_UI_ORIGIN}/vm-studio.html`)) {
+        ev.preventDefault();
+      }
+    });
+    win.webContents.on('will-redirect', (ev, url) => {
+      if (!url.startsWith(`${BATONPASS_UI_ORIGIN}/vm-studio.html`)) {
+        ev.preventDefault();
+      }
+    });
+    win.on('closed', () => {
+      if (this.studioWindow === win) {
+        this.studioWindow = null;
+      }
+    });
+
+    await win.loadURL(`${BATONPASS_UI_ORIGIN}/vm-studio.html`);
+    if (!win.isDestroyed()) {
+      win.show();
+      win.focus();
+    }
+
+    // Run fast local-only preflight on first open (strictly NO IPSW download)
+    if (!this.profile) {
+      await this.runPreflight(false).catch(() => {});
+    }
+    this.emitStateUpdate();
+  }
+
+  /** Runs `batonpass-vmhost preflight` (local hardware/volumes; optionally fetches Apple restore image metadata). */
+  async runPreflight(fetchRestoreInfo = false): Promise<VmStudioPayload> {
+    if (!this.binaries.vmHostExists) {
+      this.profile = buildFallbackHostProfile();
+      this.plan = computeVmAutoPlan(this.profile, {
+        ...(this.userSelectedStorageDir ? { preferredStorageDir: this.userSelectedStorageDir } : {}),
+      });
+      this.storageDir = this.plan.storageDir;
+      this.refreshInstalledDiskState();
+      this.emitStateUpdate();
+      return this.buildStudioPayload();
+    }
+
+    const args = ['preflight'];
+    if (fetchRestoreInfo) args.push('--fetch-restore-info');
+    const res = await execFileJson(this.binaries.vmHostBin, args, fetchRestoreInfo ? 25_000 : 12_000);
+    // Always ingest hardware profile & recompute plan BEFORE handling fetchRestoreInfo offline errors (#114 #3)
+    if (res.profile && typeof res.profile === 'object') {
+      this.profile = res.profile as VmHostProfile;
+    }
+    if (res.restoreImage && typeof res.restoreImage === 'object') {
+      this.restoreImage = res.restoreImage as VmRestoreImageInfo;
+    }
+    if (this.profile) {
+      this.plan = computeVmAutoPlan(this.profile, {
+        restoreImage: this.restoreImage,
+        ...(this.userSelectedStorageDir ? { preferredStorageDir: this.userSelectedStorageDir } : {}),
+      });
+      this.storageDir = this.plan.storageDir;
+    }
+    this.refreshInstalledDiskState();
+    if (res.ok === false) {
+      const msg = typeof res.error === 'string' && res.error.trim()
+        ? res.error.trim()
+        : 'batonpass-vmhost preflight failed';
+      this.errorMessage = msg;
+      this.emitStateUpdate();
+      throw new Error(msg);
+    }
+    this.errorMessage = null;
+    this.emitStateUpdate();
+    return this.buildStudioPayload();
+  }
+
+  /** Validates and updates target VM storage directory (internal default or detected mounted volume). */
+  setStorageDir(rawDir: string): VmStudioPayload {
+    if (this.state === 'downloading' || this.state === 'installing' || this.vmProc) {
+      throw new Error('安装或运行期间不可切换存储路径');
+    }
+    const candidate = path.resolve(rawDir.trim());
+    const allowedBases = computeAllowedVmStorageDirs(this.profile?.volumes, DEFAULT_VM_STORAGE_ROOT);
+    if (!allowedBases.has(candidate)) {
+      throw new Error(`存储路径不在本机默认或已探测的挂载卷列表中：${candidate}`);
+    }
+    this.userSelectedStorageDir = candidate;
+    this.storageDir = candidate;
+    if (this.profile) {
+      this.plan = computeVmAutoPlan(this.profile, {
+        restoreImage: this.restoreImage,
+        preferredStorageDir: this.userSelectedStorageDir,
+      });
+    }
+    this.refreshInstalledDiskState();
+    this.emitStateUpdate();
+    return this.buildStudioPayload();
+  }
+
+  /** Starts user-initiated one-click macOS VM installation (or from local `.ipsw`). */
+  async startInstall(localIpswPath?: string): Promise<VmStudioPayload> {
+    if (!this.binaries.vmHostExists) {
+      throw new Error('未找到 packages/macos-vm/bin/batonpass-vmhost，请先运行 npm run build -w @batonpass/macos-vm');
+    }
+    if (this.installProc || this.vmProc) {
+      throw new Error('已有虚拟机任务正在运行');
+    }
+    if (!this.profile || !this.plan) {
+      await this.runPreflight(false);
+    }
+    if (!this.profile?.virtualizationSupported || !this.plan) {
+      throw new Error('当前宿主机不支持 Apple Virtualization.framework');
+    }
+    if (inspectVmBundleOnDisk(this.getVmDir()).installed) {
+      throw new Error('该目录已存在已安装的隔离 macOS 虚拟机');
+    }
+
+    const vmDir = this.getVmDir();
+    // Reject symlinked storageDir or vmDir before creating/installing
+    for (const checkDir of [this.storageDir, vmDir]) {
+      try {
+        const st = fs.lstatSync(checkDir);
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+          throw new Error(`Refusing unsafe symlink or non-directory VM path: ${checkDir}`);
+        }
+      } catch (err) {
+        if (!err || (err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      }
+    }
+    fs.mkdirSync(vmDir, { recursive: true, mode: 0o700 });
+
+    const cpu = Math.max(2, Math.round(this.plan.cpuCount));
+    const memMb = Math.max(4096, Math.round(this.plan.memoryBytes / (1024 * 1024)));
+    const diskGb = Math.max(32, Math.round(this.plan.diskSizeBytes / (1024 ** 3)));
+    const args = [
+      'install',
+      '--vm-dir',
+      vmDir,
+      '--cpu',
+      String(cpu),
+      '--memory-mb',
+      String(memMb),
+      '--disk-gb',
+      String(diskGb),
+    ];
+    if (localIpswPath) {
+      const resolvedIpsw = path.resolve(localIpswPath);
+      if (!this.lastPickedIpswPath || resolvedIpsw !== this.lastPickedIpswPath) {
+        throw new Error('仅允许使用通过原生系统文件对话框选中的本地 .ipsw 镜像');
+      }
+      this.lastPickedIpswPath = null;
+      const st = fs.lstatSync(resolvedIpsw);
+      if (st.isSymbolicLink() || !st.isFile() || !resolvedIpsw.toLowerCase().endsWith('.ipsw')) {
+        throw new Error('本地镜像必须是有效的非符号链接 .ipsw 文件');
+      }
+      args.push('--ipsw', resolvedIpsw);
+    }
+
+    this.installCancelled = false;
+    this.errorMessage = null;
+    this.state = localIpswPath ? 'installing' : 'downloading';
+    this.progress = {
+      phase: localIpswPath ? 'installing' : 'downloading',
+      fraction: 0,
+      message: localIpswPath ? '准备使用本地 IPSW 安装…' : '正在连接 Apple 官方镜像服务器…',
+    };
+    this.emitStateUpdate();
+
+    const child = spawn(this.binaries.vmHostBin, args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    this.installProc = child;
+
+    let stdoutBuf = '';
+    let stderrTail = '';
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdoutBuf += chunk.toString('utf8');
+      const lines = stdoutBuf.split('\n');
+      stdoutBuf = lines.pop() ?? '';
+      for (const line of lines) {
+        const ev = parseVmHostNdjsonLine(line);
+        if (!ev) continue;
+        if (ev.event === 'progress') {
+          this.state = ev.phase;
+          this.progress = toVmProgress(ev);
+          this.emitStateUpdate();
+        } else if (ev.event === 'installed') {
+          this.progress = null;
+          this.errorMessage = null;
+          this.state = 'stopped';
+          this.emitStateUpdate();
+        } else if (ev.event === 'error') {
+          this.errorMessage = ev.message;
+          this.state = 'error';
+          this.emitStateUpdate();
+        }
+      }
+    });
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderrTail = (stderrTail + chunk.toString('utf8')).slice(-4096);
+    });
+
+    child.once('exit', (code) => {
+      if (this.installProc === child) {
+        this.installProc = null;
+      }
+      this.progress = null;
+      if (this.installCancelled) {
+        this.errorMessage = null;
+        this.refreshInstalledDiskState();
+      } else if (code === 0 && inspectVmBundleOnDisk(vmDir).installed) {
+        this.errorMessage = null;
+        this.state = 'stopped';
+      } else if (this.state !== 'error') {
+        this.errorMessage = stderrTail.trim() || `安装进程异常退出 (code=${code ?? 'signal'})`;
+        this.state = 'error';
+      }
+      this.emitStateUpdate();
+    });
+
+    return this.buildStudioPayload();
+  }
+
+  cancelInstall(): VmStudioPayload {
+    if (!this.installProc) {
+      return this.buildStudioPayload();
+    }
+    this.installCancelled = true;
+    try {
+      this.installProc.kill('SIGTERM');
+    } catch {}
+    return this.buildStudioPayload();
+  }
+
+  /** Starts (or restores from `state.vzsave`) the isolated macOS VM via authenticated UDS control channel. */
+  async startVm(): Promise<VmStudioPayload> {
+    if (!this.binaries.vmHostExists) {
+      throw new Error('未找到 packages/macos-vm/bin/batonpass-vmhost');
+    }
+    if (this.installProc) {
+      throw new Error('正在安装镜像，请等待安装完成');
+    }
+    if (this.vmProc) {
+      await this.sendVmRpc('vm.reveal');
+      return this.buildStudioPayload();
+    }
+    const vmDir = this.getVmDir();
+    if (!inspectVmBundleOnDisk(vmDir).installed) {
+      throw new Error('尚未安装隔离 macOS，请先点击「一键自动下载并部署隔离 macOS」');
+    }
+
+    // Keep UDS control path strictly below macOS sockaddr_un.sun_path limit (103 bytes)
+    const tmpBase =
+      Buffer.byteLength(path.join(os.tmpdir(), 'bp-vmctl-XXXXXX', 'vm.sock'), 'utf8') < 100
+        ? os.tmpdir()
+        : '/tmp';
+    const sockDir = fs.mkdtempSync(path.join(tmpBase, 'bp-vmctl-'));
+    fs.chmodSync(sockDir, 0o700);
+    const sockPath = path.join(sockDir, 'vm.sock');
+    const token = crypto.randomBytes(32).toString('hex');
+
+    this.vmControlSockDir = sockDir;
+    this.vmControlSockPath = sockPath;
+    this.vmControlToken = token;
+    this.errorMessage = null;
+    this.state = 'starting';
+    this.windowMode = 'full';
+    this.emitStateUpdate();
+
+    // Pass BATONPASS_VM_TOKEN strictly via env (NEVER CLI argv!)
+    const child = spawn(
+      this.binaries.vmHostBin,
+      ['run', '--vm-dir', vmDir, '--control-sock', sockPath],
+      {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: {
+          ...process.env,
+          BATONPASS_VM_TOKEN: token,
+        },
+      },
+    );
+    this.vmProc = child;
+
+    let stdoutBuf = '';
+    let stderrTail = '';
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdoutBuf += chunk.toString('utf8');
+      const lines = stdoutBuf.split('\n');
+      stdoutBuf = lines.pop() ?? '';
+      for (const line of lines) {
+        const ev = parseVmHostNdjsonLine(line);
+        if (!ev) continue;
+        if (ev.event === 'vm_ready') {
+          this.state = ev.state;
+          if (ev.windowMode) this.windowMode = ev.windowMode;
+          this.errorMessage = null;
+          this.emitStateUpdate();
+          // Immediately hot-sync all authorized shared folders into VirtioFS
+          void this.syncFoldersToRunningVm().catch((err) => {
+            console.error(
+              '[batonpass:vm] initial vm.set_folders failed:',
+              err instanceof Error ? err.message : err,
+            );
+          });
+        } else if (ev.event === 'state') {
+          this.state = ev.state;
+          if (ev.windowMode) this.windowMode = ev.windowMode;
+          this.emitStateUpdate();
+        } else if (ev.event === 'error') {
+          this.errorMessage = ev.message;
+          this.state = 'error';
+          this.emitStateUpdate();
+        }
+      }
+    });
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderrTail = (stderrTail + chunk.toString('utf8')).slice(-4096);
+    });
+
+    child.once('exit', (code) => {
+      if (this.vmProc === child) {
+        this.vmProc = null;
+      }
+      this.cleanupControlSockDir();
+      if (!this.shuttingDown && code !== 0 && code !== null && this.state !== 'error') {
+        this.errorMessage = stderrTail.trim() || `batonpass-vmhost 异常退出 (code=${code})`;
+        this.state = 'error';
+      } else if (this.state !== 'error') {
+        const disk = inspectVmBundleOnDisk(vmDir);
+        this.state = disk.installed ? (disk.hasSavedState ? 'suspended' : 'stopped') : 'not_installed';
+      }
+      this.emitStateUpdate();
+    });
+
+    return this.buildStudioPayload();
+  }
+
+  private cleanupControlSockDir(): void {
+    const dir = this.vmControlSockDir;
+    this.vmControlSockDir = null;
+    this.vmControlSockPath = null;
+    this.vmControlToken = null;
+    if (dir) {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+      } catch {}
+    }
+  }
+
+  private async sendVmRpc(
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs = 10_000,
+  ): Promise<Record<string, unknown>> {
+    const sockPath = this.vmControlSockPath;
+    const token = this.vmControlToken;
+    if (!this.vmProc || !sockPath || !token) {
+      throw new Error('隔离 macOS 虚拟机当前未运行');
+    }
+
+    // Verify control socket is a real 0600 user-owned non-symlink UDS before connecting
+    const st = fs.lstatSync(sockPath);
+    if (st.isSymbolicLink() || !st.isSocket()) {
+      throw new Error(`Refusing non-socket VM control path: ${sockPath}`);
+    }
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+      throw new Error('VM control socket is not owned by current user');
+    }
+    if (process.platform !== 'win32' && (st.mode & 0o077) !== 0) {
+      throw new Error('Refusing VM control socket with overly broad permissions');
+    }
+
+    const reqId = this.rpcSeq++;
+    const line = buildVmRpcRequestLine(reqId, token, method, params);
+
+    return await new Promise<Record<string, unknown>>((resolve, reject) => {
+      let settled = false;
+      let buf = '';
+      const sock = net.createConnection({ path: sockPath });
+
+      const finish = (err: Error | null, result?: Record<string, unknown>) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try { sock.destroy(); } catch {}
+        if (err) {
+          // Redact VM control token if it ever appears in an error message (#111 #3)
+          const safeMsg = token ? err.message.split(token).join('[REDACTED]') : err.message;
+          reject(new Error(safeMsg));
+        } else {
+          resolve(result ?? {});
+        }
+      };
+
+      const timer = setTimeout(() => {
+        finish(new Error(`VM control RPC timeout (${timeoutMs}ms): ${method}`));
+      }, timeoutMs);
+      timer.unref?.();
+
+      sock.once('connect', () => {
+        sock.write(line, 'utf8');
+      });
+
+      sock.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8');
+        if (buf.length > 256 * 1024) {
+          finish(new Error(`Oversized JSON response from VM host for ${method}`));
+          return;
+        }
+        const nl = buf.indexOf('\n');
+        if (nl === -1) return;
+        const rawResp = buf.slice(0, nl).trim();
+        const parsed = parseVmRpcResponseLine(rawResp, reqId, method);
+        if (!parsed.ok) {
+          finish(new Error(parsed.error));
+        } else {
+          finish(null, parsed.result);
+        }
+      });
+
+      sock.once('error', (err) => {
+        finish(err);
+      });
+
+      sock.once('end', () => {
+        if (!settled) {
+          finish(new Error(`VM control socket closed before responding to ${method}`));
+        }
+      });
+    });
+  }
+
+  /** Hot-syncs all active shared folder grants to the running VM with zero restart. */
+  async syncFoldersToRunningVm(): Promise<void> {
+    if (!this.vmProc || (this.state !== 'running' && this.state !== 'paused')) {
+      return;
+    }
+    const folders = this.folderStore.toActiveVmShares();
+    await this.sendVmRpc('vm.set_folders', { folders });
+  }
+
+  async pauseVm(): Promise<VmStudioPayload> {
+    await this.sendVmRpc('vm.pause');
+    this.state = 'paused';
+    this.emitStateUpdate();
+    return this.buildStudioPayload();
+  }
+
+  async resumeVm(): Promise<VmStudioPayload> {
+    await this.sendVmRpc('vm.resume');
+    this.state = 'running';
+    this.emitStateUpdate();
+    return this.buildStudioPayload();
+  }
+
+  async suspendVm(): Promise<VmStudioPayload> {
+    this.state = 'suspending';
+    this.emitStateUpdate();
+    await this.sendVmRpc('vm.suspend', {}, 45_000);
+    return this.buildStudioPayload();
+  }
+
+  async stopVm(force = false): Promise<VmStudioPayload> {
+    await this.sendVmRpc('vm.stop', { force }, 15_000);
+    return this.buildStudioPayload();
+  }
+
+  async setVmWindowMode(mode: VmWindowMode): Promise<VmStudioPayload> {
+    await this.sendVmRpc('vm.window_mode', { mode });
+    this.windowMode = mode;
+    this.emitStateUpdate();
+    return this.buildStudioPayload();
+  }
+
+  async revealVmWindow(): Promise<VmStudioPayload> {
+    await this.sendVmRpc('vm.reveal');
+    this.windowMode = 'full';
+    this.emitStateUpdate();
+    return this.buildStudioPayload();
+  }
+
+  async handleTrayQuickAction(action: 'pause' | 'resume' | 'mini' | 'full' | 'suspend'): Promise<void> {
+    try {
+      if (action === 'pause') await this.pauseVm();
+      else if (action === 'resume') await this.resumeVm();
+      else if (action === 'mini') await this.setVmWindowMode('mini');
+      else if (action === 'full') await this.setVmWindowMode('full');
+      else if (action === 'suspend') await this.suspendVm();
+    } catch (err) {
+      console.error('[batonpass:vm] tray quick action failed:', err instanceof Error ? err.message : err);
+    }
+  }
+
+  private async handleStudioInvoke(req: Record<string, unknown> | null): Promise<Record<string, unknown>> {
+    const action = typeof req?.action === 'string' ? req.action : '';
+
+    switch (action) {
+      case 'get_state':
+        return { ok: true, payload: this.buildStudioPayload() };
+
+      case 'refresh_preflight': {
+        const payload = await this.runPreflight(Boolean(req?.fetchRestoreInfo));
+        return { ok: true, payload };
+      }
+
+      case 'set_storage_dir': {
+        if (typeof req?.storageDir !== 'string') {
+          return { ok: false, error: 'Missing storageDir' };
+        }
+        const payload = this.setStorageDir(req.storageDir);
+        return { ok: true, payload };
+      }
+
+      case 'pick_local_ipsw': {
+        const dialogOpts = {
+          title: '选择 Apple 官方 macOS Restore IPSW 文件',
+          properties: ['openFile' as const],
+          filters: [{ name: 'Apple Restore Image', extensions: ['ipsw'] }],
+        };
+        const picked =
+          this.studioWindow && !this.studioWindow.isDestroyed()
+            ? await dialog.showOpenDialog(this.studioWindow, dialogOpts)
+            : await dialog.showOpenDialog(dialogOpts);
+        if (picked.canceled || picked.filePaths.length === 0) {
+          return { ok: false, cancelled: true };
+        }
+        const ipswPath = path.resolve(picked.filePaths[0]!);
+        this.lastPickedIpswPath = ipswPath;
+        return { ok: true, ipswPath };
+      }
+
+      case 'start_install': {
+        const ipsw = typeof req?.localIpswPath === 'string' ? req.localIpswPath : undefined;
+        const payload = await this.startInstall(ipsw);
+        return { ok: true, payload };
+      }
+
+      case 'cancel_install': {
+        const payload = this.cancelInstall();
+        return { ok: true, payload };
+      }
+
+      case 'vm_start': {
+        const payload = await this.startVm();
+        return { ok: true, payload };
+      }
+
+      case 'vm_pause': {
+        const payload = await this.pauseVm();
+        return { ok: true, payload };
+      }
+
+      case 'vm_resume': {
+        const payload = await this.resumeVm();
+        return { ok: true, payload };
+      }
+
+      case 'vm_suspend': {
+        const payload = await this.suspendVm();
+        return { ok: true, payload };
+      }
+
+      case 'vm_stop': {
+        const payload = await this.stopVm(Boolean(req?.force));
+        return { ok: true, payload };
+      }
+
+      case 'vm_window_mode': {
+        const mode = req?.mode;
+        if (mode !== 'full' && mode !== 'mini' && mode !== 'hidden') {
+          return { ok: false, error: 'Invalid VM window mode' };
+        }
+        const payload = await this.setVmWindowMode(mode);
+        return { ok: true, payload };
+      }
+
+      case 'vm_reveal': {
+        const payload = await this.revealVmWindow();
+        return { ok: true, payload };
+      }
+
+      case 'pick_and_add_folder': {
+        const mode: FolderAccessMode = req?.mode === 'rw' ? 'rw' : 'ro';
+        const dialogOpts = {
+          title: '选择要授权给隔离 macOS 的宿主机工作文件夹',
+          properties: ['openDirectory' as const],
+        };
+        const picked =
+          this.studioWindow && !this.studioWindow.isDestroyed()
+            ? await dialog.showOpenDialog(this.studioWindow, dialogOpts)
+            : await dialog.showOpenDialog(dialogOpts);
+        if (picked.canceled || picked.filePaths.length === 0) {
+          return { ok: false, cancelled: true };
+        }
+        const grant = this.folderStore.add(picked.filePaths[0]!, mode);
+        await this.syncFoldersToRunningVm();
+        this.emitStateUpdate();
+        return { ok: true, grant, payload: this.buildStudioPayload() };
+      }
+
+      case 'set_folder_mode': {
+        if (typeof req?.id !== 'string' || (req?.mode !== 'ro' && req?.mode !== 'rw')) {
+          return { ok: false, error: 'Invalid folder mode parameters' };
+        }
+        const grant = this.folderStore.setMode(req.id, req.mode);
+        await this.syncFoldersToRunningVm();
+        this.emitStateUpdate();
+        return { ok: true, grant, payload: this.buildStudioPayload() };
+      }
+
+      case 'set_folder_enabled': {
+        if (typeof req?.id !== 'string' || typeof req?.enabled !== 'boolean') {
+          return { ok: false, error: 'Invalid folder enabled parameters' };
+        }
+        const grant = this.folderStore.setEnabled(req.id, req.enabled);
+        await this.syncFoldersToRunningVm();
+        this.emitStateUpdate();
+        return { ok: true, grant, payload: this.buildStudioPayload() };
+      }
+
+      case 'remove_folder': {
+        if (typeof req?.id !== 'string') {
+          return { ok: false, error: 'Missing folder grant id' };
+        }
+        const removed = this.folderStore.remove(req.id);
+        await this.syncFoldersToRunningVm();
+        this.emitStateUpdate();
+        return { ok: removed, payload: this.buildStudioPayload() };
+      }
+
+      case 'create_snapshot': {
+        if (typeof req?.id !== 'string') {
+          return { ok: false, error: 'Missing folder grant id' };
+        }
+        const grant = this.requireRwGrant(req.id);
+        const label = typeof req?.label === 'string' ? req.label.slice(0, 64) : undefined;
+        const snapshot = await this.timeMachine.createSnapshot(grant, label);
+        this.folderStore.recordSnapshot(grant.id, snapshot.snapshotId, snapshot.createdAt);
+        this.emitStateUpdate();
+        return { ok: true, snapshot, payload: this.buildStudioPayload() };
+      }
+
+      case 'preview_restore': {
+        if (typeof req?.id !== 'string') {
+          return { ok: false, error: 'Missing folder grant id' };
+        }
+        const grant = this.requireRwGrant(req.id);
+        const snaps = this.timeMachine.listSnapshots(grant.id);
+        const targetSnap =
+          (grant.lastSnapshotId ? snaps.find((s) => s.snapshotId === grant.lastSnapshotId) : null) ??
+          snaps[0] ??
+          null;
+        if (!targetSnap) {
+          return { ok: false, error: '尚未为该目录创建过 APFS 快照' };
+        }
+        const diff = this.timeMachine.previewDiff(grant.hostPath, targetSnap.snapshotPath);
+        return { ok: true, snapshotId: targetSnap.snapshotId, diff };
+      }
+
+      case 'restore_snapshot': {
+        if (typeof req?.id !== 'string' || typeof req?.snapshotId !== 'string') {
+          return { ok: false, error: 'Missing grant id or snapshotId' };
+        }
+        const grant = this.requireRwGrant(req.id);
+        const res = await this.timeMachine.restoreSnapshot(grant, req.snapshotId);
+        this.folderStore.recordSnapshot(
+          grant.id,
+          res.undoSnapshot.snapshotId,
+          res.undoSnapshot.createdAt,
+        );
+        this.emitStateUpdate();
+        return {
+          ok: true,
+          diff: res.diff,
+          undoSnapshotId: res.undoSnapshot.snapshotId,
+          payload: this.buildStudioPayload(),
+        };
+      }
+
+      default:
+        return { ok: false, error: `Unknown VM Studio action: "${action}"` };
+    }
+  }
+
+  private requireRwGrant(id: string): SharedFolderGrant {
+    const grant = this.folderStore.get(id);
+    if (!grant) {
+      throw new Error(`未找到文件夹授权记录 (${id})`);
+    }
+    if (grant.mode !== 'rw') {
+      throw new Error(`目录「${grant.mountName}」当前为只读（RO），仅可读写（RW）目录支持快照与还原`);
+    }
+    return grant;
+  }
+
+  /** Gracefully stops any running VM/install child process and removes private UDS control dirs. */
+  async shutdown(): Promise<void> {
+    this.shuttingDown = true;
+
+    if (this.studioWindow && !this.studioWindow.isDestroyed()) {
+      try {
+        this.studioWindow.destroy();
+      } catch {}
+      this.studioWindow = null;
+    }
+
+    if (this.installProc && !this.installProc.killed) {
+      this.installCancelled = true;
+      try {
+        this.installProc.kill('SIGTERM');
+      } catch {}
+      this.installProc = null;
+    }
+
+    if (this.vmProc) {
+      const proc = this.vmProc;
+      try {
+        await this.sendVmRpc('vm.stop', { force: false }, 3000);
+      } catch {}
+      if (proc.exitCode === null && !proc.killed) {
+        try {
+          proc.kill('SIGTERM');
+        } catch {}
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 1500);
+          timer.unref?.();
+          proc.once('exit', () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      }
+      if (proc.exitCode === null && !proc.killed) {
+        try {
+          proc.kill('SIGKILL');
+        } catch {}
+      }
+      this.vmProc = null;
+    }
+
+    this.cleanupControlSockDir();
+  }
+}

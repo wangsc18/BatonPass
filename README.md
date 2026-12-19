@@ -15,6 +15,7 @@ BatonPass 为外部 AI Agent（通过标准 MCP 协议）提供一组轻量级�
   - **Open-Web（默认）**：任意公网 HTTP(S) 站点开箱即用；独立 `utilityProcess` L4 代理（强制公网 DNS 443/80，拦截所有 IP 字面量、私网/回环、云元数据、`198.18/15`、本地代理端口与 `deniedHosts`）+ L7 跨站写/WebSocket/高熵 GET 外泄拦截 + **Stage A 通用点击前审批**（覆盖 `click`/`click_selector`/`drag`/`press_key` 与反 TOCTOU 复探针）+ 站点包精细 HOLD（GitHub / Notion / Figma）。
   - **Strict Airlock（严格白名单）**：仅放行白名单站点及经人类在顶部可信栏显式授权的会话域名，可通过菜单栏一键切换并安全重启。
 - **菜单栏常驻 App + 零配置 MCP 自动发现**：打包为热联版 `/Applications/BatonPass.app`（`LSUIElement=true`，仅顶部菜单栏常驻，待审批时显示 `⛨` 角标）；暴露标准 10 工具 MCP stdio 桥接，自动发现 `~/.batonpass/live.json`（`0600` + 非 symlink/属主/UDS 校验），重启 App 后外部 Agent 无需重连。
+- **隔离虚拟 macOS 座席 + 热控共享文件夹 + 原生 APFS 时光机**：基于 Apple 原生 `Virtualization.framework`（零第三方虚拟机软件、本机自动编译 ad-hoc 签名），提供**面向任意 Apple Silicon Mac 的一键自动检测与部署**（自动适配本机芯片/macOS 版本/CPU/内存/本机或外置 APFS 盘，自动断点续传官方匹配 IPSW 并在安装后删除临时镜像）；支持运行中**零重启热增删共享文件夹与切换只读/可读写（`VZVirtioFileSystemDevice.share`）**、硬拦截 `~/.ssh`/Keychains/Chrome 等敏感目录，并为每个可读写目录提供原生 POSIX `clonefile(2)` 毫秒级快照与 `.git` 安全回滚。
 
 ---
 
@@ -39,8 +40,9 @@ External MCP Client (Claude / Cursor / Codex / CLI)
 | --- | --- |
 | `packages/protocol` | MCP 工具契约、Zod schema、状态机与审批事务类型（`@batonpass/protocol`） |
 | `packages/policy` | L7 策略引擎（Open-Web / Strict）、GitHub/Notion/Figma 站点包与 Stage A 点击前风险分类器（`@batonpass/policy`） |
-| `packages/core` | `FloorArbiter`、`ApprovalManager`、表单增量 Diff、独立进程 `L4GateServer`、`live.json` 安全状态读写与 MCP stdio 桥接（`@batonpass/core`） |
-| `apps/batonpass` | Electron 宿主壳、玻璃窗 / 审批膜 / 可信审批卡 / Mini-HUD 浮窗、macOS 菜单栏 Tray、图标生成与热联 `.app` 安装脚本（`@batonpass/app`） |
+| `packages/core` | `FloorArbiter`、`ApprovalManager`、表单增量 Diff、独立进程 `L4GateServer`、文件夹沙箱与 APFS 时光机、硬件自适应规划器、`live.json` 与 MCP stdio 桥接（`@batonpass/core`） |
+| `packages/macos-vm` | 原生 Swift Apple `Virtualization.framework` 隔离 macOS 宿主（`batonpass-vmhost`）、原生 C POSIX `clonefile(2)` 助手（`batonpass-clone`）与一键自动部署 CLI（`@batonpass/macos-vm`） |
+| `apps/batonpass` | Electron 宿主壳、玻璃窗 / 审批膜 / 可信审批卡 / Mini-HUD 浮窗 / 隔离 macOS 与文件夹控制台、macOS 菜单栏 Tray、图标生成与热联 `.app` 安装脚本（`@batonpass/app`） |
 | `bench/m0` | M0 架构选型与 Electron 壳层/气闸微基准测试及基线结果 |
 | `docs/engineering` | 工程总方案、Phase 1 评审、M0 实测报告与各模块调研文档 |
 
@@ -50,27 +52,31 @@ External MCP Client (Claude / Cursor / Codex / CLI)
 
 > **前置要求**：macOS 13+（推荐 Apple Silicon）、Node.js `>= 22.12.0`（推荐 24.x）、npm。
 
-### 1. 安装依赖并补拉 Electron 二进制
+### 1. 一键安装依赖、编译原生组件并装入「应用程序」
 
-> ⚠️ Electron 45 默认不再自动执行 `postinstall` 下载二进制，首次安装后**必须执行 `npm run setup:electron`**。
+> ⚠️ Electron 45 默认不再自动执行 `postinstall` 下载二进制；运行下方 `npm run setup` 会自动补拉 Electron 45、编译全部 TypeScript 包与原生 Swift/C 虚拟化助手（自动按你本机 macOS SDK ad-hoc 签名），并安装 `/Applications/BatonPass.app`。
 
 ```bash
 npm install
-npm run setup:electron
-npm run build
-```
-
-### 2. 安装并启动热联版 `/Applications/BatonPass.app`
-
-```bash
-npm run app:install
+npm run setup
 open -a BatonPass
 ```
 
-启动后：
-- 顶部菜单栏会出现 BatonPass 模板图标（无 Dock 图标），并自动弹出一个已就绪的隔离玻璃窗；
-- 可直接在地址栏输入任意公网网址回车，或点击右下角快捷站点，也可通过菜单栏切换 **完整玻璃窗 / 迷你浮窗 / 隐藏到后台** 与 **Open-Web / Strict Airlock** 模式；
-- 如需卸载，执行 `npm run app:uninstall`（加 `-- --purge-data` 同时清理 `~/.batonpass`）。
+*(也可分步执行：`npm run setup:electron && npm run build && npm run app:install`。)*
+
+### 2. 启动与一键部署隔离虚拟 macOS（可选）
+
+启动 `BatonPass.app` 后：
+- 顶部菜单栏会出现 BatonPass 模板图标（无 Dock 图标），并自动弹出一个已就绪的隔离 Web 玻璃窗；
+- 可直接在地址栏输入任意公网网址回车，或通过菜单栏切换 **完整玻璃窗 / 迷你浮窗 / 隐藏到后台** 与 **Open-Web / Strict Airlock** 模式；
+- **隔离虚拟 macOS 与共享文件夹控制**：点击玻璃窗顶栏 **`🖥 macOS`** 或顶部菜单栏 **`🖥 隔离 macOS 与文件夹授权…`**，界面会自动检测你的 Mac 硬件与可用磁盘/外置 APFS 盘并生成最优配置，点击 **【一键自动下载并部署隔离 macOS】** 即可自动拉取 Apple 官方匹配镜像并完成安装（装完自动清理临时 IPSW）；也支持命令行预览/部署：
+  ```bash
+  # 仅探测本机配置与推荐方案（不下载镜像）
+  npm run vm:setup
+  # 确认后自动下载官方匹配 macOS 镜像并完成稀疏盘安装
+  npm run vm:setup -- --yes
+  ```
+- 如需卸载 `/Applications/BatonPass.app`，执行 `npm run app:uninstall`（加 `-- --purge-data` 同时清理 `~/.batonpass`）。
 
 ### 3. 快速验证 MCP 调用
 

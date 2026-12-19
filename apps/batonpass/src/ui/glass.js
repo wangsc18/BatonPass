@@ -16,6 +16,7 @@
   const btnReload = document.getElementById('btn-reload');
   const btnTakeover = document.getElementById('btn-takeover');
   const btnHandoff = document.getElementById('btn-handoff');
+  const btnVmStudio = document.getElementById('btn-vm-studio');
   const btnMini = document.getElementById('btn-mini');
   const btnHide = document.getElementById('btn-hide');
   const btnClose = document.getElementById('btn-close');
@@ -229,6 +230,7 @@
   btnReload?.addEventListener('click', () => window.__batonpassGlass?.history('reload'));
   btnTakeover?.addEventListener('click', () => window.__batonpassGlass?.requestTakeover());
   btnHandoff?.addEventListener('click', () => window.__batonpassGlass?.requestHandoff());
+  btnVmStudio?.addEventListener('click', () => window.__batonpassGlass?.openVmStudio());
   btnMini?.addEventListener('click', () => window.__batonpassGlass?.enterMini());
   btnHide?.addEventListener('click', () => window.__batonpassGlass?.hideWindow());
   btnClose?.addEventListener('click', () => window.__batonpassGlass?.requestClose());

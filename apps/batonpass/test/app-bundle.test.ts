@@ -199,9 +199,26 @@ test('deriveTrayDisplay renders compact HOLD badges, clears title when idle, and
     pendingHoldCount: 3,
     displayMode: 'full',
     mcpReady: false,
+    vmState: 'running',
+    vmWindowMode: 'mini',
   });
   assert.equal(multiHold.title, ' ⛨3');
   assert.match(multiHold.statusLine, /Strict Airlock 模式 · 3 个座席 · 3 项待审批/);
+  assert.equal(multiHold.vmActive, true);
+  assert.equal(multiHold.vmPaused, false);
+  assert.match(multiHold.vmMenuLabel, /隔离 macOS 与文件夹授权.*运行中/);
+
+  const vmPaused = deriveTrayDisplay({
+    policyMode: 'open-web',
+    seatCount: 1,
+    pendingHoldCount: 0,
+    displayMode: 'full',
+    mcpReady: true,
+    vmState: 'paused',
+  });
+  assert.equal(vmPaused.vmActive, true);
+  assert.equal(vmPaused.vmPaused, true);
+  assert.match(vmPaused.vmMenuLabel, /已冻结/);
 });
 
 test('Generated icons exist and macOS bundle plist/launcher/uninstaller helpers pass validation (#93 #3)', async () => {

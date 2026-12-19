@@ -1,4 +1,5 @@
-import type { SeatPolicyMode } from '@batonpass/protocol';
+import type { SeatPolicyMode, VmLifecycleState, VmWindowMode } from '@batonpass/protocol';
+import { formatVmLifecycleLabel } from './vm-studio-state.js';
 import type { GlassDisplayMode } from './window-mode.js';
 
 export interface TraySeatSummary {
@@ -7,6 +8,8 @@ export interface TraySeatSummary {
   pendingHoldCount: number;
   displayMode: GlassDisplayMode;
   mcpReady: boolean;
+  vmState?: VmLifecycleState;
+  vmWindowMode?: VmWindowMode;
 }
 
 export interface TrayDerivedDisplay {
@@ -14,6 +17,9 @@ export interface TrayDerivedDisplay {
   tooltip: string;
   statusLine: string;
   mcpLine: string;
+  vmMenuLabel: string;
+  vmActive: boolean;
+  vmPaused: boolean;
   fullModeChecked: boolean;
   miniModeChecked: boolean;
   hiddenModeChecked: boolean;
@@ -47,11 +53,21 @@ export function deriveTrayDisplay(summary: TraySeatSummary): TrayDerivedDisplay 
     : 'MCP 自动发现初始化中…';
   const tooltip = `BatonPass — ${modeLabel} · ${summary.seatCount} 个座席${viewTag}${holdSuffix}`;
 
+  const vmState = summary.vmState;
+  const vmActive = vmState === 'running' || vmState === 'paused';
+  const vmPaused = vmState === 'paused';
+  const vmStatusSuffix =
+    vmState && vmState !== 'not_installed' ? `（${formatVmLifecycleLabel(vmState)}）` : '';
+  const vmMenuLabel = `🖥 隔离 macOS 与文件夹授权…${vmStatusSuffix}`;
+
   return {
     title,
     tooltip,
     statusLine,
     mcpLine,
+    vmMenuLabel,
+    vmActive,
+    vmPaused,
     fullModeChecked: summary.displayMode === 'full',
     miniModeChecked: summary.displayMode === 'mini',
     hiddenModeChecked: summary.displayMode === 'hidden',

@@ -41,6 +41,7 @@ import { SeatManager } from './seat-manager.js';
 import { BatonPassTrayHost } from './tray-host.js';
 import { buildChromeUserAgentProfile } from './ua-hardening.js';
 import { detectUpstreamProxy } from './upstream-proxy.js';
+import { VmManager } from './vm-manager.js';
 
 const require = createRequire(import.meta.url);
 
@@ -185,6 +186,23 @@ async function main(): Promise<void> {
 
   let seatManager: SeatManager | null = null;
   let trayHost: BatonPassTrayHost | null = null;
+  let vmManager: VmManager | null = null;
+  const pushMergedTraySummary = () => {
+    if (!trayHost || !seatManager) return;
+    const seatSummary = seatManager.getTraySummary();
+    const vmSummary = vmManager?.getSummaryForTray();
+    trayHost.update({
+      ...seatSummary,
+      ...(vmSummary ? { vmState: vmSummary.state, vmWindowMode: vmSummary.windowMode } : {}),
+    });
+  };
+  if (realWebMode) {
+    vmManager = new VmManager({
+      workspaceRoot: process.env.BATONPASS_WORKSPACE_ROOT,
+      onSummaryChange: () => pushMergedTraySummary(),
+    });
+    vmManager.installIpcHandlers();
+  }
   const l4Host = new L4GateHost({
     onUnexpectedExit: (code) => {
       console.error(`[batonpass] L4 gate worker exited unexpectedly (code=${code}); pausing all seats fail-closed`);
@@ -201,11 +219,10 @@ async function main(): Promise<void> {
       ? { width: REAL_WEB_GLASS_WIDTH, height: REAL_WEB_GLASS_HEIGHT }
       : { width: DEFAULT_GLASS_WIDTH, height: DEFAULT_GLASS_HEIGHT },
     uaProfile,
+    ...(vmManager ? { onOpenVmStudio: () => void vmManager?.openStudioWindow() } : {}),
     ...(appMode
       ? {
-          onTraySummaryChange: (summary) => {
-            trayHost?.update(summary);
-          },
+          onTraySummaryChange: () => pushMergedTraySummary(),
         }
       : {}),
   });
@@ -254,6 +271,7 @@ async function main(): Promise<void> {
     }
     try { await harnessServer?.stop(); } catch {}
     try { await ipcServer.stop(); } catch {}
+    try { await vmManager?.shutdown(); } catch {}
     try { await seatManager?.closeAllSeats(); } catch {}
     try { await l4Host.shutdown(); } catch {}
     try { await quoteServer?.close(); } catch {}
@@ -334,8 +352,12 @@ async function main(): Promise<void> {
       bridgeEntryPath: bridgeEntry ?? '@batonpass/core/mcp-stdio-bridge',
     });
 
+    const initVm = vmManager?.getSummaryForTray();
     trayHost = new BatonPassTrayHost({
-      initialSummary: seatManager.getTraySummary(),
+      initialSummary: {
+        ...seatManager.getTraySummary(),
+        ...(initVm ? { vmState: initVm.state, vmWindowMode: initVm.windowMode } : {}),
+      },
       mcpConfigJson,
       onSetDisplayMode: (mode) => {
         if (!seatManager) return;
@@ -347,6 +369,12 @@ async function main(): Promise<void> {
       },
       onNewTab: (url) => {
         void seatManager?.openQuickTab(url);
+      },
+      onOpenVmStudio: () => {
+        void vmManager?.openStudioWindow();
+      },
+      onVmQuickAction: (action) => {
+        void vmManager?.handleTrayQuickAction(action);
       },
       onSwitchPolicyMode: (nextMode) => {
         void restartApp(nextMode);

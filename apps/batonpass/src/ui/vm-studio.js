@@ -1,0 +1,571 @@
+'use strict';
+
+(() => {
+  const api = window.__batonpassVmStudio;
+  if (!api) return;
+
+  const stateBadge = document.getElementById('vm-state-badge');
+  const btnRefresh = document.getElementById('btn-refresh');
+  const banner = document.getElementById('banner');
+  const bannerText = document.getElementById('banner-text');
+  const btnBannerClose = document.getElementById('btn-banner-close');
+
+  const diskPill = document.getElementById('disk-pill');
+  const hwHost = document.getElementById('hw-host');
+  const hwOs = document.getElementById('hw-os');
+  const hwPlan = document.getElementById('hw-plan');
+  const hwDiskPlan = document.getElementById('hw-disk-plan');
+  const hwImage = document.getElementById('hw-image');
+  const hwImageSub = document.getElementById('hw-image-sub');
+  const storageSelect = document.getElementById('storage-select');
+  const btnFetchImage = document.getElementById('btn-fetch-image');
+  const warningsList = document.getElementById('warnings-list');
+
+  const deployBox = document.getElementById('deploy-box');
+  const btnInstallAuto = document.getElementById('btn-install-auto');
+  const btnInstallIpsw = document.getElementById('btn-install-ipsw');
+
+  const progressBox = document.getElementById('progress-box');
+  const progressPhase = document.getElementById('progress-phase');
+  const progressStats = document.getElementById('progress-stats');
+  const progressFill = document.getElementById('progress-fill');
+  const progressMsg = document.getElementById('progress-msg');
+  const btnCancelInstall = document.getElementById('btn-cancel-install');
+
+  const vmControls = document.getElementById('vm-controls');
+  const btnVmStart = document.getElementById('btn-vm-start');
+  const btnVmPause = document.getElementById('btn-vm-pause');
+  const btnVmResume = document.getElementById('btn-vm-resume');
+  const btnVmMini = document.getElementById('btn-vm-mini');
+  const btnVmFull = document.getElementById('btn-vm-full');
+  const btnVmHide = document.getElementById('btn-vm-hide');
+  const btnVmSuspend = document.getElementById('btn-vm-suspend');
+  const btnVmStop = document.getElementById('btn-vm-stop');
+
+  const btnAddFolder = document.getElementById('btn-add-folder');
+  const folderEmpty = document.getElementById('folder-empty');
+  const folderList = document.getElementById('folder-list');
+
+  const diffDrawer = document.getElementById('diff-drawer');
+  const diffTitle = document.getElementById('diff-title');
+  const diffGitBadge = document.getElementById('diff-git-badge');
+  const diffSummary = document.getElementById('diff-summary');
+  const diffFiles = document.getElementById('diff-files');
+  const btnDiffCancel = document.getElementById('btn-diff-cancel');
+  const btnDiffConfirm = document.getElementById('btn-diff-confirm');
+
+  const STATE_LABELS = {
+    not_installed: '未部署',
+    downloading: '下载官方镜像中…',
+    installing: '安装隔离 macOS 中…',
+    stopped: '已关机',
+    starting: '启动中…',
+    running: '运行中',
+    paused: '已冻结',
+    suspending: '挂起保存中…',
+    suspended: '已挂起（省内存）',
+    error: '异常',
+  };
+
+  let lastPayload = null;
+  let pendingRestore = null; // { grantId, snapshotId }
+  let lastProgressSample = null; // { ts, bytes }
+  let smoothedBps = 0;
+
+  function fmtBytes(n) {
+    if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let v = n;
+    let idx = 0;
+    while (v >= 1024 && idx < units.length - 1) {
+      v /= 1024;
+      idx += 1;
+    }
+    return `${v >= 10 || idx === 0 ? v.toFixed(0) : v.toFixed(1)} ${units[idx]}`;
+  }
+
+  function fmtTime(ts) {
+    if (!ts) return '';
+    try {
+      const d = new Date(ts);
+      const hh = String(d.getHours()).padStart(2, '0');
+      const mm = String(d.getMinutes()).padStart(2, '0');
+      const ss = String(d.getSeconds()).padStart(2, '0');
+      return `${hh}:${mm}:${ss}`;
+    } catch {
+      return '';
+    }
+  }
+
+  function showBanner(msg, kind = 'info') {
+    if (!banner || !bannerText) return;
+    bannerText.textContent = msg;
+    banner.classList.remove('hidden', 'error', 'success');
+    if (kind === 'error') banner.classList.add('error');
+    else if (kind === 'success') banner.classList.add('success');
+  }
+
+  function hideBanner() {
+    banner?.classList.add('hidden');
+  }
+
+  function hideDiffDrawer() {
+    pendingRestore = null;
+    diffDrawer?.classList.add('hidden');
+  }
+
+  function renderStorageOptions(profile, plan, busy) {
+    if (!storageSelect) return;
+    storageSelect.textContent = '';
+    const options = [];
+    const defaultDir = plan?.storageDir || '';
+    if (profile && Array.isArray(profile.volumes)) {
+      for (const vol of profile.volumes) {
+        const dir = vol.isExternal
+          ? `${vol.path.replace(/\/+$/, '')}/BatonPass/vms`
+          : defaultDir || `${vol.path.replace(/\/+$/, '')}/BatonPass/vms`;
+        const tag = vol.isExternal ? '外置盘' : '本机盘';
+        const fsTag = vol.isApfs ? 'APFS' : '非APFS';
+        options.push({
+          value: dir,
+          label: `[${tag} · ${fsTag}] ${vol.name}（可用 ${fmtBytes(vol.freeBytes)}）— ${dir}`,
+        });
+      }
+    }
+    if (defaultDir && !options.some((o) => o.value === defaultDir)) {
+      options.unshift({ value: defaultDir, label: `默认目录 — ${defaultDir}` });
+    }
+    for (const opt of options) {
+      const el = document.createElement('option');
+      el.value = opt.value;
+      el.textContent = opt.label;
+      if (opt.value === defaultDir) el.selected = true;
+      storageSelect.appendChild(el);
+    }
+    storageSelect.disabled = busy || options.length === 0;
+  }
+
+  function renderFolders(folders, vmBusy) {
+    if (!folderList || !folderEmpty) return;
+    folderList.textContent = '';
+    const list = Array.isArray(folders) ? folders : [];
+    if (list.length === 0) {
+      folderEmpty.classList.remove('hidden');
+      return;
+    }
+    folderEmpty.classList.add('hidden');
+
+    for (const grant of list) {
+      const li = document.createElement('li');
+      li.className = 'folder-row' + (grant.enabled ? '' : ' disabled');
+
+      const left = document.createElement('div');
+      left.className = 'folder-left';
+
+      const toggle = document.createElement('input');
+      toggle.type = 'checkbox';
+      toggle.className = 'folder-toggle';
+      toggle.checked = Boolean(grant.enabled);
+      toggle.title = grant.enabled ? '点击暂时取消共享（不删除配置）' : '点击重新启用共享';
+      toggle.addEventListener('change', async () => {
+        const res = await api.setFolderEnabled(grant.id, toggle.checked);
+        if (!res?.ok) showBanner(res?.error || '切换共享状态失败', 'error');
+        else showBanner(toggle.checked ? `已热启用共享目录「${grant.mountName}」` : `已停用共享目录「${grant.mountName}」`, 'success');
+      });
+
+      const info = document.createElement('div');
+      info.className = 'folder-info';
+
+      const nameRow = document.createElement('div');
+      nameRow.className = 'folder-name-row';
+
+      const mountEl = document.createElement('span');
+      mountEl.className = 'folder-mount';
+      mountEl.textContent = grant.mountName;
+      nameRow.appendChild(mountEl);
+
+      if (grant.lastSnapshotId) {
+        const snapMeta = document.createElement('span');
+        snapMeta.className = 'folder-snap-meta';
+        snapMeta.textContent = `最近快照 ${fmtTime(grant.lastSnapshotAt)}`;
+        nameRow.appendChild(snapMeta);
+      }
+
+      const pathEl = document.createElement('div');
+      pathEl.className = 'folder-path';
+      pathEl.textContent = grant.hostPath;
+      pathEl.title = grant.hostPath;
+
+      info.append(nameRow, pathEl);
+      left.append(toggle, info);
+
+      const right = document.createElement('div');
+      right.className = 'folder-right';
+
+      const modeSeg = document.createElement('div');
+      modeSeg.className = 'mode-seg';
+
+      const roBtn = document.createElement('button');
+      roBtn.type = 'button';
+      roBtn.className = 'mode-seg-btn' + (grant.mode === 'ro' ? ' active-ro' : '');
+      roBtn.textContent = '只读 RO';
+      roBtn.addEventListener('click', async () => {
+        if (grant.mode === 'ro') return;
+        const res = await api.setFolderMode(grant.id, 'ro');
+        if (!res?.ok) showBanner(res?.error || '切换只读失败', 'error');
+        else showBanner(`「${grant.mountName}」已热切换为只读（RO）`, 'success');
+      });
+
+      const rwBtn = document.createElement('button');
+      rwBtn.type = 'button';
+      rwBtn.className = 'mode-seg-btn' + (grant.mode === 'rw' ? ' active-rw' : '');
+      rwBtn.textContent = '可读写 RW';
+      rwBtn.addEventListener('click', async () => {
+        if (grant.mode === 'rw') return;
+        const res = await api.setFolderMode(grant.id, 'rw');
+        if (!res?.ok) showBanner(res?.error || '切换读写失败', 'error');
+        else showBanner(`「${grant.mountName}」已热切换为可读写（RW）— 建议先打 APFS 快照`, 'info');
+      });
+
+      modeSeg.append(roBtn, rwBtn);
+      right.appendChild(modeSeg);
+
+      if (grant.mode === 'rw') {
+        const snapBtn = document.createElement('button');
+        snapBtn.type = 'button';
+        snapBtn.className = 'btn sky small';
+        snapBtn.textContent = '📸 快照';
+        snapBtn.title = '立即使用原生 APFS clonefile 创建毫秒级安全快照';
+        snapBtn.disabled = vmBusy;
+        snapBtn.addEventListener('click', async () => {
+          snapBtn.disabled = true;
+          const res = await api.createSnapshot(grant.id);
+          snapBtn.disabled = false;
+          if (!res?.ok) {
+            showBanner(res?.error || '创建快照失败', 'error');
+          } else {
+            const m = res.snapshot?.method === 'apfs_clonefile' ? 'APFS clonefile' : '复制回退';
+            showBanner(
+              `已为「${grant.mountName}」创建快照（${m}，${res.snapshot?.fileCount ?? 0} 个文件）`,
+              'success',
+            );
+          }
+        });
+
+        const restoreBtn = document.createElement('button');
+        restoreBtn.type = 'button';
+        restoreBtn.className = 'btn amber small';
+        restoreBtn.textContent = '↩️ 还原';
+        restoreBtn.disabled = vmBusy || !grant.lastSnapshotId;
+        restoreBtn.title = grant.lastSnapshotId ? '预览改动并还原至最近 APFS 快照（保护 .git）' : '请先创建快照';
+        restoreBtn.addEventListener('click', async () => {
+          const res = await api.previewRestore(grant.id);
+          if (!res?.ok) {
+            showBanner(res?.error || '预览快照差异失败', 'error');
+            return;
+          }
+          const diff = res.diff || { added: [], modified: [], deleted: [], skippedGit: true };
+          pendingRestore = { grantId: grant.id, snapshotId: res.snapshotId };
+          if (diffTitle) diffTitle.textContent = `确认还原「${grant.mountName}」至快照 ${res.snapshotId}`;
+          if (diffGitBadge) {
+            diffGitBadge.textContent = diff.skippedGit ? '.git 目录受保护（跳过）' : '全量文件对比';
+          }
+          if (diffSummary) {
+            diffSummary.textContent =
+              `将撤销新增 ${diff.added.length} 项、恢复修改 ${diff.modified.length} 项、找回删除 ${diff.deleted.length} 项（还原前会自动备份当前状态）。`;
+          }
+          if (diffFiles) {
+            const lines = [];
+            for (const f of diff.added.slice(0, 20)) lines.push(`- [将删除新增] ${f}`);
+            for (const f of diff.modified.slice(0, 20)) lines.push(`~ [将恢复修改] ${f}`);
+            for (const f of diff.deleted.slice(0, 20)) lines.push(`+ [将找回删除] ${f}`);
+            if (lines.length === 0) lines.push('(当前目录与快照一致，无差异文件)');
+            diffFiles.textContent = lines.join('\n');
+          }
+          diffDrawer?.classList.remove('hidden');
+        });
+
+        right.append(snapBtn, restoreBtn);
+      }
+
+      const rmBtn = document.createElement('button');
+      rmBtn.type = 'button';
+      rmBtn.className = 'btn danger small';
+      rmBtn.textContent = '移除';
+      rmBtn.addEventListener('click', async () => {
+        const res = await api.removeFolder(grant.id);
+        if (!res?.ok) showBanner(res?.error || '移除共享目录失败', 'error');
+        else showBanner(`已移除共享目录「${grant.mountName}」`, 'info');
+      });
+      right.appendChild(rmBtn);
+
+      li.append(left, right);
+      folderList.appendChild(li);
+    }
+  }
+
+  function render(payload) {
+    if (!payload || typeof payload !== 'object') return;
+    lastPayload = payload;
+    const vm = payload.vm || {};
+    const profile = payload.profile || null;
+    const plan = payload.plan || null;
+    const restoreImage = payload.restoreImage || null;
+    const avail = payload.availability || {};
+    const st = vm.state || 'not_installed';
+
+    if (stateBadge) {
+      stateBadge.dataset.state = st;
+      stateBadge.textContent = STATE_LABELS[st] || st;
+    }
+
+    if (diskPill) {
+      if (st === 'not_installed' || st === 'downloading' || st === 'installing') {
+        diskPill.textContent = plan ? `规划稀疏盘 ${fmtBytes(plan.diskSizeBytes)}` : '待探测';
+      } else {
+        diskPill.textContent = `磁盘占用 ${fmtBytes(vm.diskUsedBytes)} / ${fmtBytes(vm.diskProvisionedBytes)}`;
+      }
+    }
+
+    if (hwHost && hwOs) {
+      if (profile) {
+        hwHost.textContent = `${profile.arch} · ${profile.cpuCores} 核 · ${fmtBytes(profile.memoryBytes)}`;
+        hwOs.textContent = `macOS ${profile.osVersion} · ${profile.virtualizationSupported ? '支持 Virtualization' : '不支持虚拟化'}`;
+      } else {
+        hwHost.textContent = payload.vmHostBinaryReady ? '探测中…' : '未编译 batonpass-vmhost';
+        hwOs.textContent = payload.vmHostBinaryReady ? '请点击右上角「刷新探测」' : '请先运行 npm run build -w @batonpass/macos-vm';
+      }
+    }
+
+    if (hwPlan && hwDiskPlan) {
+      if (plan) {
+        hwPlan.textContent = `${plan.cpuCount} vCPU · ${fmtBytes(plan.memoryBytes)} 内存`;
+        hwDiskPlan.textContent = `稀疏盘 ${fmtBytes(plan.diskSizeBytes)} · ${plan.recommended ? '配置充裕' : '建议留意告警'}`;
+      } else {
+        hwPlan.textContent = '—';
+        hwDiskPlan.textContent = '—';
+      }
+    }
+
+    if (hwImage && hwImageSub) {
+      if (restoreImage) {
+        hwImage.textContent = `macOS ${restoreImage.operatingSystemVersion} (${restoreImage.buildVersion})`;
+        hwImageSub.textContent = `最低要求 ${restoreImage.minimumSupportedCPUCount} 核 / ${fmtBytes(restoreImage.minimumSupportedMemorySize)}`;
+      } else if (vm.macosVersion) {
+        hwImage.textContent = `已安装 macOS ${vm.macosVersion}`;
+        hwImageSub.textContent = vm.vmDir || '';
+      } else {
+        hwImage.textContent = '未查询（按需联网）';
+        hwImageSub.textContent = '点击「查询官方镜像版本」或「一键部署」自动匹配';
+      }
+    }
+
+    const busyInstall = st === 'downloading' || st === 'installing';
+    renderStorageOptions(profile, plan, busyInstall || st === 'running' || st === 'paused' || st === 'starting');
+
+    if (warningsList) {
+      warningsList.textContent = '';
+      const warns = Array.isArray(plan?.warnings) ? [...plan.warnings] : [];
+      if (!payload.vmHostBinaryReady) {
+        warns.unshift('未检测到已编译的 packages/macos-vm/bin/batonpass-vmhost，请先运行 npm run build -w @batonpass/macos-vm。');
+      }
+      if (vm.errorMessage) {
+        warns.unshift(`错误：${vm.errorMessage}`);
+      }
+      if (warns.length > 0) {
+        for (const w of warns) {
+          const li = document.createElement('li');
+          li.textContent = w;
+          warningsList.appendChild(li);
+        }
+        warningsList.classList.remove('hidden');
+      } else {
+        warningsList.classList.add('hidden');
+      }
+    }
+
+    // Toggle Deploy vs Progress vs Installed Controls (explicit vmInstalled boolean from main, #111 #4)
+    const installed = Boolean(payload.vmInstalled) && !busyInstall;
+    deployBox?.classList.toggle('hidden', installed || busyInstall);
+    progressBox?.classList.toggle('hidden', !busyInstall);
+    vmControls?.classList.toggle('hidden', !installed);
+
+    if (btnInstallAuto) btnInstallAuto.disabled = !avail.canInstall;
+    if (btnInstallIpsw) btnInstallIpsw.disabled = !avail.canInstall;
+
+    if (busyInstall && vm.progress) {
+      const pct = Math.max(0, Math.min(100, Math.round((vm.progress.fraction || 0) * 100)));
+      if (progressPhase) {
+        progressPhase.textContent = vm.progress.phase === 'downloading' ? '阶段 1/2 · 下载 Apple 官方 macOS 镜像' : '阶段 2/2 · 安装并配置隔离 macOS';
+      }
+      let speedLabel = '';
+      if (vm.progress.phase === 'downloading' && typeof vm.progress.bytesDone === 'number') {
+        const now = Date.now();
+        if (lastProgressSample && now > lastProgressSample.ts && vm.progress.bytesDone >= lastProgressSample.bytes) {
+          const instBps = ((vm.progress.bytesDone - lastProgressSample.bytes) * 1000) / (now - lastProgressSample.ts);
+          smoothedBps = smoothedBps > 0 ? smoothedBps * 0.7 + instBps * 0.3 : instBps;
+        }
+        lastProgressSample = { ts: now, bytes: vm.progress.bytesDone };
+        if (smoothedBps > 0) {
+          speedLabel = ` · ${(smoothedBps / (1024 * 1024)).toFixed(1)} MB/s`;
+        }
+      } else {
+        lastProgressSample = null;
+        smoothedBps = 0;
+      }
+      if (progressStats) {
+        const bytesPart =
+          typeof vm.progress.bytesDone === 'number' && typeof vm.progress.bytesTotal === 'number' && vm.progress.bytesTotal > 0
+            ? `${fmtBytes(vm.progress.bytesDone)} / ${fmtBytes(vm.progress.bytesTotal)} · `
+            : '';
+        progressStats.textContent = `${bytesPart}${pct}%${speedLabel}`;
+      }
+      if (progressFill) progressFill.style.width = `${pct}%`;
+      if (progressMsg) progressMsg.textContent = vm.progress.message || '';
+    } else {
+      lastProgressSample = null;
+      smoothedBps = 0;
+    }
+
+    if (btnVmStart) {
+      btnVmStart.textContent = vm.hasSavedState || st === 'suspended' ? '⚡ 秒恢复隔离 macOS' : '▶ 启动隔离 macOS';
+      btnVmStart.disabled = !avail.canStart;
+      btnVmStart.classList.toggle('hidden', st === 'running' || st === 'paused' || st === 'starting' || st === 'suspending');
+    }
+    if (btnVmPause) {
+      btnVmPause.disabled = !avail.canPause;
+      btnVmPause.classList.toggle('hidden', st !== 'running');
+    }
+    if (btnVmResume) {
+      btnVmResume.disabled = !avail.canResume;
+      btnVmResume.classList.toggle('hidden', st !== 'paused');
+    }
+    if (btnVmMini) btnVmMini.disabled = !avail.canSwitchWindowMode;
+    if (btnVmFull) btnVmFull.disabled = !avail.canSwitchWindowMode;
+    if (btnVmHide) btnVmHide.disabled = !avail.canSwitchWindowMode;
+    if (btnVmSuspend) btnVmSuspend.disabled = !avail.canSuspend;
+    if (btnVmStop) btnVmStop.disabled = !avail.canStop;
+
+    renderFolders(vm.folders || [], busyInstall);
+  }
+
+  btnBannerClose?.addEventListener('click', hideBanner);
+  btnRefresh?.addEventListener('click', async () => {
+    btnRefresh.disabled = true;
+    const res = await api.refreshPreflight(false);
+    btnRefresh.disabled = false;
+    if (!res?.ok) showBanner(res?.error || '硬件探测失败', 'error');
+    else showBanner('已刷新宿主机硬件与存储卷信息', 'success');
+  });
+
+  btnFetchImage?.addEventListener('click', async () => {
+    btnFetchImage.disabled = true;
+    showBanner('正在联网向 Apple 官方查询与本机匹配的 macOS 镜像信息…', 'info');
+    const res = await api.refreshPreflight(true);
+    btnFetchImage.disabled = false;
+    if (!res?.ok) showBanner(res?.error || '查询官方镜像失败', 'error');
+    else showBanner('已获取 Apple 官方匹配 macOS 镜像信息（尚未下载）', 'success');
+  });
+
+  storageSelect?.addEventListener('change', async () => {
+    const dir = storageSelect.value;
+    if (!dir) return;
+    const res = await api.setStorageDir(dir);
+    if (!res?.ok) showBanner(res?.error || '切换存储目录失败', 'error');
+  });
+
+  btnInstallAuto?.addEventListener('click', async () => {
+    hideBanner();
+    const res = await api.startInstall();
+    if (!res?.ok) showBanner(res?.error || '启动部署失败', 'error');
+  });
+
+  btnInstallIpsw?.addEventListener('click', async () => {
+    hideBanner();
+    const picked = await api.pickLocalIpsw();
+    if (!picked?.ok || !picked.ipswPath) {
+      if (picked?.error && !picked.cancelled) showBanner(picked.error, 'error');
+      return;
+    }
+    const res = await api.startInstall(picked.ipswPath);
+    if (!res?.ok) showBanner(res?.error || '启动本地 IPSW 安装失败', 'error');
+  });
+
+  btnCancelInstall?.addEventListener('click', async () => {
+    const res = await api.cancelInstall();
+    if (!res?.ok) showBanner(res?.error || '取消安装失败', 'error');
+    else showBanner('已取消部署（已下载部分已保留，支持下次断点续传）', 'info');
+  });
+
+  btnVmStart?.addEventListener('click', async () => {
+    hideBanner();
+    const res = await api.vmStart();
+    if (!res?.ok) showBanner(res?.error || '启动虚拟 macOS 失败', 'error');
+  });
+  btnVmPause?.addEventListener('click', async () => {
+    const res = await api.vmPause();
+    if (!res?.ok) showBanner(res?.error || '冻结失败', 'error');
+  });
+  btnVmResume?.addEventListener('click', async () => {
+    const res = await api.vmResume();
+    if (!res?.ok) showBanner(res?.error || '恢复运行失败', 'error');
+  });
+  btnVmMini?.addEventListener('click', async () => {
+    const res = await api.vmWindowMode('mini');
+    if (!res?.ok) showBanner(res?.error || '切换迷你浮窗失败', 'error');
+  });
+  btnVmFull?.addEventListener('click', async () => {
+    const res = await api.vmWindowMode('full');
+    if (!res?.ok) showBanner(res?.error || '展开完整窗口失败', 'error');
+  });
+  btnVmHide?.addEventListener('click', async () => {
+    const res = await api.vmWindowMode('hidden');
+    if (!res?.ok) showBanner(res?.error || '隐藏后台失败', 'error');
+  });
+  btnVmSuspend?.addEventListener('click', async () => {
+    const res = await api.vmSuspend();
+    if (!res?.ok) showBanner(res?.error || '挂起保存状态失败', 'error');
+    else showBanner('隔离 macOS 已挂起至磁盘并释放内存，下次点击可秒恢复', 'success');
+  });
+  btnVmStop?.addEventListener('click', async () => {
+    const res = await api.vmStop(false);
+    if (!res?.ok) showBanner(res?.error || '关机失败', 'error');
+  });
+
+  btnAddFolder?.addEventListener('click', async () => {
+    hideBanner();
+    const res = await api.pickAndAddFolder('ro');
+    if (res?.cancelled) return;
+    if (!res?.ok) {
+      showBanner(res?.error || '授权文件夹被安全策略拦截', 'error');
+    } else {
+      showBanner(
+        `已授权共享目录「${res.grant?.mountName}」（默认只读 RO，可随时热切换 RW）`,
+        'success',
+      );
+    }
+  });
+
+  btnDiffCancel?.addEventListener('click', hideDiffDrawer);
+  btnDiffConfirm?.addEventListener('click', async () => {
+    if (!pendingRestore) return;
+    const { grantId, snapshotId } = pendingRestore;
+    btnDiffConfirm.disabled = true;
+    const res = await api.restoreSnapshot(grantId, snapshotId);
+    btnDiffConfirm.disabled = false;
+    hideDiffDrawer();
+    if (!res?.ok) {
+      showBanner(res?.error || '快照还原失败', 'error');
+    } else {
+      showBanner(
+        `已完成快照还原（还原前已自动保存撤销备份 ${res.undoSnapshotId || ''}）`,
+        'success',
+      );
+    }
+  });
+
+  api.onState(render);
+  void api.getState().then((res) => {
+    if (res?.ok && res.payload) render(res.payload);
+  });
+})();
