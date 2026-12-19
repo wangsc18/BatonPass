@@ -176,18 +176,31 @@ test('batonpass-vmhost rejects symlink/non-.ipsw local --ipsw and symlink vm-con
     const vmDir = path.join(tmpBase, 'vm');
     fs.mkdirSync(vmDir, { mode: 0o700 });
 
-    // 1. Refuse non-.ipsw file in local --ipsw
+    // 1. Refuse --disk-gb outside 24..512 range (#130)
     const badExt = path.join(tmpBase, 'not-an-image.bin');
     fs.writeFileSync(badExt, 'dummy', 'utf8');
-    const extRes = spawnSync(
-      vmhostBin,
-      ['install', '--vm-dir', vmDir, '--cpu', '2', '--memory-mb', '4096', '--disk-gb', '48', '--ipsw', badExt],
-      { encoding: 'utf8' },
-    );
-    assert.notEqual(extRes.status, 0);
-    assert.match(extRes.stdout + extRes.stderr, /\.ipsw/i);
+    for (const outOfRange of ['23', '513', '0']) {
+      const rangeRes = spawnSync(
+        vmhostBin,
+        ['install', '--vm-dir', vmDir, '--cpu', '2', '--memory-mb', '4096', '--disk-gb', outOfRange, '--ipsw', badExt],
+        { encoding: 'utf8' },
+      );
+      assert.notEqual(rangeRes.status, 0, `--disk-gb ${outOfRange} MUST be rejected`);
+      assert.match(rangeRes.stdout + rangeRes.stderr, /24\.\.512/);
+    }
 
-    // 2. Refuse symlink .ipsw in local --ipsw
+    // 2. Accept boundary --disk-gb 24 and 512 (reaches local --ipsw extension check cleanly, zero network/install)
+    for (const validGb of ['24', '32', '512']) {
+      const extRes = spawnSync(
+        vmhostBin,
+        ['install', '--vm-dir', vmDir, '--cpu', '2', '--memory-mb', '4096', '--disk-gb', validGb, '--ipsw', badExt],
+        { encoding: 'utf8' },
+      );
+      assert.notEqual(extRes.status, 0);
+      assert.match(extRes.stdout + extRes.stderr, /\.ipsw/i, `--disk-gb ${validGb} should pass disk range check`);
+    }
+
+    // 3. Refuse symlink .ipsw in local --ipsw
     const realIpsw = path.join(tmpBase, 'real.ipsw');
     const symIpsw = path.join(tmpBase, 'link.ipsw');
     fs.writeFileSync(realIpsw, 'dummy', 'utf8');

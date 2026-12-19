@@ -264,7 +264,7 @@ test('Generated icons exist and macOS bundle plist/launcher/uninstaller helpers 
   assert.match(patched, /<key>CFBundleExecutable<\/key>\s*<string>BatonPass<\/string>/);
   assert.match(patched, /<key>CFBundleIdentifier<\/key>\s*<string>dev\.batonpass\.app<\/string>/);
   assert.match(patched, /<key>CFBundleIconFile<\/key>\s*<string>BatonPass\.icns<\/string>/);
-  assert.match(patched, /<key>LSUIElement<\/key>\s*<true\/>/);
+  assert.match(patched, /<key>LSUIElement<\/key>\s*<false\/>/);
   assert.match(patched, /<key>NSHighResolutionCapable<\/key>\s*<true\/>/);
   assert.match(patched, /<key>LSMinimumSystemVersion<\/key>\s*<string>13\.0<\/string>/);
   assert.match(patched, /<key>NSPrincipalClass<\/key>\s*<string>AtomApplication<\/string>/, 'Existing keys must be preserved');

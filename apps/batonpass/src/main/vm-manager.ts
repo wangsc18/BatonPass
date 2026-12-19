@@ -30,9 +30,12 @@ import {
   computeAllowedVmStorageDirs,
   computeVmActionAvailability,
   computeVmConfigEditMode,
+  getVmDiskWarning,
   inspectVmBundleOnDisk,
   isVmStudioSenderAllowed,
   matchVmConfigPreset,
+  MAX_DISK_GB,
+  MIN_DISK_GB,
   parseVmHostNdjsonLine,
   parseVmRpcResponseLine,
   resolveVmBinaryPaths,
@@ -60,6 +63,7 @@ export interface VmStudioPayload {
   configOptions: VmConfigOptionsPayload;
   selectedConfig: VmSelectedConfig;
   configEditMode: VmConfigEditMode;
+  diskWarning: string | null;
   availability: VmActionAvailability;
   vmHostBinaryReady: boolean;
   cloneBinaryReady: boolean;
@@ -255,7 +259,7 @@ export class VmManager {
       const memoryBytes = disk.memoryBytes ?? balanced.memoryBytes;
       const memoryGb = Math.max(4, Math.round(memoryBytes / GIB));
       const diskSizeBytes = disk.diskProvisionedBytes || balanced.diskSizeBytes;
-      const diskGb = Math.max(32, Math.round(diskSizeBytes / GIB));
+      const diskGb = Math.max(MIN_DISK_GB, Math.round(diskSizeBytes / GIB));
       // When installed (disk locked), match preset by CPU & RAM so preset pills highlight accurately
       const matchedByCpuMem = options.presets.find(
         (p) => p.cpuCount === cpuCount && p.memoryGb === memoryGb,
@@ -347,6 +351,7 @@ export class VmManager {
       configOptions,
       selectedConfig,
       configEditMode,
+      diskWarning: getVmDiskWarning(selectedConfig.diskGb),
       availability,
       vmHostBinaryReady: this.binaries.vmHostExists,
       cloneBinaryReady: this.binaries.cloneExists,
@@ -537,7 +542,7 @@ export class VmManager {
     });
     const GIB = 1024 ** 3;
     const lockedDiskBytes = disk.diskProvisionedBytes || updated.diskSizeBytes || validated.diskSizeBytes;
-    const lockedDiskGb = Math.max(32, Math.round(lockedDiskBytes / GIB));
+    const lockedDiskGb = Math.max(MIN_DISK_GB, Math.round(lockedDiskBytes / GIB));
     const preferredPreset: VmPresetKey | undefined =
       input.preset === 'eco' || input.preset === 'balanced' || input.preset === 'performance'
         ? input.preset
@@ -606,7 +611,7 @@ export class VmManager {
     );
     const cpu = Math.max(2, Math.round(clampedCfg.cpuCount));
     const memMb = Math.max(4096, Math.round(clampedCfg.memoryBytes / (1024 * 1024)));
-    const diskGb = Math.max(40, Math.round(clampedCfg.diskSizeBytes / (1024 ** 3)));
+    const diskGb = Math.max(MIN_DISK_GB, Math.min(MAX_DISK_GB, Math.round(clampedCfg.diskSizeBytes / (1024 ** 3))));
     const args = [
       'install',
       '--vm-dir',

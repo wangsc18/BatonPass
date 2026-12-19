@@ -136,6 +136,9 @@ test('Main entry applies all mandatory Electron startup hardening switches', () 
   assert.match(src, /lockDownDefaultSessionProxy/);
   // Demo harness must ONLY be activated by explicit CLI flag
   assert.match(src, /if \(demoHarnessMode\)/);
+  // Dock icon stays visible in --app mode (dual Dock + menu-bar Tray) and activates glass window on click (#130)
+  assert.match(src, /if \(!appMode\)\s*\{[\s\S]*?app\.dock\?\.hide\(\);/);
+  assert.match(src, /app\.on\('activate',\s*\(\)\s*=>\s*\{\s*void seatManager\?\.revealOrOpenGlassWindow\(\);/);
 });
 
 test('SeatFactory enforces guardrails-first order and verified IPC routes', () => {

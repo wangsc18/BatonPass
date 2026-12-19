@@ -548,8 +548,8 @@ do {
     guard let memStr = parsed.options["--memory-mb"], let memMb = UInt64(memStr), memMb >= 2048 else {
       throw VmHostError.invalidArguments("install requires valid --memory-mb <mb> (>= 2048)")
     }
-    guard let diskStr = parsed.options["--disk-gb"], let diskGb = UInt64(diskStr), diskGb >= 32 else {
-      throw VmHostError.invalidArguments("install requires valid --disk-gb <gb> (>= 32)")
+    guard let diskStr = parsed.options["--disk-gb"], let diskGb = UInt64(diskStr), diskGb >= 24 && diskGb <= 512 else {
+      throw VmHostError.invalidArguments("install requires valid --disk-gb <gb> (24..512)")
     }
     let localIpsw = parsed.options["--ipsw"]
     let vmName = parsed.options["--name"] ?? "BatonPass Isolated macOS"

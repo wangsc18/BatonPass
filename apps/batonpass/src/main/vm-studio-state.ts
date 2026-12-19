@@ -466,7 +466,10 @@ export function computeAllowedVmStorageDirs(
 }
 
 const GIB = 1024 ** 3;
-const DEFAULT_DISK_GB_CANDIDATES = [40, 48, 64, 80, 96, 128] as const;
+export const MIN_DISK_GB = 24;
+export const MAX_DISK_GB = 512;
+export const RECOMMENDED_MIN_DISK_GB = 32;
+const DEFAULT_DISK_GB_CANDIDATES = [24, 32, 40, 48, 64, 80, 96, 128] as const;
 const DEFAULT_MEMORY_GB_CANDIDATES = [4, 6, 8, 10, 12, 16, 24, 32] as const;
 const DEFAULT_CPU_CANDIDATES = [2, 3, 4, 6, 8, 10, 12] as const;
 
@@ -546,8 +549,8 @@ export function buildVmConfigOptions(
     Math.min(32, Math.floor(Math.max(minMemoryGb * GIB, hostRamBytes - 2 * GIB) / GIB)),
   );
 
-  const minDiskGb = 40;
-  const maxDiskGb = 128;
+  const minDiskGb = MIN_DISK_GB;
+  const maxDiskGb = MAX_DISK_GB;
 
   const balancedCpu = clampInt(plan?.cpuCount ?? Math.min(4, maxCpu), minCpu, maxCpu);
   const balancedMemGb = clampInt(
@@ -563,7 +566,7 @@ export function buildVmConfigOptions(
 
   const ecoCpu = clampInt(Math.max(minCpu, Math.min(4, Math.floor(hostCores / 2))), minCpu, maxCpu);
   const ecoMemGb = minMemoryGb;
-  const ecoDiskGb = clampInt(48, minDiskGb, maxDiskGb);
+  const ecoDiskGb = clampInt(32, minDiskGb, maxDiskGb);
 
   const perfCpu = clampInt(
     Math.min(hostCores, Math.max(balancedCpu, Math.min(8, Math.max(minCpu, hostCores - 2)))),
@@ -724,6 +727,16 @@ export function validateVmCustomConfig(
     diskGb,
     diskSizeBytes: diskGb * GIB,
   };
+}
+
+/**
+ * Returns an amber warning when the chosen sparse disk cap is below the practical 32 GB floor (#130).
+ */
+export function getVmDiskWarning(diskGb: number): string | null {
+  if (!Number.isFinite(diskGb) || diskGb >= RECOMMENDED_MIN_DISK_GB) {
+    return null;
+  }
+  return '低于 32 GB 可能因 macOS 系统本体（约 20 GB）+ 安装临时空间导致安装失败或开机报空间不足；稀疏盘按实际写入占用，设 32–48 GB 也不会白占宿主机空间。';
 }
 
 /**

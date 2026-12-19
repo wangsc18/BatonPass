@@ -14,7 +14,7 @@ BatonPass 为外部 AI Agent（通过标准 MCP 协议）提供一组轻量级�
 - **Open-Web 默认模式 + Strict Airlock 双档气闸**：
   - **Open-Web（默认）**：任意公网 HTTP(S) 站点开箱即用；独立 `utilityProcess` L4 代理（强制公网 DNS 443/80，拦截所有 IP 字面量、私网/回环、云元数据、`198.18/15`、本地代理端口与 `deniedHosts`）+ L7 跨站写/WebSocket/高熵 GET 外泄拦截 + **Stage A 通用点击前审批**（覆盖 `click`/`click_selector`/`drag`/`press_key` 与反 TOCTOU 复探针）+ 站点包精细 HOLD（GitHub / Notion / Figma）。
   - **Strict Airlock（严格白名单）**：仅放行白名单站点及经人类在顶部可信栏显式授权的会话域名，可通过菜单栏一键切换并安全重启。
-- **菜单栏常驻 App + 零配置 MCP 自动发现**：打包为热联版 `/Applications/BatonPass.app`（`LSUIElement=true`，仅顶部菜单栏常驻，待审批时显示 `⛨` 角标）；暴露标准 10 工具 MCP stdio 桥接，自动发现 `~/.batonpass/live.json`（`0600` + 非 symlink/属主/UDS 校验），重启 App 后外部 Agent 无需重连。
+- **底部 Dock + 顶部菜单栏双入口 & 零配置 MCP 自动发现**：打包为热联版 `/Applications/BatonPass.app`（底部 Dock 图标与顶部菜单栏并存，点 Dock 图标即可唤回玻璃窗，待审批时菜单栏显示 `⛨` 角标）；暴露标准 10 工具 MCP stdio 桥接，自动发现 `~/.batonpass/live.json`（`0600` + 非 symlink/属主/UDS 校验），重启 App 后外部 Agent 无需重连。
 - **隔离虚拟 macOS 座席 + 热控共享文件夹 + 原生 APFS 时光机**：基于 Apple 原生 `Virtualization.framework`（零第三方虚拟机软件、本机自动编译 ad-hoc 签名），提供**面向任意 Apple Silicon Mac 的一键自动检测与部署**（自动适配本机芯片/macOS 版本/CPU/内存/本机或外置 APFS 盘，自动断点续传官方匹配 IPSW 并在安装后删除临时镜像）；支持运行中**零重启热增删共享文件夹与切换只读/可读写（`VZVirtioFileSystemDevice.share`）**、硬拦截 `~/.ssh`/Keychains/Chrome 等敏感目录，并为每个可读写目录提供原生 POSIX `clonefile(2)` 毫秒级快照与 `.git` 安全回滚。
 
 ---
@@ -67,7 +67,7 @@ open -a BatonPass
 ### 2. 启动与一键部署隔离虚拟 macOS（可选）
 
 启动 `BatonPass.app` 后：
-- 顶部菜单栏会出现 BatonPass 模板图标（无 Dock 图标），并自动弹出一个已就绪的隔离 Web 玻璃窗；
+- 底部 Dock 与顶部菜单栏都会出现 BatonPass 图标，并自动弹出一个已就绪的隔离 Web 玻璃窗；
 - 可直接在地址栏输入任意公网网址回车，或通过菜单栏切换 **完整玻璃窗 / 迷你浮窗 / 隐藏到后台** 与 **Open-Web / Strict Airlock** 模式；
 - **隔离虚拟 macOS 与共享文件夹控制**：点击玻璃窗顶栏 **`🖥 macOS`** 或顶部菜单栏 **`🖥 隔离 macOS 与文件夹授权…`**，界面会自动检测你的 Mac 硬件与可用磁盘/外置 APFS 盘并生成最优配置，点击 **【一键自动下载并部署隔离 macOS】** 即可自动拉取 Apple 官方匹配镜像并完成安装（装完自动清理临时 IPSW）；也支持命令行预览/部署：
   ```bash

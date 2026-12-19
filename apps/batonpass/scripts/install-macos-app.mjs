@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Hot-linked macOS `.app` bundle installer for BatonPass (`LSUIElement=true`, menu-bar resident).
+ * Hot-linked macOS `.app` bundle installer for BatonPass (dual Dock icon + menu-bar Tray).
  *
  * Clones Electron.app skeleton into a sibling staging bundle, renames the binary to `BatonPass`,
  * patches `Contents/Info.plist`, installs `BatonPass.icns`, and writes a thin hot-linked
@@ -32,7 +32,7 @@ export const BATONPASS_PLIST_ENTRIES = Object.freeze({
   CFBundleExecutable: 'BatonPass',
   CFBundleIdentifier: BATONPASS_BUNDLE_ID,
   CFBundleIconFile: 'BatonPass.icns',
-  LSUIElement: true,
+  LSUIElement: false,
   NSHighResolutionCapable: true,
   LSMinimumSystemVersion: '13.0',
 });

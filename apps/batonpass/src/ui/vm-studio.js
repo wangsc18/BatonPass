@@ -25,9 +25,11 @@
   const btnPresetBalanced = document.getElementById('btn-preset-balanced');
   const btnPresetPerformance = document.getElementById('btn-preset-performance');
   const vmConfigHint = document.getElementById('vm-config-hint');
+  const vmDiskWarning = document.getElementById('vm-disk-warning');
   const cfgCpuSelect = document.getElementById('cfg-cpu-select');
   const cfgMemSelect = document.getElementById('cfg-mem-select');
   const cfgDiskSelect = document.getElementById('cfg-disk-select');
+  const cfgDiskInput = document.getElementById('cfg-disk-input');
 
   const deployBox = document.getElementById('deploy-box');
   const btnInstallAuto = document.getElementById('btn-install-auto');
@@ -170,7 +172,7 @@
     }
   }
 
-  function renderVmConfigControls(configOptions, selectedConfig, editMode) {
+  function renderVmConfigControls(configOptions, selectedConfig, editMode, diskWarning) {
     const presetButtons = [
       { key: 'eco', el: btnPresetEco },
       { key: 'balanced', el: btnPresetBalanced },
@@ -204,12 +206,27 @@
       selectedConfig?.memoryGb,
       (v) => `${v} GB 内存`,
     );
+    const presetDiskSet = new Set(Array.isArray(configOptions?.diskGbOptions) ? configOptions.diskGbOptions : []);
     populateNumericSelect(
       cfgDiskSelect,
       configOptions?.diskGbOptions,
       selectedConfig?.diskGb,
-      (v) => `${v} GB 稀疏盘`,
+      (v) => {
+        if (v === 24) return '24 GB（极限）';
+        if (v === 32) return '32 GB（推荐最低）';
+        if (!presetDiskSet.has(v)) return `${v} GB（自定义）`;
+        return `${v} GB`;
+      },
     );
+
+    if (cfgDiskInput && typeof selectedConfig?.diskGb === 'number') {
+      cfgDiskInput.min = String(configOptions?.minDiskGb ?? 24);
+      cfgDiskInput.max = String(configOptions?.maxDiskGb ?? 512);
+      if (document.activeElement !== cfgDiskInput) {
+        cfgDiskInput.value = String(selectedConfig.diskGb);
+      }
+      cfgDiskInput.disabled = isDiskLocked;
+    }
 
     if (cfgCpuSelect) cfgCpuSelect.disabled = isLocked;
     if (cfgMemSelect) cfgMemSelect.disabled = isLocked;
@@ -221,7 +238,17 @@
       } else if (editMode === 'cpu_mem_only') {
         vmConfigHint.textContent = '关机态可改 CPU / 内存（下次启动生效），磁盘上限已锁定';
       } else {
-        vmConfigHint.textContent = '稀疏盘按实际写入占用，初始 0 B';
+        vmConfigHint.textContent = '支持快捷档位或自定义整数 GB（24–512）';
+      }
+    }
+
+    if (vmDiskWarning) {
+      if (diskWarning) {
+        vmDiskWarning.textContent = `⚠️ ${diskWarning}`;
+        vmDiskWarning.classList.remove('hidden');
+      } else {
+        vmDiskWarning.textContent = '';
+        vmDiskWarning.classList.add('hidden');
       }
     }
   }
@@ -444,7 +471,7 @@
       }
     }
 
-    renderVmConfigControls(configOptions, selectedConfig, configEditMode);
+    renderVmConfigControls(configOptions, selectedConfig, configEditMode, payload.diskWarning || null);
 
     if (hwImage && hwImageSub) {
       if (restoreImage) {
@@ -583,17 +610,39 @@
     }
   }
 
-  async function applyCustomSelects() {
+  async function applyCustomSelects(explicitDiskGb) {
     hideBanner();
     const cpuCount = Number(cfgCpuSelect?.value);
     const memoryGb = Number(cfgMemSelect?.value);
-    const diskGb = Number(cfgDiskSelect?.value);
+    const diskGb =
+      typeof explicitDiskGb === 'number' && Number.isFinite(explicitDiskGb)
+        ? Math.round(explicitDiskGb)
+        : Number(cfgDiskSelect?.value);
     const res = await api.setVmConfig({ cpuCount, memoryGb, diskGb });
     if (!res?.ok) {
       showBanner(res?.error || '更新虚拟机配置失败', 'error');
     } else if (lastPayload?.vmInstalled) {
       showBanner('已保存新的 CPU / 内存配置，下次启动生效', 'success');
+    } else if (cfgDiskInput && res.payload?.selectedConfig?.diskGb) {
+      cfgDiskInput.value = String(res.payload.selectedConfig.diskGb);
     }
+  }
+
+  function commitCustomDiskInput() {
+    if (!cfgDiskInput || cfgDiskInput.disabled) return;
+    const raw = Number(cfgDiskInput.value);
+    if (!Number.isFinite(raw)) {
+      if (lastPayload?.selectedConfig?.diskGb) {
+        cfgDiskInput.value = String(lastPayload.selectedConfig.diskGb);
+      }
+      return;
+    }
+    const rounded = Math.round(raw);
+    if (lastPayload?.selectedConfig && rounded === lastPayload.selectedConfig.diskGb) {
+      cfgDiskInput.value = String(rounded);
+      return;
+    }
+    void applyCustomSelects(rounded);
   }
 
   btnPresetEco?.addEventListener('click', () => void applyPreset('eco'));
@@ -601,7 +650,18 @@
   btnPresetPerformance?.addEventListener('click', () => void applyPreset('performance'));
   cfgCpuSelect?.addEventListener('change', () => void applyCustomSelects());
   cfgMemSelect?.addEventListener('change', () => void applyCustomSelects());
-  cfgDiskSelect?.addEventListener('change', () => void applyCustomSelects());
+  cfgDiskSelect?.addEventListener('change', () => {
+    const val = Number(cfgDiskSelect.value);
+    if (cfgDiskInput && Number.isFinite(val)) cfgDiskInput.value = String(val);
+    void applyCustomSelects(val);
+  });
+  cfgDiskInput?.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      cfgDiskInput.blur();
+    }
+  });
+  cfgDiskInput?.addEventListener('blur', commitCustomDiskInput);
 
   btnInstallAuto?.addEventListener('click', async () => {
     hideBanner();

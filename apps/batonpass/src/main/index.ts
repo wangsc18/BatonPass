@@ -139,7 +139,10 @@ app.commandLine.appendSwitch('host-resolver-rules', 'MAP * ~NOTFOUND, EXCLUDE 12
 app.commandLine.appendSwitch('disable-quic');
 app.commandLine.appendSwitch('process-per-site');
 registerPrivilegedSchemes();
-app.dock?.hide();
+if (!appMode) {
+  // Non-app CLI / demo / test runs stay off the Dock; --app keeps both Dock icon and menu-bar Tray (#130)
+  app.dock?.hide();
+}
 app.on('window-all-closed', () => {
   // Keep BatonPass background host alive when seats close
 });
@@ -391,6 +394,9 @@ async function main(): Promise<void> {
     });
 
     app.on('second-instance', () => {
+      void seatManager?.revealOrOpenGlassWindow();
+    });
+    app.on('activate', () => {
       void seatManager?.revealOrOpenGlassWindow();
     });
 

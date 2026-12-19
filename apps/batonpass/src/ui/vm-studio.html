@@ -74,10 +74,28 @@
               <select class="select-input compact" id="cfg-mem-select"></select>
             </label>
             <label class="cfg-field" for="cfg-disk-select">
-              <span class="cfg-label">稀疏磁盘上限</span>
-              <select class="select-input compact" id="cfg-disk-select"></select>
+              <span class="cfg-label">稀疏磁盘上限（24–512 GB）</span>
+              <div class="disk-input-group">
+                <select class="select-input compact" id="cfg-disk-select" aria-label="快捷选择稀疏磁盘上限"></select>
+                <input
+                  class="number-input compact"
+                  id="cfg-disk-input"
+                  type="number"
+                  min="24"
+                  max="512"
+                  step="1"
+                  inputmode="numeric"
+                  aria-label="自定义稀疏磁盘上限 GB"
+                  title="可输入 24–512 之间的任意整数 GB，回车或失焦生效"
+                >
+                <span class="unit-tag">GB</span>
+              </div>
             </label>
           </div>
+          <div class="config-subnote" id="vm-disk-subnote">
+            稀疏盘按实际写入占用（初始 0 B，装完系统约 20 GB），上限不是预占空间。
+          </div>
+          <div class="disk-warning hidden" id="vm-disk-warning" role="status"></div>
         </div>
 
         <div class="storage-row" id="storage-row">

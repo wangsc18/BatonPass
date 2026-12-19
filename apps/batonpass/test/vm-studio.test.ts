@@ -12,8 +12,11 @@ import {
   computeVmConfigEditMode,
   externalVolumeVmStorageDir,
   formatVmLifecycleLabel,
+  getVmDiskWarning,
   inspectVmBundleOnDisk,
   isVmStudioSenderAllowed,
+  MAX_DISK_GB,
+  MIN_DISK_GB,
   parseVmHostNdjsonLine,
   parseVmRpcResponseLine,
   resolveVmBinaryPaths,
@@ -432,7 +435,7 @@ test('VM Studio opens strictly above Glass/Mini-HUD (modal-panel) and exposes ad
   const perf16 = opts16.presets.find((p) => p.id === 'performance')!;
   assert.equal(eco16.cpuCount, 4);
   assert.equal(eco16.memoryGb, 4);
-  assert.equal(eco16.diskGb, 48);
+  assert.equal(eco16.diskGb, 32);
   assert.equal(bal16.cpuCount, plan16.cpuCount);
   assert.equal(bal16.memoryGb, Math.round(plan16.memoryBytes / GIB));
   assert.equal(perf16.cpuCount, 8);
@@ -441,7 +444,9 @@ test('VM Studio opens strictly above Glass/Mini-HUD (modal-panel) and exposes ad
   assert.ok(opts16.cpuOptions.includes(4) && opts16.cpuOptions.includes(8));
   assert.ok(opts16.memoryGbOptions.includes(4) && opts16.memoryGbOptions.includes(6) && opts16.memoryGbOptions.includes(8));
   assert.ok(!opts16.memoryGbOptions.includes(16), '16 GB Mac must not offer 16 GB VM RAM');
-  assert.deepEqual(opts16.diskGbOptions, [40, 48, 64, 80, 96, 128]);
+  assert.equal(opts16.minDiskGb, MIN_DISK_GB);
+  assert.equal(opts16.maxDiskGb, MAX_DISK_GB);
+  assert.deepEqual(opts16.diskGbOptions, [24, 32, 40, 48, 64, 80, 96, 128]);
 
   const mac8Profile = {
     ...mac16Profile,
@@ -483,7 +488,35 @@ test('VM Studio opens strictly above Glass/Mini-HUD (modal-panel) and exposes ad
   );
   assert.equal(clampedLow.cpuCount, opts16.minCpu);
   assert.equal(clampedLow.memoryGb, opts16.minMemoryGb);
-  assert.equal(clampedLow.diskGb, opts16.minDiskGb);
+  assert.equal(clampedLow.diskGb, 24);
+
+  // Arbitrary custom integer GB in 24..512 (e.g. 24, 50, 256, 512) must be preserved accurately (#130)
+  for (const customDisk of [24, 50, 256, 512]) {
+    const customCfg = validateVmCustomConfig(
+      { cpuCount: 4, memoryGb: 6, diskGb: customDisk },
+      mac16Profile,
+      null,
+      plan16,
+    );
+    assert.equal(customCfg.diskGb, customDisk);
+    assert.equal(customCfg.diskSizeBytes, customDisk * GIB);
+  }
+  assert.equal(
+    validateVmCustomConfig({ cpuCount: 4, memoryGb: 6, diskGb: 999 }, mac16Profile, null, plan16).diskGb,
+    512,
+  );
+
+  // Amber warning strictly when diskGb < 32 GB (#130)
+  const warn24 = getVmDiskWarning(24);
+  assert.ok(warn24 && /32 GB/.test(warn24) && /20 GB/.test(warn24));
+  assert.ok(getVmDiskWarning(31));
+  assert.equal(getVmDiskWarning(32), null);
+  assert.equal(getVmDiskWarning(64), null);
+
+  // UI exposes custom integer disk input & warning container with zero innerHTML (#130)
+  const studioHtml = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'vm-studio.html'), 'utf8');
+  assert.match(studioHtml, /id="cfg-disk-input"[\s\S]*?min="24"[\s\S]*?max="512"/);
+  assert.match(studioHtml, /id="vm-disk-warning"/);
 
   const clampedNan = validateVmCustomConfig(
     { cpuCount: Number.NaN, memoryGb: Number.POSITIVE_INFINITY, diskGb: 'evil' },

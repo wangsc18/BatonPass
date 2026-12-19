@@ -22,7 +22,7 @@ export interface BatonPassTrayHostOptions {
 
 /**
  * macOS menu-bar resident Tray controller (strictly OS human surface; unreachable by Agent/MCP).
- * Enabled ONLY in `--app` mode (`LSUIElement=true`).
+ * Enabled ONLY in `--app` mode (coexists with the macOS Dock icon).
  */
 export class BatonPassTrayHost {
   private readonly tray: Tray;
