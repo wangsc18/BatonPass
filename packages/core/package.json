@@ -1,0 +1,40 @@
+{
+  "name": "@batonpass/core",
+  "version": "0.1.0-alpha.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./l4-gate-worker": {
+      "types": "./dist/l4-gate-worker.d.ts",
+      "import": "./dist/l4-gate-worker.js",
+      "default": "./dist/l4-gate-worker.js"
+    },
+    "./mcp-stdio-bridge": {
+      "types": "./dist/mcp-stdio-bridge.d.ts",
+      "import": "./dist/mcp-stdio-bridge.js",
+      "default": "./dist/mcp-stdio-bridge.js"
+    }
+  },
+  "bin": {
+    "batonpass-mcp-bridge": "./dist/mcp-stdio-bridge.js"
+  },
+  "dependencies": {
+    "@batonpass/policy": "0.1.0-alpha.0",
+    "@batonpass/protocol": "0.1.0-alpha.0",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.25.0"
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test test/*.test.ts",
+    "test:sockets": "tsx --test test/l4-gate-and-mcp.integration.ts"
+  }
+}

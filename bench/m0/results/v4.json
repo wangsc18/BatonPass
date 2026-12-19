@@ -1,0 +1,1907 @@
+{
+  "electronVersion": "40.10.3",
+  "chromeVersion": "144.0.7559.236",
+  "targetChromeUA": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+  "modes": {
+    "mode0_baseline": {
+      "doc1HttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36"
+      },
+      "doc2CrossOriginHttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36"
+      },
+      "iframeHttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36"
+      },
+      "oopifHttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36"
+      },
+      "fetch1HttpHeaders": {
+        "sec-ch-ua-platform": "\"macOS\"",
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36",
+        "sec-ch-ua": "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\"",
+        "sec-ch-ua-mobile": "?0"
+      },
+      "fetch2CrossOriginHttpHeaders": {
+        "sec-ch-ua-platform": "\"macOS\"",
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36",
+        "sec-ch-ua": "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\"",
+        "sec-ch-ua-mobile": "?0"
+      },
+      "workerScriptHttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36"
+      },
+      "jsPage1": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36",
+        "platform": "MacIntel",
+        "webdriver": false,
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          }
+        ],
+        "architecture": "arm",
+        "platformVersion": "26.6.2",
+        "bitness": "64"
+      },
+      "jsPage2CrossOriginPersist": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          }
+        ]
+      },
+      "iframe": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          }
+        ]
+      },
+      "oopif": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          }
+        ]
+      },
+      "worker": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          }
+        ],
+        "highEntropy": {
+          "architecture": "arm",
+          "bitness": "64",
+          "brands": [
+            {
+              "brand": "Not(A:Brand",
+              "version": "8"
+            },
+            {
+              "brand": "Chromium",
+              "version": "144"
+            }
+          ],
+          "fullVersionList": [
+            {
+              "brand": "Not(A:Brand",
+              "version": "8.0.0.0"
+            },
+            {
+              "brand": "Chromium",
+              "version": "144.0.7559.236"
+            }
+          ],
+          "mobile": false,
+          "model": "",
+          "platform": "macOS",
+          "platformVersion": "26.6.2",
+          "uaFullVersion": "144.0.7559.236"
+        }
+      },
+      "serviceWorker": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          }
+        ],
+        "swFetchHeaders": {
+          "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36"
+        }
+      },
+      "leakSummary": {
+        "httpDoc1LeaksElectron": true,
+        "httpDoc2CrossOriginLeaksElectron": true,
+        "httpIframeLeaksElectron": true,
+        "httpOopifLeaksElectron": true,
+        "httpFetchLeaksElectron": true,
+        "httpWorkerReqLeaksElectron": true,
+        "jsPage1LeaksElectron": true,
+        "jsPage2CrossOriginLeaksElectron": true,
+        "iframeLeaksElectron": true,
+        "oopifLeaksElectron": true,
+        "workerJsLeaksElectron": true,
+        "swLeaksElectron": true,
+        "hasGoogleChromeBrandInJs": false,
+        "hasGoogleChromeBrandInCrossOriginJs": false,
+        "hasGoogleChromeBrandInOopifJs": false,
+        "hasGoogleChromeBrandInSwJs": false,
+        "hasGoogleChromeBrandInHttpDoc1": false,
+        "hasGoogleChromeBrandInHttpDoc2CrossOrigin": false,
+        "hasGoogleChromeBrandInHttpFetch": false
+      }
+    },
+    "mode1a_setUserAgentBeforeWin": {
+      "doc1HttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+      },
+      "doc2CrossOriginHttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+      },
+      "iframeHttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+      },
+      "oopifHttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+      },
+      "fetch1HttpHeaders": {
+        "sec-ch-ua-platform": "\"macOS\"",
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "sec-ch-ua": "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\"",
+        "sec-ch-ua-mobile": "?0"
+      },
+      "fetch2CrossOriginHttpHeaders": {
+        "sec-ch-ua-platform": "\"macOS\"",
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "sec-ch-ua": "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\"",
+        "sec-ch-ua-mobile": "?0"
+      },
+      "workerScriptHttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+      },
+      "jsPage1": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "platform": "MacIntel",
+        "webdriver": false,
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          }
+        ],
+        "architecture": "arm",
+        "platformVersion": "26.6.2",
+        "bitness": "64"
+      },
+      "jsPage2CrossOriginPersist": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          }
+        ]
+      },
+      "iframe": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          }
+        ]
+      },
+      "oopif": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          }
+        ]
+      },
+      "worker": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          }
+        ],
+        "highEntropy": {
+          "architecture": "arm",
+          "bitness": "64",
+          "brands": [
+            {
+              "brand": "Not(A:Brand",
+              "version": "8"
+            },
+            {
+              "brand": "Chromium",
+              "version": "144"
+            }
+          ],
+          "fullVersionList": [
+            {
+              "brand": "Not(A:Brand",
+              "version": "8.0.0.0"
+            },
+            {
+              "brand": "Chromium",
+              "version": "144.0.7559.236"
+            }
+          ],
+          "mobile": false,
+          "model": "",
+          "platform": "macOS",
+          "platformVersion": "26.6.2",
+          "uaFullVersion": "144.0.7559.236"
+        }
+      },
+      "serviceWorker": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          }
+        ],
+        "swFetchHeaders": {
+          "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36"
+        }
+      },
+      "leakSummary": {
+        "httpDoc1LeaksElectron": false,
+        "httpDoc2CrossOriginLeaksElectron": false,
+        "httpIframeLeaksElectron": false,
+        "httpOopifLeaksElectron": false,
+        "httpFetchLeaksElectron": false,
+        "httpWorkerReqLeaksElectron": false,
+        "jsPage1LeaksElectron": false,
+        "jsPage2CrossOriginLeaksElectron": false,
+        "iframeLeaksElectron": false,
+        "oopifLeaksElectron": true,
+        "workerJsLeaksElectron": false,
+        "swLeaksElectron": true,
+        "hasGoogleChromeBrandInJs": false,
+        "hasGoogleChromeBrandInCrossOriginJs": false,
+        "hasGoogleChromeBrandInOopifJs": false,
+        "hasGoogleChromeBrandInSwJs": false,
+        "hasGoogleChromeBrandInHttpDoc1": false,
+        "hasGoogleChromeBrandInHttpDoc2CrossOrigin": false,
+        "hasGoogleChromeBrandInHttpFetch": false
+      }
+    },
+    "mode1b_setUserAgentAfterWin": {
+      "doc1HttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36"
+      },
+      "doc2CrossOriginHttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36"
+      },
+      "iframeHttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36"
+      },
+      "oopifHttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36"
+      },
+      "fetch1HttpHeaders": {
+        "sec-ch-ua-platform": "\"macOS\"",
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36",
+        "sec-ch-ua": "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\"",
+        "sec-ch-ua-mobile": "?0"
+      },
+      "fetch2CrossOriginHttpHeaders": {
+        "sec-ch-ua-platform": "\"macOS\"",
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36",
+        "sec-ch-ua": "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\"",
+        "sec-ch-ua-mobile": "?0"
+      },
+      "workerScriptHttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+      },
+      "jsPage1": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36",
+        "platform": "MacIntel",
+        "webdriver": false,
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          }
+        ],
+        "architecture": "arm",
+        "platformVersion": "26.6.2",
+        "bitness": "64"
+      },
+      "jsPage2CrossOriginPersist": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          }
+        ]
+      },
+      "iframe": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          }
+        ]
+      },
+      "oopif": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          }
+        ]
+      },
+      "worker": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          }
+        ],
+        "highEntropy": {
+          "architecture": "arm",
+          "bitness": "64",
+          "brands": [
+            {
+              "brand": "Not(A:Brand",
+              "version": "8"
+            },
+            {
+              "brand": "Chromium",
+              "version": "144"
+            }
+          ],
+          "fullVersionList": [
+            {
+              "brand": "Not(A:Brand",
+              "version": "8.0.0.0"
+            },
+            {
+              "brand": "Chromium",
+              "version": "144.0.7559.236"
+            }
+          ],
+          "mobile": false,
+          "model": "",
+          "platform": "macOS",
+          "platformVersion": "26.6.2",
+          "uaFullVersion": "144.0.7559.236"
+        }
+      },
+      "serviceWorker": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          }
+        ],
+        "swFetchHeaders": {
+          "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36"
+        }
+      },
+      "leakSummary": {
+        "httpDoc1LeaksElectron": true,
+        "httpDoc2CrossOriginLeaksElectron": true,
+        "httpIframeLeaksElectron": true,
+        "httpOopifLeaksElectron": true,
+        "httpFetchLeaksElectron": true,
+        "httpWorkerReqLeaksElectron": false,
+        "jsPage1LeaksElectron": true,
+        "jsPage2CrossOriginLeaksElectron": true,
+        "iframeLeaksElectron": true,
+        "oopifLeaksElectron": true,
+        "workerJsLeaksElectron": true,
+        "swLeaksElectron": true,
+        "hasGoogleChromeBrandInJs": false,
+        "hasGoogleChromeBrandInCrossOriginJs": false,
+        "hasGoogleChromeBrandInOopifJs": false,
+        "hasGoogleChromeBrandInSwJs": false,
+        "hasGoogleChromeBrandInHttpDoc1": false,
+        "hasGoogleChromeBrandInHttpDoc2CrossOrigin": false,
+        "hasGoogleChromeBrandInHttpFetch": false
+      }
+    },
+    "mode2_setUA_plus_headerRewrite": {
+      "doc1HttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+      },
+      "doc2CrossOriginHttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+      },
+      "iframeHttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+      },
+      "oopifHttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+      },
+      "fetch1HttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "sec-ch-ua": "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\", \"Google Chrome\";v=\"144\"",
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": "\"macOS\""
+      },
+      "fetch2CrossOriginHttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "sec-ch-ua": "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\", \"Google Chrome\";v=\"144\"",
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": "\"macOS\""
+      },
+      "workerScriptHttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+      },
+      "jsPage1": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "platform": "MacIntel",
+        "webdriver": false,
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          }
+        ],
+        "architecture": "arm",
+        "platformVersion": "26.6.2",
+        "bitness": "64"
+      },
+      "jsPage2CrossOriginPersist": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          }
+        ]
+      },
+      "iframe": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          }
+        ]
+      },
+      "oopif": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          }
+        ]
+      },
+      "worker": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          }
+        ],
+        "highEntropy": {
+          "architecture": "arm",
+          "bitness": "64",
+          "brands": [
+            {
+              "brand": "Not(A:Brand",
+              "version": "8"
+            },
+            {
+              "brand": "Chromium",
+              "version": "144"
+            }
+          ],
+          "fullVersionList": [
+            {
+              "brand": "Not(A:Brand",
+              "version": "8.0.0.0"
+            },
+            {
+              "brand": "Chromium",
+              "version": "144.0.7559.236"
+            }
+          ],
+          "mobile": false,
+          "model": "",
+          "platform": "macOS",
+          "platformVersion": "26.6.2",
+          "uaFullVersion": "144.0.7559.236"
+        }
+      },
+      "serviceWorker": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          }
+        ],
+        "swFetchHeaders": {
+          "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36"
+        }
+      },
+      "leakSummary": {
+        "httpDoc1LeaksElectron": false,
+        "httpDoc2CrossOriginLeaksElectron": false,
+        "httpIframeLeaksElectron": false,
+        "httpOopifLeaksElectron": false,
+        "httpFetchLeaksElectron": false,
+        "httpWorkerReqLeaksElectron": false,
+        "jsPage1LeaksElectron": false,
+        "jsPage2CrossOriginLeaksElectron": false,
+        "iframeLeaksElectron": false,
+        "oopifLeaksElectron": true,
+        "workerJsLeaksElectron": false,
+        "swLeaksElectron": true,
+        "hasGoogleChromeBrandInJs": false,
+        "hasGoogleChromeBrandInCrossOriginJs": false,
+        "hasGoogleChromeBrandInOopifJs": false,
+        "hasGoogleChromeBrandInSwJs": false,
+        "hasGoogleChromeBrandInHttpDoc1": false,
+        "hasGoogleChromeBrandInHttpDoc2CrossOrigin": false,
+        "hasGoogleChromeBrandInHttpFetch": true
+      }
+    },
+    "mode3_cdpOverrideOnly": {
+      "doc1HttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+      },
+      "doc2CrossOriginHttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+      },
+      "iframeHttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+      },
+      "oopifHttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+      },
+      "fetch1HttpHeaders": {
+        "sec-ch-ua-platform": "\"macOS\"",
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "sec-ch-ua": "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\", \"Google Chrome\";v=\"144\"",
+        "sec-ch-ua-mobile": "?0"
+      },
+      "fetch2CrossOriginHttpHeaders": {
+        "sec-ch-ua-platform": "\"macOS\"",
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "sec-ch-ua": "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\", \"Google Chrome\";v=\"144\"",
+        "sec-ch-ua-mobile": "?0"
+      },
+      "workerScriptHttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+      },
+      "jsPage1": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "platform": "MacIntel",
+        "webdriver": false,
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          },
+          {
+            "brand": "Google Chrome",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          },
+          {
+            "brand": "Google Chrome",
+            "version": "144.0.7559.236"
+          }
+        ],
+        "architecture": "arm",
+        "platformVersion": "26.6.2",
+        "bitness": "64"
+      },
+      "jsPage2CrossOriginPersist": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          },
+          {
+            "brand": "Google Chrome",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          },
+          {
+            "brand": "Google Chrome",
+            "version": "144.0.7559.236"
+          }
+        ]
+      },
+      "iframe": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          },
+          {
+            "brand": "Google Chrome",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          },
+          {
+            "brand": "Google Chrome",
+            "version": "144.0.7559.236"
+          }
+        ]
+      },
+      "oopif": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          }
+        ]
+      },
+      "worker": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          },
+          {
+            "brand": "Google Chrome",
+            "version": "144"
+          }
+        ],
+        "highEntropy": {
+          "architecture": "arm",
+          "bitness": "64",
+          "brands": [
+            {
+              "brand": "Not(A:Brand",
+              "version": "8"
+            },
+            {
+              "brand": "Chromium",
+              "version": "144"
+            },
+            {
+              "brand": "Google Chrome",
+              "version": "144"
+            }
+          ],
+          "fullVersionList": [
+            {
+              "brand": "Not(A:Brand",
+              "version": "8.0.0.0"
+            },
+            {
+              "brand": "Chromium",
+              "version": "144.0.7559.236"
+            },
+            {
+              "brand": "Google Chrome",
+              "version": "144.0.7559.236"
+            }
+          ],
+          "mobile": false,
+          "model": "",
+          "platform": "macOS",
+          "platformVersion": "26.6.2",
+          "uaFullVersion": "144.0.7559.236"
+        }
+      },
+      "serviceWorker": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          }
+        ],
+        "swFetchHeaders": {
+          "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36"
+        }
+      },
+      "leakSummary": {
+        "httpDoc1LeaksElectron": false,
+        "httpDoc2CrossOriginLeaksElectron": false,
+        "httpIframeLeaksElectron": false,
+        "httpOopifLeaksElectron": false,
+        "httpFetchLeaksElectron": false,
+        "httpWorkerReqLeaksElectron": false,
+        "jsPage1LeaksElectron": false,
+        "jsPage2CrossOriginLeaksElectron": false,
+        "iframeLeaksElectron": false,
+        "oopifLeaksElectron": true,
+        "workerJsLeaksElectron": false,
+        "swLeaksElectron": true,
+        "hasGoogleChromeBrandInJs": true,
+        "hasGoogleChromeBrandInCrossOriginJs": true,
+        "hasGoogleChromeBrandInOopifJs": false,
+        "hasGoogleChromeBrandInSwJs": false,
+        "hasGoogleChromeBrandInHttpDoc1": false,
+        "hasGoogleChromeBrandInHttpDoc2CrossOrigin": false,
+        "hasGoogleChromeBrandInHttpFetch": true
+      }
+    },
+    "mode4_combined": {
+      "doc1HttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+      },
+      "doc2CrossOriginHttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+      },
+      "iframeHttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+      },
+      "oopifHttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+      },
+      "fetch1HttpHeaders": {
+        "sec-ch-ua-platform": "\"macOS\"",
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "sec-ch-ua": "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\", \"Google Chrome\";v=\"144\"",
+        "sec-ch-ua-mobile": "?0"
+      },
+      "fetch2CrossOriginHttpHeaders": {
+        "sec-ch-ua-platform": "\"macOS\"",
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "sec-ch-ua": "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\", \"Google Chrome\";v=\"144\"",
+        "sec-ch-ua-mobile": "?0"
+      },
+      "workerScriptHttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+      },
+      "jsPage1": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "platform": "MacIntel",
+        "webdriver": false,
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          },
+          {
+            "brand": "Google Chrome",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          },
+          {
+            "brand": "Google Chrome",
+            "version": "144.0.7559.236"
+          }
+        ],
+        "architecture": "arm",
+        "platformVersion": "26.6.2",
+        "bitness": "64"
+      },
+      "jsPage2CrossOriginPersist": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          },
+          {
+            "brand": "Google Chrome",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          },
+          {
+            "brand": "Google Chrome",
+            "version": "144.0.7559.236"
+          }
+        ]
+      },
+      "iframe": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          },
+          {
+            "brand": "Google Chrome",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          },
+          {
+            "brand": "Google Chrome",
+            "version": "144.0.7559.236"
+          }
+        ]
+      },
+      "oopif": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          }
+        ]
+      },
+      "worker": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          },
+          {
+            "brand": "Google Chrome",
+            "version": "144"
+          }
+        ],
+        "highEntropy": {
+          "architecture": "arm",
+          "bitness": "64",
+          "brands": [
+            {
+              "brand": "Not(A:Brand",
+              "version": "8"
+            },
+            {
+              "brand": "Chromium",
+              "version": "144"
+            },
+            {
+              "brand": "Google Chrome",
+              "version": "144"
+            }
+          ],
+          "fullVersionList": [
+            {
+              "brand": "Not(A:Brand",
+              "version": "8.0.0.0"
+            },
+            {
+              "brand": "Chromium",
+              "version": "144.0.7559.236"
+            },
+            {
+              "brand": "Google Chrome",
+              "version": "144.0.7559.236"
+            }
+          ],
+          "mobile": false,
+          "model": "",
+          "platform": "macOS",
+          "platformVersion": "26.6.2",
+          "uaFullVersion": "144.0.7559.236"
+        }
+      },
+      "serviceWorker": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          }
+        ],
+        "swFetchHeaders": {
+          "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36"
+        }
+      },
+      "leakSummary": {
+        "httpDoc1LeaksElectron": false,
+        "httpDoc2CrossOriginLeaksElectron": false,
+        "httpIframeLeaksElectron": false,
+        "httpOopifLeaksElectron": false,
+        "httpFetchLeaksElectron": false,
+        "httpWorkerReqLeaksElectron": false,
+        "jsPage1LeaksElectron": false,
+        "jsPage2CrossOriginLeaksElectron": false,
+        "iframeLeaksElectron": false,
+        "oopifLeaksElectron": true,
+        "workerJsLeaksElectron": false,
+        "swLeaksElectron": true,
+        "hasGoogleChromeBrandInJs": true,
+        "hasGoogleChromeBrandInCrossOriginJs": true,
+        "hasGoogleChromeBrandInOopifJs": false,
+        "hasGoogleChromeBrandInSwJs": false,
+        "hasGoogleChromeBrandInHttpDoc1": false,
+        "hasGoogleChromeBrandInHttpDoc2CrossOrigin": false,
+        "hasGoogleChromeBrandInHttpFetch": true
+      }
+    },
+    "mode4b_combined_plus_navBackfill": {
+      "doc1HttpHeaders": {
+        "sec-ch-ua": "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\", \"Google Chrome\";v=\"144\"",
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": "\"macOS\"",
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+      },
+      "doc2CrossOriginHttpHeaders": {
+        "sec-ch-ua": "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\", \"Google Chrome\";v=\"144\"",
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": "\"macOS\"",
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+      },
+      "iframeHttpHeaders": {
+        "sec-ch-ua": "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\", \"Google Chrome\";v=\"144\"",
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": "\"macOS\"",
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+      },
+      "oopifHttpHeaders": {
+        "sec-ch-ua": "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\", \"Google Chrome\";v=\"144\"",
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": "\"macOS\"",
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+      },
+      "fetch1HttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "sec-ch-ua": "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\", \"Google Chrome\";v=\"144\"",
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": "\"macOS\""
+      },
+      "fetch2CrossOriginHttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "sec-ch-ua": "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\", \"Google Chrome\";v=\"144\"",
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": "\"macOS\""
+      },
+      "workerScriptHttpHeaders": {
+        "sec-ch-ua": "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\", \"Google Chrome\";v=\"144\"",
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": "\"macOS\"",
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+      },
+      "jsPage1": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "platform": "MacIntel",
+        "webdriver": false,
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          },
+          {
+            "brand": "Google Chrome",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          },
+          {
+            "brand": "Google Chrome",
+            "version": "144.0.7559.236"
+          }
+        ],
+        "architecture": "arm",
+        "platformVersion": "26.6.2",
+        "bitness": "64"
+      },
+      "jsPage2CrossOriginPersist": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          },
+          {
+            "brand": "Google Chrome",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          },
+          {
+            "brand": "Google Chrome",
+            "version": "144.0.7559.236"
+          }
+        ]
+      },
+      "iframe": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          },
+          {
+            "brand": "Google Chrome",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          },
+          {
+            "brand": "Google Chrome",
+            "version": "144.0.7559.236"
+          }
+        ]
+      },
+      "oopif": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          }
+        ]
+      },
+      "worker": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          },
+          {
+            "brand": "Google Chrome",
+            "version": "144"
+          }
+        ],
+        "highEntropy": {
+          "architecture": "arm",
+          "bitness": "64",
+          "brands": [
+            {
+              "brand": "Not(A:Brand",
+              "version": "8"
+            },
+            {
+              "brand": "Chromium",
+              "version": "144"
+            },
+            {
+              "brand": "Google Chrome",
+              "version": "144"
+            }
+          ],
+          "fullVersionList": [
+            {
+              "brand": "Not(A:Brand",
+              "version": "8.0.0.0"
+            },
+            {
+              "brand": "Chromium",
+              "version": "144.0.7559.236"
+            },
+            {
+              "brand": "Google Chrome",
+              "version": "144.0.7559.236"
+            }
+          ],
+          "mobile": false,
+          "model": "",
+          "platform": "macOS",
+          "platformVersion": "26.6.2",
+          "uaFullVersion": "144.0.7559.236"
+        }
+      },
+      "serviceWorker": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          }
+        ],
+        "swFetchHeaders": {
+          "sec-ch-ua": "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\", \"Google Chrome\";v=\"144\"",
+          "sec-ch-ua-mobile": "?0",
+          "sec-ch-ua-platform": "\"macOS\"",
+          "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.7559.236 Electron/40.10.3 Safari/537.36"
+        }
+      },
+      "leakSummary": {
+        "httpDoc1LeaksElectron": false,
+        "httpDoc2CrossOriginLeaksElectron": false,
+        "httpIframeLeaksElectron": false,
+        "httpOopifLeaksElectron": false,
+        "httpFetchLeaksElectron": false,
+        "httpWorkerReqLeaksElectron": false,
+        "jsPage1LeaksElectron": false,
+        "jsPage2CrossOriginLeaksElectron": false,
+        "iframeLeaksElectron": false,
+        "oopifLeaksElectron": true,
+        "workerJsLeaksElectron": false,
+        "swLeaksElectron": true,
+        "hasGoogleChromeBrandInJs": true,
+        "hasGoogleChromeBrandInCrossOriginJs": true,
+        "hasGoogleChromeBrandInOopifJs": false,
+        "hasGoogleChromeBrandInSwJs": false,
+        "hasGoogleChromeBrandInHttpDoc1": true,
+        "hasGoogleChromeBrandInHttpDoc2CrossOrigin": true,
+        "hasGoogleChromeBrandInHttpFetch": true
+      }
+    },
+    "mode5_appFallback_plus_4b": {
+      "doc1HttpHeaders": {
+        "sec-ch-ua": "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\", \"Google Chrome\";v=\"144\"",
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": "\"macOS\"",
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+      },
+      "doc2CrossOriginHttpHeaders": {
+        "sec-ch-ua": "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\", \"Google Chrome\";v=\"144\"",
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": "\"macOS\"",
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+      },
+      "iframeHttpHeaders": {
+        "sec-ch-ua": "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\", \"Google Chrome\";v=\"144\"",
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": "\"macOS\"",
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+      },
+      "oopifHttpHeaders": {
+        "sec-ch-ua": "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\", \"Google Chrome\";v=\"144\"",
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": "\"macOS\"",
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+      },
+      "fetch1HttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "sec-ch-ua": "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\", \"Google Chrome\";v=\"144\"",
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": "\"macOS\""
+      },
+      "fetch2CrossOriginHttpHeaders": {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "sec-ch-ua": "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\", \"Google Chrome\";v=\"144\"",
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": "\"macOS\""
+      },
+      "workerScriptHttpHeaders": {
+        "sec-ch-ua": "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\", \"Google Chrome\";v=\"144\"",
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": "\"macOS\"",
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+      },
+      "jsPage1": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "platform": "MacIntel",
+        "webdriver": false,
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          },
+          {
+            "brand": "Google Chrome",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          },
+          {
+            "brand": "Google Chrome",
+            "version": "144.0.7559.236"
+          }
+        ],
+        "architecture": "arm",
+        "platformVersion": "26.6.2",
+        "bitness": "64"
+      },
+      "jsPage2CrossOriginPersist": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          },
+          {
+            "brand": "Google Chrome",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          },
+          {
+            "brand": "Google Chrome",
+            "version": "144.0.7559.236"
+          }
+        ]
+      },
+      "iframe": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          },
+          {
+            "brand": "Google Chrome",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          },
+          {
+            "brand": "Google Chrome",
+            "version": "144.0.7559.236"
+          }
+        ]
+      },
+      "oopif": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          }
+        ]
+      },
+      "worker": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          },
+          {
+            "brand": "Google Chrome",
+            "version": "144"
+          }
+        ],
+        "highEntropy": {
+          "architecture": "arm",
+          "bitness": "64",
+          "brands": [
+            {
+              "brand": "Not(A:Brand",
+              "version": "8"
+            },
+            {
+              "brand": "Chromium",
+              "version": "144"
+            },
+            {
+              "brand": "Google Chrome",
+              "version": "144"
+            }
+          ],
+          "fullVersionList": [
+            {
+              "brand": "Not(A:Brand",
+              "version": "8.0.0.0"
+            },
+            {
+              "brand": "Chromium",
+              "version": "144.0.7559.236"
+            },
+            {
+              "brand": "Google Chrome",
+              "version": "144.0.7559.236"
+            }
+          ],
+          "mobile": false,
+          "model": "",
+          "platform": "macOS",
+          "platformVersion": "26.6.2",
+          "uaFullVersion": "144.0.7559.236"
+        }
+      },
+      "serviceWorker": {
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "brands": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144"
+          }
+        ],
+        "fullVersionList": [
+          {
+            "brand": "Not(A:Brand",
+            "version": "8.0.0.0"
+          },
+          {
+            "brand": "Chromium",
+            "version": "144.0.7559.236"
+          }
+        ],
+        "swFetchHeaders": {
+          "sec-ch-ua": "\"Not(A:Brand\";v=\"8\", \"Chromium\";v=\"144\", \"Google Chrome\";v=\"144\"",
+          "sec-ch-ua-mobile": "?0",
+          "sec-ch-ua-platform": "\"macOS\"",
+          "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+        }
+      },
+      "leakSummary": {
+        "httpDoc1LeaksElectron": false,
+        "httpDoc2CrossOriginLeaksElectron": false,
+        "httpIframeLeaksElectron": false,
+        "httpOopifLeaksElectron": false,
+        "httpFetchLeaksElectron": false,
+        "httpWorkerReqLeaksElectron": false,
+        "jsPage1LeaksElectron": false,
+        "jsPage2CrossOriginLeaksElectron": false,
+        "iframeLeaksElectron": false,
+        "oopifLeaksElectron": false,
+        "workerJsLeaksElectron": false,
+        "swLeaksElectron": false,
+        "hasGoogleChromeBrandInJs": true,
+        "hasGoogleChromeBrandInCrossOriginJs": true,
+        "hasGoogleChromeBrandInOopifJs": false,
+        "hasGoogleChromeBrandInSwJs": false,
+        "hasGoogleChromeBrandInHttpDoc1": true,
+        "hasGoogleChromeBrandInHttpDoc2CrossOrigin": true,
+        "hasGoogleChromeBrandInHttpFetch": true
+      }
+    }
+  }
+}

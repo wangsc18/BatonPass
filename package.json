@@ -1,0 +1,38 @@
+{
+  "name": "batonpass-monorepo",
+  "version": "0.1.0-alpha.0",
+  "private": true,
+  "description": "BatonPass — isolated, human-interruptible Agent seats with trusted approval boundaries",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "setup:electron": "node node_modules/electron/install.js",
+    "build": "npm run build --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "test:sockets": "npm run test:sockets -w @batonpass/core",
+    "icons:gen": "npm run icons:gen -w @batonpass/app",
+    "app:install": "node apps/batonpass/scripts/install-macos-app.mjs",
+    "app:uninstall": "node apps/batonpass/scripts/uninstall-macos-app.mjs",
+    "serve:web": "node apps/batonpass/dist/demo/serve-web.js",
+    "serve:quote": "node apps/batonpass/dist/demo/serve-quote.js",
+    "demo:week1": "npm run demo:week1 -w @batonpass/app",
+    "play:week1": "npm run play:week1 -w @batonpass/app",
+    "mcp:call": "node apps/batonpass/dist/demo/mcp-call.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "electron": "^45.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.0"
+  }
+}

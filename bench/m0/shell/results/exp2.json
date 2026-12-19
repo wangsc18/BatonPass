@@ -1,0 +1,1097 @@
+{
+  "meta": {
+    "exp": "2",
+    "electron": "40.10.3",
+    "chrome": "144.0.7559.236",
+    "node": "24.15.0",
+    "platform": "darwin",
+    "arch": "arm64",
+    "timestamp": "2026-12-18T13:32:49.741Z"
+  },
+  "data": {
+    "local": {
+      "label": "local",
+      "urls": [
+        "http://127.0.0.1:50598/seat-app.html?id=1&size=medium",
+        "http://127.0.0.1:50598/seat-app.html?id=2&size=medium",
+        "http://127.0.0.1:50598/seat-app.html?id=3&size=medium"
+      ],
+      "glassRendererSharing": {
+        "glassPids": [
+          57530,
+          57530,
+          57530
+        ],
+        "uniqueGlassRenderers": 1,
+        "seatPids": [
+          57543,
+          57544,
+          57545
+        ],
+        "uniqueSeatRenderers": 3
+      },
+      "lod1SwitchMs": [
+        1.36,
+        0.71
+      ],
+      "lod1Check": {
+        "innerWidth": 892,
+        "innerHeight": 662,
+        "resizes": 0,
+        "cdpClickWorkedAtOriginalCoords": true,
+        "rafDelta300ms": 38
+      },
+      "freezeProbe": [
+        {
+          "seat": 2,
+          "freezeWhileVisible": {
+            "ok": true
+          },
+          "visAfterSetVisibleFalse": "visible",
+          "visAfterRemoveChildView": "visible",
+          "mode": "parked_hidden_win",
+          "visAfterParkingHiddenWin": "visible",
+          "freezeResult": {
+            "ok": true
+          },
+          "freezeCallMs": 0.3
+        },
+        {
+          "seat": 3,
+          "freezeWhileVisible": {
+            "ok": true
+          },
+          "visAfterSetVisibleFalse": "visible",
+          "visAfterRemoveChildView": "visible",
+          "mode": "parked_hidden_win",
+          "visAfterParkingHiddenWin": "visible",
+          "freezeResult": {
+            "ok": true
+          },
+          "freezeCallMs": 0.18
+        }
+      ],
+      "gcPressureNotes": [
+        {
+          "seat": 2,
+          "ok": true,
+          "ms": 426.66
+        },
+        {
+          "seat": 3,
+          "ok": true,
+          "ms": 351.99
+        }
+      ],
+      "unfreezeResults": [
+        {
+          "seat": 2,
+          "restoreMs": 7.79,
+          "state": {
+            "frozenEvents": 2,
+            "raf": 541,
+            "resumedEvents": 2,
+            "scrollY": 320,
+            "timer": 90,
+            "val": "edited-by-agent-2",
+            "vis": "visible"
+          },
+          "timerDeltaDuringFreeze": 1,
+          "rafDeltaDuringFreeze": 2,
+          "timersPausedWhileFrozen": true
+        },
+        {
+          "seat": 3,
+          "restoreMs": 24.02,
+          "state": {
+            "frozenEvents": 2,
+            "raf": 529,
+            "resumedEvents": 2,
+            "scrollY": 320,
+            "timer": 88,
+            "val": "edited-by-agent-3",
+            "vis": "visible"
+          },
+          "timerDeltaDuringFreeze": 1,
+          "rafDeltaDuringFreeze": 4,
+          "timersPausedWhileFrozen": true
+        }
+      ],
+      "snapshotTimesMs": [
+        4.99,
+        3.31
+      ],
+      "recreateResults": [
+        {
+          "seat": 2,
+          "restoreMs": 122.23,
+          "verify": {
+            "cookieKept": true,
+            "scrollY": 320,
+            "val": "edited-by-agent-2"
+          }
+        },
+        {
+          "seat": 3,
+          "restoreMs": 109.43,
+          "verify": {
+            "cookieKept": true,
+            "scrollY": 320,
+            "val": "edited-by-agent-3"
+          }
+        }
+      ],
+      "memoryMiB": {
+        "glassOnly3Wins": {
+          "totalMiB": 138.4,
+          "rssSumMiB": 382.9,
+          "nproc": 4,
+          "byType": {
+            "browser": 1,
+            "renderer": 1,
+            "utility": 1,
+            "gpu-process": 1
+          },
+          "processes": [
+            {
+              "pid": 57526,
+              "type": "browser",
+              "fpMiB": 41,
+              "rssMiB": 150.6
+            },
+            {
+              "pid": 57530,
+              "type": "renderer",
+              "fpMiB": 22.3,
+              "rssMiB": 96.3
+            },
+            {
+              "pid": 57529,
+              "type": "utility",
+              "fpMiB": 7,
+              "rssMiB": 50
+            },
+            {
+              "pid": 57528,
+              "type": "gpu-process",
+              "fpMiB": 68.1,
+              "rssMiB": 85.9
+            }
+          ]
+        },
+        "all3Lod2": {
+          "totalMiB": 358.1,
+          "rssSumMiB": 778,
+          "nproc": 7,
+          "byType": {
+            "browser": 1,
+            "renderer": 4,
+            "utility": 1,
+            "gpu-process": 1
+          },
+          "processes": [
+            {
+              "pid": 57526,
+              "type": "browser",
+              "fpMiB": 46.9,
+              "rssMiB": 157.6
+            },
+            {
+              "pid": 57545,
+              "type": "renderer",
+              "fpMiB": 49.3,
+              "rssMiB": 126.3
+            },
+            {
+              "pid": 57544,
+              "type": "renderer",
+              "fpMiB": 49.2,
+              "rssMiB": 126.2
+            },
+            {
+              "pid": 57543,
+              "type": "renderer",
+              "fpMiB": 49.4,
+              "rssMiB": 126.3
+            },
+            {
+              "pid": 57530,
+              "type": "renderer",
+              "fpMiB": 22.3,
+              "rssMiB": 96.3
+            },
+            {
+              "pid": 57529,
+              "type": "utility",
+              "fpMiB": 7.9,
+              "rssMiB": 51.5
+            },
+            {
+              "pid": 57528,
+              "type": "gpu-process",
+              "fpMiB": 133,
+              "rssMiB": 93.8
+            }
+          ]
+        },
+        "oneLod2_twoLod1": {
+          "totalMiB": 360.3,
+          "rssSumMiB": 779.1,
+          "nproc": 7,
+          "byType": {
+            "browser": 1,
+            "renderer": 4,
+            "utility": 1,
+            "gpu-process": 1
+          },
+          "processes": [
+            {
+              "pid": 57526,
+              "type": "browser",
+              "fpMiB": 47.8,
+              "rssMiB": 158.5
+            },
+            {
+              "pid": 57545,
+              "type": "renderer",
+              "fpMiB": 49.3,
+              "rssMiB": 126.3
+            },
+            {
+              "pid": 57544,
+              "type": "renderer",
+              "fpMiB": 49.2,
+              "rssMiB": 126.2
+            },
+            {
+              "pid": 57543,
+              "type": "renderer",
+              "fpMiB": 49.3,
+              "rssMiB": 126.2
+            },
+            {
+              "pid": 57530,
+              "type": "renderer",
+              "fpMiB": 22.4,
+              "rssMiB": 96.5
+            },
+            {
+              "pid": 57529,
+              "type": "utility",
+              "fpMiB": 7.9,
+              "rssMiB": 51.5
+            },
+            {
+              "pid": 57528,
+              "type": "gpu-process",
+              "fpMiB": 134.4,
+              "rssMiB": 93.8
+            }
+          ]
+        },
+        "lod0_frozen": {
+          "totalMiB": 341.3,
+          "rssSumMiB": 638.8,
+          "nproc": 7,
+          "byType": {
+            "browser": 1,
+            "renderer": 4,
+            "utility": 1,
+            "gpu-process": 1
+          },
+          "processes": [
+            {
+              "pid": 57526,
+              "type": "browser",
+              "fpMiB": 48.5,
+              "rssMiB": 142.7
+            },
+            {
+              "pid": 57545,
+              "type": "renderer",
+              "fpMiB": 50.1,
+              "rssMiB": 98.2
+            },
+            {
+              "pid": 57544,
+              "type": "renderer",
+              "fpMiB": 50,
+              "rssMiB": 100.1
+            },
+            {
+              "pid": 57543,
+              "type": "renderer",
+              "fpMiB": 49.4,
+              "rssMiB": 95.6
+            },
+            {
+              "pid": 57530,
+              "type": "renderer",
+              "fpMiB": 22.3,
+              "rssMiB": 81.8
+            },
+            {
+              "pid": 57529,
+              "type": "utility",
+              "fpMiB": 7.8,
+              "rssMiB": 44.5
+            },
+            {
+              "pid": 57528,
+              "type": "gpu-process",
+              "fpMiB": 113.1,
+              "rssMiB": 76
+            }
+          ]
+        },
+        "lod0_frozen_gc_pressure": {
+          "totalMiB": 305.4,
+          "rssSumMiB": 642.7,
+          "nproc": 7,
+          "byType": {
+            "browser": 1,
+            "renderer": 4,
+            "utility": 1,
+            "gpu-process": 1
+          },
+          "processes": [
+            {
+              "pid": 57526,
+              "type": "browser",
+              "fpMiB": 48.6,
+              "rssMiB": 144.1
+            },
+            {
+              "pid": 57545,
+              "type": "renderer",
+              "fpMiB": 47,
+              "rssMiB": 97.7
+            },
+            {
+              "pid": 57544,
+              "type": "renderer",
+              "fpMiB": 46.9,
+              "rssMiB": 99.8
+            },
+            {
+              "pid": 57543,
+              "type": "renderer",
+              "fpMiB": 49.6,
+              "rssMiB": 96.6
+            },
+            {
+              "pid": 57530,
+              "type": "renderer",
+              "fpMiB": 22.4,
+              "rssMiB": 83.1
+            },
+            {
+              "pid": 57529,
+              "type": "utility",
+              "fpMiB": 7.9,
+              "rssMiB": 45.2
+            },
+            {
+              "pid": 57528,
+              "type": "gpu-process",
+              "fpMiB": 83.1,
+              "rssMiB": 76.2
+            }
+          ]
+        },
+        "after_unfreeze": {
+          "totalMiB": 377.1,
+          "rssSumMiB": 652.6,
+          "nproc": 7,
+          "byType": {
+            "browser": 1,
+            "renderer": 4,
+            "utility": 1,
+            "gpu-process": 1
+          },
+          "processes": [
+            {
+              "pid": 57526,
+              "type": "browser",
+              "fpMiB": 47.2,
+              "rssMiB": 144.5
+            },
+            {
+              "pid": 57545,
+              "type": "renderer",
+              "fpMiB": 47.5,
+              "rssMiB": 98.5
+            },
+            {
+              "pid": 57544,
+              "type": "renderer",
+              "fpMiB": 47.3,
+              "rssMiB": 100.4
+            },
+            {
+              "pid": 57543,
+              "type": "renderer",
+              "fpMiB": 49.6,
+              "rssMiB": 96.7
+            },
+            {
+              "pid": 57530,
+              "type": "renderer",
+              "fpMiB": 22.5,
+              "rssMiB": 83.3
+            },
+            {
+              "pid": 57529,
+              "type": "utility",
+              "fpMiB": 7.9,
+              "rssMiB": 45.2
+            },
+            {
+              "pid": 57528,
+              "type": "gpu-process",
+              "fpMiB": 155.2,
+              "rssMiB": 84
+            }
+          ]
+        },
+        "lod0_destroyed": {
+          "totalMiB": 202.8,
+          "rssSumMiB": 455.3,
+          "nproc": 5,
+          "byType": {
+            "browser": 1,
+            "renderer": 2,
+            "utility": 1,
+            "gpu-process": 1
+          },
+          "processes": [
+            {
+              "pid": 57526,
+              "type": "browser",
+              "fpMiB": 47.2,
+              "rssMiB": 145.4
+            },
+            {
+              "pid": 57543,
+              "type": "renderer",
+              "fpMiB": 50.1,
+              "rssMiB": 98.2
+            },
+            {
+              "pid": 57530,
+              "type": "renderer",
+              "fpMiB": 22.5,
+              "rssMiB": 83.3
+            },
+            {
+              "pid": 57529,
+              "type": "utility",
+              "fpMiB": 7.7,
+              "rssMiB": 45.5
+            },
+            {
+              "pid": 57528,
+              "type": "gpu-process",
+              "fpMiB": 75.4,
+              "rssMiB": 82.9
+            }
+          ]
+        },
+        "after_recreate": {
+          "totalMiB": 379.6,
+          "rssSumMiB": 715.7,
+          "nproc": 7,
+          "byType": {
+            "browser": 1,
+            "renderer": 4,
+            "utility": 1,
+            "gpu-process": 1
+          },
+          "processes": [
+            {
+              "pid": 57526,
+              "type": "browser",
+              "fpMiB": 47.8,
+              "rssMiB": 149.2
+            },
+            {
+              "pid": 57626,
+              "type": "renderer",
+              "fpMiB": 49.9,
+              "rssMiB": 127.3
+            },
+            {
+              "pid": 57625,
+              "type": "renderer",
+              "fpMiB": 49.9,
+              "rssMiB": 127.3
+            },
+            {
+              "pid": 57543,
+              "type": "renderer",
+              "fpMiB": 50.1,
+              "rssMiB": 98.2
+            },
+            {
+              "pid": 57530,
+              "type": "renderer",
+              "fpMiB": 22.6,
+              "rssMiB": 83.4
+            },
+            {
+              "pid": 57529,
+              "type": "utility",
+              "fpMiB": 7.9,
+              "rssMiB": 46
+            },
+            {
+              "pid": 57528,
+              "type": "gpu-process",
+              "fpMiB": 151.4,
+              "rssMiB": 84.3
+            }
+          ]
+        }
+      },
+      "deltasMiB": {
+        "lod2_to_lod1_2seats": 2.2,
+        "lod1_to_frozen_2seats": -19,
+        "lod1_to_frozen_pressure_2seats": -54.9,
+        "lod1_to_destroyed_2seats": -157.5
+      }
+    },
+    "real": {
+      "label": "real",
+      "urls": [
+        "https://en.wikipedia.org/wiki/Macintosh",
+        "https://github.com/electron/electron",
+        "https://news.ycombinator.com"
+      ],
+      "glassRendererSharing": {
+        "glassPids": [
+          57642,
+          57642,
+          57642
+        ],
+        "uniqueGlassRenderers": 1,
+        "seatPids": [
+          57655,
+          57656,
+          57661
+        ],
+        "uniqueSeatRenderers": 3
+      },
+      "lod1SwitchMs": [
+        1.03,
+        0.63
+      ],
+      "lod1Check": null,
+      "freezeProbe": [
+        {
+          "seat": 2,
+          "freezeWhileVisible": {
+            "ok": true
+          },
+          "visAfterSetVisibleFalse": "visible",
+          "visAfterRemoveChildView": "visible",
+          "mode": "parked_hidden_win",
+          "visAfterParkingHiddenWin": "visible",
+          "freezeResult": {
+            "ok": true
+          },
+          "freezeCallMs": 0.62
+        },
+        {
+          "seat": 3,
+          "freezeWhileVisible": {
+            "ok": true
+          },
+          "visAfterSetVisibleFalse": "visible",
+          "visAfterRemoveChildView": "visible",
+          "mode": "parked_hidden_win",
+          "visAfterParkingHiddenWin": "visible",
+          "freezeResult": {
+            "ok": true
+          },
+          "freezeCallMs": 0.18
+        }
+      ],
+      "gcPressureNotes": [
+        {
+          "seat": 2,
+          "ok": true,
+          "ms": 588.99
+        },
+        {
+          "seat": 3,
+          "ok": true,
+          "ms": 323.41
+        }
+      ],
+      "unfreezeResults": [
+        {
+          "seat": 2,
+          "restoreMs": 9.98,
+          "state": {
+            "title": "GitHub - electron/electron: :electron: Build cross-platform desktop apps with JavaScript, HTML, and CSS · GitHub",
+            "vis": "visible"
+          },
+          "timerDeltaDuringFreeze": null,
+          "rafDeltaDuringFreeze": null,
+          "timersPausedWhileFrozen": null
+        },
+        {
+          "seat": 3,
+          "restoreMs": 8.93,
+          "state": {
+            "title": "Hacker News",
+            "vis": "visible"
+          },
+          "timerDeltaDuringFreeze": null,
+          "rafDeltaDuringFreeze": null,
+          "timersPausedWhileFrozen": null
+        }
+      ],
+      "snapshotTimesMs": [
+        0.47,
+        2.78
+      ],
+      "recreateResults": [
+        {
+          "seat": 2,
+          "restoreMs": 1501.78,
+          "verify": {
+            "scrollY": 0,
+            "title": "GitHub - electron/electron: :electron: Build cross-platform desktop apps with JavaScript, HTML, and CSS · GitHub"
+          }
+        },
+        {
+          "seat": 3,
+          "restoreMs": 900.61,
+          "verify": {
+            "scrollY": 0,
+            "title": "Hacker News"
+          }
+        }
+      ],
+      "memoryMiB": {
+        "glassOnly3Wins": {
+          "totalMiB": 154.5,
+          "rssSumMiB": 378.5,
+          "nproc": 4,
+          "byType": {
+            "browser": 1,
+            "renderer": 1,
+            "utility": 1,
+            "gpu-process": 1
+          },
+          "processes": [
+            {
+              "pid": 57526,
+              "type": "browser",
+              "fpMiB": 48.8,
+              "rssMiB": 152.8
+            },
+            {
+              "pid": 57642,
+              "type": "renderer",
+              "fpMiB": 22.5,
+              "rssMiB": 97.5
+            },
+            {
+              "pid": 57529,
+              "type": "utility",
+              "fpMiB": 7.6,
+              "rssMiB": 46
+            },
+            {
+              "pid": 57528,
+              "type": "gpu-process",
+              "fpMiB": 75.6,
+              "rssMiB": 82.2
+            }
+          ]
+        },
+        "all3Lod2": {
+          "totalMiB": 518.1,
+          "rssSumMiB": 873.9,
+          "nproc": 7,
+          "byType": {
+            "browser": 1,
+            "renderer": 4,
+            "utility": 1,
+            "gpu-process": 1
+          },
+          "processes": [
+            {
+              "pid": 57526,
+              "type": "browser",
+              "fpMiB": 55.7,
+              "rssMiB": 160
+            },
+            {
+              "pid": 57661,
+              "type": "renderer",
+              "fpMiB": 21.1,
+              "rssMiB": 96.1
+            },
+            {
+              "pid": 57656,
+              "type": "renderer",
+              "fpMiB": 123.2,
+              "rssMiB": 222.8
+            },
+            {
+              "pid": 57655,
+              "type": "renderer",
+              "fpMiB": 103.3,
+              "rssMiB": 149.1
+            },
+            {
+              "pid": 57642,
+              "type": "renderer",
+              "fpMiB": 22.4,
+              "rssMiB": 85.1
+            },
+            {
+              "pid": 57529,
+              "type": "utility",
+              "fpMiB": 18.8,
+              "rssMiB": 65.8
+            },
+            {
+              "pid": 57528,
+              "type": "gpu-process",
+              "fpMiB": 173.5,
+              "rssMiB": 95
+            }
+          ]
+        },
+        "oneLod2_twoLod1": {
+          "totalMiB": 476.7,
+          "rssSumMiB": 817.3,
+          "nproc": 7,
+          "byType": {
+            "browser": 1,
+            "renderer": 4,
+            "utility": 1,
+            "gpu-process": 1
+          },
+          "processes": [
+            {
+              "pid": 57526,
+              "type": "browser",
+              "fpMiB": 56.6,
+              "rssMiB": 156.5
+            },
+            {
+              "pid": 57661,
+              "type": "renderer",
+              "fpMiB": 21.1,
+              "rssMiB": 86.5
+            },
+            {
+              "pid": 57656,
+              "type": "renderer",
+              "fpMiB": 123.2,
+              "rssMiB": 188.1
+            },
+            {
+              "pid": 57655,
+              "type": "renderer",
+              "fpMiB": 103.5,
+              "rssMiB": 148.5
+            },
+            {
+              "pid": 57642,
+              "type": "renderer",
+              "fpMiB": 22.5,
+              "rssMiB": 85.6
+            },
+            {
+              "pid": 57529,
+              "type": "utility",
+              "fpMiB": 18.8,
+              "rssMiB": 60.2
+            },
+            {
+              "pid": 57528,
+              "type": "gpu-process",
+              "fpMiB": 131,
+              "rssMiB": 91.9
+            }
+          ]
+        },
+        "lod0_frozen": {
+          "totalMiB": 460.2,
+          "rssSumMiB": 815,
+          "nproc": 7,
+          "byType": {
+            "browser": 1,
+            "renderer": 4,
+            "utility": 1,
+            "gpu-process": 1
+          },
+          "processes": [
+            {
+              "pid": 57526,
+              "type": "browser",
+              "fpMiB": 57.7,
+              "rssMiB": 157.5
+            },
+            {
+              "pid": 57661,
+              "type": "renderer",
+              "fpMiB": 21.1,
+              "rssMiB": 85.5
+            },
+            {
+              "pid": 57656,
+              "type": "renderer",
+              "fpMiB": 123.5,
+              "rssMiB": 189.5
+            },
+            {
+              "pid": 57655,
+              "type": "renderer",
+              "fpMiB": 104,
+              "rssMiB": 148.9
+            },
+            {
+              "pid": 57642,
+              "type": "renderer",
+              "fpMiB": 22.5,
+              "rssMiB": 86
+            },
+            {
+              "pid": 57529,
+              "type": "utility",
+              "fpMiB": 18.8,
+              "rssMiB": 60.3
+            },
+            {
+              "pid": 57528,
+              "type": "gpu-process",
+              "fpMiB": 112.6,
+              "rssMiB": 87.3
+            }
+          ]
+        },
+        "lod0_frozen_gc_pressure": {
+          "totalMiB": 418.7,
+          "rssSumMiB": 806.4,
+          "nproc": 7,
+          "byType": {
+            "browser": 1,
+            "renderer": 4,
+            "utility": 1,
+            "gpu-process": 1
+          },
+          "processes": [
+            {
+              "pid": 57526,
+              "type": "browser",
+              "fpMiB": 56.1,
+              "rssMiB": 151
+            },
+            {
+              "pid": 57661,
+              "type": "renderer",
+              "fpMiB": 21.2,
+              "rssMiB": 89.8
+            },
+            {
+              "pid": 57656,
+              "type": "renderer",
+              "fpMiB": 108.8,
+              "rssMiB": 187.2
+            },
+            {
+              "pid": 57655,
+              "type": "renderer",
+              "fpMiB": 104.4,
+              "rssMiB": 149
+            },
+            {
+              "pid": 57642,
+              "type": "renderer",
+              "fpMiB": 22.5,
+              "rssMiB": 86
+            },
+            {
+              "pid": 57529,
+              "type": "utility",
+              "fpMiB": 18.8,
+              "rssMiB": 59.4
+            },
+            {
+              "pid": 57528,
+              "type": "gpu-process",
+              "fpMiB": 86.9,
+              "rssMiB": 83.9
+            }
+          ]
+        },
+        "after_unfreeze": {
+          "totalMiB": 471,
+          "rssSumMiB": 818,
+          "nproc": 7,
+          "byType": {
+            "browser": 1,
+            "renderer": 4,
+            "utility": 1,
+            "gpu-process": 1
+          },
+          "processes": [
+            {
+              "pid": 57526,
+              "type": "browser",
+              "fpMiB": 56.8,
+              "rssMiB": 152
+            },
+            {
+              "pid": 57661,
+              "type": "renderer",
+              "fpMiB": 21.8,
+              "rssMiB": 91.6
+            },
+            {
+              "pid": 57656,
+              "type": "renderer",
+              "fpMiB": 108.8,
+              "rssMiB": 188.3
+            },
+            {
+              "pid": 57655,
+              "type": "renderer",
+              "fpMiB": 104.6,
+              "rssMiB": 149.2
+            },
+            {
+              "pid": 57642,
+              "type": "renderer",
+              "fpMiB": 22.6,
+              "rssMiB": 86.2
+            },
+            {
+              "pid": 57529,
+              "type": "utility",
+              "fpMiB": 18.8,
+              "rssMiB": 59.4
+            },
+            {
+              "pid": 57528,
+              "type": "gpu-process",
+              "fpMiB": 137.8,
+              "rssMiB": 91.3
+            }
+          ]
+        },
+        "lod0_destroyed": {
+          "totalMiB": 268.7,
+          "rssSumMiB": 532.9,
+          "nproc": 5,
+          "byType": {
+            "browser": 1,
+            "renderer": 2,
+            "utility": 1,
+            "gpu-process": 1
+          },
+          "processes": [
+            {
+              "pid": 57526,
+              "type": "browser",
+              "fpMiB": 56.4,
+              "rssMiB": 152.9
+            },
+            {
+              "pid": 57655,
+              "type": "renderer",
+              "fpMiB": 104.9,
+              "rssMiB": 149.6
+            },
+            {
+              "pid": 57642,
+              "type": "renderer",
+              "fpMiB": 22.6,
+              "rssMiB": 86.2
+            },
+            {
+              "pid": 57529,
+              "type": "utility",
+              "fpMiB": 18.6,
+              "rssMiB": 59.3
+            },
+            {
+              "pid": 57528,
+              "type": "gpu-process",
+              "fpMiB": 66.2,
+              "rssMiB": 85
+            }
+          ]
+        },
+        "after_recreate": {
+          "totalMiB": 487.3,
+          "rssSumMiB": 884.2,
+          "nproc": 7,
+          "byType": {
+            "browser": 1,
+            "renderer": 4,
+            "utility": 1,
+            "gpu-process": 1
+          },
+          "processes": [
+            {
+              "pid": 57526,
+              "type": "browser",
+              "fpMiB": 56.9,
+              "rssMiB": 154.6
+            },
+            {
+              "pid": 57758,
+              "type": "renderer",
+              "fpMiB": 21,
+              "rssMiB": 95.7
+            },
+            {
+              "pid": 57749,
+              "type": "renderer",
+              "fpMiB": 129.3,
+              "rssMiB": 236.3
+            },
+            {
+              "pid": 57655,
+              "type": "renderer",
+              "fpMiB": 105.4,
+              "rssMiB": 149.8
+            },
+            {
+              "pid": 57642,
+              "type": "renderer",
+              "fpMiB": 22.9,
+              "rssMiB": 90.4
+            },
+            {
+              "pid": 57529,
+              "type": "utility",
+              "fpMiB": 19,
+              "rssMiB": 65.4
+            },
+            {
+              "pid": 57528,
+              "type": "gpu-process",
+              "fpMiB": 132.8,
+              "rssMiB": 92
+            }
+          ]
+        }
+      },
+      "deltasMiB": {
+        "lod2_to_lod1_2seats": -41.4,
+        "lod1_to_frozen_2seats": -16.5,
+        "lod1_to_frozen_pressure_2seats": -58,
+        "lod1_to_destroyed_2seats": -208
+      }
+    }
+  }
+}

@@ -1,0 +1,304 @@
+version Chrome/159.0.8154.108 headless= true
+[mem] baseline about:blank: TOTAL phys_footprint=208.3 MiB  RSS-sum=856.8 MiB  nproc=10
+  47436 fp=   50.5MiB rss=  189.7MiB  pg-chrome-prof-1797595321364 --remote-debugging-pi
+  47452 fp=   15.6MiB rss=   76.6MiB  renderer
+  47451 fp=   14.8MiB rss=   73.3MiB  renderer
+  47450 fp=   15.0MiB rss=   73.5MiB  renderer
+  47449 fp=   13.5MiB rss=   78.5MiB  renderer
+  47448 fp=   11.7MiB rss=   60.8MiB  renderer
+  47447 fp=   26.1MiB rss=  108.4MiB  renderer
+  47445 fp=    5.8MiB rss=   36.6MiB  utility
+  47444 fp=   13.2MiB rss=   60.4MiB  utility
+  47443 fp=   42.0MiB rss=   99.0MiB  gpu-process
+TOTAL phys_footprint=208.3 MiB  RSS-sum=856.8 MiB  nproc=10
+
+[mem] +1 context test page: TOTAL phys_footprint=281.0 MiB  RSS-sum=1165.4 MiB  nproc=13
+dragIntercepted= true fileChooserOpened= true dialog= alert
+PAGE LOG:
+mousedown trusted=true tgt=t hasFocus=true vis=visible
+focus trusted=true tgt=t hasFocus=true vis=visible
+mouseup trusted=true tgt=t hasFocus=true vis=visible
+click trusted=true tgt=t hasFocus=true vis=visible
+keydown trusted=true tgt=t key=a hasFocus=true vis=visible
+input trusted=true tgt=t hasFocus=true vis=visible
+keyup trusted=true tgt=t key=a hasFocus=true vis=visible
+compositionstart trusted=true tgt=t hasFocus=true vis=visible
+input trusted=true tgt=t hasFocus=true vis=visible
+input trusted=true tgt=t hasFocus=true vis=visible
+compositionend trusted=false tgt=t hasFocus=true vis=visible
+mousedown trusted=true tgt=c hasFocus=true vis=visible
+blur trusted=true tgt=t hasFocus=true vis=visible
+mouseup trusted=true tgt=c hasFocus=true vis=visible
+click trusted=true tgt=c hasFocus=true vis=visible
+canvas click trusted=true 100,30
+mousedown trusted=true tgt=drag hasFocus=true vis=visible
+dragstart trusted=true
+drop trusted=true
+mouseup trusted=true tgt=drop hasFocus=true vis=visible
+mousedown trusted=true tgt=f hasFocus=true vis=visible
+focus trusted=true tgt=f hasFocus=true vis=visible
+mouseup trusted=true tgt=f hasFocus=true vis=visible
+click trusted=true tgt=f hasFocus=true vis=visible
+input trusted=true tgt=f hasFocus=true vis=visible
+file change page.html
+alert returned
+input value= a你好
+screencast: 168 frames/3s, avg 56.4 KiB/frame (jpeg q70, default viewport)
+[mem] after screencast: TOTAL phys_footprint=293.1 MiB  RSS-sum=1034.9 MiB  nproc=13
+[mem] +2 contexts (https://en.wikipedia.org/wiki/Macintosh): TOTAL phys_footprint=461.1 MiB  RSS-sum=1414.2 MiB  nproc=16
+[mem] +3 contexts (https://github.com/electron/electron): TOTAL phys_footprint=574.4 MiB  RSS-sum=1774.9 MiB  nproc=21
+[mem] +4 contexts (https://news.ycombinator.com): TOTAL phys_footprint=652.2 MiB  RSS-sum=1791.5 MiB  nproc=21
+[mem] after disposing ctx1: TOTAL phys_footprint=593.7 MiB  RSS-sum=1566.6 MiB  nproc=18
+electron 40.10.3 chrome 144.0.7559.236
+front before: "LSDisplayName"="Antigravity"
+2026-12-18 20:02:40.119 Electron[47613:43376644] representedObject is not a WeakPtrToElectronMenuModelAsNSObject
+front after showInactive: "LSDisplayName"="Antigravity" win.isFocused= true isVisible= true
+[mem] shell only (glass window, no seat): TOTAL phys_footprint=106.3 MiB  RSS-sum=374.4 MiB  nproc=6
+front after load: "LSDisplayName"="Antigravity" win.isFocused= true
+[mem] +1 seat test page: TOTAL phys_footprint=136.8 MiB  RSS-sum=478.0 MiB  nproc=7
+dragIntercepted= true fileChooserOpened= true dialog= alert
+front after all input: "LSDisplayName"="Electron" win.isFocused= false wc.isFocused= false
+PAGE LOG:
+--- CDP phase ---
+mousedown trusted=true tgt=t hasFocus=true vis=visible
+focus trusted=true tgt=t hasFocus=true vis=visible
+mouseup trusted=true tgt=t hasFocus=true vis=visible
+click trusted=true tgt=t hasFocus=true vis=visible
+keydown trusted=true tgt=t key=a hasFocus=true vis=visible
+input trusted=true tgt=t hasFocus=true vis=visible
+keyup trusted=true tgt=t key=a hasFocus=true vis=visible
+compositionstart trusted=true tgt=t hasFocus=true vis=visible
+input trusted=true tgt=t hasFocus=true vis=visible
+input trusted=true tgt=t hasFocus=true vis=visible
+compositionend trusted=false tgt=t hasFocus=true vis=visible
+mousedown trusted=true tgt=c hasFocus=true vis=visible
+blur trusted=true tgt=t hasFocus=true vis=visible
+mouseup trusted=true tgt=c hasFocus=true vis=visible
+click trusted=true tgt=c hasFocus=true vis=visible
+canvas click trusted=true 100,30
+mousedown trusted=true tgt=drag hasFocus=true vis=visible
+dragstart trusted=true
+drop trusted=true
+mouseup trusted=true tgt=drop hasFocus=true vis=visible
+mousedown trusted=true tgt=f hasFocus=true vis=visible
+focus trusted=true tgt=f hasFocus=true vis=visible
+mouseup trusted=true tgt=f hasFocus=true vis=visible
+click trusted=true tgt=f hasFocus=true vis=visible
+input trusted=true tgt=f hasFocus=true vis=visible
+file change page.html
+alert returned
+blur trusted=true tgt=f hasFocus=false vis=visible
+window.blur
+--- sendInputEvent phase ---
+mousedown trusted=true tgt=b hasFocus=false vis=visible
+mouseup trusted=true tgt=b hasFocus=false vis=visible
+click trusted=true tgt=b hasFocus=false vis=visible
+keydown trusted=true tgt=b key=b hasFocus=false vis=visible
+keyup trusted=true tgt=b key=b hasFocus=false vis=visible
+input value= a你好  visibility= visible  hasFocus= false
+capturePage 320x110 ms= 231 size= { width: 640, height: 220 }
+[mem] after input: TOTAL phys_footprint=206.0 MiB  RSS-sum=457.9 MiB  nproc=7
+[mem] +2 seats (https://en.wikipedia.org/wiki/Macintosh): TOTAL phys_footprint=306.3 MiB  RSS-sum=634.5 MiB  nproc=8
+[mem] +3 seats (https://github.com/electron/electron): TOTAL phys_footprint=504.7 MiB  RSS-sum=810.6 MiB  nproc=9
+[mem] +4 seats (https://news.ycombinator.com): TOTAL phys_footprint=531.8 MiB  RSS-sum=764.9 MiB  nproc=10
+metrics: Browser:129MB GPU:72MB Utility:48MB Tab:67MB Tab:86MB Tab:106MB Tab:99MB Tab:85MB
+raf/s while visible: 121
+raf/s while window hidden (backgroundThrottling:false): 122
+front at end: "LSDisplayName"="Antigravity"
+front before: Safari浏览器
+front after orderFrontRegardless: Antigravity panel.isKey= true NSApp.isActive= true
+[mem] shell only (panel + empty WKWebView): TOTAL phys_footprint=32.1 MiB  RSS-sum=88.8 MiB  nproc=5
+front after load: Antigravity panel.isKey= true
+[mem] +1 seat test page: TOTAL phys_footprint=79.8 MiB  RSS-sum=158.0 MiB  nproc=6
+  49047 fp=   17.1MiB rss=   66.8MiB  GlassWK
+  49064 fp=    9.9MiB rss=   16.0MiB  mem.py 49047 49053 49054 49060
+  49065 fp=    0.0MiB rss=    1.7MiB  ps -axo pid=,ppid=,rss=,command=
+  49053 fp=   17.4MiB rss=   27.0MiB  com.apple.WebKit.GPU
+  49054 fp=    6.0MiB rss=   14.9MiB  com.apple.WebKit.Networking
+  49060 fp=   29.4MiB rss=   31.6MiB  com.apple.WebKit.WebContent
+TOTAL phys_footprint=79.8 MiB  RSS-sum=158.0 MiB  nproc=6
+
+WKUIDelegate alert intercepted: hi
+WKUIDelegate file chooser intercepted -> injecting page.html
+front after input: Antigravity panel.isKey= true NSApp.isActive= true
+PAGE LOG:
+--- NSEvent phase (panel non-key) ---
+mousedown trusted=true tgt=t hasFocus=true vis=visible
+focus trusted=true tgt=t hasFocus=true vis=visible
+mouseup trusted=true tgt=t hasFocus=true vis=visible
+click trusted=true tgt=t hasFocus=true vis=visible
+keydown trusted=true tgt=t key=a hasFocus=true vis=visible
+input trusted=true tgt=t hasFocus=true vis=visible
+--- JS-synth phase ---
+click trusted=false tgt=b hasFocus=true vis=visible
+keyup trusted=true tgt=t key=a hasFocus=true vis=visible
+mousedown trusted=true tgt=c hasFocus=true vis=visible
+blur trusted=true tgt=t hasFocus=true vis=visible
+mouseup trusted=true tgt=c hasFocus=true vis=visible
+click trusted=true tgt=c hasFocus=true vis=visible
+canvas click trusted=true 100,30
+mousedown trusted=true tgt=f hasFocus=true vis=visible
+mouseup trusted=true tgt=f hasFocus=true vis=visible
+click trusted=true tgt=f hasFocus=true vis=visible
+input trusted=true tgt=f hasFocus=true vis=visible
+file change page.html
+VALUE=a vis=visible hasFocus=true
+[mem] +2 seats (https://en.wikipedia.org/wiki/Macintosh): TOTAL phys_footprint=194.8 MiB  RSS-sum=318.5 MiB  nproc=7
+[mem] +3 seats (https://github.com/electron/electron): TOTAL phys_footprint=465.2 MiB  RSS-sum=520.7 MiB  nproc=8
+[mem] +4 seats (https://news.ycombinator.com): TOTAL phys_footprint=467.4 MiB  RSS-sum=583.7 MiB  nproc=11
+  49047 fp=   21.5MiB rss=   70.0MiB  GlassWK
+  49132 fp=    9.9MiB rss=   16.0MiB  mem.py 49047 49053 49054 49060 49073 49093 49108 4
+  49133 fp=    0.0MiB rss=    1.7MiB  ps -axo pid=,ppid=,rss=,command=
+  49053 fp=   24.8MiB rss=   36.6MiB  com.apple.WebKit.GPU
+  49054 fp=   26.0MiB rss=   27.3MiB  com.apple.WebKit.Networking
+  49060 fp=   23.1MiB rss=   25.2MiB  com.apple.WebKit.WebContent
+  49073 fp=  108.3MiB rss=   88.0MiB  com.apple.WebKit.WebContent
+  49093 fp=  185.7MiB rss=  185.4MiB  com.apple.WebKit.WebContent
+  49108 fp=   31.6MiB rss=   28.1MiB  com.apple.WebKit.WebContent
+  49126 fp=   28.2MiB rss=   58.2MiB  com.apple.WebKit.WebContent
+  49128 fp=    8.3MiB rss=   47.2MiB  com.apple.WebKit.WebContent
+TOTAL phys_footprint=467.4 MiB  RSS-sum=583.7 MiB  nproc=11
+
+takeSnapshot 320x110 ms= 0 (320.0, 110.0)
+front at end: Safari浏览器
+front before: Antigravity
+front after orderFrontRegardless: Antigravity panel.isKey= false NSApp.isActive= false
+[mem] shell only (panel + empty WKWebView): TOTAL phys_footprint=32.9 MiB  RSS-sum=87.6 MiB  nproc=5
+front after load: Antigravity panel.isKey= false
+[mem] +1 seat test page: TOTAL phys_footprint=75.0 MiB  RSS-sum=163.8 MiB  nproc=6
+  49616 fp=   17.8MiB rss=   64.5MiB  GlassWK
+  49631 fp=    9.6MiB rss=   16.2MiB  mem.py 49616 49620 49621 49628
+  49632 fp=    0.0MiB rss=    1.7MiB  ps -axo pid=,ppid=,rss=,command=
+  49620 fp=   12.1MiB rss=   29.3MiB  com.apple.WebKit.GPU
+  49621 fp=    5.8MiB rss=   16.5MiB  com.apple.WebKit.Networking
+  49628 fp=   29.6MiB rss=   35.6MiB  com.apple.WebKit.WebContent
+TOTAL phys_footprint=75.0 MiB  RSS-sum=163.8 MiB  nproc=6
+
+front after click+key+ime: Antigravity isKey= false active= false
+2026-12-18 20:09:27.393 GlassWK[49616:43392045] CFPasteboardSetExpirationDate returns error: Pasteboard already has contents.
+WKUIDelegate alert intercepted: hi
+front after input: Antigravity panel.isKey= false NSApp.isActive= false
+PAGE LOG:
+--- NSEvent phase (panel non-key) ---
+mousedown trusted=true tgt=t hasFocus=false vis=visible
+focus trusted=true tgt=t hasFocus=false vis=visible
+mouseup trusted=true tgt=t hasFocus=false vis=visible
+click trusted=true tgt=t hasFocus=false vis=visible
+keydown trusted=true tgt=t key=a hasFocus=false vis=visible
+input trusted=true tgt=t hasFocus=false vis=visible
+compositionstart trusted=true tgt=t hasFocus=false vis=visible
+input trusted=true tgt=t hasFocus=false vis=visible
+input trusted=true tgt=t hasFocus=false vis=visible
+input trusted=true tgt=t hasFocus=false vis=visible
+compositionend trusted=true tgt=t hasFocus=false vis=visible
+mousedown trusted=true tgt=c hasFocus=false vis=visible
+blur trusted=true tgt=t hasFocus=false vis=visible
+--- JS-synth phase ---
+click trusted=false tgt=b hasFocus=false vis=visible
+keyup trusted=true tgt=BODY key=a hasFocus=false vis=visible
+mouseup trusted=true tgt=c hasFocus=false vis=visible
+click trusted=true tgt=c hasFocus=false vis=visible
+canvas click trusted=true 100,30
+mousedown trusted=true tgt=drag hasFocus=false vis=visible
+dragstart trusted=true
+VALUE=a你好 vis=visible hasFocus=false
+takeSnapshot 320x110 ms= 1 (320.0, 110.0)
+front at end: Antigravity
+front before: "LSDisplayName"="Antigravity"
+front after showInactive: "LSDisplayName"="Antigravity" win.isFocused= true isVisible= true
+front after load: "LSDisplayName"="Antigravity" win.isFocused= false
+front after click+type+ime: "LSDisplayName"="Antigravity"
+front after drag: "LSDisplayName"="Antigravity"
+front after filechooser: "LSDisplayName"="Antigravity"
+front after alert#0: "LSDisplayName"="Electron" win.isFocused= false
+front after alert#1: "LSDisplayName"="Electron" win.isFocused= false
+front after alert#2: "LSDisplayName"="Electron" win.isFocused= false
+front after alert: "LSDisplayName"="Electron"
+dragIntercepted= true fileChooserOpened= true dialog= alert
+front after all input: "LSDisplayName"="Electron" win.isFocused= false wc.isFocused= false
+alert returned
+alert returned
+alert returned
+front at end: "LSDisplayName"="Electron"
+front before: "LSDisplayName"="Antigravity"
+front after showInactive: "LSDisplayName"="Antigravity" win.isFocused= false isVisible= true
+front after load: "LSDisplayName"="Antigravity" win.isFocused= false
+front after click+type+ime: "LSDisplayName"="Antigravity"
+front after drag: "LSDisplayName"="Antigravity"
+front after filechooser: "LSDisplayName"="Antigravity"
+front after alert#0: "LSDisplayName"="Safari浏览器" win.isFocused= false
+front after alert#1: "LSDisplayName"="Electron" win.isFocused= false
+front after alert#2: "LSDisplayName"="Electron" win.isFocused= false
+front after alert: "LSDisplayName"="Electron"
+dragIntercepted= true fileChooserOpened= true dialog= alert
+front after all input: "LSDisplayName"="Safari浏览器" win.isFocused= false wc.isFocused= false
+PAGE LOG:
+mousedown trusted=true tgt=t hasFocus=true vis=visible
+focus trusted=true tgt=t hasFocus=true vis=visible
+mouseup trusted=true tgt=t hasFocus=true vis=visible
+click trusted=true tgt=t hasFocus=true vis=visible
+keydown trusted=true tgt=t key=a hasFocus=true vis=visible
+input trusted=true tgt=t hasFocus=true vis=visible
+keyup trusted=true tgt=t key=a hasFocus=true vis=visible
+compositionstart trusted=true tgt=t hasFocus=true vis=visible
+input trusted=true tgt=t hasFocus=true vis=visible
+input trusted=true tgt=t hasFocus=true vis=visible
+compositionend trusted=false tgt=t hasFocus=true vis=visible
+mousedown trusted=true tgt=c hasFocus=true vis=visible
+blur trusted=true tgt=t hasFocus=true vis=visible
+mouseup trusted=true tgt=c hasFocus=true vis=visible
+click trusted=true tgt=c hasFocus=true vis=visible
+canvas click trusted=true 100,30
+mousedown trusted=true tgt=drag hasFocus=true vis=visible
+dragstart trusted=true
+drop trusted=true
+mouseup trusted=true tgt=drop hasFocus=true vis=visible
+mousedown trusted=true tgt=f hasFocus=true vis=visible
+focus trusted=true tgt=f hasFocus=true vis=visible
+mouseup trusted=true tgt=f hasFocus=true vis=visible
+click trusted=true tgt=f hasFocus=true vis=visible
+input trusted=true tgt=f hasFocus=true vis=visible
+alert returned
+alert returned
+alert returned
+mousedown trusted=true tgt=b hasFocus=true vis=visible
+blur trusted=true tgt=f hasFocus=true vis=visible
+focus trusted=true tgt=b hasFocus=true vis=visible
+mouseup trusted=true tgt=b hasFocus=true vis=visible
+click trusted=true tgt=b hasFocus=true vis=visible
+keydown trusted=true tgt=b key=b hasFocus=true vis=visible
+keyup trusted=true tgt=b key=b hasFocus=true vis=visible
+input value= a你好  visibility= visible  hasFocus= true
+front at end: "LSDisplayName"="Safari浏览器"
+front before: "LSDisplayName"="Antigravity"
+front after showInactive: "LSDisplayName"="Antigravity" win.isFocused= false isVisible= true
+front after load: "LSDisplayName"="Antigravity" win.isFocused= false
+front after click+type+ime: "LSDisplayName"="Antigravity"
+front after drag: "LSDisplayName"="Antigravity"
+front after filechooser: "LSDisplayName"="Antigravity"
+front after alert#0: "LSDisplayName"="Antigravity" win.isFocused= false
+front after alert#1: "LSDisplayName"="Antigravity" win.isFocused= false
+front after alert#2: "LSDisplayName"="Antigravity" win.isFocused= false
+front after alert: "LSDisplayName"="Antigravity"
+dragIntercepted= true fileChooserOpened= true dialog= alert
+front after all input: "LSDisplayName"="Antigravity" win.isFocused= false wc.isFocused= false
+alert returned
+alert returned
+alert returned
+front at end: "LSDisplayName"="Antigravity"
+[mem PPS=false] 1 glass windows (chrome UI only): TOTAL phys_footprint=104.7 MiB  RSS-sum=386.0 MiB  nproc=6
+[mem PPS=false] 2 glass windows (chrome UI only): TOTAL phys_footprint=127.8 MiB  RSS-sum=481.9 MiB  nproc=7
+[mem PPS=false] 3 glass windows (chrome UI only): TOTAL phys_footprint=150.7 MiB  RSS-sum=576.9 MiB  nproc=8
+[mem PPS=false] 4 glass windows (chrome UI only): TOTAL phys_footprint=173.1 MiB  RSS-sum=672.0 MiB  nproc=9
+[mem PPS=false] 5 glass windows (chrome UI only): TOTAL phys_footprint=195.2 MiB  RSS-sum=705.5 MiB  nproc=10
+[mem PPS=false] +seat 1 (own partition): TOTAL phys_footprint=217.2 MiB  RSS-sum=801.5 MiB  nproc=11
+[mem PPS=false] +seat 2 (own partition): TOTAL phys_footprint=240.0 MiB  RSS-sum=896.3 MiB  nproc=12
+Browser:142MB GPU:75MB Utility:41MB Tab:79MB Tab:79MB Tab:93MB Tab:93MB Tab:93MB Tab:92MB Tab:92MB
+[mem PPS=true] 1 glass windows (chrome UI only): TOTAL phys_footprint=104.5 MiB  RSS-sum=385.7 MiB  nproc=6
+[mem PPS=true] 2 glass windows (chrome UI only): TOTAL phys_footprint=109.6 MiB  RSS-sum=390.1 MiB  nproc=6
+[mem PPS=true] 3 glass windows (chrome UI only): TOTAL phys_footprint=113.6 MiB  RSS-sum=392.4 MiB  nproc=6
+[mem PPS=true] 4 glass windows (chrome UI only): TOTAL phys_footprint=118.1 MiB  RSS-sum=395.7 MiB  nproc=6
+[mem PPS=true] 5 glass windows (chrome UI only): TOTAL phys_footprint=123.0 MiB  RSS-sum=351.1 MiB  nproc=6
+[mem PPS=true] +seat 1 (own partition): TOTAL phys_footprint=146.4 MiB  RSS-sum=455.3 MiB  nproc=7
+[mem PPS=true] +seat 2 (own partition): TOTAL phys_footprint=168.7 MiB  RSS-sum=548.6 MiB  nproc=8
+Browser:139MB GPU:77MB Utility:41MB Tab:90MB Tab:92MB Tab:92MB

@@ -1,0 +1,26 @@
+{
+  "name": "@batonpass/app",
+  "version": "0.1.0-alpha.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/main/index.js",
+  "scripts": {
+    "build": "tsc -b && node -e \"const fs=require('node:fs');fs.cpSync('src/ui','dist/ui',{recursive:true});\"",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test test/*.test.ts",
+    "start": "electron ./dist/main/index.js",
+    "demo:week1": "node ./dist/demo/week1-e2e.js",
+    "play:week1": "node ./dist/demo/week1-interactive.js",
+    "serve:quote": "node ./dist/demo/serve-quote.js",
+    "serve:web": "node ./dist/demo/serve-web.js",
+    "mcp:call": "node ./dist/demo/mcp-call.js",
+    "icons:gen": "node ./scripts/generate-icons.mjs",
+    "app:install": "node ./scripts/install-macos-app.mjs",
+    "app:uninstall": "node ./scripts/uninstall-macos-app.mjs"
+  },
+  "dependencies": {
+    "@batonpass/core": "0.1.0-alpha.0",
+    "@batonpass/policy": "0.1.0-alpha.0",
+    "@batonpass/protocol": "0.1.0-alpha.0"
+  }
+}

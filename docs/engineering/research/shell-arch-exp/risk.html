@@ -1,0 +1,4 @@
+<!doctype html><meta charset="utf-8"><title>risk</title>
+<select id="s"><option>one</option><option>two</option><option>three</option></select>
+<button id="cp" onclick="navigator.clipboard?.writeText('AGENT_CLIP_ASYNC').catch(e=>window.__log.push('async clip err '+e.name));const t=document.createElement('textarea');t.value='AGENT_CLIP';document.body.append(t);t.select();window.__log.push('execCommand copy='+document.execCommand('copy'));t.remove()">copy</button>
+<script>window.__log=[];document.getElementById('s').addEventListener('change',e=>window.__log.push('select change '+e.target.value));</script>

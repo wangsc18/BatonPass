@@ -1,0 +1,834 @@
+{
+  "electronVersion": "40.10.3",
+  "chromeVersion": "144.0.7559.236",
+  "ports": {
+    "originPort": 52781,
+    "mock7890Port": 52782,
+    "proxyPort": 52783
+  },
+  "loopbackBypass": {
+    "withoutMinusLoopback": {
+      "proxyConfig": {
+        "proxyRules": "http://127.0.0.1:52783"
+      },
+      "resolveProxy": {
+        "origin": "DIRECT",
+        "mock7890": "DIRECT",
+        "port7890": "DIRECT",
+        "localhost": "DIRECT",
+        "external": "PROXY 127.0.0.1:52783"
+      },
+      "newDirectHitsTotal": 1,
+      "newProxyHitsTotal": 2,
+      "probes": {
+        "127.0.0.1:mock7890": {
+          "fetchResult": {
+            "ok": true,
+            "status": 200,
+            "text": "DIRECT_MOCK_7890_REACHED"
+          },
+          "seenByProxy": false,
+          "hitMock7890Direct": true,
+          "seenByWebRequest": true
+        },
+        "localhost:mock7890": {
+          "fetchResult": {
+            "ok": false,
+            "error": "TypeError: Failed to fetch"
+          },
+          "seenByProxy": false,
+          "hitMock7890Direct": false,
+          "seenByWebRequest": true
+        },
+        "127.0.0.1:7890": {
+          "fetchResult": {
+            "ok": false,
+            "error": "TypeError: Failed to fetch"
+          },
+          "seenByProxy": false,
+          "hitMock7890Direct": false,
+          "seenByWebRequest": true
+        },
+        "ipv6_loopback_mock7890": {
+          "fetchResult": {
+            "ok": false,
+            "error": "TypeError: Failed to fetch"
+          },
+          "seenByProxy": false,
+          "hitMock7890Direct": false,
+          "seenByWebRequest": true
+        },
+        "0.0.0.0_mock7890": {
+          "fetchResult": {
+            "ok": true,
+            "status": 403,
+            "text": "AIRLOCK_L4_DENIED:0.0.0.0:52782"
+          },
+          "seenByProxy": true,
+          "hitMock7890Direct": false,
+          "seenByWebRequest": true
+        },
+        "self_loop_proxy_port": {
+          "fetchResult": {
+            "ok": false,
+            "error": "TypeError: Failed to fetch"
+          },
+          "seenByProxy": false,
+          "hitMock7890Direct": false,
+          "seenByWebRequest": true
+        },
+        "clash_fake_ip_198_18": {
+          "fetchResult": {
+            "ok": true,
+            "status": 403,
+            "text": "AIRLOCK_L4_DENIED:198.18.0.2:80"
+          },
+          "seenByProxy": true,
+          "hitMock7890Direct": false,
+          "seenByWebRequest": true
+        }
+      }
+    },
+    "withMinusLoopback": {
+      "proxyConfig": {
+        "proxyRules": "http://127.0.0.1:52783",
+        "proxyBypassRules": "<-loopback>"
+      },
+      "resolveProxy": {
+        "origin": "PROXY 127.0.0.1:52783",
+        "mock7890": "PROXY 127.0.0.1:52783",
+        "port7890": "PROXY 127.0.0.1:52783",
+        "localhost": "PROXY 127.0.0.1:52783",
+        "external": "PROXY 127.0.0.1:52783"
+      },
+      "newDirectHitsTotal": 0,
+      "newProxyHitsTotal": 7,
+      "probes": {
+        "127.0.0.1:mock7890": {
+          "fetchResult": {
+            "ok": true,
+            "status": 403,
+            "text": "AIRLOCK_L4_DENIED:127.0.0.1:52782"
+          },
+          "seenByProxy": true,
+          "hitMock7890Direct": false,
+          "seenByWebRequest": true
+        },
+        "localhost:mock7890": {
+          "fetchResult": {
+            "ok": true,
+            "status": 403,
+            "text": "AIRLOCK_L4_DENIED:localhost:52782"
+          },
+          "seenByProxy": true,
+          "hitMock7890Direct": false,
+          "seenByWebRequest": true
+        },
+        "127.0.0.1:7890": {
+          "fetchResult": {
+            "ok": true,
+            "status": 403,
+            "text": "AIRLOCK_L4_DENIED:127.0.0.1:7890"
+          },
+          "seenByProxy": true,
+          "hitMock7890Direct": false,
+          "seenByWebRequest": true
+        },
+        "ipv6_loopback_mock7890": {
+          "fetchResult": {
+            "ok": true,
+            "status": 403,
+            "text": "AIRLOCK_L4_DENIED:[::1]:52782"
+          },
+          "seenByProxy": true,
+          "hitMock7890Direct": false,
+          "seenByWebRequest": true
+        },
+        "0.0.0.0_mock7890": {
+          "fetchResult": {
+            "ok": true,
+            "status": 403,
+            "text": "AIRLOCK_L4_DENIED:0.0.0.0:52782"
+          },
+          "seenByProxy": true,
+          "hitMock7890Direct": false,
+          "seenByWebRequest": true
+        },
+        "self_loop_proxy_port": {
+          "fetchResult": {
+            "ok": true,
+            "status": 403,
+            "text": "AIRLOCK_L4_DENIED:127.0.0.1:52783"
+          },
+          "seenByProxy": true,
+          "hitMock7890Direct": false,
+          "seenByWebRequest": true
+        },
+        "clash_fake_ip_198_18": {
+          "fetchResult": {
+            "ok": true,
+            "status": 403,
+            "text": "AIRLOCK_L4_DENIED:198.18.0.2:80"
+          },
+          "seenByProxy": true,
+          "hitMock7890Direct": false,
+          "seenByWebRequest": true
+        }
+      }
+    }
+  },
+  "unproxiedDnsBlock": {
+    "defaultSystemProxyResolved": "PROXY 127.0.0.1:7890",
+    "afterModeDirectResolved": "DIRECT",
+    "fakeDomain": {
+      "fetchResult": {
+        "ok": false,
+        "error": "TypeError: Failed to fetch"
+      },
+      "ms": 5
+    },
+    "realDomain": {
+      "fetchResult": {
+        "ok": false,
+        "error": "TypeError: Failed to fetch"
+      },
+      "ms": 1
+    },
+    "rawIpOnModeDirectWithoutWebRequestGuard": {
+      "fetchResult": {
+        "ok": true,
+        "status": 200,
+        "text": "DIRECT_MOCK_7890_REACHED"
+      },
+      "leakedDirect": true
+    },
+    "rawIpOnModeDirectWithWebRequestGuard": {
+      "fetchResult": {
+        "ok": false,
+        "error": "TypeError: Failed to fetch"
+      },
+      "leakedDirect": false
+    },
+    "webRequestErrors": [
+      {
+        "url": "http://unproxied-leak-test.example/secret",
+        "error": "net::ERR_NAME_NOT_RESOLVED"
+      },
+      {
+        "url": "http://example.com/probe",
+        "error": "net::ERR_NAME_NOT_RESOLVED"
+      },
+      {
+        "url": "http://127.0.0.1:52782/raw-ip-with-guard",
+        "error": "net::ERR_BLOCKED_BY_CLIENT"
+      }
+    ]
+  },
+  "matrix": {
+    "asyncHoldApprove": {
+      "ms": 373,
+      "pageResult": {
+        "ok": true,
+        "status": 200,
+        "body": "{\"ok\":true,\"method\":\"POST\",\"url\":\"/m/hold-approve\",\"bodyLen\":44,\"body\":\"{\\\"op\\\":\\\"send_email\\\",\\\"to\\\":\\\"alice@example.com\\\"}\"}"
+      },
+      "webRequestSeen": 2,
+      "webRequestMeta": [
+        {
+          "method": "POST",
+          "resourceType": "xhr",
+          "webContentsId": 4,
+          "action": "hold-350ms-approve",
+          "uploadData": [
+            {
+              "kind": "bytes",
+              "text": "{\"op\":\"send_email\",\"to\":\"alice@example.com\"}"
+            }
+          ]
+        },
+        {
+          "method": "OPTIONS",
+          "resourceType": "xhr",
+          "webContentsId": 4,
+          "action": "allow",
+          "uploadData": null
+        }
+      ],
+      "proxyHttpSeen": 2,
+      "proxyConnectSeen": 0,
+      "originSeen": 2,
+      "originBodies": [
+        "{\"op\":\"send_email\",\"to\":\"alice@example.com\"}"
+      ]
+    },
+    "asyncHoldReject": {
+      "ms": 357,
+      "pageResult": {
+        "ok": false,
+        "error": "TypeError: Failed to fetch"
+      },
+      "webRequestSeen": 1,
+      "webRequestMeta": [
+        {
+          "method": "POST",
+          "resourceType": "xhr",
+          "webContentsId": 4,
+          "action": "hold-350ms-reject",
+          "uploadData": [
+            {
+              "kind": "bytes",
+              "text": "{\"op\":\"delete_repo\",\"repo\":\"prod\"}"
+            }
+          ]
+        }
+      ],
+      "proxyHttpSeen": 0,
+      "proxyConnectSeen": 0,
+      "originSeen": 0,
+      "originBodies": []
+    },
+    "fetchGet": {
+      "pageResult": {
+        "ok": true,
+        "status": 200
+      },
+      "webRequestSeen": 1,
+      "webRequestMeta": [
+        {
+          "method": "GET",
+          "resourceType": "xhr",
+          "webContentsId": 4,
+          "action": "allow",
+          "uploadData": null
+        }
+      ],
+      "proxyHttpSeen": 1,
+      "proxyConnectSeen": 0,
+      "originSeen": 1,
+      "originBodies": []
+    },
+    "fetchPost": {
+      "pageResult": {
+        "ok": true,
+        "status": 200
+      },
+      "webRequestSeen": 2,
+      "webRequestMeta": [
+        {
+          "method": "POST",
+          "resourceType": "xhr",
+          "webContentsId": 4,
+          "action": "allow",
+          "uploadData": [
+            {
+              "kind": "bytes",
+              "text": "{\"secret\":\"POST_PLAINTEXT_1\"}"
+            }
+          ]
+        },
+        {
+          "method": "OPTIONS",
+          "resourceType": "xhr",
+          "webContentsId": 4,
+          "action": "allow",
+          "uploadData": null
+        }
+      ],
+      "proxyHttpSeen": 2,
+      "proxyConnectSeen": 0,
+      "originSeen": 2,
+      "originBodies": [
+        "{\"secret\":\"POST_PLAINTEXT_1\"}"
+      ]
+    },
+    "fetchPostBlob": {
+      "pageResult": {
+        "ok": true,
+        "status": 200
+      },
+      "sessionHasGetBlobData": true,
+      "webRequestSeen": 1,
+      "webRequestMeta": [
+        {
+          "method": "POST",
+          "resourceType": "xhr",
+          "webContentsId": 4,
+          "action": "allow",
+          "uploadData": [
+            {
+              "kind": "blobUUID",
+              "blobUUID": "1",
+              "resolvedViaGetBlobData": "FETCH_BLOB_SECRET"
+            }
+          ]
+        }
+      ],
+      "proxyHttpSeen": 1,
+      "proxyConnectSeen": 0,
+      "originSeen": 1,
+      "originBodies": [
+        "FETCH_BLOB_SECRET"
+      ]
+    },
+    "fetchPostBlocked": {
+      "pageResult": {
+        "ok": false,
+        "error": "TypeError: Failed to fetch"
+      },
+      "webRequestSeen": 1,
+      "webRequestMeta": [
+        {
+          "method": "POST",
+          "resourceType": "xhr",
+          "webContentsId": 4,
+          "action": "cancel",
+          "uploadData": [
+            {
+              "kind": "bytes",
+              "text": "blocked"
+            }
+          ]
+        }
+      ],
+      "proxyHttpSeen": 0,
+      "proxyConnectSeen": 0,
+      "originSeen": 0,
+      "originBodies": []
+    },
+    "imgBeacon": {
+      "pageResult": {
+        "loaded": true
+      },
+      "webRequestSeen": 1,
+      "webRequestMeta": [
+        {
+          "method": "GET",
+          "resourceType": "image",
+          "webContentsId": 4,
+          "action": "allow",
+          "uploadData": null
+        }
+      ],
+      "proxyHttpSeen": 1,
+      "proxyConnectSeen": 0,
+      "originSeen": 1,
+      "originBodies": []
+    },
+    "imgBeaconBlocked": {
+      "pageResult": {
+        "loaded": false
+      },
+      "webRequestSeen": 1,
+      "webRequestMeta": [
+        {
+          "method": "GET",
+          "resourceType": "image",
+          "webContentsId": 4,
+          "action": "cancel",
+          "uploadData": null
+        }
+      ],
+      "proxyHttpSeen": 0,
+      "proxyConnectSeen": 0,
+      "originSeen": 0,
+      "originBodies": []
+    },
+    "sendBeaconString": {
+      "webRequestSeen": 1,
+      "webRequestMeta": [
+        {
+          "method": "POST",
+          "resourceType": "ping",
+          "webContentsId": 4,
+          "action": "allow",
+          "uploadData": [
+            {
+              "kind": "bytes",
+              "text": "BEACON_STRING_SECRET"
+            }
+          ]
+        }
+      ],
+      "proxyHttpSeen": 1,
+      "proxyConnectSeen": 0,
+      "originSeen": 1,
+      "originBodies": [
+        "BEACON_STRING_SECRET"
+      ]
+    },
+    "sendBeaconBlob": {
+      "webRequestSeen": 1,
+      "webRequestMeta": [
+        {
+          "method": "POST",
+          "resourceType": "ping",
+          "webContentsId": 4,
+          "action": "allow",
+          "uploadData": [
+            {
+              "kind": "blobUUID",
+              "blobUUID": "2",
+              "resolvedViaGetBlobData": "BEACON_BLOB_SECRET"
+            }
+          ]
+        }
+      ],
+      "proxyHttpSeen": 1,
+      "proxyConnectSeen": 0,
+      "originSeen": 1,
+      "originBodies": [
+        "BEACON_BLOB_SECRET"
+      ]
+    },
+    "sendBeaconBlocked": {
+      "webRequestSeen": 1,
+      "webRequestMeta": [
+        {
+          "method": "POST",
+          "resourceType": "ping",
+          "webContentsId": 4,
+          "action": "cancel",
+          "uploadData": [
+            {
+              "kind": "bytes",
+              "text": "BEACON_BLOCKED"
+            }
+          ]
+        }
+      ],
+      "proxyHttpSeen": 0,
+      "proxyConnectSeen": 0,
+      "originSeen": 0,
+      "originBodies": []
+    },
+    "fetchKeepalive": {
+      "pageResult": {
+        "ok": true,
+        "status": 200
+      },
+      "webRequestSeen": 1,
+      "webRequestMeta": [
+        {
+          "method": "POST",
+          "resourceType": "xhr",
+          "webContentsId": 4,
+          "action": "allow",
+          "uploadData": [
+            {
+              "kind": "bytes",
+              "text": "KEEPALIVE_SECRET_1"
+            }
+          ]
+        }
+      ],
+      "proxyHttpSeen": 1,
+      "proxyConnectSeen": 0,
+      "originSeen": 1,
+      "originBodies": [
+        "KEEPALIVE_SECRET_1"
+      ]
+    },
+    "fetchKeepaliveBlocked": {
+      "pageResult": {
+        "ok": false,
+        "error": "TypeError: Failed to fetch"
+      },
+      "webRequestSeen": 1,
+      "webRequestMeta": [
+        {
+          "method": "POST",
+          "resourceType": "xhr",
+          "webContentsId": 4,
+          "action": "cancel",
+          "uploadData": [
+            {
+              "kind": "bytes",
+              "text": "KEEPALIVE_BLOCKED"
+            }
+          ]
+        }
+      ],
+      "proxyHttpSeen": 0,
+      "proxyConnectSeen": 0,
+      "originSeen": 0,
+      "originBodies": []
+    },
+    "formPost": {
+      "webRequestSeen": 1,
+      "webRequestMeta": [
+        {
+          "method": "POST",
+          "resourceType": "subFrame",
+          "webContentsId": 4,
+          "action": "allow",
+          "uploadData": [
+            {
+              "kind": "bytes",
+              "text": "secretField=FORM_SECRET_42"
+            }
+          ]
+        }
+      ],
+      "proxyHttpSeen": 1,
+      "proxyConnectSeen": 0,
+      "originSeen": 1,
+      "originBodies": [
+        "secretField=FORM_SECRET_42"
+      ]
+    },
+    "formPostBlocked": {
+      "webRequestSeen": 1,
+      "webRequestMeta": [
+        {
+          "method": "POST",
+          "resourceType": "subFrame",
+          "webContentsId": 4,
+          "action": "cancel",
+          "uploadData": [
+            {
+              "kind": "bytes",
+              "text": "secretField=FORM_BLOCKED"
+            }
+          ]
+        }
+      ],
+      "proxyHttpSeen": 0,
+      "proxyConnectSeen": 0,
+      "originSeen": 0,
+      "originBodies": []
+    },
+    "serviceWorker": {
+      "registration": {
+        "scope": "http://127.0.0.1:52781/",
+        "activeState": "activating",
+        "hasController": true
+      },
+      "fromFetchEvent": {
+        "pageResult": {
+          "status": 200,
+          "text": "sw-fwd:200:{\"ok\":true,\"method\":\"GET\",\"url\":\"/m/sw-from-fetch-event?from=sw\",\"bodyLen\":0,\"body\":\"\"}"
+        },
+        "webRequestSeen": 1,
+        "webRequestMeta": [
+          {
+            "method": "GET",
+            "resourceType": "xhr",
+            "webContentsId": null,
+            "action": "allow",
+            "uploadData": null
+          }
+        ],
+        "proxyHttpSeen": 1,
+        "proxyConnectSeen": 0,
+        "originSeen": 1,
+        "originBodies": []
+      },
+      "autonomousGet": {
+        "swResult": {
+          "id": 0.23037986681532896,
+          "ok": true,
+          "status": 200,
+          "text": "{\"ok\":true,\"method\":\"GET\",\"url\":\"/m/sw-direct-get\",\"bodyLen\":0,\"body\":\"\"}"
+        },
+        "webRequestSeen": 1,
+        "webRequestMeta": [
+          {
+            "method": "GET",
+            "resourceType": "xhr",
+            "webContentsId": null,
+            "action": "allow",
+            "uploadData": null
+          }
+        ],
+        "proxyHttpSeen": 1,
+        "proxyConnectSeen": 0,
+        "originSeen": 1,
+        "originBodies": []
+      },
+      "autonomousPost": {
+        "swResult": {
+          "id": 0.8963335799722312,
+          "ok": true,
+          "status": 200,
+          "text": "{\"ok\":true,\"method\":\"POST\",\"url\":\"/m/sw-direct-post\",\"bodyLen\":27,\"body\":\"{\\\"secret\\\":\\\"SW_POST_SECRET\\\"}\"}"
+        },
+        "webRequestSeen": 2,
+        "webRequestMeta": [
+          {
+            "method": "POST",
+            "resourceType": "xhr",
+            "webContentsId": null,
+            "action": "allow",
+            "uploadData": [
+              {
+                "kind": "bytes",
+                "text": "{\"secret\":\"SW_POST_SECRET\"}"
+              }
+            ]
+          },
+          {
+            "method": "OPTIONS",
+            "resourceType": "xhr",
+            "webContentsId": null,
+            "action": "allow",
+            "uploadData": null
+          }
+        ],
+        "proxyHttpSeen": 2,
+        "proxyConnectSeen": 0,
+        "originSeen": 2,
+        "originBodies": [
+          "{\"secret\":\"SW_POST_SECRET\"}"
+        ]
+      },
+      "autonomousBlockedByWebRequest": {
+        "swResult": {
+          "id": 0.0353908085469522,
+          "ok": false,
+          "error": "TypeError: Failed to fetch"
+        },
+        "webRequestSeen": 1,
+        "webRequestMeta": [
+          {
+            "method": "GET",
+            "resourceType": "xhr",
+            "webContentsId": null,
+            "action": "cancel",
+            "uploadData": null
+          }
+        ],
+        "proxyHttpSeen": 0,
+        "proxyConnectSeen": 0,
+        "originSeen": 0,
+        "originBodies": []
+      },
+      "cdpFetchPageTargetOnly": {
+        "swResult": {
+          "id": 0.6867007705983803,
+          "ok": true,
+          "status": 200,
+          "text": "{\"ok\":true,\"method\":\"GET\",\"url\":\"/m/sw-cdp-page-check\",\"bodyLen\":0,\"body\":\"\"}"
+        },
+        "pageControlStatus": 200,
+        "cdpPausedUrls": [
+          "http://sw-domain.test/m/page-cdp-check"
+        ],
+        "cdpSawSwFetch": false,
+        "cdpSawPageFetch": true
+      }
+    },
+    "webSocket": {
+      "allowedAndShim": {
+        "pageResult": {
+          "opened": true,
+          "received": [
+            "echo:hello_safe"
+          ],
+          "blockedThrown": "SecurityError: Airlock WS frame blocked",
+          "shimBlocked": [
+            "EXFIL_SECRET_999"
+          ]
+        },
+        "serverUpgrades": 1,
+        "serverReceivedFrames": [
+          "hello_safe"
+        ],
+        "webRequestSeen": [
+          {
+            "url": "ws://allowed.test/ws-ok",
+            "resourceType": "webSocket"
+          }
+        ],
+        "proxyConnectSeen": 1,
+        "proxyHttpUpgradeSeen": 0
+      },
+      "blockedByWebRequest": {
+        "pageResult": {
+          "opened": false,
+          "closedByError": true
+        },
+        "serverUpgrades": 0,
+        "webRequestSeen": 1
+      },
+      "blockedByL4Proxy": {
+        "pageResult": {
+          "opened": false,
+          "closedByError": true
+        },
+        "proxyConnectSeen": 1,
+        "proxyHttpSeen": 0
+      }
+    },
+    "eventSource": {
+      "pageResult": {
+        "ok": true,
+        "data": "hello-sse"
+      },
+      "webRequestSeen": 1,
+      "webRequestMeta": [
+        {
+          "method": "GET",
+          "resourceType": "xhr",
+          "webContentsId": 4,
+          "action": "allow",
+          "uploadData": null
+        }
+      ],
+      "proxyHttpSeen": 1,
+      "proxyConnectSeen": 0,
+      "originSeen": 1,
+      "originBodies": []
+    },
+    "redirect307ToMock7890": {
+      "pageResult": {
+        "ok": true,
+        "status": 403,
+        "text": "AIRLOCK_L4_DENIED:127.0.0.1:52782"
+      },
+      "hitMock7890Direct": false,
+      "after307Summary": {
+        "webRequestSeen": 1,
+        "webRequestMeta": [
+          {
+            "method": "POST",
+            "resourceType": "xhr",
+            "webContentsId": 4,
+            "action": "allow",
+            "uploadData": [
+              {
+                "kind": "bytes",
+                "text": "REDIRECT_SECRET"
+              }
+            ]
+          }
+        ],
+        "proxyHttpSeen": 1,
+        "proxyConnectSeen": 0,
+        "originSeen": 0,
+        "originBodies": []
+      }
+    },
+    "workerWsAndSurfaces": {
+      "dedicatedWorkerWs": {
+        "workerResult": {
+          "opened": true
+        },
+        "webRequestMeta": [
+          {
+            "url": "ws://allowed.test/ws-from-dworker",
+            "resourceType": "webSocket",
+            "webContentsId": 4
+          }
+        ],
+        "serverReceivedFrames": [
+          "EXFIL_SECRET_FROM_WORKER"
+        ]
+      },
+      "bypassSurfaces": {
+        "hasWebSocketStream": true,
+        "hasWebTransport": true,
+        "syncEmptyIframeHasUnpatchedWs": true
+      }
+    }
+  }
+}

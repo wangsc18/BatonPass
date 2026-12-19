@@ -1,0 +1,27 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Packaging & release artifacts
+apps/batonpass/release/
+*.dmg
+*.zip
+
+# Environment & local editor files
+.env
+.env.*
+.vscode/
+.idea/
+tmp/
+
+# BatonPass runtime / checkpoint / ephemeral state
+.bp-*
+
+# Logs & OS artifacts
+*.log
+npm-debug.log*
+.DS_Store
+
+# Test / coverage artifacts
+coverage/

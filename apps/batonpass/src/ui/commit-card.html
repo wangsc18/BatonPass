@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self';">
+  <title>BatonPass Commit Card</title>
+  <link rel="stylesheet" href="commit-card.css">
+</head>
+<body>
+  <div class="backdrop">
+    <section class="card" role="dialog" aria-modal="true" aria-labelledby="card-title">
+      <header class="card-header">
+        <span class="risk-tag">R3/R4 · 气闸待确认</span>
+        <h1 id="card-title">确认外部提交</h1>
+        <span class="countdown" id="countdown">--s</span>
+      </header>
+      <div class="meta-row">
+        <span class="method" id="tx-method">POST</span>
+        <code class="target-url" id="tx-url">-</code>
+      </div>
+      <div class="tx-submeta" id="tx-meta"></div>
+      <div class="fields-box">
+        <div class="fields-heading">精确业务字段（核对后放行）</div>
+        <dl class="fields-list" id="fields-list"></dl>
+      </div>
+      <p class="warning-note">仅对当前单笔事务生效；修改任何字段或切换接管将自动作废。</p>
+      <footer class="actions">
+        <button class="btn reject" id="btn-reject" type="button">拒绝</button>
+        <button class="btn approve" id="btn-approve" type="button">批准提交</button>
+      </footer>
+    </section>
+  </div>
+  <script src="commit-card.js"></script>
+</body>
+</html>

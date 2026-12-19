@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:;">
+  <title>BatonPass Glass</title>
+  <link rel="stylesheet" href="glass.css">
+</head>
+<body data-state="Agent">
+  <div class="glass-frame">
+    <div class="corner tl"></div>
+    <div class="corner tr"></div>
+    <div class="corner bl"></div>
+    <div class="corner br"></div>
+    <header class="tabbar" id="tabbar">
+      <div class="brand">
+        <span class="hex">⬡</span>
+        <span class="label">BATONPASS</span>
+        <span class="mode-badge" id="mode-badge" data-mode="strict" title="安全策略模式">🔒 Strict</span>
+      </div>
+      <div class="tab-strip" id="tab-strip" role="tablist" aria-label="Isolated Agent Seats"></div>
+      <button class="tab-add-btn" id="btn-new-tab" type="button" title="新建隔离座席标签页">+</button>
+      <div class="tabbar-spacer"></div>
+      <div class="win-controls">
+        <button class="ctrl-btn win-ctrl-btn" id="btn-mini" type="button" title="收起为迷你浮窗（Agent 后台继续运行）">⊟</button>
+        <button class="ctrl-btn win-ctrl-btn" id="btn-hide" type="button" title="隐藏到后台（Agent 继续运行）">—</button>
+        <button class="ctrl-btn danger win-close-btn" id="btn-close" type="button" title="关闭玻璃窗并清理全部座席">✕</button>
+      </div>
+    </header>
+    <div class="toolbar" id="toolbar">
+      <div class="nav-group">
+        <button class="nav-btn" id="btn-back" type="button" title="后退（Human 态可用）" disabled>←</button>
+        <button class="nav-btn" id="btn-forward" type="button" title="前进（Human 态可用）" disabled>→</button>
+        <button class="nav-btn" id="btn-reload" type="button" title="刷新（Human 态可用）" disabled>↻</button>
+      </div>
+      <input
+        class="address-bar"
+        id="address-bar"
+        type="text"
+        value="about:blank"
+        readonly
+        spellcheck="false"
+        autocomplete="off"
+        aria-label="Seat Address Bar"
+      >
+      <div class="controls">
+        <div class="status-pill" id="status-pill">● AGENT</div>
+        <span class="epoch-badge" id="epoch-badge">ep 1</span>
+        <button class="ctrl-btn primary" id="btn-takeover" type="button" title="Manual takeover">接管</button>
+        <button class="ctrl-btn" id="btn-handoff" type="button" title="Hand off back to Agent" disabled>交还</button>
+      </div>
+    </div>
+    <div class="viewport-slot"></div>
+    <footer class="guidebar" id="guidebar">
+      <span class="guide-dot" id="guide-dot"></span>
+      <span class="guide-text" id="guide-text">Agent 正在后台操作（不抢焦点）— 随时直接点击玻璃内任意输入框接管</span>
+      <button class="allow-host-btn hidden" id="btn-allow-host" type="button" title="仅限人类：在当前会话临时放行此公网域名并刷新">放行此域</button>
+      <div class="quick-sites" id="quick-sites"></div>
+    </footer>
+  </div>
+  <script src="glass.js"></script>
+</body>
+</html>

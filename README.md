@@ -1,0 +1,149 @@
+# BatonPass
+
+> **隔离、可随时接管、带可信审批边界的 macOS Agent 浏览器座席（Glass Seat）**
+
+BatonPass 为外部 AI Agent（通过标准 MCP 协议）提供一组轻量级、内存级隔离的 Web 座席，以非激活毛玻璃浮窗（`NSPanel`）运行在 macOS 桌面上：**Agent 后台操作不抢你当前窗口焦点与剪贴板，你可以随时一键点入接管、编辑并交还（自动同步精确表单增量给 Agent），而高危点击与外部写入则由宿主机可信审批卡（Commit Card）与独立进程 L4/L7 双层气闸把关。**
+
+---
+
+## 核心特性
+
+- **非激活玻璃座席 & 零闪烁多标签**：基于 Electron `type: 'panel'` + `showInactive()` + 独立内存分区（`session.fromPartition(..., { cache: false })`），Agent 后台执行不抢前台焦点、不触碰系统剪贴板、不读取你本机 Chrome/Safari 个人配置。
+- **即时人类接管与精确增量同步**：单点玻璃膜即可原子抢占控制权（`Agent → TakingOver → Human`），自动清洗 Agent 残留按键并重放你的第一次点击/滚轮；编辑完点【交还】进入 `Reconciling` 态，在隔离世界中提取脱敏表单增量（`HumanDelta`），Agent 确认（`floor.ack_delta`）后继续协作。
+- **后台持续运行 + 腾讯会议式 Mini-HUD 迷你浮窗（PiP）**：支持 `full` / `mini` / `hidden` 三态切换。收起为 `344×248` 迷你浮窗或隐藏到后台时，Agent 租约、全尺寸视口bounds 与后台渲染均保持活跃（零重排、零坐标漂移）；迷你浮窗实时微缩预览页面并叠加青色 Agent 光标，一键【接管】或【展开】，触发审批卡时自动展开完整玻璃窗。
+- **Open-Web 默认模式 + Strict Airlock 双档气闸**：
+  - **Open-Web（默认）**：任意公网 HTTP(S) 站点开箱即用；独立 `utilityProcess` L4 代理（强制公网 DNS 443/80，拦截所有 IP 字面量、私网/回环、云元数据、`198.18/15`、本地代理端口与 `deniedHosts`）+ L7 跨站写/WebSocket/高熵 GET 外泄拦截 + **Stage A 通用点击前审批**（覆盖 `click`/`click_selector`/`drag`/`press_key` 与反 TOCTOU 复探针）+ 站点包精细 HOLD（GitHub / Notion / Figma）。
+  - **Strict Airlock（严格白名单）**：仅放行白名单站点及经人类在顶部可信栏显式授权的会话域名，可通过菜单栏一键切换并安全重启。
+- **菜单栏常驻 App + 零配置 MCP 自动发现**：打包为热联版 `/Applications/BatonPass.app`（`LSUIElement=true`，仅顶部菜单栏常驻，待审批时显示 `⛨` 角标）；暴露标准 10 工具 MCP stdio 桥接，自动发现 `~/.batonpass/live.json`（`0600` + 非 symlink/属主/UDS 校验），重启 App 后外部 Agent 无需重连。
+
+---
+
+## 架构总览
+
+```text
+External MCP Client (Claude / Cursor / Codex / CLI)
+        │  stdio (zero-secret auto-discovery: ~/.batonpass/live.json)
+        ▼
+@batonpass/core/mcp-stdio-bridge ── UDS (0600, Bearer Token) ──► BatonPass.app (Electron Main)
+                                                                   ├── FloorArbiter (5-state lease & HumanDelta)
+                                                                   ├── ApprovalManager (single-winner Commit Card lock)
+                                                                   ├── PolicyEngine (@batonpass/policy: Open-Web / Strict + Stage A)
+                                                                   ├── GlassWindowHost + MiniHudHost + TrayHost (trusted batonpass://ui)
+                                                                   ├── SeatCdpDriver (serialized CDP + isolated-world observer/guard)
+                                                                   └── L4GateServer (isolated utilityProcess proxy, upstream HTTP/SOCKS5H/Clash TUN)
+```
+
+### 目录说明
+
+| 路径 | 职责 |
+| --- | --- |
+| `packages/protocol` | MCP 工具契约、Zod schema、状态机与审批事务类型（`@batonpass/protocol`） |
+| `packages/policy` | L7 策略引擎（Open-Web / Strict）、GitHub/Notion/Figma 站点包与 Stage A 点击前风险分类器（`@batonpass/policy`） |
+| `packages/core` | `FloorArbiter`、`ApprovalManager`、表单增量 Diff、独立进程 `L4GateServer`、`live.json` 安全状态读写与 MCP stdio 桥接（`@batonpass/core`） |
+| `apps/batonpass` | Electron 宿主壳、玻璃窗 / 审批膜 / 可信审批卡 / Mini-HUD 浮窗、macOS 菜单栏 Tray、图标生成与热联 `.app` 安装脚本（`@batonpass/app`） |
+| `bench/m0` | M0 架构选型与 Electron 壳层/气闸微基准测试及基线结果 |
+| `docs/engineering` | 工程总方案、Phase 1 评审、M0 实测报告与各模块调研文档 |
+
+---
+
+## 快速开始（macOS / Apple Silicon）
+
+> **前置要求**：macOS 13+（推荐 Apple Silicon）、Node.js `>= 22.12.0`（推荐 24.x）、npm。
+
+### 1. 安装依赖并补拉 Electron 二进制
+
+> ⚠️ Electron 45 默认不再自动执行 `postinstall` 下载二进制，首次安装后**必须执行 `npm run setup:electron`**。
+
+```bash
+npm install
+npm run setup:electron
+npm run build
+```
+
+### 2. 安装并启动热联版 `/Applications/BatonPass.app`
+
+```bash
+npm run app:install
+open -a BatonPass
+```
+
+启动后：
+- 顶部菜单栏会出现 BatonPass 模板图标（无 Dock 图标），并自动弹出一个已就绪的隔离玻璃窗；
+- 可直接在地址栏输入任意公网网址回车，或点击右下角快捷站点，也可通过菜单栏切换 **完整玻璃窗 / 迷你浮窗 / 隐藏到后台** 与 **Open-Web / Strict Airlock** 模式；
+- 如需卸载，执行 `npm run app:uninstall`（加 `-- --purge-data` 同时清理 `~/.batonpass`）。
+
+### 3. 快速验证 MCP 调用
+
+```bash
+# 查看已连接宿主信息（不输出密钥）
+npm run mcp:call -- --info
+
+# 列出 10 个标准 MCP 工具（不含 approve）
+npm run mcp:call -- --list
+
+# 打开一个新隔离标签页
+npm run mcp:call -- seat.open '{"url":"https://github.com/trending","title":"GitHub"}'
+```
+
+*(如不想安装 `.app`，也可直接运行 `npm run serve:web` 在终端前台启动实时宿主，或运行 `npm run play:week1` 体验受控报价单交互演示。)*
+
+---
+
+## 外部 Agent 零密钥 MCP 接入
+
+点击顶部菜单栏 **`复制 MCP 配置 JSON`** 即可一键获取本机绝对路径配置，格式如下（零硬编码 Token，自动发现 `~/.batonpass/live.json`，重启 `BatonPass.app` 自动重连）：
+
+```json
+{
+  "mcpServers": {
+    "batonpass": {
+      "command": "/opt/homebrew/bin/node",
+      "args": [
+        "/path/to/AgentContainer/packages/core/dist/mcp-stdio-bridge.js"
+      ]
+    }
+  }
+}
+```
+
+桥接启动后即可立即响应 MCP `initialize` 与 `tools/list`（即便 `BatonPass.app` 尚未打开）；实际调用工具时若宿主未运行，会返回清晰的启动指引提示。
+
+---
+
+## 开发与 1 秒热更新工作流
+
+`/Applications/BatonPass.app` 内部仅包含极薄的 `Contents/Resources/app/launcher.mjs`，直接动态导入本仓库的 `apps/batonpass/dist/main/index.js`：
+
+```bash
+# 1. 修改代码后重新编译（不改动 .app 包体，ad-hoc 签名永久有效）
+npm run build
+
+# 2. 在顶部菜单栏点击「重启 BatonPass（加载最新编译）」即可 1 秒生效
+
+# 3. 运行全仓类型检查与单元测试
+npm run typecheck
+npm test
+
+# 4. 在宿主机运行真实 UDS / L4 Socket 集成测试
+npm run test:sockets
+```
+
+---
+
+## 安全边界声明
+
+在部署或共享给团队使用时，请明确以下安全边界：
+
+1. **Web 座席 ≠ 完整 VM 隔离**：BatonPass 的浏览器座席基于 Chromium 沙箱 + 独立内存分区 + L4/L7 代理气闸，适合隔离网页交互与人工审批；它不能替代 OS 级虚拟机或容器隔离。
+2. **外部 Agent 自身宿主机工具不受座席气闸限制**：若你为同一个 LLM 同时挂载了宿主机 Shell / 文件系统 / 网络请求工具，这些工具绕过 BatonPass 座席策略；请按最小权限配置外部 Agent 工具集。
+3. **零 `approve` MCP 工具**：MCP 协议仅暴露 10 个观测/操控/移交工具，审批确认（`batonpass:commit:decision`）只能由人类点击受信任的完整 Commit Card 完成（Mini-HUD 同样不提供审批按钮）。
+4. **Stage A 已知残留边界**：跨域 `<iframe>` 内部控件受浏览器同源策略限制无法由顶层 Stage A 探针穿透，但其向第三方域发起的写请求仍由 Open-Web L7 跨站写拦截阻断；若配置了远程 HTTP/SOCKS5H 上游代理，实际 DNS 解析发生在远端代理侧（L4 在建连前已完成主机名/端口/IP/`deniedHosts` 红线拦截）。
+
+---
+
+## 文档导航
+
+- **工程与架构**：[工程实施计划](docs/engineering/ENGINEERING_PLAN.md) · [Phase 1 架构评审](docs/engineering/PHASE_1_REVIEW.md) · [Phase 1 验收核查清单](docs/engineering/m0/phase-1-review-checks.md)
+- **M0 实测报告**：[宿主壳 M0 实测](docs/engineering/m0/shell-m0-report.md) · [气闸与 Cookie 隔离报告](docs/engineering/m0/airlock-cookies-report.md)
+- **专题调研**：[宿主机壳与 Web 座席](docs/engineering/research/shell-arch.md) · [安全边界与状态同步](docs/engineering/research/safety-state.md) · [Linux 虚拟座席调研](docs/engineering/research/linux-seat.md) · [macOS 座席安全分析](docs/engineering/research/mac-seat-safety.md) · [跨平台可移植性](docs/engineering/research/portability.md)
+- **贡献与许可**：[贡献指南](CONTRIBUTING.md) · [MIT License](LICENSE)

@@ -1,0 +1,40 @@
+import { contextBridge, ipcRenderer } from 'electron';
+
+contextBridge.exposeInMainWorld('__batonpassGlass', {
+  requestTakeover() {
+    ipcRenderer.send('batonpass:glass:action', { action: 'takeover' });
+  },
+  requestHandoff() {
+    ipcRenderer.send('batonpass:glass:action', { action: 'handoff' });
+  },
+  requestClose() {
+    ipcRenderer.send('batonpass:glass:action', { action: 'close_window' });
+  },
+  enterMini() {
+    ipcRenderer.send('batonpass:glass:action', { action: 'enter_mini' });
+  },
+  hideWindow() {
+    ipcRenderer.send('batonpass:glass:action', { action: 'hide_window' });
+  },
+  switchTab(seatId: string) {
+    ipcRenderer.send('batonpass:glass:action', { action: 'switch_tab', seatId });
+  },
+  closeTab(seatId: string) {
+    ipcRenderer.send('batonpass:glass:action', { action: 'close_tab', seatId });
+  },
+  newTab(url?: string) {
+    ipcRenderer.send('batonpass:glass:action', { action: 'new_tab', ...(url ? { url } : {}) });
+  },
+  history(direction: 'back' | 'forward' | 'reload') {
+    ipcRenderer.send('batonpass:glass:action', { action: 'history', direction });
+  },
+  navigate(url: string) {
+    ipcRenderer.send('batonpass:glass:action', { action: 'navigate', url });
+  },
+  allowHostForSession(host: string) {
+    ipcRenderer.send('batonpass:glass:action', { action: 'allow_host_session', host });
+  },
+  onState(cb: (snapshot: unknown) => void) {
+    ipcRenderer.on('batonpass:glass:state', (_ev, snapshot) => cb(snapshot));
+  },
+});

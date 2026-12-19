@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self';">
+  <title>BatonPass Membrane</title>
+  <link rel="stylesheet" href="membrane.css">
+</head>
+<body>
+  <div class="vignette" id="vignette"></div>
+  <div class="cursor-trail" id="cursor-trail-1" aria-hidden="true"></div>
+  <div class="cursor-trail" id="cursor-trail-2" aria-hidden="true"></div>
+  <div class="cursor-trail" id="cursor-trail-3" aria-hidden="true"></div>
+  <div class="agent-cursor hidden" id="agent-cursor" aria-hidden="true">
+    <div class="cursor-pulse" id="cursor-pulse"></div>
+    <svg class="cursor-arrow" width="22" height="24" viewBox="0 0 22 24" fill="none">
+      <path d="M2.2 1.8 L19.4 12.2 L11.5 13.7 L7.8 21.4 Z" fill="#0EA5E9" stroke="#FFFFFF" stroke-width="2" stroke-linejoin="round" />
+    </svg>
+    <div class="cursor-badge" id="cursor-badge">Agent</div>
+  </div>
+  <script src="membrane.js"></script>
+</body>
+</html>

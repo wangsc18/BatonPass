@@ -1,0 +1,19 @@
+<!doctype html><meta charset="utf-8"><title>seat-test</title>
+<style>body{font:14px system-ui;margin:20px}#drop{width:200px;height:80px;border:2px dashed #888;margin-top:10px}#drag{width:60px;height:30px;background:#0ea5e9}</style>
+<input id="t" placeholder="type here" style="width:300px"><button id="b">btn</button>
+<input id="f" type="file">
+<div id="drag" draggable="true">drag</div><div id="drop">drop</div>
+<canvas id="c" width="200" height="60" style="border:1px solid #ccc"></canvas>
+<pre id="log"></pre>
+<script>
+const L=[];function log(s){L.push(s);document.getElementById('log').textContent=L.slice(-30).join('\n');}
+window.__log=L;
+['mousedown','mouseup','click','keydown','keyup','input','compositionstart','compositionend','focus','blur'].forEach(ev=>
+ document.addEventListener(ev,e=>log(ev+' trusted='+e.isTrusted+' tgt='+(e.target.id||e.target.tagName)+(e.key?' key='+e.key:'')+' hasFocus='+document.hasFocus()+' vis='+document.visibilityState),true));
+window.addEventListener('focus',()=>log('window.focus'));window.addEventListener('blur',()=>log('window.blur'));
+document.getElementById('drag').addEventListener('dragstart',e=>{e.dataTransfer.setData('text/plain','x');log('dragstart trusted='+e.isTrusted)});
+const d=document.getElementById('drop');d.addEventListener('dragover',e=>e.preventDefault());d.addEventListener('drop',e=>{e.preventDefault();log('drop trusted='+e.isTrusted)});
+document.getElementById('c').addEventListener('click',e=>log('canvas click trusted='+e.isTrusted+' '+e.offsetX+','+e.offsetY));
+document.getElementById('f').addEventListener('change',e=>log('file change '+[...e.target.files].map(f=>f.name)));
+let raf=0;function tick(){raf++;requestAnimationFrame(tick)}requestAnimationFrame(tick);setInterval(()=>{window.__raf=raf;},1000);
+</script>

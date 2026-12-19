@@ -1,0 +1,1967 @@
+{
+  "exp1": {
+    "meta": {
+      "exp": "1",
+      "electron": "40.10.3",
+      "chrome": "144.0.7559.236",
+      "node": "24.15.0",
+      "platform": "darwin",
+      "arch": "arm64",
+      "timestamp": "2026-12-18T13:32:42.320Z"
+    },
+    "data": {
+      "inputDriver": "sendInputEvent",
+      "probe": {
+        "probeSendEv": [
+          "pd:10,10:b=true"
+        ],
+        "probeCdpEv": null,
+        "inputEventsSeen": 16
+      },
+      "initialState": {
+        "frontInitial": "Antigravity",
+        "frontAfterShow": "Antigravity",
+        "winFocused": false,
+        "seatFocused": false,
+        "domHasFocus": true,
+        "glassPid": 57103,
+        "membranePid": 57103,
+        "seatPid": 57104,
+        "glassAndMembraneShareRenderer": true,
+        "seatHasIsolatedRenderer": true
+      },
+      "directMainInputEventE2eMs": {
+        "n": 5,
+        "min": 4.05,
+        "median": 4.87,
+        "p95": 8.37,
+        "max": 8.37,
+        "mean": 5.6
+      },
+      "preAgentBaselineOk": true,
+      "trials": 10,
+      "allFirstClicksWorked": true,
+      "allStaleRejected": true,
+      "allWinFocusedOnTakeover": true,
+      "allSeatFocusedOnTakeover": true,
+      "allWinBlurredOnHandoff": true,
+      "allAgentResumedOk": true,
+      "frontAppUnchangedEveryStep": true,
+      "frontViolations": [],
+      "latencyMs": {
+        "send_to_main": {
+          "n": 10,
+          "min": 0.38,
+          "median": 0.45,
+          "p95": 0.69,
+          "max": 0.69,
+          "mean": 0.49
+        },
+        "preempt": {
+          "n": 10,
+          "min": 0.02,
+          "median": 0.03,
+          "p95": 0.09,
+          "max": 0.09,
+          "mean": 0.04
+        },
+        "unmembrane_setVisible": {
+          "n": 10,
+          "min": 0.11,
+          "median": 0.14,
+          "p95": 0.18,
+          "max": 0.18,
+          "mean": 0.14
+        },
+        "focus_setFocusable_and_focus": {
+          "n": 10,
+          "min": 1.59,
+          "median": 2.13,
+          "p95": 5.36,
+          "max": 5.36,
+          "mean": 2.85
+        },
+        "cdp_replay": {
+          "n": 10,
+          "min": 0.66,
+          "median": 2.14,
+          "p95": 2.89,
+          "max": 2.89,
+          "mean": 2
+        },
+        "main_to_replay_total": {
+          "n": 10,
+          "min": 2.62,
+          "median": 4.37,
+          "p95": 7.71,
+          "max": 7.71,
+          "mean": 5.03
+        },
+        "e2e_send_to_replay_total": {
+          "n": 10,
+          "min": 3.06,
+          "median": 4.77,
+          "p95": 8.4,
+          "max": 8.4,
+          "mean": 5.52
+        },
+        "handoff_window": {
+          "n": 10,
+          "min": 3.27,
+          "median": 6.21,
+          "p95": 433.21,
+          "max": 433.21,
+          "mean": 49.86
+        },
+        "handoff_cdp_focus_emu": {
+          "n": 10,
+          "min": 1.46,
+          "median": 2.66,
+          "p95": 8.47,
+          "max": 8.47,
+          "mean": 3.84
+        },
+        "handoff_back_switch": {
+          "n": 10,
+          "min": 5.11,
+          "median": 10.35,
+          "p95": 441.67,
+          "max": 441.67,
+          "mean": 53.7
+        }
+      },
+      "membraneHideCompareMs": {
+        "setVisibleFalse": {
+          "n": 10,
+          "min": 0.01,
+          "median": 0.02,
+          "p95": 0.14,
+          "max": 0.14,
+          "mean": 0.03
+        },
+        "removeChildView": {
+          "n": 10,
+          "min": 0.07,
+          "median": 0.1,
+          "p95": 0.33,
+          "max": 0.33,
+          "mean": 0.13
+        }
+      },
+      "perTrial": [
+        {
+          "trial": 0,
+          "target": "btn",
+          "send_to_main_ms": 0.44,
+          "preempt_ms": 0.082,
+          "unmembrane_ms": 0.123,
+          "focus_ms": 4.732,
+          "cdp_replay_ms": 2.693,
+          "main_to_replay_ms": 7.63,
+          "e2e_send_to_replay_ms": 8.07,
+          "e2e_with_dom_confirm_ms": 8.32,
+          "handoff_window_ms": 20.36,
+          "handoff_cdp_focus_emu_ms": 2.06,
+          "handoff_back_switch_ms": 22.41,
+          "staleRejected": 4,
+          "staleTotal": 4,
+          "zeroLeakedAgentClicks": true,
+          "firstClickWorked": true,
+          "keystrokeOk": null,
+          "winFocusedImmediate": true,
+          "seatFocusedImmediate": true,
+          "winFocusedDuringTakeover": true,
+          "seatFocusedDuringTakeover": true,
+          "winFocusedAfterHandoff": false,
+          "frontDuringTakeover": "Antigravity",
+          "frontAfterHandoff": "Antigravity",
+          "agentResumedOk": true
+        },
+        {
+          "trial": 1,
+          "target": "q",
+          "send_to_main_ms": 0.48,
+          "preempt_ms": 0.052,
+          "unmembrane_ms": 0.176,
+          "focus_ms": 2.035,
+          "cdp_replay_ms": 2.886,
+          "main_to_replay_ms": 5.15,
+          "e2e_send_to_replay_ms": 5.63,
+          "e2e_with_dom_confirm_ms": 5.87,
+          "handoff_window_ms": 7.01,
+          "handoff_cdp_focus_emu_ms": 4.28,
+          "handoff_back_switch_ms": 11.29,
+          "staleRejected": 4,
+          "staleTotal": 4,
+          "zeroLeakedAgentClicks": true,
+          "firstClickWorked": true,
+          "keystrokeOk": true,
+          "winFocusedImmediate": true,
+          "seatFocusedImmediate": true,
+          "winFocusedDuringTakeover": true,
+          "seatFocusedDuringTakeover": true,
+          "winFocusedAfterHandoff": false,
+          "frontDuringTakeover": "Antigravity",
+          "frontAfterHandoff": "Antigravity",
+          "agentResumedOk": true
+        },
+        {
+          "trial": 2,
+          "target": "btn",
+          "send_to_main_ms": 0.44,
+          "preempt_ms": 0.037,
+          "unmembrane_ms": 0.124,
+          "focus_ms": 1.724,
+          "cdp_replay_ms": 0.734,
+          "main_to_replay_ms": 2.62,
+          "e2e_send_to_replay_ms": 3.06,
+          "e2e_with_dom_confirm_ms": 3.39,
+          "handoff_window_ms": 433.21,
+          "handoff_cdp_focus_emu_ms": 8.46,
+          "handoff_back_switch_ms": 441.67,
+          "staleRejected": 4,
+          "staleTotal": 4,
+          "zeroLeakedAgentClicks": true,
+          "firstClickWorked": true,
+          "keystrokeOk": null,
+          "winFocusedImmediate": true,
+          "seatFocusedImmediate": true,
+          "winFocusedDuringTakeover": true,
+          "seatFocusedDuringTakeover": true,
+          "winFocusedAfterHandoff": false,
+          "frontDuringTakeover": "Antigravity",
+          "frontAfterHandoff": "Antigravity",
+          "agentResumedOk": true
+        },
+        {
+          "trial": 3,
+          "target": "q",
+          "send_to_main_ms": 0.63,
+          "preempt_ms": 0.09,
+          "unmembrane_ms": 0.133,
+          "focus_ms": 1.609,
+          "cdp_replay_ms": 1.992,
+          "main_to_replay_ms": 3.82,
+          "e2e_send_to_replay_ms": 4.46,
+          "e2e_with_dom_confirm_ms": 4.72,
+          "handoff_window_ms": 10.06,
+          "handoff_cdp_focus_emu_ms": 2.77,
+          "handoff_back_switch_ms": 12.83,
+          "staleRejected": 4,
+          "staleTotal": 4,
+          "zeroLeakedAgentClicks": true,
+          "firstClickWorked": true,
+          "keystrokeOk": true,
+          "winFocusedImmediate": true,
+          "seatFocusedImmediate": true,
+          "winFocusedDuringTakeover": true,
+          "seatFocusedDuringTakeover": true,
+          "winFocusedAfterHandoff": false,
+          "frontDuringTakeover": "Antigravity",
+          "frontAfterHandoff": "Antigravity",
+          "agentResumedOk": true
+        },
+        {
+          "trial": 4,
+          "target": "btn",
+          "send_to_main_ms": 0.69,
+          "preempt_ms": 0.028,
+          "unmembrane_ms": 0.171,
+          "focus_ms": 5.36,
+          "cdp_replay_ms": 2.155,
+          "main_to_replay_ms": 7.71,
+          "e2e_send_to_replay_ms": 8.4,
+          "e2e_with_dom_confirm_ms": 38.55,
+          "handoff_window_ms": 5.02,
+          "handoff_cdp_focus_emu_ms": 2.51,
+          "handoff_back_switch_ms": 7.53,
+          "staleRejected": 4,
+          "staleTotal": 4,
+          "zeroLeakedAgentClicks": true,
+          "firstClickWorked": true,
+          "keystrokeOk": null,
+          "winFocusedImmediate": true,
+          "seatFocusedImmediate": true,
+          "winFocusedDuringTakeover": true,
+          "seatFocusedDuringTakeover": true,
+          "winFocusedAfterHandoff": false,
+          "frontDuringTakeover": "Antigravity",
+          "frontAfterHandoff": "Antigravity",
+          "agentResumedOk": true
+        },
+        {
+          "trial": 5,
+          "target": "q",
+          "send_to_main_ms": 0.43,
+          "preempt_ms": 0.025,
+          "unmembrane_ms": 0.126,
+          "focus_ms": 4.061,
+          "cdp_replay_ms": 2.491,
+          "main_to_replay_ms": 6.7,
+          "e2e_send_to_replay_ms": 7.14,
+          "e2e_with_dom_confirm_ms": 34.56,
+          "handoff_window_ms": 3.27,
+          "handoff_cdp_focus_emu_ms": 3.81,
+          "handoff_back_switch_ms": 7.08,
+          "staleRejected": 4,
+          "staleTotal": 4,
+          "zeroLeakedAgentClicks": true,
+          "firstClickWorked": true,
+          "keystrokeOk": true,
+          "winFocusedImmediate": true,
+          "seatFocusedImmediate": true,
+          "winFocusedDuringTakeover": true,
+          "seatFocusedDuringTakeover": true,
+          "winFocusedAfterHandoff": false,
+          "frontDuringTakeover": "Antigravity",
+          "frontAfterHandoff": "Antigravity",
+          "agentResumedOk": true
+        },
+        {
+          "trial": 6,
+          "target": "btn",
+          "send_to_main_ms": 0.38,
+          "preempt_ms": 0.026,
+          "unmembrane_ms": 0.137,
+          "focus_ms": 1.805,
+          "cdp_replay_ms": 2.253,
+          "main_to_replay_ms": 4.22,
+          "e2e_send_to_replay_ms": 4.61,
+          "e2e_with_dom_confirm_ms": 5,
+          "handoff_window_ms": 3.65,
+          "handoff_cdp_focus_emu_ms": 1.46,
+          "handoff_back_switch_ms": 5.11,
+          "staleRejected": 4,
+          "staleTotal": 4,
+          "zeroLeakedAgentClicks": true,
+          "firstClickWorked": true,
+          "keystrokeOk": null,
+          "winFocusedImmediate": true,
+          "seatFocusedImmediate": true,
+          "winFocusedDuringTakeover": true,
+          "seatFocusedDuringTakeover": true,
+          "winFocusedAfterHandoff": false,
+          "frontDuringTakeover": "Antigravity",
+          "frontAfterHandoff": "Antigravity",
+          "agentResumedOk": true
+        },
+        {
+          "trial": 7,
+          "target": "q",
+          "send_to_main_ms": 0.47,
+          "preempt_ms": 0.024,
+          "unmembrane_ms": 0.113,
+          "focus_ms": 3.333,
+          "cdp_replay_ms": 0.662,
+          "main_to_replay_ms": 4.13,
+          "e2e_send_to_replay_ms": 4.6,
+          "e2e_with_dom_confirm_ms": 34.97,
+          "handoff_window_ms": 3.66,
+          "handoff_cdp_focus_emu_ms": 8.47,
+          "handoff_back_switch_ms": 12.14,
+          "staleRejected": 4,
+          "staleTotal": 4,
+          "zeroLeakedAgentClicks": true,
+          "firstClickWorked": true,
+          "keystrokeOk": true,
+          "winFocusedImmediate": true,
+          "seatFocusedImmediate": true,
+          "winFocusedDuringTakeover": true,
+          "seatFocusedDuringTakeover": true,
+          "winFocusedAfterHandoff": false,
+          "frontDuringTakeover": "Antigravity",
+          "frontAfterHandoff": "Antigravity",
+          "agentResumedOk": true
+        },
+        {
+          "trial": 8,
+          "target": "btn",
+          "send_to_main_ms": 0.5,
+          "preempt_ms": 0.03,
+          "unmembrane_ms": 0.139,
+          "focus_ms": 1.591,
+          "cdp_replay_ms": 2.045,
+          "main_to_replay_ms": 3.81,
+          "e2e_send_to_replay_ms": 4.3,
+          "e2e_with_dom_confirm_ms": 4.61,
+          "handoff_window_ms": 5.56,
+          "handoff_cdp_focus_emu_ms": 1.98,
+          "handoff_back_switch_ms": 7.54,
+          "staleRejected": 4,
+          "staleTotal": 4,
+          "zeroLeakedAgentClicks": true,
+          "firstClickWorked": true,
+          "keystrokeOk": null,
+          "winFocusedImmediate": true,
+          "seatFocusedImmediate": true,
+          "winFocusedDuringTakeover": true,
+          "seatFocusedDuringTakeover": true,
+          "winFocusedAfterHandoff": false,
+          "frontDuringTakeover": "Antigravity",
+          "frontAfterHandoff": "Antigravity",
+          "agentResumedOk": true
+        },
+        {
+          "trial": 9,
+          "target": "q",
+          "send_to_main_ms": 0.41,
+          "preempt_ms": 0.025,
+          "unmembrane_ms": 0.149,
+          "focus_ms": 2.216,
+          "cdp_replay_ms": 2.129,
+          "main_to_replay_ms": 4.52,
+          "e2e_send_to_replay_ms": 4.92,
+          "e2e_with_dom_confirm_ms": 33.76,
+          "handoff_window_ms": 6.85,
+          "handoff_cdp_focus_emu_ms": 2.55,
+          "handoff_back_switch_ms": 9.4,
+          "staleRejected": 4,
+          "staleTotal": 4,
+          "zeroLeakedAgentClicks": true,
+          "firstClickWorked": true,
+          "keystrokeOk": true,
+          "winFocusedImmediate": true,
+          "seatFocusedImmediate": true,
+          "winFocusedDuringTakeover": true,
+          "seatFocusedDuringTakeover": true,
+          "winFocusedAfterHandoff": false,
+          "frontDuringTakeover": "Antigravity",
+          "frontAfterHandoff": "Antigravity",
+          "agentResumedOk": true
+        }
+      ]
+    }
+  },
+  "exp2": {
+    "meta": {
+      "exp": "2",
+      "electron": "40.10.3",
+      "chrome": "144.0.7559.236",
+      "node": "24.15.0",
+      "platform": "darwin",
+      "arch": "arm64",
+      "timestamp": "2026-12-18T13:32:49.741Z"
+    },
+    "data": {
+      "local": {
+        "label": "local",
+        "urls": [
+          "http://127.0.0.1:50598/seat-app.html?id=1&size=medium",
+          "http://127.0.0.1:50598/seat-app.html?id=2&size=medium",
+          "http://127.0.0.1:50598/seat-app.html?id=3&size=medium"
+        ],
+        "glassRendererSharing": {
+          "glassPids": [
+            57530,
+            57530,
+            57530
+          ],
+          "uniqueGlassRenderers": 1,
+          "seatPids": [
+            57543,
+            57544,
+            57545
+          ],
+          "uniqueSeatRenderers": 3
+        },
+        "lod1SwitchMs": [
+          1.36,
+          0.71
+        ],
+        "lod1Check": {
+          "innerWidth": 892,
+          "innerHeight": 662,
+          "resizes": 0,
+          "cdpClickWorkedAtOriginalCoords": true,
+          "rafDelta300ms": 38
+        },
+        "freezeProbe": [
+          {
+            "seat": 2,
+            "freezeWhileVisible": {
+              "ok": true
+            },
+            "visAfterSetVisibleFalse": "visible",
+            "visAfterRemoveChildView": "visible",
+            "mode": "parked_hidden_win",
+            "visAfterParkingHiddenWin": "visible",
+            "freezeResult": {
+              "ok": true
+            },
+            "freezeCallMs": 0.3
+          },
+          {
+            "seat": 3,
+            "freezeWhileVisible": {
+              "ok": true
+            },
+            "visAfterSetVisibleFalse": "visible",
+            "visAfterRemoveChildView": "visible",
+            "mode": "parked_hidden_win",
+            "visAfterParkingHiddenWin": "visible",
+            "freezeResult": {
+              "ok": true
+            },
+            "freezeCallMs": 0.18
+          }
+        ],
+        "gcPressureNotes": [
+          {
+            "seat": 2,
+            "ok": true,
+            "ms": 426.66
+          },
+          {
+            "seat": 3,
+            "ok": true,
+            "ms": 351.99
+          }
+        ],
+        "unfreezeResults": [
+          {
+            "seat": 2,
+            "restoreMs": 7.79,
+            "state": {
+              "frozenEvents": 2,
+              "raf": 541,
+              "resumedEvents": 2,
+              "scrollY": 320,
+              "timer": 90,
+              "val": "edited-by-agent-2",
+              "vis": "visible"
+            },
+            "timerDeltaDuringFreeze": 1,
+            "rafDeltaDuringFreeze": 2,
+            "timersPausedWhileFrozen": true
+          },
+          {
+            "seat": 3,
+            "restoreMs": 24.02,
+            "state": {
+              "frozenEvents": 2,
+              "raf": 529,
+              "resumedEvents": 2,
+              "scrollY": 320,
+              "timer": 88,
+              "val": "edited-by-agent-3",
+              "vis": "visible"
+            },
+            "timerDeltaDuringFreeze": 1,
+            "rafDeltaDuringFreeze": 4,
+            "timersPausedWhileFrozen": true
+          }
+        ],
+        "snapshotTimesMs": [
+          4.99,
+          3.31
+        ],
+        "recreateResults": [
+          {
+            "seat": 2,
+            "restoreMs": 122.23,
+            "verify": {
+              "cookieKept": true,
+              "scrollY": 320,
+              "val": "edited-by-agent-2"
+            }
+          },
+          {
+            "seat": 3,
+            "restoreMs": 109.43,
+            "verify": {
+              "cookieKept": true,
+              "scrollY": 320,
+              "val": "edited-by-agent-3"
+            }
+          }
+        ],
+        "memoryMiB": {
+          "glassOnly3Wins": {
+            "totalMiB": 138.4,
+            "rssSumMiB": 382.9,
+            "nproc": 4,
+            "byType": {
+              "browser": 1,
+              "renderer": 1,
+              "utility": 1,
+              "gpu-process": 1
+            },
+            "processes": [
+              {
+                "pid": 57526,
+                "type": "browser",
+                "fpMiB": 41,
+                "rssMiB": 150.6
+              },
+              {
+                "pid": 57530,
+                "type": "renderer",
+                "fpMiB": 22.3,
+                "rssMiB": 96.3
+              },
+              {
+                "pid": 57529,
+                "type": "utility",
+                "fpMiB": 7,
+                "rssMiB": 50
+              },
+              {
+                "pid": 57528,
+                "type": "gpu-process",
+                "fpMiB": 68.1,
+                "rssMiB": 85.9
+              }
+            ]
+          },
+          "all3Lod2": {
+            "totalMiB": 358.1,
+            "rssSumMiB": 778,
+            "nproc": 7,
+            "byType": {
+              "browser": 1,
+              "renderer": 4,
+              "utility": 1,
+              "gpu-process": 1
+            },
+            "processes": [
+              {
+                "pid": 57526,
+                "type": "browser",
+                "fpMiB": 46.9,
+                "rssMiB": 157.6
+              },
+              {
+                "pid": 57545,
+                "type": "renderer",
+                "fpMiB": 49.3,
+                "rssMiB": 126.3
+              },
+              {
+                "pid": 57544,
+                "type": "renderer",
+                "fpMiB": 49.2,
+                "rssMiB": 126.2
+              },
+              {
+                "pid": 57543,
+                "type": "renderer",
+                "fpMiB": 49.4,
+                "rssMiB": 126.3
+              },
+              {
+                "pid": 57530,
+                "type": "renderer",
+                "fpMiB": 22.3,
+                "rssMiB": 96.3
+              },
+              {
+                "pid": 57529,
+                "type": "utility",
+                "fpMiB": 7.9,
+                "rssMiB": 51.5
+              },
+              {
+                "pid": 57528,
+                "type": "gpu-process",
+                "fpMiB": 133,
+                "rssMiB": 93.8
+              }
+            ]
+          },
+          "oneLod2_twoLod1": {
+            "totalMiB": 360.3,
+            "rssSumMiB": 779.1,
+            "nproc": 7,
+            "byType": {
+              "browser": 1,
+              "renderer": 4,
+              "utility": 1,
+              "gpu-process": 1
+            },
+            "processes": [
+              {
+                "pid": 57526,
+                "type": "browser",
+                "fpMiB": 47.8,
+                "rssMiB": 158.5
+              },
+              {
+                "pid": 57545,
+                "type": "renderer",
+                "fpMiB": 49.3,
+                "rssMiB": 126.3
+              },
+              {
+                "pid": 57544,
+                "type": "renderer",
+                "fpMiB": 49.2,
+                "rssMiB": 126.2
+              },
+              {
+                "pid": 57543,
+                "type": "renderer",
+                "fpMiB": 49.3,
+                "rssMiB": 126.2
+              },
+              {
+                "pid": 57530,
+                "type": "renderer",
+                "fpMiB": 22.4,
+                "rssMiB": 96.5
+              },
+              {
+                "pid": 57529,
+                "type": "utility",
+                "fpMiB": 7.9,
+                "rssMiB": 51.5
+              },
+              {
+                "pid": 57528,
+                "type": "gpu-process",
+                "fpMiB": 134.4,
+                "rssMiB": 93.8
+              }
+            ]
+          },
+          "lod0_frozen": {
+            "totalMiB": 341.3,
+            "rssSumMiB": 638.8,
+            "nproc": 7,
+            "byType": {
+              "browser": 1,
+              "renderer": 4,
+              "utility": 1,
+              "gpu-process": 1
+            },
+            "processes": [
+              {
+                "pid": 57526,
+                "type": "browser",
+                "fpMiB": 48.5,
+                "rssMiB": 142.7
+              },
+              {
+                "pid": 57545,
+                "type": "renderer",
+                "fpMiB": 50.1,
+                "rssMiB": 98.2
+              },
+              {
+                "pid": 57544,
+                "type": "renderer",
+                "fpMiB": 50,
+                "rssMiB": 100.1
+              },
+              {
+                "pid": 57543,
+                "type": "renderer",
+                "fpMiB": 49.4,
+                "rssMiB": 95.6
+              },
+              {
+                "pid": 57530,
+                "type": "renderer",
+                "fpMiB": 22.3,
+                "rssMiB": 81.8
+              },
+              {
+                "pid": 57529,
+                "type": "utility",
+                "fpMiB": 7.8,
+                "rssMiB": 44.5
+              },
+              {
+                "pid": 57528,
+                "type": "gpu-process",
+                "fpMiB": 113.1,
+                "rssMiB": 76
+              }
+            ]
+          },
+          "lod0_frozen_gc_pressure": {
+            "totalMiB": 305.4,
+            "rssSumMiB": 642.7,
+            "nproc": 7,
+            "byType": {
+              "browser": 1,
+              "renderer": 4,
+              "utility": 1,
+              "gpu-process": 1
+            },
+            "processes": [
+              {
+                "pid": 57526,
+                "type": "browser",
+                "fpMiB": 48.6,
+                "rssMiB": 144.1
+              },
+              {
+                "pid": 57545,
+                "type": "renderer",
+                "fpMiB": 47,
+                "rssMiB": 97.7
+              },
+              {
+                "pid": 57544,
+                "type": "renderer",
+                "fpMiB": 46.9,
+                "rssMiB": 99.8
+              },
+              {
+                "pid": 57543,
+                "type": "renderer",
+                "fpMiB": 49.6,
+                "rssMiB": 96.6
+              },
+              {
+                "pid": 57530,
+                "type": "renderer",
+                "fpMiB": 22.4,
+                "rssMiB": 83.1
+              },
+              {
+                "pid": 57529,
+                "type": "utility",
+                "fpMiB": 7.9,
+                "rssMiB": 45.2
+              },
+              {
+                "pid": 57528,
+                "type": "gpu-process",
+                "fpMiB": 83.1,
+                "rssMiB": 76.2
+              }
+            ]
+          },
+          "after_unfreeze": {
+            "totalMiB": 377.1,
+            "rssSumMiB": 652.6,
+            "nproc": 7,
+            "byType": {
+              "browser": 1,
+              "renderer": 4,
+              "utility": 1,
+              "gpu-process": 1
+            },
+            "processes": [
+              {
+                "pid": 57526,
+                "type": "browser",
+                "fpMiB": 47.2,
+                "rssMiB": 144.5
+              },
+              {
+                "pid": 57545,
+                "type": "renderer",
+                "fpMiB": 47.5,
+                "rssMiB": 98.5
+              },
+              {
+                "pid": 57544,
+                "type": "renderer",
+                "fpMiB": 47.3,
+                "rssMiB": 100.4
+              },
+              {
+                "pid": 57543,
+                "type": "renderer",
+                "fpMiB": 49.6,
+                "rssMiB": 96.7
+              },
+              {
+                "pid": 57530,
+                "type": "renderer",
+                "fpMiB": 22.5,
+                "rssMiB": 83.3
+              },
+              {
+                "pid": 57529,
+                "type": "utility",
+                "fpMiB": 7.9,
+                "rssMiB": 45.2
+              },
+              {
+                "pid": 57528,
+                "type": "gpu-process",
+                "fpMiB": 155.2,
+                "rssMiB": 84
+              }
+            ]
+          },
+          "lod0_destroyed": {
+            "totalMiB": 202.8,
+            "rssSumMiB": 455.3,
+            "nproc": 5,
+            "byType": {
+              "browser": 1,
+              "renderer": 2,
+              "utility": 1,
+              "gpu-process": 1
+            },
+            "processes": [
+              {
+                "pid": 57526,
+                "type": "browser",
+                "fpMiB": 47.2,
+                "rssMiB": 145.4
+              },
+              {
+                "pid": 57543,
+                "type": "renderer",
+                "fpMiB": 50.1,
+                "rssMiB": 98.2
+              },
+              {
+                "pid": 57530,
+                "type": "renderer",
+                "fpMiB": 22.5,
+                "rssMiB": 83.3
+              },
+              {
+                "pid": 57529,
+                "type": "utility",
+                "fpMiB": 7.7,
+                "rssMiB": 45.5
+              },
+              {
+                "pid": 57528,
+                "type": "gpu-process",
+                "fpMiB": 75.4,
+                "rssMiB": 82.9
+              }
+            ]
+          },
+          "after_recreate": {
+            "totalMiB": 379.6,
+            "rssSumMiB": 715.7,
+            "nproc": 7,
+            "byType": {
+              "browser": 1,
+              "renderer": 4,
+              "utility": 1,
+              "gpu-process": 1
+            },
+            "processes": [
+              {
+                "pid": 57526,
+                "type": "browser",
+                "fpMiB": 47.8,
+                "rssMiB": 149.2
+              },
+              {
+                "pid": 57626,
+                "type": "renderer",
+                "fpMiB": 49.9,
+                "rssMiB": 127.3
+              },
+              {
+                "pid": 57625,
+                "type": "renderer",
+                "fpMiB": 49.9,
+                "rssMiB": 127.3
+              },
+              {
+                "pid": 57543,
+                "type": "renderer",
+                "fpMiB": 50.1,
+                "rssMiB": 98.2
+              },
+              {
+                "pid": 57530,
+                "type": "renderer",
+                "fpMiB": 22.6,
+                "rssMiB": 83.4
+              },
+              {
+                "pid": 57529,
+                "type": "utility",
+                "fpMiB": 7.9,
+                "rssMiB": 46
+              },
+              {
+                "pid": 57528,
+                "type": "gpu-process",
+                "fpMiB": 151.4,
+                "rssMiB": 84.3
+              }
+            ]
+          }
+        },
+        "deltasMiB": {
+          "lod2_to_lod1_2seats": 2.2,
+          "lod1_to_frozen_2seats": -19,
+          "lod1_to_frozen_pressure_2seats": -54.9,
+          "lod1_to_destroyed_2seats": -157.5
+        }
+      },
+      "real": {
+        "label": "real",
+        "urls": [
+          "https://en.wikipedia.org/wiki/Macintosh",
+          "https://github.com/electron/electron",
+          "https://news.ycombinator.com"
+        ],
+        "glassRendererSharing": {
+          "glassPids": [
+            57642,
+            57642,
+            57642
+          ],
+          "uniqueGlassRenderers": 1,
+          "seatPids": [
+            57655,
+            57656,
+            57661
+          ],
+          "uniqueSeatRenderers": 3
+        },
+        "lod1SwitchMs": [
+          1.03,
+          0.63
+        ],
+        "lod1Check": null,
+        "freezeProbe": [
+          {
+            "seat": 2,
+            "freezeWhileVisible": {
+              "ok": true
+            },
+            "visAfterSetVisibleFalse": "visible",
+            "visAfterRemoveChildView": "visible",
+            "mode": "parked_hidden_win",
+            "visAfterParkingHiddenWin": "visible",
+            "freezeResult": {
+              "ok": true
+            },
+            "freezeCallMs": 0.62
+          },
+          {
+            "seat": 3,
+            "freezeWhileVisible": {
+              "ok": true
+            },
+            "visAfterSetVisibleFalse": "visible",
+            "visAfterRemoveChildView": "visible",
+            "mode": "parked_hidden_win",
+            "visAfterParkingHiddenWin": "visible",
+            "freezeResult": {
+              "ok": true
+            },
+            "freezeCallMs": 0.18
+          }
+        ],
+        "gcPressureNotes": [
+          {
+            "seat": 2,
+            "ok": true,
+            "ms": 588.99
+          },
+          {
+            "seat": 3,
+            "ok": true,
+            "ms": 323.41
+          }
+        ],
+        "unfreezeResults": [
+          {
+            "seat": 2,
+            "restoreMs": 9.98,
+            "state": {
+              "title": "GitHub - electron/electron: :electron: Build cross-platform desktop apps with JavaScript, HTML, and CSS · GitHub",
+              "vis": "visible"
+            },
+            "timerDeltaDuringFreeze": null,
+            "rafDeltaDuringFreeze": null,
+            "timersPausedWhileFrozen": null
+          },
+          {
+            "seat": 3,
+            "restoreMs": 8.93,
+            "state": {
+              "title": "Hacker News",
+              "vis": "visible"
+            },
+            "timerDeltaDuringFreeze": null,
+            "rafDeltaDuringFreeze": null,
+            "timersPausedWhileFrozen": null
+          }
+        ],
+        "snapshotTimesMs": [
+          0.47,
+          2.78
+        ],
+        "recreateResults": [
+          {
+            "seat": 2,
+            "restoreMs": 1501.78,
+            "verify": {
+              "scrollY": 0,
+              "title": "GitHub - electron/electron: :electron: Build cross-platform desktop apps with JavaScript, HTML, and CSS · GitHub"
+            }
+          },
+          {
+            "seat": 3,
+            "restoreMs": 900.61,
+            "verify": {
+              "scrollY": 0,
+              "title": "Hacker News"
+            }
+          }
+        ],
+        "memoryMiB": {
+          "glassOnly3Wins": {
+            "totalMiB": 154.5,
+            "rssSumMiB": 378.5,
+            "nproc": 4,
+            "byType": {
+              "browser": 1,
+              "renderer": 1,
+              "utility": 1,
+              "gpu-process": 1
+            },
+            "processes": [
+              {
+                "pid": 57526,
+                "type": "browser",
+                "fpMiB": 48.8,
+                "rssMiB": 152.8
+              },
+              {
+                "pid": 57642,
+                "type": "renderer",
+                "fpMiB": 22.5,
+                "rssMiB": 97.5
+              },
+              {
+                "pid": 57529,
+                "type": "utility",
+                "fpMiB": 7.6,
+                "rssMiB": 46
+              },
+              {
+                "pid": 57528,
+                "type": "gpu-process",
+                "fpMiB": 75.6,
+                "rssMiB": 82.2
+              }
+            ]
+          },
+          "all3Lod2": {
+            "totalMiB": 518.1,
+            "rssSumMiB": 873.9,
+            "nproc": 7,
+            "byType": {
+              "browser": 1,
+              "renderer": 4,
+              "utility": 1,
+              "gpu-process": 1
+            },
+            "processes": [
+              {
+                "pid": 57526,
+                "type": "browser",
+                "fpMiB": 55.7,
+                "rssMiB": 160
+              },
+              {
+                "pid": 57661,
+                "type": "renderer",
+                "fpMiB": 21.1,
+                "rssMiB": 96.1
+              },
+              {
+                "pid": 57656,
+                "type": "renderer",
+                "fpMiB": 123.2,
+                "rssMiB": 222.8
+              },
+              {
+                "pid": 57655,
+                "type": "renderer",
+                "fpMiB": 103.3,
+                "rssMiB": 149.1
+              },
+              {
+                "pid": 57642,
+                "type": "renderer",
+                "fpMiB": 22.4,
+                "rssMiB": 85.1
+              },
+              {
+                "pid": 57529,
+                "type": "utility",
+                "fpMiB": 18.8,
+                "rssMiB": 65.8
+              },
+              {
+                "pid": 57528,
+                "type": "gpu-process",
+                "fpMiB": 173.5,
+                "rssMiB": 95
+              }
+            ]
+          },
+          "oneLod2_twoLod1": {
+            "totalMiB": 476.7,
+            "rssSumMiB": 817.3,
+            "nproc": 7,
+            "byType": {
+              "browser": 1,
+              "renderer": 4,
+              "utility": 1,
+              "gpu-process": 1
+            },
+            "processes": [
+              {
+                "pid": 57526,
+                "type": "browser",
+                "fpMiB": 56.6,
+                "rssMiB": 156.5
+              },
+              {
+                "pid": 57661,
+                "type": "renderer",
+                "fpMiB": 21.1,
+                "rssMiB": 86.5
+              },
+              {
+                "pid": 57656,
+                "type": "renderer",
+                "fpMiB": 123.2,
+                "rssMiB": 188.1
+              },
+              {
+                "pid": 57655,
+                "type": "renderer",
+                "fpMiB": 103.5,
+                "rssMiB": 148.5
+              },
+              {
+                "pid": 57642,
+                "type": "renderer",
+                "fpMiB": 22.5,
+                "rssMiB": 85.6
+              },
+              {
+                "pid": 57529,
+                "type": "utility",
+                "fpMiB": 18.8,
+                "rssMiB": 60.2
+              },
+              {
+                "pid": 57528,
+                "type": "gpu-process",
+                "fpMiB": 131,
+                "rssMiB": 91.9
+              }
+            ]
+          },
+          "lod0_frozen": {
+            "totalMiB": 460.2,
+            "rssSumMiB": 815,
+            "nproc": 7,
+            "byType": {
+              "browser": 1,
+              "renderer": 4,
+              "utility": 1,
+              "gpu-process": 1
+            },
+            "processes": [
+              {
+                "pid": 57526,
+                "type": "browser",
+                "fpMiB": 57.7,
+                "rssMiB": 157.5
+              },
+              {
+                "pid": 57661,
+                "type": "renderer",
+                "fpMiB": 21.1,
+                "rssMiB": 85.5
+              },
+              {
+                "pid": 57656,
+                "type": "renderer",
+                "fpMiB": 123.5,
+                "rssMiB": 189.5
+              },
+              {
+                "pid": 57655,
+                "type": "renderer",
+                "fpMiB": 104,
+                "rssMiB": 148.9
+              },
+              {
+                "pid": 57642,
+                "type": "renderer",
+                "fpMiB": 22.5,
+                "rssMiB": 86
+              },
+              {
+                "pid": 57529,
+                "type": "utility",
+                "fpMiB": 18.8,
+                "rssMiB": 60.3
+              },
+              {
+                "pid": 57528,
+                "type": "gpu-process",
+                "fpMiB": 112.6,
+                "rssMiB": 87.3
+              }
+            ]
+          },
+          "lod0_frozen_gc_pressure": {
+            "totalMiB": 418.7,
+            "rssSumMiB": 806.4,
+            "nproc": 7,
+            "byType": {
+              "browser": 1,
+              "renderer": 4,
+              "utility": 1,
+              "gpu-process": 1
+            },
+            "processes": [
+              {
+                "pid": 57526,
+                "type": "browser",
+                "fpMiB": 56.1,
+                "rssMiB": 151
+              },
+              {
+                "pid": 57661,
+                "type": "renderer",
+                "fpMiB": 21.2,
+                "rssMiB": 89.8
+              },
+              {
+                "pid": 57656,
+                "type": "renderer",
+                "fpMiB": 108.8,
+                "rssMiB": 187.2
+              },
+              {
+                "pid": 57655,
+                "type": "renderer",
+                "fpMiB": 104.4,
+                "rssMiB": 149
+              },
+              {
+                "pid": 57642,
+                "type": "renderer",
+                "fpMiB": 22.5,
+                "rssMiB": 86
+              },
+              {
+                "pid": 57529,
+                "type": "utility",
+                "fpMiB": 18.8,
+                "rssMiB": 59.4
+              },
+              {
+                "pid": 57528,
+                "type": "gpu-process",
+                "fpMiB": 86.9,
+                "rssMiB": 83.9
+              }
+            ]
+          },
+          "after_unfreeze": {
+            "totalMiB": 471,
+            "rssSumMiB": 818,
+            "nproc": 7,
+            "byType": {
+              "browser": 1,
+              "renderer": 4,
+              "utility": 1,
+              "gpu-process": 1
+            },
+            "processes": [
+              {
+                "pid": 57526,
+                "type": "browser",
+                "fpMiB": 56.8,
+                "rssMiB": 152
+              },
+              {
+                "pid": 57661,
+                "type": "renderer",
+                "fpMiB": 21.8,
+                "rssMiB": 91.6
+              },
+              {
+                "pid": 57656,
+                "type": "renderer",
+                "fpMiB": 108.8,
+                "rssMiB": 188.3
+              },
+              {
+                "pid": 57655,
+                "type": "renderer",
+                "fpMiB": 104.6,
+                "rssMiB": 149.2
+              },
+              {
+                "pid": 57642,
+                "type": "renderer",
+                "fpMiB": 22.6,
+                "rssMiB": 86.2
+              },
+              {
+                "pid": 57529,
+                "type": "utility",
+                "fpMiB": 18.8,
+                "rssMiB": 59.4
+              },
+              {
+                "pid": 57528,
+                "type": "gpu-process",
+                "fpMiB": 137.8,
+                "rssMiB": 91.3
+              }
+            ]
+          },
+          "lod0_destroyed": {
+            "totalMiB": 268.7,
+            "rssSumMiB": 532.9,
+            "nproc": 5,
+            "byType": {
+              "browser": 1,
+              "renderer": 2,
+              "utility": 1,
+              "gpu-process": 1
+            },
+            "processes": [
+              {
+                "pid": 57526,
+                "type": "browser",
+                "fpMiB": 56.4,
+                "rssMiB": 152.9
+              },
+              {
+                "pid": 57655,
+                "type": "renderer",
+                "fpMiB": 104.9,
+                "rssMiB": 149.6
+              },
+              {
+                "pid": 57642,
+                "type": "renderer",
+                "fpMiB": 22.6,
+                "rssMiB": 86.2
+              },
+              {
+                "pid": 57529,
+                "type": "utility",
+                "fpMiB": 18.6,
+                "rssMiB": 59.3
+              },
+              {
+                "pid": 57528,
+                "type": "gpu-process",
+                "fpMiB": 66.2,
+                "rssMiB": 85
+              }
+            ]
+          },
+          "after_recreate": {
+            "totalMiB": 487.3,
+            "rssSumMiB": 884.2,
+            "nproc": 7,
+            "byType": {
+              "browser": 1,
+              "renderer": 4,
+              "utility": 1,
+              "gpu-process": 1
+            },
+            "processes": [
+              {
+                "pid": 57526,
+                "type": "browser",
+                "fpMiB": 56.9,
+                "rssMiB": 154.6
+              },
+              {
+                "pid": 57758,
+                "type": "renderer",
+                "fpMiB": 21,
+                "rssMiB": 95.7
+              },
+              {
+                "pid": 57749,
+                "type": "renderer",
+                "fpMiB": 129.3,
+                "rssMiB": 236.3
+              },
+              {
+                "pid": 57655,
+                "type": "renderer",
+                "fpMiB": 105.4,
+                "rssMiB": 149.8
+              },
+              {
+                "pid": 57642,
+                "type": "renderer",
+                "fpMiB": 22.9,
+                "rssMiB": 90.4
+              },
+              {
+                "pid": 57529,
+                "type": "utility",
+                "fpMiB": 19,
+                "rssMiB": 65.4
+              },
+              {
+                "pid": 57528,
+                "type": "gpu-process",
+                "fpMiB": 132.8,
+                "rssMiB": 92
+              }
+            ]
+          }
+        },
+        "deltasMiB": {
+          "lod2_to_lod1_2seats": -41.4,
+          "lod1_to_frozen_2seats": -16.5,
+          "lod1_to_frozen_pressure_2seats": -58,
+          "lod1_to_destroyed_2seats": -208
+        }
+      }
+    }
+  },
+  "exp3": {
+    "meta": {
+      "exp": "3",
+      "electron": "40.10.3",
+      "chrome": "144.0.7559.236",
+      "node": "24.15.0",
+      "platform": "darwin",
+      "arch": "arm64",
+      "timestamp": "2026-12-18T13:23:53.479Z"
+    },
+    "data": {
+      "pages": [
+        {
+          "label": "small_300",
+          "url": "http://127.0.0.1:64545/ax-bench.html?nodes=300&forms=15",
+          "meta": {
+            "domNodes": 294,
+            "formControls": 15,
+            "title": "AXBench-300"
+          },
+          "axEnableMs": 1.37,
+          "latencyMs": {
+            "axFullCdpMs": {
+              "n": 5,
+              "min": 9.15,
+              "median": 9.34,
+              "p95": 9.77,
+              "max": 9.77,
+              "mean": 9.43
+            },
+            "axFullDiffMs": {
+              "n": 5,
+              "min": 0.28,
+              "median": 0.32,
+              "p95": 0.53,
+              "max": 0.53,
+              "mean": 0.36
+            },
+            "axFullTotalMs": {
+              "n": 5,
+              "min": 9.51,
+              "median": 9.87,
+              "p95": 10.05,
+              "max": 10.05,
+              "mean": 9.79
+            },
+            "axDepth6CdpMs": {
+              "n": 5,
+              "min": 4.78,
+              "median": 4.94,
+              "p95": 5.11,
+              "max": 5.11,
+              "mean": 4.97
+            },
+            "formEvalMs": {
+              "n": 5,
+              "min": 0.59,
+              "median": 0.72,
+              "p95": 0.9,
+              "max": 0.9,
+              "mean": 0.73
+            },
+            "formDiffMs": {
+              "n": 5,
+              "min": 0.03,
+              "median": 0.04,
+              "p95": 0.07,
+              "max": 0.07,
+              "mean": 0.04
+            },
+            "observerDrainMs": {
+              "n": 5,
+              "min": 0.18,
+              "median": 0.21,
+              "p95": 0.27,
+              "max": 0.27,
+              "mean": 0.22
+            },
+            "pipelineA_fullAx_plus_form_ms": {
+              "n": 5,
+              "min": 10.13,
+              "median": 10.73,
+              "p95": 10.84,
+              "max": 10.84,
+              "mean": 10.56
+            },
+            "pipelineB_form_plus_observer_ms": {
+              "n": 5,
+              "min": 0.9,
+              "median": 0.97,
+              "p95": 1.18,
+              "max": 1.18,
+              "mean": 1
+            }
+          },
+          "sizes": {
+            "axFullNodes": 679,
+            "axFullJsonKiB": 268.3,
+            "axDepth6Nodes": 284,
+            "axDepth6JsonKiB": 137.7,
+            "axDiffSummary": {
+              "changed": 7,
+              "added": 4,
+              "removed": 4,
+              "jsonKiB": 1.27
+            },
+            "formSnapJsonKiB": 2.17,
+            "formDiffSummary": {
+              "formChanges": 5,
+              "newVisibleBlocks": 6,
+              "scrollDy": -240,
+              "jsonKiB": 0.7
+            },
+            "observerMutations": 2,
+            "observerJsonKiB": 0.17
+          }
+        },
+        {
+          "label": "medium_2500",
+          "url": "http://127.0.0.1:64545/ax-bench.html?nodes=2500&forms=80",
+          "meta": {
+            "domNodes": 2495,
+            "formControls": 80,
+            "title": "AXBench-2500"
+          },
+          "axEnableMs": 0.8,
+          "latencyMs": {
+            "axFullCdpMs": {
+              "n": 5,
+              "min": 73.28,
+              "median": 74.03,
+              "p95": 75.59,
+              "max": 75.59,
+              "mean": 74.28
+            },
+            "axFullDiffMs": {
+              "n": 5,
+              "min": 2.12,
+              "median": 2.64,
+              "p95": 8.88,
+              "max": 8.88,
+              "mean": 4.01
+            },
+            "axFullTotalMs": {
+              "n": 5,
+              "min": 75.96,
+              "median": 78.22,
+              "p95": 82.17,
+              "max": 82.17,
+              "mean": 78.29
+            },
+            "axDepth6CdpMs": {
+              "n": 5,
+              "min": 34.62,
+              "median": 35.17,
+              "p95": 36.41,
+              "max": 36.41,
+              "mean": 35.3
+            },
+            "formEvalMs": {
+              "n": 5,
+              "min": 1.46,
+              "median": 1.56,
+              "p95": 1.68,
+              "max": 1.68,
+              "mean": 1.57
+            },
+            "formDiffMs": {
+              "n": 5,
+              "min": 0.04,
+              "median": 0.05,
+              "p95": 0.08,
+              "max": 0.08,
+              "mean": 0.06
+            },
+            "observerDrainMs": {
+              "n": 5,
+              "min": 0.2,
+              "median": 0.22,
+              "p95": 0.26,
+              "max": 0.26,
+              "mean": 0.23
+            },
+            "pipelineA_fullAx_plus_form_ms": {
+              "n": 5,
+              "min": 77.57,
+              "median": 79.73,
+              "p95": 83.78,
+              "max": 83.78,
+              "mean": 79.92
+            },
+            "pipelineB_form_plus_observer_ms": {
+              "n": 5,
+              "min": 1.72,
+              "median": 1.87,
+              "p95": 1.98,
+              "max": 1.98,
+              "mean": 1.85
+            }
+          },
+          "sizes": {
+            "axFullNodes": 5950,
+            "axFullJsonKiB": 2316.6,
+            "axDepth6Nodes": 2230,
+            "axDepth6JsonKiB": 1086.6,
+            "axDiffSummary": {
+              "changed": 7,
+              "added": 4,
+              "removed": 4,
+              "jsonKiB": 1.28
+            },
+            "formSnapJsonKiB": 5.65,
+            "formDiffSummary": {
+              "formChanges": 5,
+              "newVisibleBlocks": 2,
+              "scrollDy": -240,
+              "jsonKiB": 0.65
+            },
+            "observerMutations": 2,
+            "observerJsonKiB": 0.17
+          }
+        },
+        {
+          "label": "large_10000",
+          "url": "http://127.0.0.1:64545/ax-bench.html?nodes=10000&forms=200",
+          "meta": {
+            "domNodes": 9997,
+            "formControls": 200,
+            "title": "AXBench-10000"
+          },
+          "axEnableMs": 2.19,
+          "latencyMs": {
+            "axFullCdpMs": {
+              "n": 5,
+              "min": 293.1,
+              "median": 303.06,
+              "p95": 312.19,
+              "max": 312.19,
+              "mean": 302.42
+            },
+            "axFullDiffMs": {
+              "n": 5,
+              "min": 7.45,
+              "median": 9.46,
+              "p95": 12.91,
+              "max": 12.91,
+              "mean": 10.16
+            },
+            "axFullTotalMs": {
+              "n": 5,
+              "min": 305.66,
+              "median": 312.52,
+              "p95": 325.11,
+              "max": 325.11,
+              "mean": 312.58
+            },
+            "axDepth6CdpMs": {
+              "n": 5,
+              "min": 132.96,
+              "median": 134.69,
+              "p95": 144.16,
+              "max": 144.16,
+              "mean": 135.96
+            },
+            "formEvalMs": {
+              "n": 5,
+              "min": 3.13,
+              "median": 3.18,
+              "p95": 5.7,
+              "max": 5.7,
+              "mean": 3.67
+            },
+            "formDiffMs": {
+              "n": 5,
+              "min": 0.08,
+              "median": 0.09,
+              "p95": 0.1,
+              "max": 0.1,
+              "mean": 0.09
+            },
+            "observerDrainMs": {
+              "n": 5,
+              "min": 0.19,
+              "median": 0.19,
+              "p95": 0.27,
+              "max": 0.27,
+              "mean": 0.21
+            },
+            "pipelineA_fullAx_plus_form_ms": {
+              "n": 5,
+              "min": 309.53,
+              "median": 315.78,
+              "p95": 328.33,
+              "max": 328.33,
+              "mean": 316.34
+            },
+            "pipelineB_form_plus_observer_ms": {
+              "n": 5,
+              "min": 3.4,
+              "median": 3.47,
+              "p95": 6.07,
+              "max": 6.07,
+              "mean": 3.97
+            }
+          },
+          "sizes": {
+            "axFullNodes": 24032,
+            "axFullJsonKiB": 9304.4,
+            "axDepth6Nodes": 8770,
+            "axDepth6JsonKiB": 4251.6,
+            "axDiffSummary": {
+              "changed": 7,
+              "added": 4,
+              "removed": 4,
+              "jsonKiB": 1.29
+            },
+            "formSnapJsonKiB": 13.88,
+            "formDiffSummary": {
+              "formChanges": 5,
+              "newVisibleBlocks": 1,
+              "scrollDy": -240,
+              "jsonKiB": 0.63
+            },
+            "observerMutations": 2,
+            "observerJsonKiB": 0.17
+          }
+        },
+        {
+          "label": "real_github",
+          "url": "https://github.com/electron/electron",
+          "meta": {
+            "domNodes": 2944,
+            "formControls": 1,
+            "title": "GitHub - electron/electron: :electron: Build cross-platform desktop apps with JavaScript, HTML, and CSS · GitHub"
+          },
+          "axEnableMs": 2.3,
+          "latencyMs": {
+            "axFullCdpMs": {
+              "n": 5,
+              "min": 37.18,
+              "median": 38.47,
+              "p95": 45.22,
+              "max": 45.22,
+              "mean": 40.28
+            },
+            "axFullDiffMs": {
+              "n": 5,
+              "min": 0.77,
+              "median": 0.83,
+              "p95": 1.43,
+              "max": 1.43,
+              "mean": 1.01
+            },
+            "axFullTotalMs": {
+              "n": 5,
+              "min": 38.02,
+              "median": 39.29,
+              "p95": 46.65,
+              "max": 46.65,
+              "mean": 41.29
+            },
+            "axDepth6CdpMs": {
+              "n": 5,
+              "min": 4.53,
+              "median": 4.87,
+              "p95": 11.99,
+              "max": 11.99,
+              "mean": 6.34
+            },
+            "formEvalMs": {
+              "n": 5,
+              "min": 1.59,
+              "median": 1.75,
+              "p95": 1.87,
+              "max": 1.87,
+              "mean": 1.75
+            },
+            "formDiffMs": {
+              "n": 5,
+              "min": 0.03,
+              "median": 0.03,
+              "p95": 0.04,
+              "max": 0.04,
+              "mean": 0.03
+            },
+            "observerDrainMs": {
+              "n": 5,
+              "min": 0.14,
+              "median": 0.17,
+              "p95": 0.22,
+              "max": 0.22,
+              "mean": 0.18
+            },
+            "pipelineA_fullAx_plus_form_ms": {
+              "n": 5,
+              "min": 39.63,
+              "median": 41.13,
+              "p95": 48.39,
+              "max": 48.39,
+              "mean": 43.07
+            },
+            "pipelineB_form_plus_observer_ms": {
+              "n": 5,
+              "min": 1.75,
+              "median": 1.96,
+              "p95": 2.11,
+              "max": 2.11,
+              "mean": 1.96
+            }
+          },
+          "sizes": {
+            "axFullNodes": 2728,
+            "axFullJsonKiB": 1317.4,
+            "axDepth6Nodes": 320,
+            "axDepth6JsonKiB": 124.4,
+            "axDiffSummary": {
+              "changed": 0,
+              "added": 0,
+              "removed": 0,
+              "jsonKiB": 0.04
+            },
+            "formSnapJsonKiB": 2.1,
+            "formDiffSummary": {
+              "formChanges": 1,
+              "newVisibleBlocks": 0,
+              "scrollDy": 0,
+              "jsonKiB": 0.2
+            },
+            "observerMutations": 0,
+            "observerJsonKiB": 0
+          }
+        }
+      ]
+    }
+  }
+}

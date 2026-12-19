@@ -1,0 +1,334 @@
+{
+  "electronVersion": "40.10.3",
+  "chromeVersion": "144.0.7559.236",
+  "httpsPort": 52477,
+  "part1ServerChipsBaseline": {
+    "setRes": {
+      "kind": "set-done",
+      "cookieHdr": "",
+      "jsCookie": ""
+    },
+    "electronCookiesGet": [
+      {
+        "name": "__Host-srv-chips",
+        "value": "srv_chips_val",
+        "domain": "embed.example.net",
+        "hostOnly": true,
+        "path": "/",
+        "secure": true,
+        "httpOnly": true,
+        "session": true,
+        "sameSite": "no_restriction"
+      }
+    ],
+    "cdpStorageGetCookies": [],
+    "cdpNetworkGetAllCookies": [
+      {
+        "domain": "embed.example.net",
+        "expires": -1,
+        "httpOnly": true,
+        "name": "__Host-srv-chips",
+        "partitionKey": {
+          "hasCrossSiteAncestor": true,
+          "topLevelSite": "https://example.com"
+        },
+        "path": "/",
+        "priority": "Medium",
+        "sameParty": false,
+        "sameSite": "None",
+        "secure": true,
+        "session": true,
+        "size": 29,
+        "sourcePort": 52477,
+        "sourceScheme": "Secure",
+        "value": "srv_chips_val"
+      }
+    ],
+    "isolation": {
+      "siteAIframe": {
+        "kind": "echo",
+        "host": "embed.example.net",
+        "serverCookieHeader": "__Host-srv-chips=srv_chips_val",
+        "jsDocumentCookie": ""
+      },
+      "siteBIframe": {
+        "kind": "echo",
+        "host": "embed.example.net",
+        "serverCookieHeader": "",
+        "jsDocumentCookie": ""
+      },
+      "topLevelEmbed": {
+        "kind": "echo",
+        "host": "embed.example.net",
+        "serverCookieHeader": "",
+        "jsDocumentCookie": ""
+      }
+    }
+  },
+  "part2ElectronCookiesSet": {
+    "setAttempts": {
+      "hostPrefixWithDomain": {
+        "label": "__Host- with domain",
+        "ok": false,
+        "error": "Error: Failed to set cookie - The cookie was set with an invalid __Host- or __Secure- prefix.EXCLUDE_INVALID_PREFIX, DO_NOT_WARN, NO_EXEMPTION"
+      },
+      "hostPrefixNoDomain": {
+        "label": "__Host- without domain",
+        "ok": true
+      },
+      "httpOnly": {
+        "label": "HttpOnly",
+        "ok": true
+      },
+      "dotDomain": {
+        "label": ".domain",
+        "ok": true
+      },
+      "hostOnly": {
+        "label": "host-only",
+        "ok": true
+      },
+      "chipsObjPartitionKey": {
+        "label": "CHIPS partitionKey object",
+        "ok": true
+      }
+    },
+    "storedCountElectron": 5,
+    "storedCountNetworkGetAll": 5,
+    "storedCountStorageGet": 0,
+    "storedNetworkCookies": [
+      {
+        "name": "__Host-e-ok",
+        "domain": "embed.example.net",
+        "httpOnly": true,
+        "secure": true,
+        "sameSite": "Lax",
+        "partitionKey": null
+      },
+      {
+        "name": "e_httponly",
+        "domain": "embed.example.net",
+        "httpOnly": true,
+        "secure": true,
+        "sameSite": "Lax",
+        "partitionKey": null
+      },
+      {
+        "name": "e_dotdom",
+        "domain": ".embed.example.net",
+        "httpOnly": false,
+        "secure": true,
+        "sameSite": "Lax",
+        "partitionKey": null
+      },
+      {
+        "name": "e_hostonly",
+        "domain": "embed.example.net",
+        "httpOnly": false,
+        "secure": true,
+        "sameSite": "Lax",
+        "partitionKey": null
+      },
+      {
+        "name": "__Host-e-chips-obj",
+        "domain": "embed.example.net",
+        "httpOnly": true,
+        "secure": true,
+        "sameSite": "None",
+        "partitionKey": null
+      }
+    ],
+    "observations": {
+      "topEmbed": {
+        "kind": "echo",
+        "host": "embed.example.net",
+        "serverCookieHeader": "__Host-e-ok=e_host_val; e_httponly=e_ho_val; e_dotdom=e_dot_val; e_hostonly=e_ho_only; __Host-e-chips-obj=e_chips_obj_val",
+        "jsDocumentCookie": "e_dotdom=e_dot_val; e_hostonly=e_ho_only"
+      },
+      "topSubEmbed": {
+        "kind": "echo",
+        "host": "sub.embed.example.net",
+        "serverCookieHeader": "e_dotdom=e_dot_val",
+        "jsDocumentCookie": "e_dotdom=e_dot_val"
+      },
+      "siteAIframe": {
+        "kind": "echo",
+        "host": "embed.example.net",
+        "serverCookieHeader": "__Host-e-chips-obj=e_chips_obj_val",
+        "jsDocumentCookie": ""
+      },
+      "siteBIframe": {
+        "kind": "echo",
+        "host": "embed.example.net",
+        "serverCookieHeader": "__Host-e-chips-obj=e_chips_obj_val",
+        "jsDocumentCookie": ""
+      }
+    }
+  },
+  "part3CdpNetworkSetCookies": {
+    "setAttempts": {
+      "hostPrefixWithDomainNoDot": {
+        "label": "__Host- with non-dotted domain",
+        "ok": true
+      },
+      "hostPrefixWithDotDomain": {
+        "label": "__Host- with dotted .domain",
+        "ok": false,
+        "error": "Error: Invalid cookie fields"
+      },
+      "hostPrefixNoDomain": {
+        "label": "__Host- without domain",
+        "ok": true
+      },
+      "httpOnly": {
+        "label": "HttpOnly",
+        "ok": true
+      },
+      "dotDomain": {
+        "label": ".domain",
+        "ok": true
+      },
+      "hostOnly": {
+        "label": "host-only",
+        "ok": true
+      },
+      "chipsPartitioned": {
+        "label": "CHIPS partitionKey",
+        "ok": true
+      }
+    },
+    "countsBefore": {
+      "storageGetCookies": 0,
+      "networkGetAllCookies": 6,
+      "electronCookiesGet": 6
+    },
+    "storedNetworkCookies": [
+      {
+        "name": "__Host-cdp-nodot",
+        "domain": "embed.example.net",
+        "httpOnly": false,
+        "secure": true,
+        "partitionKey": null
+      },
+      {
+        "name": "__Host-cdp-ok",
+        "domain": "embed.example.net",
+        "httpOnly": true,
+        "secure": true,
+        "partitionKey": null
+      },
+      {
+        "name": "cdp_httponly",
+        "domain": "embed.example.net",
+        "httpOnly": true,
+        "secure": true,
+        "partitionKey": null
+      },
+      {
+        "name": "cdp_dotdom",
+        "domain": ".embed.example.net",
+        "httpOnly": false,
+        "secure": true,
+        "partitionKey": null
+      },
+      {
+        "name": "cdp_hostonly",
+        "domain": "embed.example.net",
+        "httpOnly": false,
+        "secure": true,
+        "partitionKey": null
+      },
+      {
+        "name": "__Host-cdp-chips",
+        "domain": "embed.example.net",
+        "httpOnly": true,
+        "secure": true,
+        "sameSite": "None",
+        "partitionKey": {
+          "hasCrossSiteAncestor": true,
+          "topLevelSite": "https://example.com"
+        }
+      }
+    ],
+    "observations": {
+      "topEmbed": {
+        "kind": "echo",
+        "host": "embed.example.net",
+        "serverCookieHeader": "__Host-cdp-nodot=nodot_val; __Host-cdp-ok=cdp_host_val; cdp_httponly=cdp_httponly_val; cdp_dotdom=cdp_dot_val; cdp_hostonly=cdp_ho_only",
+        "jsDocumentCookie": "__Host-cdp-nodot=nodot_val; cdp_dotdom=cdp_dot_val; cdp_hostonly=cdp_ho_only"
+      },
+      "topSubEmbed": {
+        "kind": "echo",
+        "host": "sub.embed.example.net",
+        "serverCookieHeader": "cdp_dotdom=cdp_dot_val",
+        "jsDocumentCookie": "cdp_dotdom=cdp_dot_val"
+      },
+      "siteAIframe": {
+        "kind": "echo",
+        "host": "embed.example.net",
+        "serverCookieHeader": "__Host-cdp-chips=chips_cdp_val",
+        "jsDocumentCookie": ""
+      },
+      "siteBIframe": {
+        "kind": "echo",
+        "host": "embed.example.net",
+        "serverCookieHeader": "",
+        "jsDocumentCookie": ""
+      }
+    }
+  },
+  "part4RevocationAndZeroDisk": {
+    "storageBefore": {
+      "ls": "PG_LS_SECRET",
+      "ss": "PG_SS_SECRET"
+    },
+    "storageAfter": {
+      "ls": null,
+      "ss": null
+    },
+    "countsAfterClearStorageData": {
+      "storageGetCookies": 0,
+      "networkGetAllCookies": 0,
+      "electronCookiesGet": 0,
+      "remainingCookies": []
+    },
+    "siteAIframeAfterClear": {
+      "kind": "echo",
+      "host": "embed.example.net",
+      "serverCookieHeader": "",
+      "jsDocumentCookie": ""
+    },
+    "partitionsDirExistsBefore": false,
+    "partitionsDirExistsAfter": false,
+    "diskScanBefore": {
+      "totalFiles": 17,
+      "tokenHits": []
+    },
+    "diskScanAfter": {
+      "totalFiles": 17,
+      "tokenHits": []
+    }
+  },
+  "part5StorageGetCookiesBugDiagnosis": {
+    "onNonDefaultPartition": {
+      "storageGetCookies": [
+        "def_session_cookie"
+      ],
+      "networkGetAllCookies": [
+        "part_session_cookie"
+      ],
+      "targetGetBrowserContexts": {
+        "error": "Error: Not allowed"
+      },
+      "storageGetCookiesByBrowserContextId": null
+    },
+    "onDefaultSession": {
+      "storageGetCookies": [
+        "def_session_cookie"
+      ],
+      "networkGetAllCookies": [
+        "def_session_cookie"
+      ]
+    }
+  }
+}
