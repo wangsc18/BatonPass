@@ -151,4 +151,7 @@ contextBridge.exposeInMainWorld('__batonpassVmStudio', {
   onState(cb: (payload: unknown) => void) {
     ipcRenderer.on('batonpass:vm:state', (_ev, payload) => cb(payload));
   },
+  onCommand(cb: (cmd: unknown) => void) {
+    ipcRenderer.on('batonpass:vm:command', (_ev, cmd) => cb(cmd));
+  },
 });

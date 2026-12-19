@@ -585,3 +585,232 @@ body[data-state="Reconciling"] .guide-text {
   color: #ffedd5;
   font-weight: 600;
 }
+
+.hidden {
+  display: none !important;
+}
+
+/* First-class 🖥 macOS tab & docked viewport (#154) */
+.tab-macos {
+  min-width: 92px;
+  max-width: 152px;
+  padding: 0 9px;
+  gap: 5px;
+  border-color: rgba(139, 92, 246, 0.34);
+  background: rgba(139, 92, 246, 0.12);
+  color: #ddd6fe;
+  -webkit-app-region: no-drag;
+}
+
+.tab-macos:hover {
+  background: rgba(139, 92, 246, 0.24);
+  border-color: rgba(167, 139, 250, 0.65);
+  color: #ffffff;
+}
+
+.tab-macos.active {
+  background: rgba(30, 41, 59, 0.96);
+  border-color: #38bdf8;
+  color: #f8fafc;
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.32);
+}
+
+.tab-macos.has-changes {
+  border-color: rgba(245, 158, 11, 0.75);
+  background: rgba(217, 119, 6, 0.24);
+  color: #fef3c7;
+}
+
+.vm-dot[data-vm-state="running"] { color: #38bdf8; }
+.vm-dot[data-vm-state="paused"],
+.vm-dot[data-vm-state="suspended"] { color: #f59e0b; }
+.vm-dot[data-vm-state="starting"],
+.vm-dot[data-vm-state="downloading"],
+.vm-dot[data-vm-state="installing"],
+.vm-dot[data-vm-state="suspending"] { color: #a78bfa; }
+.vm-dot[data-vm-state="error"] { color: #f87171; }
+.vm-dot[data-vm-state="stopped"],
+.vm-dot[data-vm-state="not_installed"] { color: #64748b; }
+
+.macos-toolbar {
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.macos-tb-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.macos-pill[data-vm-state="running"] { background: #0284c7; }
+.macos-pill[data-vm-state="paused"],
+.macos-pill[data-vm-state="suspended"] { background: #d97706; }
+.macos-pill[data-vm-state="starting"],
+.macos-pill[data-vm-state="downloading"],
+.macos-pill[data-vm-state="installing"],
+.macos-pill[data-vm-state="suspending"] { background: #7c3aed; }
+.macos-pill[data-vm-state="error"] { background: #dc2626; }
+.macos-pill[data-vm-state="stopped"],
+.macos-pill[data-vm-state="not_installed"] { background: #475569; }
+
+.macos-spec-label {
+  font-size: 11px;
+  color: #94a3b8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.macos-tb-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  -webkit-app-region: no-drag;
+}
+
+.macos-tb-btn {
+  padding: 3px 8px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.macos-tb-btn.accent-sky {
+  border-color: rgba(56, 189, 248, 0.58);
+  background: rgba(14, 165, 233, 0.22);
+  color: #e0f2fe;
+}
+
+.macos-tb-btn.accent-amber {
+  border-color: rgba(245, 158, 11, 0.72);
+  background: rgba(217, 119, 6, 0.28);
+  color: #fef3c7;
+}
+
+.viewport-slot {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+
+.macos-stage {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 28px;
+  background: radial-gradient(circle at 50% 25%, rgba(30, 58, 138, 0.32), rgba(11, 18, 34, 0.96) 70%);
+}
+
+.macos-card {
+  width: min(460px, 100%);
+  padding: 28px 30px;
+  border-radius: 16px;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  background: rgba(15, 23, 42, 0.88);
+  box-shadow: 0 18px 46px rgba(2, 6, 23, 0.55);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+.macos-card-icon {
+  width: 52px;
+  height: 52px;
+  border-radius: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 26px;
+  background: linear-gradient(135deg, rgba(56, 189, 248, 0.2), rgba(139, 92, 246, 0.24));
+  border: 1px solid rgba(56, 189, 248, 0.42);
+}
+
+.macos-card-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.macos-card-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: #94a3b8;
+}
+
+.macos-card-progress {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.macos-progress-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(30, 41, 59, 0.95);
+  overflow: hidden;
+}
+
+.macos-progress-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #0ea5e9, #38bdf8, #a78bfa);
+  transition: width 220ms ease;
+}
+
+.macos-progress-text {
+  font-size: 11px;
+  color: #bae6fd;
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+}
+
+.macos-card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 6px;
+  flex-wrap: wrap;
+}
+
+.macos-stage-btn {
+  appearance: none;
+  border-radius: 9px;
+  padding: 8px 16px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(30, 41, 59, 0.85);
+  color: #f8fafc;
+  transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
+}
+
+.macos-stage-btn.primary {
+  background: linear-gradient(135deg, #0284c7, #0ea5e9);
+  border-color: rgba(56, 189, 248, 0.8);
+  color: #ffffff;
+}
+
+.macos-stage-btn.primary:hover:not(:disabled) {
+  background: linear-gradient(135deg, #0369a1, #0284c7);
+}
+
+.macos-stage-btn.ghost:hover:not(:disabled) {
+  background: rgba(51, 65, 85, 0.92);
+}
+
+.macos-stage-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}

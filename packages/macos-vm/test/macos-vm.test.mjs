@@ -296,14 +296,29 @@ test('native VM HUD topbar & UDS RPC contracts (vm.set_hud_info, vm.set_pin, ui_
   assert.match(glassSrc, /vmView\.topAnchor\.constraint\(equalTo:\s*hudBar\.bottomAnchor\)/);
   assert.match(glassSrc, /performDrag\(with:\s*event\)/);
 
-  // RPC + stdout NDJSON event contracts & HUD/RPC transition mutual exclusion (#134, #140)
+  // RPC + stdout NDJSON event contracts & HUD/RPC transition mutual exclusion (#134, #140, #154)
   assert.match(runnerSrc, /case\s+"vm\.set_hud_info":/);
   assert.match(runnerSrc, /case\s+"vm\.set_pin":/);
+  assert.match(runnerSrc, /case\s+"vm\.set_dock_frame":/);
   assert.match(runnerSrc, /"event":\s*"ui_action"/);
   assert.match(runnerSrc, /"action":\s*"open_studio"/);
+  assert.match(runnerSrc, /"action":\s*"redock"/);
+  assert.match(runnerSrc, /"action":\s*"expand_from_mini"/);
+  assert.match(runnerSrc, /"docked":\s*isDocked/);
   const mutexGuards = runnerSrc.match(/!self\.shuttingDown\s*&&\s*!self\.suspendInFlight\s*&&\s*!self\.pauseToggleInFlight/g) ?? [];
   assert.ok(mutexGuards.length >= 3, `Expected unified transition mutex guard in pause/resume/suspend, found ${mutexGuards.length}`);
   assert.match(ctlSrc, /CFBooleanGetTypeID\(\)/);
+  assert.match(ctlSrc, /parseJsonFiniteDouble/);
+
+  // Docked viewport coordinate transform, level hierarchy, borderless chrome, and redock HUD (#154)
+  assert.match(glassSrc, /electronDipToCocoaRect/);
+  assert.match(glassSrc, /NSWindow\.Level\.floating\.rawValue \+ 1/);
+  assert.match(glassSrc, /minDockWidth:\s*Double\s*=\s*160/);
+  assert.match(glassSrc, /minDockHeight:\s*Double\s*=\s*120/);
+  assert.match(glassSrc, /panel\.styleMask\s*=\s*\[\.nonactivatingPanel,\s*\.borderless\]/);
+  assert.match(glassSrc, /panel\.hasShadow\s*=\s*false/);
+  assert.match(glassSrc, /↙ 贴回主窗/);
+  assert.match(glassSrc, /onHudAction\(\.expandFromMini\)/);
 
   // Target vmhost binary must carry com.apple.security.virtualization entitlement
   const entOut = execFileSync('codesign', ['-d', '--entitlements', '-', vmhostBin], {

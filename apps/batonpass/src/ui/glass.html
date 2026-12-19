@@ -18,12 +18,16 @@
         <span class="label">BATONPASS</span>
         <span class="mode-badge" id="mode-badge" data-mode="strict" title="安全策略模式">🔒 Strict</span>
       </div>
+      <button class="tab-item tab-macos hidden" id="tab-macos" type="button" role="tab" aria-selected="false" title="切换到隔离 macOS 虚拟桌面标签页">
+        <span class="tab-dot vm-dot" id="tab-macos-dot" data-vm-state="stopped">●</span>
+        <span class="tab-title" id="tab-macos-label">🖥 macOS</span>
+      </button>
       <div class="tab-strip" id="tab-strip" role="tablist" aria-label="Isolated Agent Seats"></div>
       <button class="tab-add-btn" id="btn-new-tab" type="button" title="新建隔离座席标签页">+</button>
       <div class="tabbar-spacer"></div>
       <div class="win-controls">
         <button class="ctrl-btn win-pin-btn pinned" id="btn-pin" type="button" aria-pressed="true" title="已置顶，点击取消置顶">📌</button>
-        <button class="ctrl-btn win-vm-btn" id="btn-vm-studio" type="button" title="打开隔离 macOS 与文件夹授权控制台">🖥 macOS</button>
+        <button class="ctrl-btn win-vm-btn" id="btn-vm-studio" type="button" title="打开隔离 macOS 设置、母盘与文件夹授权控制台">⚙️</button>
         <button class="ctrl-btn win-ctrl-btn" id="btn-mini" type="button" title="收起为迷你浮窗（Agent 后台继续运行）">⊟</button>
         <button class="ctrl-btn win-ctrl-btn" id="btn-hide" type="button" title="隐藏到后台（Agent 继续运行）">—</button>
         <button class="ctrl-btn danger win-close-btn" id="btn-close" type="button" title="关闭玻璃窗并清理全部座席">✕</button>
@@ -52,7 +56,41 @@
         <button class="ctrl-btn" id="btn-handoff" type="button" title="Hand off back to Agent" disabled>交还</button>
       </div>
     </div>
-    <div class="viewport-slot"></div>
+    <div class="toolbar macos-toolbar hidden" id="macos-toolbar">
+      <div class="macos-tb-left">
+        <span class="status-pill macos-pill" id="macos-status-pill" data-vm-state="stopped">⏹ 已关机</span>
+        <span class="macos-spec-label" id="macos-spec-label">隔离 macOS</span>
+      </div>
+      <div class="macos-tb-actions">
+        <button class="ctrl-btn macos-tb-btn" id="btn-macos-folders" type="button" title="管理共享文件夹与实时 APFS 快照">📁 文件夹 (0)</button>
+        <button class="ctrl-btn macos-tb-btn accent-amber hidden" id="btn-macos-handoff" type="button" title="生成脱敏交接摘要粘贴给虚拟 macOS 内的 Agent">🤝 交接摘要</button>
+        <button class="ctrl-btn macos-tb-btn hidden" id="btn-macos-pause" type="button" title="冻结隔离 macOS CPU">⏸ 冻结</button>
+        <button class="ctrl-btn macos-tb-btn accent-sky hidden" id="btn-macos-resume" type="button" title="恢复运行隔离 macOS">▶ 恢复</button>
+        <button class="ctrl-btn macos-tb-btn hidden" id="btn-macos-suspend" type="button" title="挂起到磁盘并释放内存（下次秒恢复）">💤 挂起</button>
+        <button class="ctrl-btn macos-tb-btn hidden" id="btn-macos-detach" type="button" title="独立弹出虚拟 macOS 为自由窗口">↗ 独立弹出</button>
+        <button class="ctrl-btn macos-tb-btn accent-sky hidden" id="btn-macos-redock" type="button" title="将虚拟 macOS 贴回主玻璃窗标签页">↙ 贴回主窗</button>
+        <button class="ctrl-btn macos-tb-btn" id="btn-macos-settings" type="button" title="打开隔离 macOS 配置、母盘快照与共享目录控制台">⚙️ 设置与母盘</button>
+      </div>
+    </div>
+    <div class="viewport-slot" id="viewport-slot">
+      <div class="macos-stage hidden" id="macos-stage">
+        <div class="macos-card">
+          <div class="macos-card-icon" id="macos-card-icon">🖥</div>
+          <h2 class="macos-card-title" id="macos-card-title">隔离 macOS 虚拟桌面</h2>
+          <p class="macos-card-desc" id="macos-card-desc">Apple Virtualization.framework 硬件级隔离，直接在主玻璃窗内一键启停。</p>
+          <div class="macos-card-progress hidden" id="macos-card-progress">
+            <div class="macos-progress-track">
+              <div class="macos-progress-fill" id="macos-progress-fill"></div>
+            </div>
+            <div class="macos-progress-text" id="macos-progress-text">0%</div>
+          </div>
+          <div class="macos-card-actions" id="macos-card-actions">
+            <button class="macos-stage-btn primary" id="btn-stage-primary" type="button">▶ 启动隔离 macOS</button>
+            <button class="macos-stage-btn ghost" id="btn-stage-secondary" type="button">⚙️ 设置与母盘</button>
+          </div>
+        </div>
+      </div>
+    </div>
     <footer class="guidebar" id="guidebar">
       <span class="guide-dot" id="guide-dot"></span>
       <span class="guide-text" id="guide-text">Agent 正在后台操作（不抢焦点）— 随时直接点击玻璃内任意输入框接管</span>

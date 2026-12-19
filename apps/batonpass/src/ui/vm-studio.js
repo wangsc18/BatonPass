@@ -1056,6 +1056,11 @@
   });
 
   api.onState(render);
+  api.onCommand?.((cmd) => {
+    if (cmd && cmd.command === 'open_handoff') {
+      void openFolderHandoffDrawer();
+    }
+  });
   void api.getState().then((res) => {
     if (res?.ok && res.payload) render(res.payload);
   });

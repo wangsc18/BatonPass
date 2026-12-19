@@ -32,8 +32,14 @@ import {
   type FolderHandoffBuildInput,
 } from '@batonpass/core';
 import { BATONPASS_UI_ORIGIN } from './protocol-scheme.js';
+import type {
+  GlassDockViewportEvent,
+  GlassVmDisplaySnapshot,
+  GlassVmUiActionKind,
+} from './seat-manager.js';
 import {
   buildVmConfigOptions,
+  buildVmDockFramePayload,
   buildVmRpcRequestLine,
   computeAllowedVmStorageDirs,
   computeVmActionAvailability,
@@ -54,6 +60,7 @@ import {
   type VmBinaryPaths,
   type VmConfigEditMode,
   type VmConfigOptionsPayload,
+  type VmDockFramePayload,
   type VmPresetKey,
   type VmSelectedConfig,
 } from './vm-studio-state.js';
@@ -89,6 +96,8 @@ export interface VmSummaryForTray {
 export interface VmManagerOptions {
   workspaceRoot?: string;
   onSummaryChange?: (summary: VmSummaryForTray) => void;
+  onDisplaySnapshotChange?: (snapshot: GlassVmDisplaySnapshot) => void;
+  onRequestActivateMacosSurface?: () => void;
 }
 
 function preloadPath(filename: string): string {
@@ -144,6 +153,8 @@ export class VmManager {
   private readonly vmDiskSnapshots: VmDiskSnapshotManager;
   private readonly folderRadar: SharedFolderChangeRadar;
   private readonly onSummaryChange?: (summary: VmSummaryForTray) => void;
+  private readonly onDisplaySnapshotChange?: (snapshot: GlassVmDisplaySnapshot) => void;
+  private readonly onRequestActivateMacosSurface?: () => void;
 
   private studioWindow: BrowserWindow | null = null;
   private ipcInstalled = false;
@@ -159,6 +170,11 @@ export class VmManager {
 
   private state: VmLifecycleState = 'not_installed';
   private windowMode: VmWindowMode = 'full';
+  private vmDocked = true;
+  private lastHostDockCtx: GlassDockViewportEvent | null = null;
+  private dockSyncInFlight = false;
+  private pendingDockPayload: VmDockFramePayload | null = null;
+  private lastSentDockKey: string | null = null;
   private progress: VmProgressInfo | null = null;
   private errorMessage: string | null = null;
 
@@ -181,6 +197,8 @@ export class VmManager {
       moduleDir: __dirname,
     });
     this.onSummaryChange = opts.onSummaryChange;
+    this.onDisplaySnapshotChange = opts.onDisplaySnapshotChange;
+    this.onRequestActivateMacosSurface = opts.onRequestActivateMacosSurface;
     this.folderStore = new FolderGrantStore();
     this.timeMachine = new ApfsFolderTimeMachine({
       cloneBinaryPath: this.binaries.cloneBin,
@@ -253,6 +271,32 @@ export class VmManager {
     }
   }
 
+  getGlassVmDisplaySnapshot(): GlassVmDisplaySnapshot {
+    const disk = inspectVmBundleOnDisk(this.getVmDir());
+    const options = buildVmConfigOptions(this.profile, this.plan, this.restoreImage);
+    const cfg = this.resolveEffectiveSelectedConfig(disk, options);
+    const activeFolderCount = this.folderStore.list().filter((g) => g.enabled).length;
+    return {
+      state: this.state,
+      installed: disk.installed,
+      hasSavedState: disk.hasSavedState,
+      docked: this.vmDocked,
+      activeFolderCount,
+      folderChangedCount: this.folderRadar.getTotalChangedCount(),
+      ...(disk.macosVersion ? { macosVersion: disk.macosVersion } : {}),
+      cpuCount: cfg.cpuCount,
+      memoryBytes: cfg.memoryBytes,
+      progress: this.progress
+        ? {
+            phase: this.progress.phase,
+            fraction: this.progress.fraction,
+            message: this.progress.message,
+          }
+        : null,
+      errorMessage: this.errorMessage,
+    };
+  }
+
   private emitStateUpdate(): void {
     const payload = this.buildStudioPayload();
     if (this.studioWindow && !this.studioWindow.isDestroyed()) {
@@ -262,6 +306,9 @@ export class VmManager {
     }
     try {
       this.onSummaryChange?.(this.getSummaryForTray());
+    } catch {}
+    try {
+      this.onDisplaySnapshotChange?.(this.getGlassVmDisplaySnapshot());
     } catch {}
   }
 
@@ -421,7 +468,7 @@ export class VmManager {
   }
 
   /** Opens or focuses the human-only trusted VM Studio window strictly above floating Glass/Mini-HUD (`modal-panel`, #123 #1). Never triggers IPSW download automatically. */
-  async openStudioWindow(): Promise<void> {
+  async openStudioWindow(opts?: { autoOpenHandoff?: boolean }): Promise<void> {
     this.installIpcHandlers();
 
     if (this.studioWindow && !this.studioWindow.isDestroyed()) {
@@ -431,6 +478,11 @@ export class VmManager {
       this.studioWindow.focus();
       this.studioWindow.moveTop();
       this.emitStateUpdate();
+      if (opts?.autoOpenHandoff) {
+        try {
+          this.studioWindow.webContents.send('batonpass:vm:command', { command: 'open_handoff' });
+        } catch {}
+      }
       return;
     }
 
@@ -498,6 +550,11 @@ export class VmManager {
       await this.runPreflight(false).catch(() => {});
     }
     this.emitStateUpdate();
+    if (opts?.autoOpenHandoff && !win.isDestroyed()) {
+      try {
+        win.webContents.send('batonpass:vm:command', { command: 'open_handoff' });
+      } catch {}
+    }
   }
 
   /** Runs `batonpass-vmhost preflight` (local hardware/volumes; optionally fetches Apple restore image metadata). */
@@ -796,7 +853,11 @@ export class VmManager {
       throw new Error('正在安装镜像，请等待安装完成');
     }
     if (this.vmProc) {
-      await this.sendVmRpc('vm.reveal');
+      if (this.vmDocked) {
+        await this.redockVmToMainGlass();
+      } else {
+        await this.sendVmRpc('vm.reveal');
+      }
       return this.buildStudioPayload();
     }
     const vmDir = this.getVmDir();
@@ -817,6 +878,8 @@ export class VmManager {
     this.vmControlSockDir = sockDir;
     this.vmControlSockPath = sockPath;
     this.vmControlToken = token;
+    this.lastSentDockKey = null;
+    this.pendingDockPayload = null;
     this.errorMessage = null;
     this.state = 'starting';
     this.windowMode = 'full';
@@ -851,9 +914,15 @@ export class VmManager {
           if (ev.windowMode) this.windowMode = ev.windowMode;
           this.errorMessage = null;
           this.emitStateUpdate();
-          // Immediately hot-sync all authorized shared folders & HUD badge counts into VirtioFS / GlassPanel
+          // Immediately hot-sync all authorized shared folders, HUD badges, and docked viewport frame (#154)
           void this.syncFoldersToRunningVm()
             .then(() => this.syncHudInfoToRunningVm())
+            .then(() => {
+              if (this.vmDocked && this.lastHostDockCtx) {
+                this.lastSentDockKey = null;
+                this.syncDockFrameFromHost(this.lastHostDockCtx);
+              }
+            })
             .catch((err) => {
               console.error(
                 '[batonpass:vm] initial vm.set_folders failed:',
@@ -868,6 +937,17 @@ export class VmManager {
                 err instanceof Error ? err.message : err,
               );
             });
+          } else if (ev.action === 'redock' || (ev.action === 'expand_from_mini' && this.vmDocked)) {
+            void this.redockVmToMainGlass().catch((err) => {
+              console.error(
+                `[batonpass:vm] ${ev.action} failed:`,
+                err instanceof Error ? err.message : err,
+              );
+            });
+          } else if (ev.action === 'expand_from_mini') {
+            // Standalone popped-out VM expanded back to its own standalone full window (#159 #2)
+            this.windowMode = 'full';
+            this.emitStateUpdate();
           }
         } else if (ev.event === 'state') {
           this.state = ev.state;
@@ -889,6 +969,8 @@ export class VmManager {
       if (this.vmProc === child) {
         this.vmProc = null;
       }
+      this.lastSentDockKey = null;
+      this.pendingDockPayload = null;
       this.cleanupControlSockDir();
       if (!this.shuttingDown && code !== 0 && code !== null && this.state !== 'error') {
         this.errorMessage = stderrTail.trim() || `batonpass-vmhost 异常退出 (code=${code})`;
@@ -1059,6 +1141,183 @@ export class VmManager {
     this.windowMode = 'full';
     this.emitStateUpdate();
     return this.buildStudioPayload();
+  }
+
+  /**
+   * Coalesced single-flight `vm.set_dock_frame` synchronization driven by main Glass window
+   * `move` / `resize` / `show` / surface / `pinnedOnTop` changes (#154).
+   */
+  syncDockFrameFromHost(ctx: GlassDockViewportEvent): void {
+    this.lastHostDockCtx = ctx;
+    if (!this.vmProc || (this.state !== 'running' && this.state !== 'paused')) {
+      return;
+    }
+
+    if (!this.vmDocked) {
+      // Standalone popped-out VM window manages its own geometry independently
+      return;
+    }
+
+    // Main glass entered 'mini' while on 🖥 macOS tab -> hand off to native 380x240 VM PiP HUD
+    if (ctx.activeSurface === 'macos' && ctx.displayMode === 'mini') {
+      // Cancel any queued drag/resize dock frame so it never races past vm.window_mode('mini') (#159 #3)
+      this.pendingDockPayload = null;
+      if (this.windowMode !== 'mini') {
+        this.windowMode = 'mini';
+        this.lastSentDockKey = null;
+        void this.sendVmRpc('vm.window_mode', { mode: 'mini' }, 3_000)
+          .then(() => this.emitStateUpdate())
+          .catch(() => {});
+      }
+      return;
+    }
+
+    if (ctx.displayMode === 'full' && this.windowMode === 'mini') {
+      this.windowMode = 'full';
+      this.lastSentDockKey = null;
+    }
+
+    const payload = buildVmDockFramePayload({
+      docked: true,
+      activeSurface: ctx.activeSurface,
+      displayMode: ctx.displayMode,
+      viewport: ctx.viewport,
+      pinnedOnTop: ctx.pinnedOnTop,
+    });
+    this.enqueueDockFrame(payload);
+  }
+
+  private enqueueDockFrame(payload: VmDockFramePayload): void {
+    const key = JSON.stringify(payload);
+    if (key === this.lastSentDockKey && !this.pendingDockPayload) {
+      return;
+    }
+    this.pendingDockPayload = payload;
+    if (!this.dockSyncInFlight) {
+      void this.flushDockSyncLoop();
+    }
+  }
+
+  private async flushDockSyncLoop(): Promise<void> {
+    if (this.dockSyncInFlight) return;
+    this.dockSyncInFlight = true;
+    try {
+      while (this.pendingDockPayload) {
+        const next = this.pendingDockPayload;
+        this.pendingDockPayload = null;
+        if (
+          !this.vmProc ||
+          (this.state !== 'running' && this.state !== 'paused') ||
+          !this.vmDocked ||
+          this.windowMode === 'mini'
+        ) {
+          break;
+        }
+        const key = JSON.stringify(next);
+        if (key === this.lastSentDockKey) continue;
+        try {
+          await this.sendVmRpc(
+            'vm.set_dock_frame',
+            {
+              docked: next.docked,
+              visible: next.visible,
+              x: next.x,
+              y: next.y,
+              width: next.width,
+              height: next.height,
+              pinnedOnTop: next.pinnedOnTop,
+            },
+            2_500,
+          );
+          this.lastSentDockKey = key;
+        } catch {
+          // Older batonpass-vmhost binaries without vm.set_dock_frame fail gracefully
+          break;
+        }
+      }
+    } finally {
+      this.dockSyncInFlight = false;
+    }
+  }
+
+  /** Detaches running virtual macOS into its own standalone floating window with 36px native HUD (#154). */
+  async detachVmToStandalone(): Promise<void> {
+    this.vmDocked = false;
+    this.lastSentDockKey = null;
+    this.pendingDockPayload = null;
+    if (this.vmProc && (this.state === 'running' || this.state === 'paused')) {
+      const payload = buildVmDockFramePayload({
+        docked: false,
+        activeSurface: this.lastHostDockCtx?.activeSurface ?? 'macos',
+        displayMode: 'full',
+        viewport: this.lastHostDockCtx?.viewport ?? null,
+        pinnedOnTop: this.lastHostDockCtx?.pinnedOnTop ?? true,
+      });
+      try {
+        await this.sendVmRpc('vm.set_dock_frame', { ...payload }, 3_000);
+      } catch {
+        await this.sendVmRpc('vm.reveal', {}, 3_000).catch(() => {});
+      }
+      this.windowMode = 'full';
+    }
+    this.emitStateUpdate();
+  }
+
+  /** Re-docks virtual macOS back into the main Glass window's 🖥 macOS tab seamlessly (#154). */
+  async redockVmToMainGlass(): Promise<void> {
+    this.vmDocked = true;
+    this.windowMode = 'full';
+    this.lastSentDockKey = null;
+    this.pendingDockPayload = null;
+    this.onRequestActivateMacosSurface?.();
+    // Only send an immediate dock frame if we already hold a real viewport rect (avoid fallback jump-flash, #159 #3)
+    if (this.lastHostDockCtx?.viewport) {
+      this.syncDockFrameFromHost({
+        ...this.lastHostDockCtx,
+        activeSurface: 'macos',
+        displayMode: 'full',
+      });
+    }
+    this.emitStateUpdate();
+  }
+
+  /** Handles human-only toolbar/card actions dispatched from the main Glass window's 🖥 macOS tab (#154). */
+  async handleGlassVmAction(action: GlassVmUiActionKind): Promise<void> {
+    try {
+      switch (action) {
+        case 'open_studio':
+          await this.openStudioWindow();
+          break;
+        case 'open_handoff':
+          await this.openStudioWindow({ autoOpenHandoff: true });
+          break;
+        case 'start_vm':
+          this.vmDocked = true;
+          await this.startVm();
+          break;
+        case 'pause_vm':
+          await this.pauseVm();
+          break;
+        case 'resume_vm':
+          await this.resumeVm();
+          break;
+        case 'suspend_vm':
+          await this.suspendVm();
+          break;
+        case 'stop_vm':
+          await this.stopVm(false);
+          break;
+        case 'detach_vm':
+          await this.detachVmToStandalone();
+          break;
+        case 'redock_vm':
+          await this.redockVmToMainGlass();
+          break;
+      }
+    } catch (err) {
+      this.errorMessage = err instanceof Error ? err.message : String(err);
+      this.emitStateUpdate();
+    }
   }
 
   async handleTrayQuickAction(action: 'pause' | 'resume' | 'mini' | 'full' | 'suspend'): Promise<void> {

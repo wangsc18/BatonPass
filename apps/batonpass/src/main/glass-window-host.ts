@@ -4,6 +4,7 @@ import { BrowserWindow } from 'electron';
 import type { FloorArbiter } from '@batonpass/core';
 import { BATONPASS_UI_ORIGIN } from './protocol-scheme.js';
 import { boundsEqual, TabWindowCoordinator, type ViewportBounds } from './tab-coordinator.js';
+import { computeVmDockScreenRect } from './vm-studio-state.js';
 
 export { boundsEqual, type ViewportBounds };
 
@@ -26,6 +27,8 @@ export interface CreateGlassWindowHostOptions {
   resizable?: boolean;
   alwaysOnTop?: boolean;
   onResize: (host: GlassWindowHost, bounds: ViewportBounds) => void;
+  onMove?: (host: GlassWindowHost) => void;
+  onShowOrFocus?: (host: GlassWindowHost) => void;
   onWindowClosed: (host: GlassWindowHost) => void;
 }
 
@@ -117,6 +120,18 @@ export class GlassWindowHost {
       if (host.closed || win.isDestroyed()) return;
       opts.onResize(host, host.getViewportBounds());
     });
+    win.on('move', () => {
+      if (host.closed || win.isDestroyed()) return;
+      opts.onMove?.(host);
+    });
+    win.on('show', () => {
+      if (host.closed || win.isDestroyed()) return;
+      opts.onShowOrFocus?.(host);
+    });
+    win.on('focus', () => {
+      if (host.closed || win.isDestroyed()) return;
+      opts.onShowOrFocus?.(host);
+    });
     win.on('closed', () => {
       if (!host.closed) {
         host.closed = true;
@@ -147,6 +162,21 @@ export class GlassWindowHost {
       (h ?? DEFAULT_GLASS_HEIGHT) - GLASS_TOPBAR_HEIGHT - GLASS_FOOTER_HEIGHT - GLASS_BORDER_PX,
     );
     return { x: GLASS_BORDER_PX, y: GLASS_TOPBAR_HEIGHT, width, height };
+  }
+
+  /** Computes the viewport's absolute Electron DIP screen rect for seamless docked macOS VM alignment (#154). */
+  getViewportScreenBounds(): ViewportBounds | null {
+    if (this.closed || this.window.isDestroyed()) return null;
+    try {
+      const cb = this.window.getContentBounds();
+      return computeVmDockScreenRect(cb, {
+        borderPx: GLASS_BORDER_PX,
+        topbarPx: GLASS_TOPBAR_HEIGHT,
+        footerPx: GLASS_FOOTER_HEIGHT,
+      });
+    } catch {
+      return null;
+    }
   }
 
   destroy(): void {

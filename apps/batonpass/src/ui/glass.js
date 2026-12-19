@@ -2,8 +2,32 @@
 
 (() => {
   const tabStrip = document.getElementById('tab-strip');
+  const tabMacos = document.getElementById('tab-macos');
+  const tabMacosDot = document.getElementById('tab-macos-dot');
+  const tabMacosLabel = document.getElementById('tab-macos-label');
   const modeBadgeEl = document.getElementById('mode-badge');
   const btnNewTab = document.getElementById('btn-new-tab');
+  const webToolbar = document.getElementById('toolbar');
+  const macosToolbar = document.getElementById('macos-toolbar');
+  const macosStatusPill = document.getElementById('macos-status-pill');
+  const macosSpecLabel = document.getElementById('macos-spec-label');
+  const btnMacosFolders = document.getElementById('btn-macos-folders');
+  const btnMacosHandoff = document.getElementById('btn-macos-handoff');
+  const btnMacosPause = document.getElementById('btn-macos-pause');
+  const btnMacosResume = document.getElementById('btn-macos-resume');
+  const btnMacosSuspend = document.getElementById('btn-macos-suspend');
+  const btnMacosDetach = document.getElementById('btn-macos-detach');
+  const btnMacosRedock = document.getElementById('btn-macos-redock');
+  const btnMacosSettings = document.getElementById('btn-macos-settings');
+  const macosStage = document.getElementById('macos-stage');
+  const macosCardIcon = document.getElementById('macos-card-icon');
+  const macosCardTitle = document.getElementById('macos-card-title');
+  const macosCardDesc = document.getElementById('macos-card-desc');
+  const macosCardProgress = document.getElementById('macos-card-progress');
+  const macosProgressFill = document.getElementById('macos-progress-fill');
+  const macosProgressText = document.getElementById('macos-progress-text');
+  const btnStagePrimary = document.getElementById('btn-stage-primary');
+  const btnStageSecondary = document.getElementById('btn-stage-secondary');
   const pill = document.getElementById('status-pill');
   const addressBar = document.getElementById('address-bar');
   const epochEl = document.getElementById('epoch-badge');
@@ -40,9 +64,205 @@
 
   let currentState = 'Agent';
   let currentSeatId = null;
+  let currentSurface = 'web';
+  let stagePrimaryAction = 'start_vm';
   let pendingBlockedHost = null;
   let lastNotice = null;
   let noticeTimer = null;
+
+  const VM_STATUS_LABELS = {
+    not_installed: '○ 未部署',
+    downloading: '⬇ 下载镜像中…',
+    installing: '⚙ 安装中…',
+    stopped: '⏹ 已关机',
+    starting: '⟳ 启动中…',
+    running: '● macOS 运行中',
+    paused: '⏸ 已冻结',
+    suspending: '💤 挂起中…',
+    suspended: '💤 已挂起',
+    error: '⚠ 异常',
+  };
+
+  function fmtGiB(bytes) {
+    if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return '';
+    return `${Math.round(bytes / (1024 ** 3))} GB`;
+  }
+
+  function buildMacosGuideText(vm) {
+    if (!vm) return '隔离 macOS 虚拟桌面 — 点击按钮一键部署或管理共享文件夹';
+    if (vm.state === 'running' && vm.docked) {
+      return '隔离 macOS 已无缝贴合主玻璃窗 — 切回 Web 标签后台仍持续运行；共享目录位于 /Volumes/My Shared Files';
+    }
+    if (vm.state === 'paused') {
+      return '隔离 macOS 已冻结（0 CPU 占用）— 点击顶栏【▶ 恢复】立即继续，或【💤 挂起】释放全部内存';
+    }
+    if (vm.state === 'running' && !vm.docked) {
+      return '隔离 macOS 正在独立窗口中运行 — 点击【↙ 贴回主窗】随时回到主玻璃窗标签页';
+    }
+    if (vm.state === 'suspended') {
+      return '隔离 macOS 已挂起至磁盘（释放全部内存）— 点击【⚡ 秒级恢复挂起现场】立即恢复';
+    }
+    if (vm.state === 'stopped') {
+      return '隔离 macOS 已关机 — 点击【▶ 启动隔离 macOS】直接在此标签页内开机，或点【⚙️ 设置与母盘】打 APFS 干净母盘';
+    }
+    return '隔离 macOS 硬件级沙箱 — 仅你授权的单个工作文件夹可见，零 MCP 控制暴露';
+  }
+
+  function renderMacosSurface(vm, isMacosActive) {
+    const hasVm = Boolean(vm && typeof vm === 'object');
+    if (tabMacos) {
+      tabMacos.classList.toggle('hidden', !hasVm);
+      tabMacos.classList.toggle('active', isMacosActive);
+      tabMacos.setAttribute('aria-selected', isMacosActive ? 'true' : 'false');
+      const changed = hasVm && typeof vm.folderChangedCount === 'number' && vm.folderChangedCount > 0
+        ? Math.floor(vm.folderChangedCount)
+        : 0;
+      tabMacos.classList.toggle('has-changes', changed > 0);
+      if (tabMacosDot) tabMacosDot.dataset.vmState = hasVm ? (vm.state || 'stopped') : 'stopped';
+      if (tabMacosLabel) {
+        tabMacosLabel.textContent = changed > 0 ? `🖥 macOS · ${changed}` : '🖥 macOS';
+      }
+      tabMacos.title = changed > 0
+        ? `切换到隔离 macOS 标签页（共享文件夹有 ${changed} 处改动）`
+        : '切换到隔离 macOS 虚拟桌面标签页';
+    }
+
+    webToolbar?.classList.toggle('hidden', isMacosActive);
+    macosToolbar?.classList.toggle('hidden', !isMacosActive);
+
+    if (!isMacosActive || !hasVm) {
+      macosStage?.classList.add('hidden');
+      return;
+    }
+
+    const vst = vm.state || 'not_installed';
+    const isRunningOrPaused = vst === 'running' || vst === 'paused';
+    const isDockedLive = Boolean(vm.docked) && isRunningOrPaused;
+    const changed = typeof vm.folderChangedCount === 'number' && vm.folderChangedCount > 0
+      ? Math.floor(vm.folderChangedCount)
+      : 0;
+    const folderCount = typeof vm.activeFolderCount === 'number' ? Math.max(0, Math.floor(vm.activeFolderCount)) : 0;
+
+    if (macosStatusPill) {
+      macosStatusPill.dataset.vmState = vst;
+      macosStatusPill.textContent = VM_STATUS_LABELS[vst] || vst;
+    }
+    if (macosSpecLabel) {
+      const parts = [];
+      if (vm.macosVersion) parts.push(`macOS ${vm.macosVersion}`);
+      if (typeof vm.cpuCount === 'number' && vm.cpuCount > 0) parts.push(`${vm.cpuCount} vCPU`);
+      const ramStr = fmtGiB(vm.memoryBytes);
+      if (ramStr) parts.push(ramStr);
+      macosSpecLabel.textContent = parts.length > 0 ? parts.join(' · ') : '隔离 macOS';
+    }
+    if (btnMacosFolders) {
+      btnMacosFolders.textContent = changed > 0 ? `📁 文件夹 (${folderCount}) · ${changed} 改动` : `📁 文件夹 (${folderCount})`;
+      btnMacosFolders.classList.toggle('accent-amber', changed > 0);
+    }
+    if (btnMacosHandoff) {
+      btnMacosHandoff.classList.toggle('hidden', changed === 0);
+      btnMacosHandoff.textContent = `🤝 交接摘要 (${changed})`;
+    }
+    btnMacosPause?.classList.toggle('hidden', vst !== 'running');
+    btnMacosResume?.classList.toggle('hidden', vst !== 'paused');
+    btnMacosSuspend?.classList.toggle('hidden', !isRunningOrPaused);
+    btnMacosDetach?.classList.toggle('hidden', !(isRunningOrPaused && vm.docked));
+    btnMacosRedock?.classList.toggle('hidden', !(isRunningOrPaused && !vm.docked));
+
+    // When running/paused AND docked, clear the stage so the docked native VZVirtualMachineView sits seamlessly on top
+    if (isDockedLive) {
+      macosStage?.classList.add('hidden');
+      return;
+    }
+
+    macosStage?.classList.remove('hidden');
+    const showProgress = (vst === 'downloading' || vst === 'installing') && Boolean(vm.progress);
+    macosCardProgress?.classList.toggle('hidden', !showProgress);
+    if (showProgress && vm.progress) {
+      const pct = Math.max(0, Math.min(100, Math.round((vm.progress.fraction || 0) * 100)));
+      if (macosProgressFill) macosProgressFill.style.width = `${pct}%`;
+      if (macosProgressText) macosProgressText.textContent = `${pct}% · ${vm.progress.message || ''}`;
+    }
+
+    if (vst === 'not_installed') {
+      if (macosCardIcon) macosCardIcon.textContent = '🖥';
+      if (macosCardTitle) macosCardTitle.textContent = '隔离 macOS 尚未部署';
+      if (macosCardDesc) macosCardDesc.textContent = '使用 Apple Virtualization.framework 一键自动部署硬件级隔离 macOS，稀疏磁盘按实际写入占用，绝不触碰宿主机隐私数据。';
+      stagePrimaryAction = 'open_studio';
+      if (btnStagePrimary) {
+        btnStagePrimary.textContent = '一键自动部署隔离 macOS';
+        btnStagePrimary.disabled = false;
+        btnStagePrimary.classList.remove('hidden');
+      }
+      btnStageSecondary?.classList.add('hidden');
+    } else if (vst === 'downloading' || vst === 'installing') {
+      if (macosCardIcon) macosCardIcon.textContent = '⏳';
+      if (macosCardTitle) macosCardTitle.textContent = vst === 'downloading' ? '正在下载 Apple 官方 macOS 镜像…' : '正在安装隔离 macOS 到稀疏磁盘…';
+      if (macosCardDesc) macosCardDesc.textContent = '部署在后台安全进行中，你可以随时切回 Web 标签页正常浏览，完成后回到这里一键开机。';
+      stagePrimaryAction = 'open_studio';
+      if (btnStagePrimary) {
+        btnStagePrimary.textContent = '查看部署详情';
+        btnStagePrimary.disabled = false;
+        btnStagePrimary.classList.remove('hidden');
+      }
+      btnStageSecondary?.classList.add('hidden');
+    } else if (vst === 'starting' || vst === 'suspending') {
+      if (macosCardIcon) macosCardIcon.textContent = vst === 'starting' ? '🚀' : '💤';
+      if (macosCardTitle) macosCardTitle.textContent = vst === 'starting' ? '正在启动隔离 macOS 并贴合视口…' : '正在将虚拟机内存挂起到磁盘…';
+      if (macosCardDesc) macosCardDesc.textContent = vst === 'starting' ? '稍候片刻，虚拟 macOS 桌面将直接贴合显示在此区域。' : '挂起完成后将释放全部内存，下次点击可秒级恢复现场。';
+      stagePrimaryAction = 'open_studio';
+      if (btnStagePrimary) {
+        btnStagePrimary.textContent = vst === 'starting' ? '启动中…' : '挂起中…';
+        btnStagePrimary.disabled = true;
+        btnStagePrimary.classList.remove('hidden');
+      }
+      btnStageSecondary?.classList.remove('hidden');
+    } else if (isRunningOrPaused && !vm.docked) {
+      if (macosCardIcon) macosCardIcon.textContent = '↗';
+      if (macosCardTitle) macosCardTitle.textContent = '虚拟 macOS 正在独立窗口中运行';
+      if (macosCardDesc) macosCardDesc.textContent = '你可以把独立窗口拖到副屏使用，或随时点下方按钮一键无缝贴回主玻璃窗标签页。';
+      stagePrimaryAction = 'redock_vm';
+      if (btnStagePrimary) {
+        btnStagePrimary.textContent = '↙ 一键贴回主窗';
+        btnStagePrimary.disabled = false;
+        btnStagePrimary.classList.remove('hidden');
+      }
+      btnStageSecondary?.classList.remove('hidden');
+    } else if (vst === 'suspended' || vm.hasSavedState) {
+      if (macosCardIcon) macosCardIcon.textContent = '⚡';
+      if (macosCardTitle) macosCardTitle.textContent = '隔离 macOS 已挂起（0 内存占用）';
+      if (macosCardDesc) macosCardDesc.textContent = '上次桌面与打开的应用已保存在磁盘，点击下方按钮立即在当前主玻璃窗内秒级恢复。';
+      stagePrimaryAction = 'start_vm';
+      if (btnStagePrimary) {
+        btnStagePrimary.textContent = '⚡ 秒级恢复挂起现场';
+        btnStagePrimary.disabled = false;
+        btnStagePrimary.classList.remove('hidden');
+      }
+      btnStageSecondary?.classList.remove('hidden');
+    } else if (vst === 'error') {
+      if (macosCardIcon) macosCardIcon.textContent = '⚠';
+      if (macosCardTitle) macosCardTitle.textContent = '隔离 macOS 状态异常';
+      if (macosCardDesc) macosCardDesc.textContent = vm.errorMessage || '启动或运行遇到异常，可重试或打开控制台排查。';
+      stagePrimaryAction = vm.installed ? 'start_vm' : 'open_studio';
+      if (btnStagePrimary) {
+        btnStagePrimary.textContent = vm.installed ? '▶ 重试启动隔离 macOS' : '打开控制台排查';
+        btnStagePrimary.disabled = false;
+        btnStagePrimary.classList.remove('hidden');
+      }
+      btnStageSecondary?.classList.remove('hidden');
+    } else {
+      if (macosCardIcon) macosCardIcon.textContent = '🖥';
+      if (macosCardTitle) macosCardTitle.textContent = '隔离 macOS 已关机';
+      if (macosCardDesc) macosCardDesc.textContent = '点击下方按钮直接在此主玻璃窗内启动虚拟 macOS；也可先在「⚙️ 设置与母盘」中调整 CPU/内存或打 APFS 干净母盘。';
+      stagePrimaryAction = 'start_vm';
+      if (btnStagePrimary) {
+        btnStagePrimary.textContent = '▶ 启动隔离 macOS';
+        btnStagePrimary.disabled = false;
+        btnStagePrimary.classList.remove('hidden');
+      }
+      btnStageSecondary?.classList.remove('hidden');
+    }
+  }
 
   function buildGuideText(snapshot, st, hasHold) {
     if (lastNotice) {
@@ -87,14 +307,15 @@
     return 'Agent 正在后台操作（不抢你前台焦点）— 随时鼠标直接点击玻璃窗接管';
   }
 
-  function renderTabs(tabs, activeSeatId) {
+  function renderTabs(tabs, activeSeatId, isMacosActive) {
     if (!tabStrip || !Array.isArray(tabs)) return;
     tabStrip.textContent = '';
     for (const tab of tabs) {
+      const isSelected = !isMacosActive && tab.seatId === activeSeatId;
       const btn = document.createElement('div');
-      btn.className = 'tab-item' + (tab.seatId === activeSeatId ? ' active' : '');
+      btn.className = 'tab-item' + (isSelected ? ' active' : '');
       btn.setAttribute('role', 'tab');
-      btn.setAttribute('aria-selected', tab.seatId === activeSeatId ? 'true' : 'false');
+      btn.setAttribute('aria-selected', isSelected ? 'true' : 'false');
       btn.title = `${tab.title} (${tab.hasActiveHold ? 'HOLD' : tab.state})`;
 
       const dot = document.createElement('span');
@@ -118,7 +339,7 @@
       });
 
       btn.addEventListener('click', () => {
-        if (tab.seatId !== activeSeatId) {
+        if (isMacosActive || tab.seatId !== activeSeatId) {
           window.__batonpassGlass?.switchTab(tab.seatId);
         }
       });
@@ -149,10 +370,12 @@
     if (!snapshot) return;
     const st = snapshot.state || 'Agent';
     const seatSwitched = snapshot.seatId && snapshot.seatId !== currentSeatId;
+    const isMacosActive = snapshot.activeSurface === 'macos';
     currentState = st;
     currentSeatId = snapshot.seatId || null;
+    currentSurface = isMacosActive ? 'macos' : 'web';
     const hasHold = Boolean(snapshot.hasActiveHold);
-    const isHuman = st === 'Human';
+    const isHuman = !isMacosActive && st === 'Human';
 
     if (snapshot.navNotice) {
       lastNotice = snapshot.navNotice;
@@ -193,8 +416,12 @@
       }
     }
     if (epochEl) epochEl.textContent = `ep ${snapshot.epoch}`;
-    if (guideTextEl) guideTextEl.textContent = buildGuideText(snapshot, st, hasHold);
-    const blocked = snapshot.blockedHost;
+    if (guideTextEl) {
+      guideTextEl.textContent = isMacosActive
+        ? buildMacosGuideText(snapshot.vm)
+        : buildGuideText(snapshot, st, hasHold);
+    }
+    const blocked = isMacosActive ? null : snapshot.blockedHost;
     pendingBlockedHost = blocked && blocked.canAllowForSession && blocked.host ? blocked.host : null;
     if (guidebarEl) {
       guidebarEl.classList.toggle('blocked-alert', Boolean(blocked && blocked.host));
@@ -224,19 +451,40 @@
         typeof snapshot.vmFolderChangedCount === 'number' && snapshot.vmFolderChangedCount > 0
           ? Math.floor(snapshot.vmFolderChangedCount)
           : 0;
-      btnVmStudio.textContent = changed > 0 ? `🖥 macOS · ${changed}` : '🖥 macOS';
+      btnVmStudio.textContent = changed > 0 ? `⚙️ · ${changed}` : '⚙️';
       btnVmStudio.classList.toggle('has-changes', changed > 0);
       btnVmStudio.title =
         changed > 0
-          ? `共享文件夹有 ${changed} 处改动 — 点击打开隔离 macOS 控制台查看与还原`
-          : '打开隔离 macOS 与文件夹授权控制台';
+          ? `共享文件夹有 ${changed} 处改动 — 点击打开隔离 macOS 设置与文件夹控制台`
+          : '打开隔离 macOS 设置、母盘与文件夹授权控制台';
     }
     if (btnMini) btnMini.disabled = hasHold;
     if (btnHide) btnHide.disabled = hasHold;
 
-    renderTabs(snapshot.tabs, snapshot.activeSeatId || snapshot.seatId);
+    renderMacosSurface(snapshot.vm || null, isMacosActive);
+    renderTabs(snapshot.tabs, snapshot.activeSeatId || snapshot.seatId, isMacosActive);
     renderQuickSites(snapshot.quickSites, isHuman && Boolean(snapshot.isBlankTab));
   }
+
+  tabMacos?.addEventListener('click', () => {
+    if (currentSurface !== 'macos') {
+      window.__batonpassGlass?.selectSurface('macos');
+    }
+  });
+  btnMacosFolders?.addEventListener('click', () => window.__batonpassGlass?.vmAction('open_studio'));
+  btnMacosHandoff?.addEventListener('click', () => window.__batonpassGlass?.vmAction('open_handoff'));
+  btnMacosPause?.addEventListener('click', () => window.__batonpassGlass?.vmAction('pause_vm'));
+  btnMacosResume?.addEventListener('click', () => window.__batonpassGlass?.vmAction('resume_vm'));
+  btnMacosSuspend?.addEventListener('click', () => window.__batonpassGlass?.vmAction('suspend_vm'));
+  btnMacosDetach?.addEventListener('click', () => window.__batonpassGlass?.vmAction('detach_vm'));
+  btnMacosRedock?.addEventListener('click', () => window.__batonpassGlass?.vmAction('redock_vm'));
+  btnMacosSettings?.addEventListener('click', () => window.__batonpassGlass?.vmAction('open_studio'));
+  btnStagePrimary?.addEventListener('click', () => {
+    if (stagePrimaryAction) {
+      window.__batonpassGlass?.vmAction(stagePrimaryAction);
+    }
+  });
+  btnStageSecondary?.addEventListener('click', () => window.__batonpassGlass?.vmAction('open_studio'));
 
   btnAllowHost?.addEventListener('click', () => {
     if (!pendingBlockedHost) return;

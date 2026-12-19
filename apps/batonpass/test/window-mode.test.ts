@@ -258,4 +258,15 @@ test('Full glass window exposes controllable always-on-top pin toggle without af
   assert.match(trayHostSrc, /完整玻璃窗始终置顶/);
   assert.match(trayHostSrc, /type:\s*'checkbox'/);
   assert.match(trayHostSrc, /onToggleGlassPinned/);
+  assert.match(trayHostSrc, /🖥 显示虚拟 macOS/);
+
+  // 5. SeatManager & GlassWindowHost first-class 🖥 macOS surface switching, dock hooks & VM protection (#154)
+  assert.match(mgrSrc, /private activeSurface:\s*GlassSurfaceKind = 'web';/);
+  assert.match(mgrSrc, /activateMacosSurface\(/);
+  assert.match(mgrSrc, /activateWebSurface\(/);
+  assert.match(mgrSrc, /if \(this\.activeSurface === 'macos'\) \{/);
+  assert.match(mgrSrc, /if \(this\.activeSurface !== 'web'\) \{/);
+  assert.match(mgrSrc, /if \(this\.isVmActiveRunning\(\)\)/);
+  assert.match(glassHostSrc, /getViewportScreenBounds\(\)/);
+  assert.match(glassHostSrc, /win\.on\('move'/);
 });

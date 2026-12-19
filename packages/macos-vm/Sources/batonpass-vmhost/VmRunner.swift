@@ -18,6 +18,8 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
   private var currentState: String = "starting"
   private var currentWindowMode: VmWindowMode
   private var isPinned: Bool = true
+  private var isDocked: Bool = false
+  private var isDockVisible: Bool = false
   private var activeFolders: [ValidatedFolderShare]
   private var activeFolderCount: Int = 0
   private var pendingChangeCount: Int = 0
@@ -132,10 +134,12 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
       title: "⬡ \(bundleConfig.name) · macOS \(bundleConfig.macosVersion)",
       initialMode: currentWindowMode,
       initialFolderCount: activeFolderCount,
-      onWindowModeChanged: { [weak self] nextMode in
+      onWindowModeChanged: { [weak self] nextMode, nextDocked in
         guard let self = self else { return }
         self.vmQueue.async {
           self.currentWindowMode = nextMode
+          self.isDocked = nextDocked
+          self.isDockVisible = nextDocked && (nextMode != .hidden)
           self.emitStateEvent(message: "window_mode:\(nextMode.rawValue)")
         }
       },
@@ -332,6 +336,18 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
         "action": "open_studio",
       ])
 
+    case .redock:
+      JsonEmitter.shared.emit([
+        "event": "ui_action",
+        "action": "redock",
+      ])
+
+    case .expandFromMini:
+      JsonEmitter.shared.emit([
+        "event": "ui_action",
+        "action": "expand_from_mini",
+      ])
+
     case .togglePause:
       vmQueue.async { [weak self] in
         guard let self = self,
@@ -392,6 +408,7 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
       "event": "state",
       "state": currentState,
       "windowMode": currentWindowMode.rawValue,
+      "docked": isDocked,
     ]
     if let msg = message {
       ev["message"] = msg
@@ -533,14 +550,106 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
       else {
         return .failure(code: -32602, message: "vm.window_mode requires params.mode in 'full' | 'mini' | 'hidden'")
       }
-      panel?.setWindowMode(nextMode)
-      vmQueue.sync { self.currentWindowMode = nextMode }
-      return .success(["ok": true, "windowMode": nextMode.rawValue])
+      let nextState = panel?.setWindowMode(nextMode)
+      vmQueue.sync {
+        self.currentWindowMode = nextState?.windowMode ?? nextMode
+        if let st = nextState {
+          self.isDocked = st.docked
+          self.isDockVisible = st.visible
+        }
+      }
+      return .success([
+        "ok": true,
+        "windowMode": (nextState?.windowMode ?? nextMode).rawValue,
+        "docked": nextState?.docked ?? false,
+      ])
 
     case "vm.reveal":
-      panel?.reveal()
-      vmQueue.sync { self.currentWindowMode = .full }
-      return .success(["ok": true, "windowMode": "full"])
+      let nextState = panel?.reveal()
+      vmQueue.sync {
+        self.currentWindowMode = nextState?.windowMode ?? .full
+        if let st = nextState {
+          self.isDocked = st.docked
+          self.isDockVisible = st.visible
+        }
+      }
+      return .success([
+        "ok": true,
+        "windowMode": (nextState?.windowMode ?? .full).rawValue,
+        "docked": nextState?.docked ?? false,
+      ])
+
+    case "vm.set_dock_frame":
+      guard let docked = ControlServer.parseJsonBool(params["docked"]) else {
+        return .failure(code: -32602, message: "vm.set_dock_frame requires boolean params.docked")
+      }
+      var visible = true
+      if let rawVis = params["visible"], !(rawVis is NSNull) {
+        guard let parsedVis = ControlServer.parseJsonBool(rawVis) else {
+          return .failure(code: -32602, message: "vm.set_dock_frame params.visible must be boolean")
+        }
+        visible = parsedVis
+      }
+      var pinnedOnTop: Bool?
+      if let rawPin = params["pinnedOnTop"], !(rawPin is NSNull) {
+        guard let parsedPin = ControlServer.parseJsonBool(rawPin) else {
+          return .failure(code: -32602, message: "vm.set_dock_frame params.pinnedOnTop must be boolean")
+        }
+        pinnedOnTop = parsedPin
+      }
+
+      let hasAnyCoord =
+        (params["x"] != nil && !(params["x"] is NSNull)) ||
+        (params["y"] != nil && !(params["y"] is NSNull)) ||
+        (params["width"] != nil && !(params["width"] is NSNull)) ||
+        (params["height"] != nil && !(params["height"] is NSNull))
+
+      var dipRect: ElectronDipRect?
+      if (docked && visible) || hasAnyCoord {
+        guard let x = ControlServer.parseJsonFiniteDouble(params["x"]),
+              let y = ControlServer.parseJsonFiniteDouble(params["y"]),
+              let width = ControlServer.parseJsonFiniteDouble(params["width"]),
+              let height = ControlServer.parseJsonFiniteDouble(params["height"])
+        else {
+          return .failure(code: -32602, message: "vm.set_dock_frame requires finite numeric x, y, width, height")
+        }
+        guard abs(x) <= GlassPanelController.maxCoordMagnitude,
+              abs(y) <= GlassPanelController.maxCoordMagnitude,
+              width >= GlassPanelController.minDockWidth,
+              width <= GlassPanelController.maxDockDimension,
+              height >= GlassPanelController.minDockHeight,
+              height <= GlassPanelController.maxDockDimension
+        else {
+          return .failure(
+            code: -32602,
+            message: "vm.set_dock_frame bounds out of range (require width >= 160, height >= 120)"
+          )
+        }
+        dipRect = ElectronDipRect(x: x, y: y, width: width, height: height)
+      }
+
+      guard let panelCtrl = panel else {
+        return .failure(code: -32001, message: "VM panel not initialized")
+      }
+      let nextState = panelCtrl.applyDockFrame(
+        docked: docked,
+        visible: visible,
+        dipRect: dipRect,
+        pinnedOnTop: pinnedOnTop
+      )
+      vmQueue.sync {
+        self.isDocked = nextState.docked
+        self.isDockVisible = nextState.visible
+        self.currentWindowMode = nextState.windowMode
+        self.isPinned = nextState.pinned
+      }
+      return .success([
+        "ok": true,
+        "docked": nextState.docked,
+        "visible": nextState.visible,
+        "windowMode": nextState.windowMode.rawValue,
+        "pinned": nextState.pinned,
+      ])
 
     case "vm.set_hud_info":
       var nextActive: Int?
@@ -602,6 +711,8 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
       "memoryBytes": bundleConfig.memoryBytes,
       "macosVersion": bundleConfig.macosVersion,
       "windowMode": currentWindowMode.rawValue,
+      "docked": isDocked,
+      "dockVisible": isDockVisible,
       "pinned": isPinned,
       "activeFolderCount": activeFolderCount,
       "pendingChangeCount": pendingChangeCount,

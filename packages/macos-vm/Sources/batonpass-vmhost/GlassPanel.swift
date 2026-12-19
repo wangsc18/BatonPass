@@ -10,12 +10,29 @@ enum VmWindowMode: String {
 
 enum VmHudAction {
   case openStudio
+  case redock
+  case expandFromMini
   case togglePause
   case suspend
 }
 
+struct DockFrameState {
+  let docked: Bool
+  let visible: Bool
+  let windowMode: VmWindowMode
+  let pinned: Bool
+}
+
+struct ElectronDipRect {
+  let x: Double
+  let y: Double
+  let width: Double
+  let height: Double
+}
+
 /// Non-activating NSPanel that never steals host focus on programmatic show/update,
-/// while permitting human keyboard interaction inside `VZVirtualMachineView` when explicitly clicked in `full` mode.
+/// while permitting human keyboard interaction inside `VZVirtualMachineView` when explicitly clicked
+/// in `full` (standalone or docked visible) mode.
 final class NonActivatingVmPanel: NSPanel {
   var allowKey: Bool = true
   override var canBecomeKey: Bool { allowKey }
@@ -228,17 +245,24 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
   private let folderButton = HudPillButton()
   private let pauseButton = HudPillButton()
   private let pinButton = HudPillButton()
+  private let redockButton = HudPillButton()
   private let modeButton = HudPillButton()
   private let suspendButton = HudPillButton()
 
+  private let windowTitle: String
   private(set) var mode: VmWindowMode
   private(set) var isPinned: Bool = true
+  private(set) var isDocked: Bool = false
+  private(set) var isDockVisible: Bool = false
+  private var wasDockedBeforeMini: Bool = false
+  private var isBorderlessChrome: Bool = false
+  private var lastDockedCocoaRect: NSRect?
   private var vmState: String = "starting"
   private var activeFolderCount: Int = 0
   private var pendingChangeCount: Int = 0
   private var savedFullFrame: NSRect
 
-  private let onWindowModeChanged: (VmWindowMode) -> Void
+  private let onWindowModeChanged: (VmWindowMode, Bool) -> Void
   private let onPinChanged: (Bool) -> Void
   private let onHudAction: (VmHudAction) -> Void
 
@@ -248,14 +272,59 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
   private static let miniHeight: CGFloat = 240
   private static let miniMargin: CGFloat = 18
 
+  static let minDockWidth: Double = 160
+  static let minDockHeight: Double = 120
+  static let maxDockDimension: Double = 16_384
+  static let maxCoordMagnitude: Double = 65_536
+
+  /// Pure coordinate transform: Electron DIP (primary display top-left origin, +Y downward)
+  /// -> AppKit `NSRect` (primary display bottom-left origin, +Y upward).
+  static func electronDipToCocoaRect(
+    _ dip: ElectronDipRect,
+    primaryScreenHeight: CGFloat
+  ) -> NSRect? {
+    guard dip.x.isFinite, dip.y.isFinite, dip.width.isFinite, dip.height.isFinite else {
+      return nil
+    }
+    guard primaryScreenHeight.isFinite, primaryScreenHeight > 0 else {
+      return nil
+    }
+    guard abs(dip.x) <= maxCoordMagnitude, abs(dip.y) <= maxCoordMagnitude else {
+      return nil
+    }
+    guard dip.width >= minDockWidth, dip.width <= maxDockDimension,
+          dip.height >= minDockHeight, dip.height <= maxDockDimension
+    else {
+      return nil
+    }
+    let cocoaY = Double(primaryScreenHeight) - (dip.y + dip.height)
+    return NSRect(
+      x: round(dip.x),
+      y: round(cocoaY),
+      width: round(dip.width),
+      height: round(dip.height)
+    )
+  }
+
+  /// Level 4 (`floating + 1`) sits strictly above Electron Glass Window (`floating = 3`)
+  /// and strictly below VM Studio (`modal-panel = 8`).
+  private static var dockedPinnedWindowLevel: NSWindow.Level {
+    NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
+  }
+
+  private static func primaryDisplayHeight() -> CGFloat {
+    return NSScreen.screens.first?.frame.height ?? NSScreen.main?.frame.height ?? 900
+  }
+
   init(
     title: String,
     initialMode: VmWindowMode,
     initialFolderCount: Int = 0,
-    onWindowModeChanged: @escaping (VmWindowMode) -> Void,
+    onWindowModeChanged: @escaping (VmWindowMode, Bool) -> Void,
     onPinChanged: @escaping (Bool) -> Void,
     onHudAction: @escaping (VmHudAction) -> Void
   ) {
+    self.windowTitle = title
     self.mode = initialMode
     self.activeFolderCount = max(0, initialFolderCount)
     self.onWindowModeChanged = onWindowModeChanged
@@ -291,7 +360,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
     panel.hidesOnDeactivate = false
     panel.becomesKeyOnlyIfNeeded = true
     panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-    panel.minSize = NSSize(width: 360, height: 220)
+    panel.minSize = NSSize(width: 160, height: 120)
     panel.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 1.0)
     panel.delegate = self
 
@@ -360,16 +429,18 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
     pauseButton.action = #selector(handlePauseToggleClick)
     pinButton.target = self
     pinButton.action = #selector(handlePinToggleClick)
+    redockButton.target = self
+    redockButton.action = #selector(handleRedockClick)
     modeButton.target = self
     modeButton.action = #selector(handleModeToggleClick)
     suspendButton.target = self
     suspendButton.action = #selector(handleSuspendClick)
 
-    for btn in [pauseButton, pinButton, modeButton, suspendButton] {
+    for btn in [pauseButton, pinButton, redockButton, modeButton, suspendButton] {
       btn.setContentCompressionResistancePriority(.required, for: .horizontal)
     }
 
-    let rightStack = NSStackView(views: [pauseButton, pinButton, modeButton, suspendButton])
+    let rightStack = NSStackView(views: [pauseButton, pinButton, redockButton, modeButton, suspendButton])
     rightStack.orientation = .horizontal
     rightStack.alignment = .centerY
     rightStack.spacing = 6
@@ -398,20 +469,109 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
     }
   }
 
-  func setWindowMode(_ next: VmWindowMode) {
+  func setWindowMode(_ next: VmWindowMode) -> DockFrameState {
+    var result = DockFrameState(docked: false, visible: false, windowMode: next, pinned: true)
     runOnMainSync {
       self.applyMode(next, notify: true)
+      result = DockFrameState(
+        docked: self.isDocked,
+        visible: self.isDocked ? self.isDockVisible : (self.mode != .hidden),
+        windowMode: self.mode,
+        pinned: self.isPinned
+      )
     }
+    return result
   }
 
-  func reveal() {
-    setWindowMode(.full)
+  func reveal() -> DockFrameState {
+    var result = DockFrameState(docked: false, visible: true, windowMode: .full, pinned: true)
+    runOnMainSync {
+      if self.isDocked {
+        self.applyDockedVisibility(visible: true, cocoaRect: self.lastDockedCocoaRect)
+        self.onWindowModeChanged(.full, true)
+      } else {
+        self.applyMode(.full, notify: true)
+      }
+      result = DockFrameState(
+        docked: self.isDocked,
+        visible: self.isDocked ? self.isDockVisible : (self.mode != .hidden),
+        windowMode: self.mode,
+        pinned: self.isPinned
+      )
+    }
+    return result
   }
 
   func setPinned(_ pinned: Bool, notify: Bool) {
     runOnMainSync {
       self.applyPinned(pinned, notify: notify)
     }
+  }
+
+  func applyDockFrame(
+    docked: Bool,
+    visible: Bool,
+    dipRect: ElectronDipRect?,
+    pinnedOnTop: Bool?
+  ) -> DockFrameState {
+    var result = DockFrameState(docked: false, visible: false, windowMode: .full, pinned: true)
+    runOnMainSync {
+      if let pinned = pinnedOnTop {
+        self.isPinned = pinned
+      }
+
+      if docked {
+        let cocoaRect: NSRect?
+        if let dip = dipRect {
+          cocoaRect = Self.electronDipToCocoaRect(dip, primaryScreenHeight: Self.primaryDisplayHeight())
+        } else {
+          cocoaRect = self.lastDockedCocoaRect
+        }
+        if let validRect = cocoaRect {
+          self.lastDockedCocoaRect = validRect
+        }
+        if !self.isDocked && self.mode == .full && !self.isBorderlessChrome && self.panel.frame.width >= 600 {
+          self.savedFullFrame = self.panel.frame
+        }
+
+        self.isDocked = true
+        self.wasDockedBeforeMini = true
+        self.applyDockedVisibility(visible: visible, cocoaRect: cocoaRect)
+        result = DockFrameState(
+          docked: true,
+          visible: self.isDockVisible,
+          windowMode: self.mode,
+          pinned: self.isPinned
+        )
+      } else {
+        // Undock back to standalone floating panel with native HUD topbar & shadow
+        self.isDocked = false
+        self.isDockVisible = false
+        self.wasDockedBeforeMini = false
+
+        if let dip = dipRect,
+           let baseCocoa = Self.electronDipToCocoaRect(dip, primaryScreenHeight: Self.primaryDisplayHeight())
+        {
+          // Expand slightly vertically by 36pt HUD height so VM content stays aligned when popping out
+          self.savedFullFrame = NSRect(
+            x: baseCocoa.origin.x,
+            y: baseCocoa.origin.y,
+            width: max(640, baseCocoa.width),
+            height: max(420, baseCocoa.height + Self.fullHudHeight)
+          )
+        }
+
+        let targetMode: VmWindowMode = visible ? .full : .hidden
+        self.applyMode(targetMode, notify: false)
+        result = DockFrameState(
+          docked: false,
+          visible: targetMode != .hidden,
+          windowMode: self.mode,
+          pinned: self.isPinned
+        )
+      }
+    }
+    return result
   }
 
   func updateState(_ nextState: String) {
@@ -444,10 +604,85 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
     }
   }
 
+  private func setBorderlessChrome(_ borderless: Bool, resizable: Bool) {
+    if borderless {
+      if !isBorderlessChrome {
+        panel.styleMask = [.nonactivatingPanel, .borderless]
+        panel.minSize = NSSize(width: 160, height: 120)
+        panel.hasShadow = false
+        hudBar.isHidden = true
+        hudHeightConstraint?.constant = 0
+        isBorderlessChrome = true
+      }
+    } else {
+      let desiredMask: NSWindow.StyleMask = resizable
+        ? [.nonactivatingPanel, .titled, .closable, .resizable, .fullSizeContentView]
+        : [.nonactivatingPanel, .titled, .closable, .fullSizeContentView]
+      if isBorderlessChrome || panel.styleMask != desiredMask {
+        panel.styleMask = desiredMask
+        panel.minSize = NSSize(width: 360, height: 220)
+        panel.title = windowTitle
+        panel.titleVisibility = .hidden
+        panel.titlebarAppearsTransparent = true
+        panel.appearance = NSAppearance(named: .darkAqua)
+        panel.standardWindowButton(.closeButton)?.isHidden = false
+        panel.standardWindowButton(.miniaturizeButton)?.isHidden = true
+        panel.standardWindowButton(.zoomButton)?.isHidden = true
+        panel.hasShadow = true
+        isBorderlessChrome = false
+      }
+      hudBar.isHidden = false
+      hudHeightConstraint?.constant = (mode == .mini) ? Self.miniHudHeight : Self.fullHudHeight
+    }
+  }
+
+  private func applyDockedVisibility(visible: Bool, cocoaRect: NSRect?) {
+    setBorderlessChrome(true, resizable: false)
+
+    if visible {
+      isDockVisible = true
+      mode = .full
+      if let rect = cocoaRect, panel.frame != rect {
+        panel.setFrame(rect, display: true, animate: false)
+      }
+      panel.allowKey = true
+      panel.ignoresMouseEvents = false
+      panel.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 1.0)
+      let desiredLevel = isPinned ? Self.dockedPinnedWindowLevel : .normal
+      if panel.level != desiredLevel {
+        panel.level = desiredLevel
+      }
+      if panel.alphaValue != 1.0 {
+        panel.alphaValue = 1.0
+      }
+      panel.orderFrontRegardless()
+    } else {
+      // Invisible background parking while docked (e.g. Web tab active or main window hidden):
+      // keeps macOS guest rendering & executing with zero freeze and zero click/focus interference.
+      isDockVisible = false
+      mode = .hidden
+      if let rect = cocoaRect, panel.frame != rect {
+        panel.setFrame(rect, display: false, animate: false)
+      }
+      panel.allowKey = false
+      panel.ignoresMouseEvents = true
+      panel.level = .normal
+      panel.alphaValue = 0.0
+      panel.orderFrontRegardless()
+    }
+  }
+
   private func applyPinned(_ pinned: Bool, notify: Bool) {
     isPinned = pinned
-    if mode != .hidden {
+    if isDocked {
+      panel.level = isDockVisible ? (isPinned ? Self.dockedPinnedWindowLevel : .normal) : .normal
+      if isDockVisible {
+        panel.orderFrontRegardless()
+      }
+    } else if mode != .hidden {
       panel.level = isPinned ? .floating : .normal
+    } else {
+      panel.level = .normal
     }
     refreshHudControls()
     if notify {
@@ -456,24 +691,34 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
   }
 
   private func applyMode(_ next: VmWindowMode, notify: Bool) {
-    if mode == .full && next != .full && panel.frame.width >= 600 {
+    if !isDocked && mode == .full && next != .full && panel.frame.width >= 600 {
       savedFullFrame = panel.frame
     }
 
-    mode = next
-    hudHeightConstraint?.constant = (next == .mini) ? Self.miniHudHeight : Self.fullHudHeight
-
     switch next {
     case .full:
-      panel.allowKey = true
-      panel.ignoresMouseEvents = false
-      panel.level = isPinned ? .floating : .normal
-      panel.styleMask.insert(.resizable)
-      panel.setFrame(savedFullFrame, display: true, animate: false)
-      panel.alphaValue = 1.0
-      panel.orderFrontRegardless()
+      if isDocked {
+        applyDockedVisibility(visible: true, cocoaRect: lastDockedCocoaRect)
+      } else {
+        mode = .full
+        setBorderlessChrome(false, resizable: true)
+        panel.allowKey = true
+        panel.ignoresMouseEvents = false
+        panel.level = isPinned ? .floating : .normal
+        panel.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 1.0)
+        panel.setFrame(savedFullFrame, display: true, animate: false)
+        panel.alphaValue = 1.0
+        panel.orderFrontRegardless()
+      }
 
     case .mini:
+      if isDocked {
+        wasDockedBeforeMini = true
+        isDocked = false
+        isDockVisible = false
+      }
+      mode = .mini
+      setBorderlessChrome(false, resizable: false)
       let screenFrame = (panel.screen ?? NSScreen.main)?.visibleFrame
         ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
       let x = round(max(screenFrame.minX, screenFrame.maxX - Self.miniWidth - Self.miniMargin))
@@ -482,25 +727,32 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
       panel.allowKey = false
       panel.ignoresMouseEvents = false
       panel.level = isPinned ? .floating : .normal
-      panel.styleMask.remove(.resizable)
+      panel.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 1.0)
       panel.setFrame(miniRect, display: true, animate: false)
       panel.alphaValue = 1.0
       panel.orderFrontRegardless()
 
     case .hidden:
-      // Invisible background parking: keeps VM display active & unthrottled without stealing clicks or focus
-      panel.allowKey = false
-      panel.ignoresMouseEvents = true
-      panel.level = .normal
-      panel.alphaValue = 0.0
-      panel.orderFrontRegardless()
+      if isDocked {
+        applyDockedVisibility(visible: false, cocoaRect: lastDockedCocoaRect)
+      } else {
+        // Invisible background parking: keeps VM display active & unthrottled without stealing clicks or focus
+        mode = .hidden
+        panel.allowKey = false
+        panel.ignoresMouseEvents = true
+        panel.level = .normal
+        panel.alphaValue = 0.0
+        panel.orderFrontRegardless()
+      }
     }
 
-    panel.standardWindowButton(.miniaturizeButton)?.isHidden = true
-    panel.standardWindowButton(.zoomButton)?.isHidden = true
+    if !isBorderlessChrome {
+      panel.standardWindowButton(.miniaturizeButton)?.isHidden = true
+      panel.standardWindowButton(.zoomButton)?.isHidden = true
+    }
     refreshHudControls()
     if notify {
-      onWindowModeChanged(next)
+      onWindowModeChanged(mode, isDocked)
     }
   }
 
@@ -524,7 +776,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
       statusLabel.stringValue = isMini ? "启动" : "启动中"
     case "suspended":
       statusDot.layer?.backgroundColor = NSColor(calibratedRed: 0.58, green: 0.64, blue: 0.72, alpha: 1.0).cgColor
-      statusLabel.stringValue = isMini ? "已挂起" : "已挂起"
+      statusLabel.stringValue = "已挂起"
     case "error":
       statusDot.layer?.backgroundColor = NSColor(calibratedRed: 0.98, green: 0.44, blue: 0.52, alpha: 1.0).cgColor
       statusLabel.stringValue = "异常"
@@ -582,14 +834,27 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
       tooltip: isPinned ? "已置顶（点击取消置顶）" : "未置顶（点击恢复置顶）"
     )
 
-    // 5. Mini / Expand mode toggle button
+    // 5. Redock button (shown ONLY in standalone full window when undocked)
+    let showRedock = (!isDocked && mode == .full)
+    redockButton.isHidden = !showRedock
+    if showRedock {
+      redockButton.configure(
+        title: "↙ 贴回主窗",
+        style: .accentBlue,
+        compact: false,
+        enabled: true,
+        tooltip: "将虚拟 macOS 重新贴合回 BatonPass 主玻璃窗的 🖥 macOS 标签页"
+      )
+    }
+
+    // 6. Mini / Expand mode toggle button
     if isMini {
       modeButton.configure(
         title: "↗ 展开",
         style: .accentBlue,
         compact: true,
         enabled: true,
-        tooltip: "展开完整隔离 macOS 窗口"
+        tooltip: "展开隔离 macOS 窗口（贴回主玻璃窗或恢复完整窗口）"
       )
     } else {
       modeButton.configure(
@@ -601,7 +866,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
       )
     }
 
-    // 6. Suspend button
+    // 7. Suspend button
     let canSuspend = (vmState == "running" || vmState == "paused")
     suspendButton.configure(
       title: isMini ? "💤" : "💤 挂起",
@@ -618,6 +883,10 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
     onHudAction(.openStudio)
   }
 
+  @objc private func handleRedockClick() {
+    onHudAction(.redock)
+  }
+
   @objc private func handlePauseToggleClick() {
     onHudAction(.togglePause)
   }
@@ -627,7 +896,22 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
   }
 
   @objc private func handleModeToggleClick() {
-    applyMode(mode == .mini ? .full : .mini, notify: true)
+    if mode == .mini {
+      onHudAction(.expandFromMini)
+      if !wasDockedBeforeMini {
+        applyMode(.full, notify: true)
+      } else {
+        // Fallback if host shell does not respond with vm.set_dock_frame within 250ms
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+          guard let self = self else { return }
+          if self.mode == .mini && !self.isDocked {
+            self.applyMode(.full, notify: true)
+          }
+        }
+      }
+    } else {
+      applyMode(.mini, notify: true)
+    }
   }
 
   @objc private func handleSuspendClick() {

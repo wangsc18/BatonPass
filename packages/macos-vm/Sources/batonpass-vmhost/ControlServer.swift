@@ -28,6 +28,15 @@ final class ControlServer {
     return Int(clamped)
   }
 
+  /// Strictly extracts a finite JSON floating-point number without accepting booleans or NaN/Inf.
+  static func parseJsonFiniteDouble(_ value: Any?) -> Double? {
+    guard let num = value as? NSNumber else { return nil }
+    guard CFGetTypeID(num) != CFBooleanGetTypeID() else { return nil }
+    let d = num.doubleValue
+    guard d.isFinite else { return nil }
+    return d
+  }
+
   private static let maxLineBytes = 1024 * 1024 // 1 MiB safety cap
   private let socketPath: String
   private let authTokenBytes: [UInt8]

@@ -50,7 +50,7 @@ export type VmHostNdjsonEvent =
     }
   | {
       event: 'ui_action';
-      action: 'open_studio';
+      action: 'open_studio' | 'redock' | 'expand_from_mini';
     }
   | {
       event: 'error';
@@ -206,8 +206,12 @@ export function parseVmHostNdjsonLine(rawLine: string): VmHostNdjsonEvent | null
   }
 
   if (ev === 'ui_action') {
-    if (obj.action === 'open_studio') {
-      return { event: 'ui_action', action: 'open_studio' };
+    if (
+      obj.action === 'open_studio' ||
+      obj.action === 'redock' ||
+      obj.action === 'expand_from_mini'
+    ) {
+      return { event: 'ui_action', action: obj.action };
     }
     return null;
   }
@@ -864,4 +868,128 @@ export function updateVmBundleConfigOnDisk(
       ? existingObj.diskSizeBytes
       : 0;
   return { cpuCount, memoryBytes, diskSizeBytes };
+}
+
+export interface ScreenRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface VmDockFramePayload {
+  docked: boolean;
+  visible: boolean;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  pinnedOnTop: boolean;
+}
+
+export interface GlassViewportInsets {
+  borderPx: number;
+  topbarPx: number;
+  footerPx: number;
+}
+
+export const DEFAULT_GLASS_VIEWPORT_INSETS: Readonly<GlassViewportInsets> = Object.freeze({
+  borderPx: 4,
+  topbarPx: 74,
+  footerPx: 30,
+});
+
+/**
+ * Pure screen-coordinate viewport calculator for docking `batonpass-vmhost` seamlessly inside
+ * `GlassWindowHost`'s viewport slot (Electron DIP screen coords, primary-display top-left origin, #154).
+ * Returns `null` for non-finite or collapsed window bounds.
+ */
+export function computeVmDockScreenRect(
+  contentBounds: ScreenRect | null | undefined,
+  insets: GlassViewportInsets = DEFAULT_GLASS_VIEWPORT_INSETS,
+): ScreenRect | null {
+  if (!contentBounds) return null;
+  const { x, y, width, height } = contentBounds;
+  if (
+    !Number.isFinite(x) ||
+    !Number.isFinite(y) ||
+    !Number.isFinite(width) ||
+    !Number.isFinite(height)
+  ) {
+    return null;
+  }
+  const innerW = Math.round(width - insets.borderPx * 2);
+  const innerH = Math.round(height - insets.topbarPx - insets.footerPx - insets.borderPx);
+  if (innerW < 160 || innerH < 120) {
+    return null;
+  }
+  return {
+    x: Math.round(x + insets.borderPx),
+    y: Math.round(y + insets.topbarPx),
+    width: innerW,
+    height: innerH,
+  };
+}
+
+/**
+ * Pure Electron DIP (primary top-left origin) -> macOS Cocoa `NSRect` (primary bottom-left origin)
+ * coordinate conversion matching `GlassPanel.swift` (`cocoaY = primaryScreenHeight - (y + height)`).
+ */
+export function electronDipRectToCocoaRect(
+  rect: ScreenRect,
+  primaryScreenHeight: number,
+): ScreenRect | null {
+  if (
+    !Number.isFinite(primaryScreenHeight) ||
+    primaryScreenHeight <= 0 ||
+    !Number.isFinite(rect.x) ||
+    !Number.isFinite(rect.y) ||
+    !Number.isFinite(rect.width) ||
+    !Number.isFinite(rect.height) ||
+    rect.width < 160 ||
+    rect.height < 120
+  ) {
+    return null;
+  }
+  return {
+    x: rect.x,
+    y: primaryScreenHeight - (rect.y + rect.height),
+    width: rect.width,
+    height: rect.height,
+  };
+}
+
+/**
+ * Pure helper computing the exact `vm.set_dock_frame` payload from host glass surface & display mode (#154).
+ */
+export function buildVmDockFramePayload(ctx: {
+  docked: boolean;
+  activeSurface: 'web' | 'macos';
+  displayMode: 'full' | 'mini' | 'hidden';
+  viewport: ScreenRect | null;
+  pinnedOnTop: boolean;
+}): VmDockFramePayload {
+  const fallback: ScreenRect = ctx.viewport ?? { x: 120, y: 120, width: 960, height: 640 };
+  if (!ctx.docked) {
+    return {
+      docked: false,
+      visible: true,
+      x: fallback.x,
+      y: fallback.y,
+      width: Math.max(160, fallback.width),
+      height: Math.max(120, fallback.height),
+      pinnedOnTop: ctx.pinnedOnTop,
+    };
+  }
+  const visible =
+    ctx.displayMode === 'full' && ctx.activeSurface === 'macos' && ctx.viewport !== null;
+  return {
+    docked: true,
+    visible,
+    x: fallback.x,
+    y: fallback.y,
+    width: Math.max(160, fallback.width),
+    height: Math.max(120, fallback.height),
+    pinnedOnTop: ctx.pinnedOnTop,
+  };
 }

@@ -13,6 +13,7 @@ export interface BatonPassTrayHostOptions {
   onSetDisplayMode: (mode: GlassDisplayMode) => void;
   onToggleGlassPinned?: (pinned: boolean) => void;
   onNewTab: (url?: string) => void;
+  onShowMacosTab?: () => void;
   onOpenVmStudio?: () => void;
   onVmQuickAction?: (action: 'pause' | 'resume' | 'mini' | 'full' | 'suspend') => void;
   onSwitchPolicyMode: (mode: SeatPolicyMode) => void;
@@ -56,6 +57,12 @@ export class BatonPassTrayHost {
     this.tray.setToolTip(display.tooltip);
 
     const vmQuickItems: MenuItemConstructorOptions[] = [];
+    if (this.opts.onShowMacosTab) {
+      vmQuickItems.push({
+        label: '🖥 显示虚拟 macOS',
+        click: () => this.opts.onShowMacosTab?.(),
+      });
+    }
     if (this.opts.onOpenVmStudio) {
       vmQuickItems.push({
         label: display.vmMenuLabel,

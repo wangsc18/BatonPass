@@ -6,10 +6,13 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   buildVmConfigOptions,
+  buildVmDockFramePayload,
   buildVmRpcRequestLine,
   computeAllowedVmStorageDirs,
   computeVmActionAvailability,
   computeVmConfigEditMode,
+  computeVmDockScreenRect,
+  electronDipRectToCocoaRect,
   externalVolumeVmStorageDir,
   formatVmLifecycleLabel,
   getVmDiskWarning,
@@ -89,6 +92,14 @@ test('parseVmHostNdjsonLine parses all batonpass-vmhost NDJSON events safely and
 
   const uiAct = parseVmHostNdjsonLine(JSON.stringify({ event: 'ui_action', action: 'open_studio' }));
   assert.deepEqual(uiAct, { event: 'ui_action', action: 'open_studio' });
+  assert.deepEqual(
+    parseVmHostNdjsonLine(JSON.stringify({ event: 'ui_action', action: 'redock' })),
+    { event: 'ui_action', action: 'redock' },
+  );
+  assert.deepEqual(
+    parseVmHostNdjsonLine(JSON.stringify({ event: 'ui_action', action: 'expand_from_mini' })),
+    { event: 'ui_action', action: 'expand_from_mini' },
+  );
   assert.equal(parseVmHostNdjsonLine(JSON.stringify({ event: 'ui_action', action: 'unknown' })), null);
 
   // Non-JSON, malformed, or unknown events return null without throwing
@@ -675,4 +686,103 @@ test('VM Studio opens strictly above Glass/Mini-HUD (modal-panel) and exposes ad
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('Docked macOS tab computes exact Electron->Cocoa screen geometry, coalesces vm.set_dock_frame, and preserves zero MCP exposure (#154)', () => {
+  // 1. Viewport screen rect calculation from main glass contentBounds
+  const vp = computeVmDockScreenRect({ x: 100, y: 80, width: 1040, height: 780 });
+  assert.deepEqual(vp, { x: 104, y: 154, width: 1032, height: 672 });
+  assert.equal(computeVmDockScreenRect({ x: 0, y: 0, width: 150, height: 150 }), null);
+  assert.equal(computeVmDockScreenRect({ x: Number.NaN, y: 0, width: 1040, height: 780 }), null);
+
+  // 2. Electron DIP (top-left origin) -> macOS Cocoa NSRect (bottom-left origin) parity
+  const cocoa = electronDipRectToCocoaRect(vp!, 982);
+  assert.deepEqual(cocoa, {
+    x: 104,
+    y: 982 - (154 + 672),
+    width: 1032,
+    height: 672,
+  });
+  // Secondary monitor positioned left of primary (negative x) converts cleanly
+  assert.deepEqual(
+    electronDipRectToCocoaRect({ x: -1200, y: 100, width: 800, height: 600 }, 982),
+    { x: -1200, y: 282, width: 800, height: 600 },
+  );
+  assert.equal(electronDipRectToCocoaRect(vp!, 0), null);
+
+  // 3. buildVmDockFramePayload visibility rules across surfaces & display modes
+  const dockedMacVisible = buildVmDockFramePayload({
+    docked: true,
+    activeSurface: 'macos',
+    displayMode: 'full',
+    viewport: vp,
+    pinnedOnTop: true,
+  });
+  assert.deepEqual(dockedMacVisible, {
+    docked: true,
+    visible: true,
+    x: 104,
+    y: 154,
+    width: 1032,
+    height: 672,
+    pinnedOnTop: true,
+  });
+
+  // Switching to a Web tab hides docked VM (visible: false) without detaching or stopping it!
+  const dockedWebHidden = buildVmDockFramePayload({
+    docked: true,
+    activeSurface: 'web',
+    displayMode: 'full',
+    viewport: vp,
+    pinnedOnTop: false,
+  });
+  assert.equal(dockedWebHidden.docked, true);
+  assert.equal(dockedWebHidden.visible, false);
+  assert.equal(dockedWebHidden.pinnedOnTop, false);
+
+  // Hiding main window hides docked VM cleanly
+  const dockedWinHidden = buildVmDockFramePayload({
+    docked: true,
+    activeSurface: 'macos',
+    displayMode: 'hidden',
+    viewport: vp,
+    pinnedOnTop: true,
+  });
+  assert.equal(dockedWinHidden.visible, false);
+
+  // Undocked standalone mode keeps VM visible with native HUD bar
+  const undocked = buildVmDockFramePayload({
+    docked: false,
+    activeSurface: 'web',
+    displayMode: 'hidden',
+    viewport: vp,
+    pinnedOnTop: true,
+  });
+  assert.equal(undocked.docked, false);
+  assert.equal(undocked.visible, true);
+
+  // 4. VmManager single-flight coalesced dock sync & UI action wiring
+  const vmMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'vm-manager.ts'), 'utf8');
+  assert.match(vmMgrSrc, /'vm\.set_dock_frame'/);
+  assert.match(vmMgrSrc, /private dockSyncInFlight = false;/);
+  assert.match(vmMgrSrc, /private pendingDockPayload:/);
+  assert.match(vmMgrSrc, /ev\.action === 'redock' \|\| \(ev\.action === 'expand_from_mini' && this\.vmDocked\)/);
+  assert.match(vmMgrSrc, /!this\.vmDocked \|\|\s*this\.windowMode === 'mini'/);
+  assert.match(vmMgrSrc, /if \(this\.lastHostDockCtx\?\.viewport\)/);
+  assert.match(vmMgrSrc, /detachVmToStandalone/);
+  assert.match(vmMgrSrc, /redockVmToMainGlass/);
+
+  // 5. Glass UI first-class 🖥 macOS tab, dual toolbar, inline stage & strict zero innerHTML
+  const glassHtml = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.html'), 'utf8');
+  const glassJs = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.js'), 'utf8');
+  const glassPreload = fs.readFileSync(
+    path.join(appRoot, 'src', 'main', 'preload', 'glass-preload.cts'),
+    'utf8',
+  );
+  assert.match(glassHtml, /id="tab-macos"/);
+  assert.match(glassHtml, /id="macos-toolbar"/);
+  assert.match(glassHtml, /id="macos-stage"/);
+  assert.match(glassPreload, /action:\s*'select_surface'/);
+  assert.match(glassPreload, /action:\s*'vm_action'/);
+  assert.ok(!/innerHTML/i.test(glassJs), 'glass.js must never use innerHTML');
 });

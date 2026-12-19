@@ -26,6 +26,7 @@ import type {
   SeatPolicyConfig,
   SeatSummary,
   TakeoverTrigger,
+  VmLifecycleState,
 } from '@batonpass/protocol';
 import {
   ActionIdempotencyStore,
@@ -42,7 +43,7 @@ import {
   type MembraneInputEvent,
 } from './cdp-driver.js';
 import { activateAppByPidAsync, getFrontmostAppPidAsync } from './clipboard-guard.js';
-import { boundsEqual, GlassWindowHost } from './glass-window-host.js';
+import { boundsEqual, GlassWindowHost, type ViewportBounds } from './glass-window-host.js';
 import type { L4GateHost } from './l4-host.js';
 import { MiniHudHost } from './mini-hud-host.js';
 import { BATONPASS_UI_ORIGIN } from './protocol-scheme.js';
@@ -93,6 +94,52 @@ function formatHumanDeltaSummary(delta: HumanDelta | null): string | null {
   return parts.join('，');
 }
 
+export type GlassSurfaceKind = 'web' | 'macos';
+
+export interface GlassVmDisplaySnapshot {
+  state: VmLifecycleState;
+  installed: boolean;
+  hasSavedState: boolean;
+  docked: boolean;
+  activeFolderCount: number;
+  folderChangedCount: number;
+  macosVersion?: string;
+  cpuCount?: number;
+  memoryBytes?: number;
+  progress?: { phase: 'downloading' | 'installing'; fraction: number; message: string } | null;
+  errorMessage?: string | null;
+}
+
+export type GlassVmUiActionKind =
+  | 'open_studio'
+  | 'open_handoff'
+  | 'start_vm'
+  | 'pause_vm'
+  | 'resume_vm'
+  | 'suspend_vm'
+  | 'stop_vm'
+  | 'detach_vm'
+  | 'redock_vm';
+
+export interface GlassDockViewportEvent {
+  activeSurface: GlassSurfaceKind;
+  displayMode: GlassDisplayMode;
+  viewport: ViewportBounds | null;
+  pinnedOnTop: boolean;
+}
+
+const VALID_GLASS_VM_UI_ACTIONS = new Set<GlassVmUiActionKind>([
+  'open_studio',
+  'open_handoff',
+  'start_vm',
+  'pause_vm',
+  'resume_vm',
+  'suspend_vm',
+  'stop_vm',
+  'detach_vm',
+  'redock_vm',
+]);
+
 export interface SeatManagerOptions {
   l4Host: L4GateHost;
   policyConfig: SeatPolicyConfig;
@@ -101,6 +148,8 @@ export interface SeatManagerOptions {
   uaProfile?: ChromeUserAgentProfile;
   onTraySummaryChange?: (summary: TraySeatSummary) => void;
   onOpenVmStudio?: () => void;
+  onVmUiAction?: (action: GlassVmUiActionKind) => void;
+  onDockViewportChange?: (ev: GlassDockViewportEvent) => void;
 }
 
 const MAX_SEATS_DEFAULT = 8;
@@ -158,6 +207,8 @@ export class SeatManager implements BatonPassBackend {
   private readonly uaProfile?: ChromeUserAgentProfile;
   private readonly onTraySummaryChange?: (summary: TraySeatSummary) => void;
   private readonly onOpenVmStudio?: () => void;
+  private readonly onVmUiAction?: (action: GlassVmUiActionKind) => void;
+  private readonly onDockViewportChange?: (ev: GlassDockViewportEvent) => void;
 
   private primaryHost: GlassWindowHost | null = null;
   private creatingHostPromise: Promise<GlassWindowHost> | null = null;
@@ -165,8 +216,10 @@ export class SeatManager implements BatonPassBackend {
   private creatingMiniHudPromise: Promise<MiniHudHost> | null = null;
   private savedMiniHudPosition: WindowPoint | null = null;
   private displayMode: GlassDisplayMode = 'hidden';
+  private activeSurface: GlassSurfaceKind = 'web';
   private pinnedOnTop = true;
   private vmFolderChangedCount = 0;
+  private vmDisplay: GlassVmDisplaySnapshot | null = null;
   private miniPreviewTimer: ReturnType<typeof setInterval> | null = null;
   private miniPreviewInFlight = false;
   private readonly hostByGlassWcId = new Map<number, GlassWindowHost>();
@@ -191,6 +244,8 @@ export class SeatManager implements BatonPassBackend {
     this.uaProfile = opts.uaProfile;
     this.onTraySummaryChange = opts.onTraySummaryChange;
     this.onOpenVmStudio = opts.onOpenVmStudio;
+    this.onVmUiAction = opts.onVmUiAction;
+    this.onDockViewportChange = opts.onDockViewportChange;
 
     this.approvalManager = new ApprovalManager({
       onTransactionResolved: (tx) => {
@@ -361,6 +416,8 @@ export class SeatManager implements BatonPassBackend {
         direction?: string;
         url?: string;
         host?: string;
+        surface?: string;
+        vmAction?: string;
       } | null;
       const action = payload?.action;
 
@@ -376,12 +433,33 @@ export class SeatManager implements BatonPassBackend {
         this.onOpenVmStudio?.();
         return;
       }
+      if (action === 'select_surface') {
+        if (payload?.surface === 'macos') {
+          void this.activateMacosSurface({ revealWindow: false });
+        } else if (payload?.surface === 'web') {
+          this.activateWebSurface();
+        }
+        return;
+      }
+      if (
+        action === 'vm_action' &&
+        typeof payload?.vmAction === 'string' &&
+        VALID_GLASS_VM_UI_ACTIONS.has(payload.vmAction as GlassVmUiActionKind)
+      ) {
+        const vmAct = payload.vmAction as GlassVmUiActionKind;
+        if (vmAct === 'open_studio') {
+          this.onOpenVmStudio?.();
+        } else {
+          this.onVmUiAction?.(vmAct);
+        }
+        return;
+      }
       if (action === 'toggle_pin') {
         this.setGlassAlwaysOnTop(!this.pinnedOnTop);
         return;
       }
       if (action === 'switch_tab' && typeof payload?.seatId === 'string') {
-        this.switchActiveTab(host, payload.seatId);
+        this.activateWebSurface(payload.seatId);
         return;
       }
       if (action === 'close_tab' && typeof payload?.seatId === 'string') {
@@ -530,6 +608,79 @@ export class SeatManager implements BatonPassBackend {
     return this.displayMode;
   }
 
+  getActiveSurface(): GlassSurfaceKind {
+    return this.activeSurface;
+  }
+
+  private isVmActiveRunning(): boolean {
+    const st = this.vmDisplay?.state;
+    return st === 'running' || st === 'paused' || st === 'starting' || st === 'suspending';
+  }
+
+  private emitDockViewportChange(): void {
+    if (!this.onDockViewportChange) return;
+    const host = this.primaryHost;
+    const viewport =
+      host && !host.closed && !host.window.isDestroyed() ? host.getViewportScreenBounds() : null;
+    try {
+      this.onDockViewportChange({
+        activeSurface: this.activeSurface,
+        displayMode: this.displayMode,
+        viewport,
+        pinnedOnTop: this.pinnedOnTop,
+      });
+    } catch {}
+  }
+
+  /** Receives display-only macOS VM summary for the first-class 🖥 macOS tab (zero MCP/VM control exposure, #154). */
+  updateVmDisplaySnapshot(snapshot: GlassVmDisplaySnapshot): void {
+    this.vmDisplay = snapshot;
+    this.vmFolderChangedCount =
+      typeof snapshot.folderChangedCount === 'number' && Number.isFinite(snapshot.folderChangedCount)
+        ? Math.max(0, Math.floor(snapshot.folderChangedCount))
+        : 0;
+    const host = this.primaryHost;
+    if (host && !host.closed && !host.window.isDestroyed()) {
+      this.pushGlassStateForHost(host);
+    }
+    this.emitDockViewportChange();
+  }
+
+  /** Switches main Glass window to the first-class 🖥 macOS tab, pausing any active Human Web tab & hiding Web views (#154). */
+  async activateMacosSurface(opts?: { revealWindow?: boolean }): Promise<void> {
+    const host = await this.getOrCreateGlassHost();
+    const shouldReveal = opts?.revealWindow !== false;
+    this.pauseActiveHumanSeatForParking(host, 'switched_to_macos');
+    this.activeSurface = 'macos';
+    if (shouldReveal || this.displayMode === 'hidden') {
+      this.stopMiniPreviewLoop();
+      this.miniHud?.hide();
+      this.revealGlassWindowSync(host);
+      this.displayMode = 'full';
+    }
+    this.syncTabVisibility(host);
+    this.pushGlassStateForHost(host);
+    this.emitDockViewportChange();
+    this.emitTraySummary();
+  }
+
+  /** Switches main Glass window back to Web tabs (keeping docked macOS VM running invisibly in background, #154). */
+  activateWebSurface(targetSeatId?: string): void {
+    const host = this.primaryHost;
+    if (!host || host.closed || host.window.isDestroyed()) return;
+    const wasMacos = this.activeSurface === 'macos';
+    this.activeSurface = 'web';
+    if (targetSeatId) {
+      this.switchActiveTab(host, targetSeatId);
+    }
+    // Always re-show Web views & push glass state when returning from macOS surface even if targetSeatId was already active
+    if (wasMacos || !targetSeatId) {
+      this.syncTabVisibility(host);
+      this.pushGlassStateForHost(host);
+    }
+    this.emitDockViewportChange();
+  }
+
   isGlassAlwaysOnTop(): boolean {
     return this.pinnedOnTop;
   }
@@ -541,11 +692,7 @@ export class SeatManager implements BatonPassBackend {
     this.vmFolderChangedCount = next;
     const host = this.primaryHost;
     if (host && !host.closed && !host.window.isDestroyed()) {
-      const activeId = host.coordinator.getActiveSeatId();
-      const activeSeat = activeId ? this.seats.get(activeId) : undefined;
-      if (activeSeat && !activeSeat.closed) {
-        this.pushGlassState(activeSeat);
-      }
+      this.pushGlassStateForHost(host);
     }
   }
 
@@ -557,12 +704,9 @@ export class SeatManager implements BatonPassBackend {
       if (this.displayMode === 'full') {
         host.setPinnedOnTop(this.pinnedOnTop);
       }
-      const activeId = host.coordinator.getActiveSeatId();
-      const activeSeat = activeId ? this.seats.get(activeId) : undefined;
-      if (activeSeat && !activeSeat.closed) {
-        this.pushGlassState(activeSeat);
-      }
+      this.pushGlassStateForHost(host);
     }
+    this.emitDockViewportChange();
     this.emitTraySummary();
     return this.pinnedOnTop;
   }
@@ -576,11 +720,12 @@ export class SeatManager implements BatonPassBackend {
       if (s.activeCommitTxId !== null) pendingHoldCount += 1;
       pendingHoldCount += s.commitCardQueue.length;
     }
+    const hasLiveSurface = seatCount > 0 || (this.primaryHost !== null && !this.primaryHost.closed && this.activeSurface === 'macos');
     return {
       policyMode: this.policyConfig.mode ?? 'strict',
       seatCount,
       pendingHoldCount,
-      displayMode: seatCount === 0 ? 'hidden' : this.displayMode,
+      displayMode: hasLiveSurface ? this.displayMode : 'hidden',
       glassPinnedOnTop: this.pinnedOnTop,
       mcpReady: this.mcpReady,
     };
@@ -640,7 +785,12 @@ export class SeatManager implements BatonPassBackend {
    * - Active Commit Card HOLD always forces `'full'`.
    */
   async setDisplayMode(requested: GlassDisplayMode): Promise<GlassDisplayMode> {
-    const hasSeats = this.seats.size > 0 && Boolean(this.primaryHost && !this.primaryHost.closed);
+    const hasMacosSurface = Boolean(
+      this.primaryHost &&
+        !this.primaryHost.closed &&
+        (this.activeSurface === 'macos' || this.isVmActiveRunning()),
+    );
+    const hasSeats = (this.seats.size > 0 || hasMacosSurface) && Boolean(this.primaryHost && !this.primaryHost.closed);
     const hasActiveHold = this.hasAnyActiveHoldSeat();
     const transition = computeDisplayModeTransition(this.displayMode, requested, {
       hasSeats,
@@ -652,6 +802,7 @@ export class SeatManager implements BatonPassBackend {
       this.stopMiniPreviewLoop();
       this.miniHud?.hide();
       this.displayMode = 'hidden';
+      this.emitDockViewportChange();
       this.emitTraySummary();
       return this.displayMode;
     }
@@ -673,7 +824,17 @@ export class SeatManager implements BatonPassBackend {
 
     this.displayMode = transition.to;
 
-    if (transition.showMiniHud) {
+    const useNativeVmMini =
+      transition.showMiniHud &&
+      this.activeSurface === 'macos' &&
+      this.isVmActiveRunning() &&
+      Boolean(this.vmDisplay?.docked);
+
+    if (useNativeVmMini) {
+      // Docked macOS VM transitions to its own native 380x240 PiP HUD via emitDockViewportChange() (#154)
+      this.stopMiniPreviewLoop();
+      this.miniHud?.hide();
+    } else if (transition.showMiniHud && this.seats.size > 0) {
       let mini: MiniHudHost | null = null;
       try {
         mini = await this.getOrCreateMiniHud();
@@ -687,12 +848,9 @@ export class SeatManager implements BatonPassBackend {
           this.displayMode = 'full';
           this.revealGlassWindowSync(host);
           this.syncTabVisibility(host);
-          const activeId = host.coordinator.getActiveSeatId();
-          const activeSeat = activeId ? this.seats.get(activeId) : undefined;
-          if (activeSeat && !activeSeat.closed) {
-            this.pushGlassState(activeSeat);
-          }
+          this.pushGlassStateForHost(host);
         }
+        this.emitDockViewportChange();
         this.emitTraySummary();
         return this.displayMode;
       }
@@ -710,6 +868,11 @@ export class SeatManager implements BatonPassBackend {
         this.stopMiniPreviewLoop();
         mini.hide();
       }
+    } else if (transition.showMiniHud && this.seats.size === 0) {
+      // macOS surface with stopped VM & 0 Web seats -> park cleanly in hidden mode
+      this.stopMiniPreviewLoop();
+      this.miniHud?.hide();
+      this.displayMode = 'hidden';
     } else if (transition.hideMiniHud) {
       this.stopMiniPreviewLoop();
       this.miniHud?.hide();
@@ -717,29 +880,30 @@ export class SeatManager implements BatonPassBackend {
 
     if (this.displayMode === 'full') {
       this.syncTabVisibility(host);
-      const activeId = host.coordinator.getActiveSeatId();
-      const activeSeat = activeId ? this.seats.get(activeId) : undefined;
-      if (activeSeat && !activeSeat.closed) {
-        this.pushGlassState(activeSeat);
-      }
+      this.pushGlassStateForHost(host);
     }
 
     if (transition.shouldPauseHuman) {
       void this.restoreHostFocusIfIdle();
     }
+    this.emitDockViewportChange();
     this.emitTraySummary();
     return this.displayMode;
   }
 
-  /** Reveals the existing glass window (`full`) or opens a fresh blank tab if 0 seats exist. */
+  /** Reveals the existing glass window (`full`) on its last active surface, or opens a fresh blank tab if idle. */
   async revealOrOpenGlassWindow(): Promise<void> {
     if (
       this.primaryHost &&
       !this.primaryHost.closed &&
       !this.primaryHost.window.isDestroyed() &&
-      this.seats.size > 0
+      (this.seats.size > 0 || this.activeSurface === 'macos' || this.isVmActiveRunning())
     ) {
       await this.setDisplayMode('full');
+      return;
+    }
+    if (this.isVmActiveRunning()) {
+      await this.activateMacosSurface({ revealWindow: true });
       return;
     }
     await this.openQuickTab();
@@ -999,8 +1163,13 @@ export class SeatManager implements BatonPassBackend {
           if (this.seats.size === 1 && this.displayMode === 'hidden') {
             this.displayMode = 'full';
           }
-          // Only adjust panel visibility when in 'full' mode (never call window.blur() on NSPanel!)
-          if (shouldActivate && this.displayMode === 'full' && !glassHost.window.isDestroyed()) {
+          // Only adjust panel visibility when in 'full' mode on 'web' surface (never call window.blur() on NSPanel or disturb docked macOS z-order!)
+          if (
+            shouldActivate &&
+            this.displayMode === 'full' &&
+            this.activeSurface === 'web' &&
+            !glassHost.window.isDestroyed()
+          ) {
             glassHost.window.setFocusable(false);
             glassHost.window.showInactive();
           }
@@ -1015,7 +1184,15 @@ export class SeatManager implements BatonPassBackend {
           this.removeSeatFromMaps(failedSeatId);
           const rm = glassHost.coordinator.removeTab(failedSeatId);
           if (rm.shouldDestroyWindow) {
-            this.destroyGlassHost(glassHost);
+            if (this.isVmActiveRunning() || this.activeSurface === 'macos') {
+              // Keep main Glass window alive when macOS surface or VM is active (#159 #1)
+              this.activeSurface = 'macos';
+              this.syncTabVisibility(glassHost);
+              this.pushGlassStateForHost(glassHost);
+              this.emitDockViewportChange();
+            } else {
+              this.destroyGlassHost(glassHost);
+            }
           } else {
             this.syncTabVisibility(glassHost);
             const next = rm.nextActiveSeatId ? this.seats.get(rm.nextActiveSeatId) : undefined;
@@ -1033,7 +1210,11 @@ export class SeatManager implements BatonPassBackend {
         },
       });
     } catch (err) {
-      if (glassHost.coordinator.getTabCount() === 0) {
+      if (
+        glassHost.coordinator.getTabCount() === 0 &&
+        !this.isVmActiveRunning() &&
+        this.activeSurface !== 'macos'
+      ) {
         this.destroyGlassHost(glassHost);
       }
       throw err;
@@ -1108,7 +1289,18 @@ export class SeatManager implements BatonPassBackend {
     try { if (!seat.commitCardView.webContents.isDestroyed()) seat.commitCardView.webContents.close(); } catch {}
 
     if (rm.shouldDestroyWindow) {
-      this.destroyGlassHost(host);
+      if (this.isVmActiveRunning() || this.activeSurface === 'macos') {
+        // Keep main Glass window alive on the 🖥 macOS surface when a virtual macOS is running (#154)
+        this.activeSurface = 'macos';
+        if (!host.window.isDestroyed()) {
+          host.window.setFocusable(false);
+        }
+        this.syncTabVisibility(host);
+        this.pushGlassStateForHost(host);
+        this.emitDockViewportChange();
+      } else {
+        this.destroyGlassHost(host);
+      }
     } else {
       if (rm.wasActive && !host.window.isDestroyed()) {
         host.window.setFocusable(false);
@@ -1595,6 +1787,13 @@ export class SeatManager implements BatonPassBackend {
           if (!boundsEqual(s.membraneView.getBounds(), bounds)) s.membraneView.setBounds(bounds);
           if (!boundsEqual(s.commitCardView.getBounds(), bounds)) s.commitCardView.setBounds(bounds);
         }
+        this.emitDockViewportChange();
+      },
+      onMove: () => {
+        this.emitDockViewportChange();
+      },
+      onShowOrFocus: () => {
+        this.emitDockViewportChange();
       },
       onWindowClosed: (h) => {
         this.unregisterGlassHost(h);
@@ -1627,6 +1826,7 @@ export class SeatManager implements BatonPassBackend {
     this.displayMode = 'hidden';
     this.unregisterGlassHost(host);
     host.destroy();
+    this.emitDockViewportChange();
     this.emitTraySummary();
   }
 
@@ -1638,8 +1838,14 @@ export class SeatManager implements BatonPassBackend {
         await this.seatClose(s.principalId, { seatId: s.seatId }).catch(() => {});
       }
     }
-    if (!host.closed) {
-      this.destroyGlassHost(host);
+    if (!host.closed && !host.window.isDestroyed()) {
+      if (this.isVmActiveRunning()) {
+        // Never kill an active virtual macOS when user clicks main glass ✕ — hide cleanly into background (#154)
+        this.activeSurface = 'macos';
+        await this.setDisplayMode('hidden');
+      } else {
+        this.destroyGlassHost(host);
+      }
     }
   }
 
@@ -1672,6 +1878,8 @@ export class SeatManager implements BatonPassBackend {
   private async handleNewTabAction(host: GlassWindowHost, requestedUrl?: string): Promise<void> {
     if (this.newTabInFlight) return;
     this.newTabInFlight = true;
+    this.activeSurface = 'web';
+    this.emitDockViewportChange();
     const activeId = host.coordinator.getActiveSeatId();
     const activeSeat = activeId ? this.seats.get(activeId) : undefined;
     const principalId = activeSeat?.principalId ?? 'agent-default';
@@ -1715,6 +1923,17 @@ export class SeatManager implements BatonPassBackend {
 
   private syncTabVisibility(host: GlassWindowHost): void {
     if (host.closed || host.window.isDestroyed()) return;
+    if (this.activeSurface === 'macos') {
+      // Hide all Web child views cleanly so the docked macOS viewport (or inline empty-state card) owns 100% of the slot (#154)
+      for (const seatId of host.coordinator.getTabOrder()) {
+        const s = this.seats.get(seatId);
+        if (!s || s.closed) continue;
+        s.seatView.setVisible(false);
+        s.membraneView.setVisible(false);
+        s.commitCardView.setVisible(false);
+      }
+      return;
+    }
     const bounds = host.getViewportBounds();
     const { showFirst, hideSecond } = host.coordinator.computeOrderedVisibilityTransitions((seatId) => {
       const s = this.seats.get(seatId);
@@ -1868,7 +2087,11 @@ export class SeatManager implements BatonPassBackend {
     void this.captureHostFrontAppIfExternal();
     seat.activeCommitTxId = tx.txId;
     this.hideAgentCursor(seat);
-    // Active Commit Card HOLD ALWAYS auto-expands from 'mini'/'hidden' back to 'full' (non-activating) so approvals are never missed (#100 #2)
+    // Active Commit Card HOLD ALWAYS switches back to 'web' surface & expands to 'full' so approvals are never missed (#100 #2 / #154)
+    if (this.activeSurface !== 'web') {
+      this.activeSurface = 'web';
+      this.emitDockViewportChange();
+    }
     if (this.displayMode !== 'full') {
       this.stopMiniPreviewLoop();
       this.miniHud?.hide();
@@ -1960,6 +2183,40 @@ export class SeatManager implements BatonPassBackend {
     }
   }
 
+  private pushGlassStateForHost(host: GlassWindowHost): void {
+    if (host.closed || host.window.isDestroyed()) return;
+    const activeId = host.coordinator.getActiveSeatId();
+    const activeSeat = activeId ? this.seats.get(activeId) : undefined;
+    if (activeSeat && !activeSeat.closed) {
+      this.pushGlassState(activeSeat);
+      return;
+    }
+    const policyMode = this.policyConfig.mode ?? 'strict';
+    host.window.webContents.send('batonpass:glass:state', {
+      seatId: '',
+      state: 'Agent',
+      epoch: 0,
+      activeSeatId: '',
+      activeSurface: this.activeSurface,
+      policyMode,
+      pinnedOnTop: this.pinnedOnTop,
+      vmFolderChangedCount: this.vmFolderChangedCount,
+      vm: this.vmDisplay,
+      tabs: [],
+      quickSites: this.quickSites,
+      isBlankTab: true,
+      title: 'BatonPass',
+      url: '',
+      hasActiveHold: false,
+      blockedHost: null,
+      deltaSummary: null,
+      lastAckedDeltaSummary: null,
+      agentActionText: null,
+      canGoBack: false,
+      canGoForward: false,
+    });
+  }
+
   private pushGlassState(
     seat: ManagedSeat,
     navNotice?: string,
@@ -2016,9 +2273,11 @@ export class SeatManager implements BatonPassBackend {
     host.window.webContents.send('batonpass:glass:state', {
       ...floor,
       activeSeatId: activeSeat.seatId,
+      activeSurface: this.activeSurface,
       policyMode,
       pinnedOnTop: this.pinnedOnTop,
       vmFolderChangedCount: this.vmFolderChangedCount,
+      vm: this.vmDisplay,
       tabs,
       quickSites: this.quickSites,
       isBlankTab,

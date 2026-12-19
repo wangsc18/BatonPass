@@ -19,6 +19,23 @@ contextBridge.exposeInMainWorld('__batonpassGlass', {
   openVmStudio() {
     ipcRenderer.send('batonpass:glass:action', { action: 'open_vm_studio' });
   },
+  selectSurface(surface: 'web' | 'macos') {
+    ipcRenderer.send('batonpass:glass:action', { action: 'select_surface', surface });
+  },
+  vmAction(
+    vmAction:
+      | 'open_studio'
+      | 'open_handoff'
+      | 'start_vm'
+      | 'pause_vm'
+      | 'resume_vm'
+      | 'suspend_vm'
+      | 'stop_vm'
+      | 'detach_vm'
+      | 'redock_vm',
+  ) {
+    ipcRenderer.send('batonpass:glass:action', { action: 'vm_action', vmAction });
+  },
   togglePin() {
     ipcRenderer.send('batonpass:glass:action', { action: 'toggle_pin' });
   },

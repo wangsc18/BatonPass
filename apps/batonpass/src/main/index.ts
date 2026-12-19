@@ -212,6 +212,12 @@ async function main(): Promise<void> {
     vmManager = new VmManager({
       workspaceRoot: process.env.BATONPASS_WORKSPACE_ROOT,
       onSummaryChange: () => pushMergedTraySummary(),
+      onDisplaySnapshotChange: (snapshot) => {
+        seatManager?.updateVmDisplaySnapshot(snapshot);
+      },
+      onRequestActivateMacosSurface: () => {
+        void seatManager?.activateMacosSurface({ revealWindow: true });
+      },
     });
     vmManager.installIpcHandlers();
   }
@@ -231,7 +237,13 @@ async function main(): Promise<void> {
       ? { width: REAL_WEB_GLASS_WIDTH, height: REAL_WEB_GLASS_HEIGHT }
       : { width: DEFAULT_GLASS_WIDTH, height: DEFAULT_GLASS_HEIGHT },
     uaProfile,
-    ...(vmManager ? { onOpenVmStudio: () => void vmManager?.openStudioWindow() } : {}),
+    ...(vmManager
+      ? {
+          onOpenVmStudio: () => void vmManager?.openStudioWindow(),
+          onVmUiAction: (action) => void vmManager?.handleGlassVmAction(action),
+          onDockViewportChange: (ev) => vmManager?.syncDockFrameFromHost(ev),
+        }
+      : {}),
     ...(appMode
       ? {
           onTraySummaryChange: () => pushMergedTraySummary(),
@@ -239,6 +251,9 @@ async function main(): Promise<void> {
       : {}),
   });
   seatManager.installHostHandlers();
+  if (vmManager) {
+    seatManager.updateVmDisplaySnapshot(vmManager.getGlassVmDisplaySnapshot());
+  }
 
   const socketPath = explicitSocket ?? path.join(ensurePrivateSocketDir(), 'ipc.sock');
   const ipcServer = new BatonPassIpcServer({
@@ -393,6 +408,9 @@ async function main(): Promise<void> {
       },
       onNewTab: (url) => {
         void seatManager?.openQuickTab(url);
+      },
+      onShowMacosTab: () => {
+        void seatManager?.activateMacosSurface({ revealWindow: true });
       },
       onOpenVmStudio: () => {
         void vmManager?.openStudioWindow();
