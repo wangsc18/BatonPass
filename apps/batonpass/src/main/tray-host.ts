@@ -61,6 +61,12 @@ export class BatonPassTrayHost {
         label: display.vmMenuLabel,
         click: () => this.opts.onOpenVmStudio?.(),
       });
+      if (display.vmChangesLabel) {
+        vmQuickItems.push({
+          label: display.vmChangesLabel,
+          click: () => this.opts.onOpenVmStudio?.(),
+        });
+      }
       if (display.vmActive && this.opts.onVmQuickAction) {
         const vmWinMode: VmWindowMode = this.summary.vmWindowMode ?? 'full';
         vmQuickItems.push({

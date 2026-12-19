@@ -219,6 +219,18 @@
       btnPin.setAttribute('aria-pressed', pinned ? 'true' : 'false');
       btnPin.title = pinned ? '已置顶，点击取消置顶' : '未置顶，点击恢复置顶';
     }
+    if (btnVmStudio) {
+      const changed =
+        typeof snapshot.vmFolderChangedCount === 'number' && snapshot.vmFolderChangedCount > 0
+          ? Math.floor(snapshot.vmFolderChangedCount)
+          : 0;
+      btnVmStudio.textContent = changed > 0 ? `🖥 macOS · ${changed}` : '🖥 macOS';
+      btnVmStudio.classList.toggle('has-changes', changed > 0);
+      btnVmStudio.title =
+        changed > 0
+          ? `共享文件夹有 ${changed} 处改动 — 点击打开隔离 macOS 控制台查看与还原`
+          : '打开隔离 macOS 与文件夹授权控制台';
+    }
     if (btnMini) btnMini.disabled = hasHold;
     if (btnHide) btnHide.disabled = hasHold;
 

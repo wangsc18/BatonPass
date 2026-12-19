@@ -11,6 +11,7 @@ export interface TraySeatSummary {
   mcpReady: boolean;
   vmState?: VmLifecycleState;
   vmWindowMode?: VmWindowMode;
+  vmFolderChangedCount?: number;
 }
 
 export interface TrayDerivedDisplay {
@@ -19,6 +20,7 @@ export interface TrayDerivedDisplay {
   statusLine: string;
   mcpLine: string;
   vmMenuLabel: string;
+  vmChangesLabel: string | null;
   vmActive: boolean;
   vmPaused: boolean;
   fullModeChecked: boolean;
@@ -61,6 +63,12 @@ export function deriveTrayDisplay(summary: TraySeatSummary): TrayDerivedDisplay 
   const vmStatusSuffix =
     vmState && vmState !== 'not_installed' ? `（${formatVmLifecycleLabel(vmState)}）` : '';
   const vmMenuLabel = `🖥 隔离 macOS 与文件夹授权…${vmStatusSuffix}`;
+  const changedCount =
+    typeof summary.vmFolderChangedCount === 'number' && Number.isFinite(summary.vmFolderChangedCount)
+      ? Math.max(0, Math.floor(summary.vmFolderChangedCount))
+      : 0;
+  const vmChangesLabel =
+    changedCount > 0 ? `⚡ 共享文件夹有 ${changedCount} 处待查看改动` : null;
 
   return {
     title,
@@ -68,6 +76,7 @@ export function deriveTrayDisplay(summary: TraySeatSummary): TrayDerivedDisplay 
     statusLine,
     mcpLine,
     vmMenuLabel,
+    vmChangesLabel,
     vmActive,
     vmPaused,
     fullModeChecked: summary.displayMode === 'full',

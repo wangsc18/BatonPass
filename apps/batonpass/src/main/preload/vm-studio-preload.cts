@@ -70,6 +70,25 @@ contextBridge.exposeInMainWorld('__batonpassVmStudio', {
   vmReveal() {
     return ipcRenderer.invoke('batonpass:vm:invoke', { action: 'vm_reveal' });
   },
+  createVmSnapshot(opts?: { label?: string; isGolden?: boolean }) {
+    return ipcRenderer.invoke('batonpass:vm:invoke', {
+      action: 'vm.snapshot_create',
+      ...(typeof opts?.label === 'string' ? { label: opts.label } : {}),
+      ...(typeof opts?.isGolden === 'boolean' ? { isGolden: opts.isGolden } : {}),
+    });
+  },
+  restoreVmSnapshot(snapshotId: string) {
+    return ipcRenderer.invoke('batonpass:vm:invoke', {
+      action: 'vm.snapshot_restore',
+      snapshotId,
+    });
+  },
+  deleteVmSnapshot(snapshotId: string) {
+    return ipcRenderer.invoke('batonpass:vm:invoke', {
+      action: 'vm.snapshot_delete',
+      snapshotId,
+    });
+  },
   pickAndAddFolder(defaultMode: 'ro' | 'rw' = 'ro') {
     return ipcRenderer.invoke('batonpass:vm:invoke', {
       action: 'pick_and_add_folder',

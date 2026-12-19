@@ -281,6 +281,18 @@ body[data-hold="true"] {
   color: #ffffff;
 }
 
+.win-vm-btn.has-changes {
+  border-color: rgba(245, 158, 11, 0.78);
+  background: rgba(217, 119, 6, 0.3);
+  color: #fef3c7;
+}
+
+.win-vm-btn.has-changes:hover {
+  background: rgba(217, 119, 6, 0.48);
+  border-color: rgba(251, 191, 36, 0.95);
+  color: #ffffff;
+}
+
 .win-close-btn {
   padding: 2px 7px;
   -webkit-app-region: no-drag;

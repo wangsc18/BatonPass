@@ -11,6 +11,23 @@ enum RpcResponse {
 final class ControlServer {
   typealias Handler = (_ method: String, _ params: [String: Any]) -> RpcResponse
 
+  /// Strictly extracts a JSON boolean without accepting numeric `0`/`1`.
+  static func parseJsonBool(_ value: Any?) -> Bool? {
+    guard let num = value as? NSNumber else { return nil }
+    guard CFGetTypeID(num) == CFBooleanGetTypeID() else { return nil }
+    return num.boolValue
+  }
+
+  /// Strictly extracts a bounded non-negative integer from JSON without accepting booleans or NaN/Inf.
+  static func parseJsonNonNegativeInt(_ value: Any?, maxValue: Int = 99_999) -> Int? {
+    guard let num = value as? NSNumber else { return nil }
+    guard CFGetTypeID(num) != CFBooleanGetTypeID() else { return nil }
+    let d = num.doubleValue
+    guard d.isFinite, d >= 0, d == floor(d) else { return nil }
+    let clamped = min(Double(maxValue), d)
+    return Int(clamped)
+  }
+
   private static let maxLineBytes = 1024 * 1024 // 1 MiB safety cap
   private let socketPath: String
   private let authTokenBytes: [UInt8]

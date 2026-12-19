@@ -166,6 +166,7 @@ export class SeatManager implements BatonPassBackend {
   private savedMiniHudPosition: WindowPoint | null = null;
   private displayMode: GlassDisplayMode = 'hidden';
   private pinnedOnTop = true;
+  private vmFolderChangedCount = 0;
   private miniPreviewTimer: ReturnType<typeof setInterval> | null = null;
   private miniPreviewInFlight = false;
   private readonly hostByGlassWcId = new Map<number, GlassWindowHost>();
@@ -531,6 +532,21 @@ export class SeatManager implements BatonPassBackend {
 
   isGlassAlwaysOnTop(): boolean {
     return this.pinnedOnTop;
+  }
+
+  /** UI-only topbar badge counter for shared-folder changes (zero VM control or MCP exposure, #134). */
+  setVmFolderChangeBadge(count: number): void {
+    const next = typeof count === 'number' && Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
+    if (next === this.vmFolderChangedCount) return;
+    this.vmFolderChangedCount = next;
+    const host = this.primaryHost;
+    if (host && !host.closed && !host.window.isDestroyed()) {
+      const activeId = host.coordinator.getActiveSeatId();
+      const activeSeat = activeId ? this.seats.get(activeId) : undefined;
+      if (activeSeat && !activeSeat.closed) {
+        this.pushGlassState(activeSeat);
+      }
+    }
   }
 
   setGlassAlwaysOnTop(pinned: boolean): boolean {
@@ -2002,6 +2018,7 @@ export class SeatManager implements BatonPassBackend {
       activeSeatId: activeSeat.seatId,
       policyMode,
       pinnedOnTop: this.pinnedOnTop,
+      vmFolderChangedCount: this.vmFolderChangedCount,
       tabs,
       quickSites: this.quickSites,
       isBlankTab,

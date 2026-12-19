@@ -215,10 +215,13 @@ test('deriveTrayDisplay renders compact HOLD badges, clears title when idle, and
     displayMode: 'full',
     mcpReady: true,
     vmState: 'paused',
+    vmFolderChangedCount: 4,
   });
   assert.equal(vmPaused.vmActive, true);
   assert.equal(vmPaused.vmPaused, true);
   assert.match(vmPaused.vmMenuLabel, /已冻结/);
+  assert.equal(vmPaused.vmChangesLabel, '⚡ 共享文件夹有 4 处待查看改动');
+  assert.equal(fullIdle.vmChangesLabel, null);
 });
 
 test('Generated icons exist and macOS bundle plist/launcher/uninstaller helpers pass validation (#93 #3)', async () => {

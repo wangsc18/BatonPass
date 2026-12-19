@@ -52,6 +52,19 @@
   const btnVmSuspend = document.getElementById('btn-vm-suspend');
   const btnVmStop = document.getElementById('btn-vm-stop');
 
+  const vmSnapHint = document.getElementById('vm-snap-hint');
+  const vmSnapLabel = document.getElementById('vm-snap-label');
+  const vmSnapGolden = document.getElementById('vm-snap-golden');
+  const btnVmSnapCreate = document.getElementById('btn-vm-snap-create');
+  const vmSnapDrawer = document.getElementById('vm-snap-drawer');
+  const vmSnapDrawerTitle = document.getElementById('vm-snap-drawer-title');
+  const vmSnapDrawerSummary = document.getElementById('vm-snap-drawer-summary');
+  const btnVmSnapCancel = document.getElementById('btn-vm-snap-cancel');
+  const btnVmSnapConfirm = document.getElementById('btn-vm-snap-confirm');
+  const vmSnapEmpty = document.getElementById('vm-snap-empty');
+  const vmSnapList = document.getElementById('vm-snap-list');
+
+  const folderRadarSummary = document.getElementById('folder-radar-summary');
   const btnAddFolder = document.getElementById('btn-add-folder');
   const folderEmpty = document.getElementById('folder-empty');
   const folderList = document.getElementById('folder-list');
@@ -79,6 +92,7 @@
 
   let lastPayload = null;
   let pendingRestore = null; // { grantId, snapshotId }
+  let pendingVmSnapRestore = null; // { snapshotId, label }
   let lastProgressSample = null; // { ts, bytes }
   let smoothedBps = 0;
 
@@ -122,6 +136,129 @@
   function hideDiffDrawer() {
     pendingRestore = null;
     diffDrawer?.classList.add('hidden');
+  }
+
+  function hideVmSnapDrawer() {
+    pendingVmSnapRestore = null;
+    vmSnapDrawer?.classList.add('hidden');
+  }
+
+  async function openFolderRestorePreview(grant) {
+    const res = await api.previewRestore(grant.id);
+    if (!res?.ok) {
+      showBanner(res?.error || '预览快照差异失败', 'error');
+      return;
+    }
+    const diff = res.diff || { added: [], modified: [], deleted: [], skippedGit: true };
+    pendingRestore = { grantId: grant.id, snapshotId: res.snapshotId };
+    if (diffTitle) diffTitle.textContent = `确认还原「${grant.mountName}」至快照 ${res.snapshotId}`;
+    if (diffGitBadge) {
+      diffGitBadge.textContent = diff.skippedGit ? '.git 目录受保护（跳过）' : '全量文件对比';
+    }
+    if (diffSummary) {
+      diffSummary.textContent =
+        `将撤销新增 ${diff.added.length} 项、恢复修改 ${diff.modified.length} 项、找回删除 ${diff.deleted.length} 项（还原前会自动备份当前状态）。`;
+    }
+    if (diffFiles) {
+      const lines = [];
+      for (const f of diff.added.slice(0, 20)) lines.push(`- [将删除新增] ${f}`);
+      for (const f of diff.modified.slice(0, 20)) lines.push(`~ [将恢复修改] ${f}`);
+      for (const f of diff.deleted.slice(0, 20)) lines.push(`+ [将找回删除] ${f}`);
+      if (lines.length === 0) lines.push('(当前目录与快照一致，无差异文件)');
+      diffFiles.textContent = lines.join('\n');
+    }
+    diffDrawer?.classList.remove('hidden');
+  }
+
+  function renderVmSnapshots(snapshots, canSnapshotVm, busyVm) {
+    const list = Array.isArray(snapshots) ? snapshots : [];
+    if (vmSnapLabel) vmSnapLabel.disabled = !canSnapshotVm;
+    if (vmSnapGolden) vmSnapGolden.disabled = !canSnapshotVm;
+    if (btnVmSnapCreate) btnVmSnapCreate.disabled = !canSnapshotVm;
+
+    if (vmSnapHint) {
+      vmSnapHint.textContent = canSnapshotVm
+        ? 'APFS CoW 毫秒零增量克隆整机磁盘与配置，随时回滚至干净初始态。'
+        : '请先关机（并清理挂起态）后再创建或还原整机母盘，避免活态磁盘不一致。';
+    }
+
+    if (!vmSnapList || !vmSnapEmpty) return;
+    vmSnapList.textContent = '';
+    if (list.length === 0) {
+      vmSnapEmpty.classList.remove('hidden');
+      return;
+    }
+    vmSnapEmpty.classList.add('hidden');
+
+    for (const snap of list) {
+      const li = document.createElement('li');
+      li.className = 'vm-snap-row';
+
+      const info = document.createElement('div');
+      info.className = 'vm-snap-info';
+
+      const titleRow = document.createElement('div');
+      titleRow.className = 'vm-snap-title-row';
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'vm-snap-name';
+      nameEl.textContent = snap.label || snap.snapshotId;
+      titleRow.appendChild(nameEl);
+
+      if (snap.isGolden) {
+        const tag = document.createElement('span');
+        tag.className = 'vm-snap-golden-tag';
+        tag.textContent = '⭐ 黄金母盘';
+        titleRow.appendChild(tag);
+      }
+
+      const metaEl = document.createElement('div');
+      metaEl.className = 'vm-snap-meta';
+      const methodLabel = snap.method === 'apfs_clonefile' ? 'APFS clonefile' : '复制回退';
+      const verPart = snap.macosVersion ? `macOS ${snap.macosVersion} · ` : '';
+      metaEl.textContent = `${verPart}${fmtTime(snap.createdAt)} · 占用 ${fmtBytes(snap.diskBytes)} · ${methodLabel}`;
+
+      info.append(titleRow, metaEl);
+
+      const actions = document.createElement('div');
+      actions.className = 'vm-snap-actions';
+
+      const restoreBtn = document.createElement('button');
+      restoreBtn.type = 'button';
+      restoreBtn.className = 'btn amber small';
+      restoreBtn.textContent = '↩️ 还原母盘';
+      restoreBtn.disabled = !canSnapshotVm;
+      restoreBtn.title = canSnapshotVm ? '毫秒还原至此母盘（自动备份当前盘）' : '请先关机后再还原整机母盘';
+      restoreBtn.addEventListener('click', () => {
+        pendingVmSnapRestore = { snapshotId: snap.snapshotId, label: snap.label || snap.snapshotId };
+        if (vmSnapDrawerTitle) {
+          vmSnapDrawerTitle.textContent = `确认还原整机至「${pendingVmSnapRestore.label}」`;
+        }
+        if (vmSnapDrawerSummary) {
+          vmSnapDrawerSummary.textContent =
+            `将把隔离 macOS 整机磁盘与配置毫秒回滚到 ${fmtTime(snap.createdAt)}（${fmtBytes(snap.diskBytes)}）。还原前会自动克隆当前磁盘留作撤销备份，原母盘不会被删除。`;
+        }
+        vmSnapDrawer?.classList.remove('hidden');
+      });
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'btn danger small';
+      delBtn.textContent = '删除';
+      delBtn.disabled = busyVm;
+      delBtn.addEventListener('click', async () => {
+        if (!api.deleteVmSnapshot) return;
+        delBtn.disabled = true;
+        const res = await api.deleteVmSnapshot(snap.snapshotId);
+        delBtn.disabled = false;
+        if (!res?.ok) showBanner(res?.error || '删除整机母盘失败', 'error');
+        else showBanner(`已删除整机快照「${snap.label || snap.snapshotId}」`, 'info');
+      });
+
+      actions.append(restoreBtn, delBtn);
+      li.append(info, actions);
+      vmSnapList.appendChild(li);
+    }
   }
 
   function renderStorageOptions(profile, plan, busy) {
@@ -253,10 +390,18 @@
     }
   }
 
-  function renderFolders(folders, vmBusy) {
+  function renderFolders(folders, vmBusy, folderChanges) {
     if (!folderList || !folderEmpty) return;
     folderList.textContent = '';
     const list = Array.isArray(folders) ? folders : [];
+    const changesMap = new Map();
+    if (Array.isArray(folderChanges)) {
+      for (const ch of folderChanges) {
+        if (ch && typeof ch.grantId === 'string') {
+          changesMap.set(ch.grantId, ch);
+        }
+      }
+    }
     if (list.length === 0) {
       folderEmpty.classList.remove('hidden');
       return;
@@ -297,6 +442,17 @@
         snapMeta.className = 'folder-snap-meta';
         snapMeta.textContent = `最近快照 ${fmtTime(grant.lastSnapshotAt)}`;
         nameRow.appendChild(snapMeta);
+      }
+
+      const radar = grant.mode === 'rw' ? changesMap.get(grant.id) : null;
+      if (radar && radar.changedCount > 0) {
+        const pill = document.createElement('button');
+        pill.type = 'button';
+        pill.className = 'folder-change-pill';
+        pill.textContent = `⚡ ${radar.changedCount} 处改动 (+${radar.added}/~${radar.modified}/-${radar.deleted})`;
+        pill.title = '点击查看实时文件差异并一键还原到最近快照';
+        pill.addEventListener('click', () => void openFolderRestorePreview(grant));
+        nameRow.appendChild(pill);
       }
 
       const pathEl = document.createElement('div');
@@ -366,32 +522,7 @@
         restoreBtn.textContent = '↩️ 还原';
         restoreBtn.disabled = vmBusy || !grant.lastSnapshotId;
         restoreBtn.title = grant.lastSnapshotId ? '预览改动并还原至最近 APFS 快照（保护 .git）' : '请先创建快照';
-        restoreBtn.addEventListener('click', async () => {
-          const res = await api.previewRestore(grant.id);
-          if (!res?.ok) {
-            showBanner(res?.error || '预览快照差异失败', 'error');
-            return;
-          }
-          const diff = res.diff || { added: [], modified: [], deleted: [], skippedGit: true };
-          pendingRestore = { grantId: grant.id, snapshotId: res.snapshotId };
-          if (diffTitle) diffTitle.textContent = `确认还原「${grant.mountName}」至快照 ${res.snapshotId}`;
-          if (diffGitBadge) {
-            diffGitBadge.textContent = diff.skippedGit ? '.git 目录受保护（跳过）' : '全量文件对比';
-          }
-          if (diffSummary) {
-            diffSummary.textContent =
-              `将撤销新增 ${diff.added.length} 项、恢复修改 ${diff.modified.length} 项、找回删除 ${diff.deleted.length} 项（还原前会自动备份当前状态）。`;
-          }
-          if (diffFiles) {
-            const lines = [];
-            for (const f of diff.added.slice(0, 20)) lines.push(`- [将删除新增] ${f}`);
-            for (const f of diff.modified.slice(0, 20)) lines.push(`~ [将恢复修改] ${f}`);
-            for (const f of diff.deleted.slice(0, 20)) lines.push(`+ [将找回删除] ${f}`);
-            if (lines.length === 0) lines.push('(当前目录与快照一致，无差异文件)');
-            diffFiles.textContent = lines.join('\n');
-          }
-          diffDrawer?.classList.remove('hidden');
-        });
+        restoreBtn.addEventListener('click', () => void openFolderRestorePreview(grant));
 
         right.append(snapBtn, restoreBtn);
       }
@@ -572,7 +703,25 @@
     if (btnVmSuspend) btnVmSuspend.disabled = !avail.canSuspend;
     if (btnVmStop) btnVmStop.disabled = !avail.canStop;
 
-    renderFolders(vm.folders || [], busyInstall);
+    const vmSnapshots = Array.isArray(payload.vmSnapshots) ? payload.vmSnapshots : [];
+    const folderChanges = Array.isArray(payload.folderChanges) ? payload.folderChanges : [];
+    const totalChanged =
+      typeof payload.totalChangedCount === 'number' && payload.totalChangedCount > 0
+        ? Math.floor(payload.totalChangedCount)
+        : 0;
+    if (folderRadarSummary) {
+      if (totalChanged > 0) {
+        folderRadarSummary.textContent = `⚡ ${totalChanged} 处待查看改动`;
+        folderRadarSummary.classList.remove('hidden');
+      } else {
+        folderRadarSummary.textContent = '';
+        folderRadarSummary.classList.add('hidden');
+      }
+    }
+
+    const busyVm = busyInstall || st === 'running' || st === 'paused' || st === 'starting' || st === 'suspending';
+    renderVmSnapshots(vmSnapshots, Boolean(avail.canSnapshotVm), busyVm);
+    renderFolders(vm.folders || [], busyInstall, folderChanges);
   }
 
   btnBannerClose?.addEventListener('click', hideBanner);
@@ -719,6 +868,42 @@
   btnVmStop?.addEventListener('click', async () => {
     const res = await api.vmStop(false);
     if (!res?.ok) showBanner(res?.error || '关机失败', 'error');
+  });
+
+  btnVmSnapCreate?.addEventListener('click', async () => {
+    if (!api.createVmSnapshot) return;
+    hideBanner();
+    const rawLabel = (vmSnapLabel?.value || '').trim();
+    const label = rawLabel || '干净母盘';
+    const isGolden = Boolean(vmSnapGolden?.checked ?? true);
+    btnVmSnapCreate.disabled = true;
+    const res = await api.createVmSnapshot({ label, isGolden });
+    btnVmSnapCreate.disabled = false;
+    if (!res?.ok) {
+      showBanner(res?.error || '创建整机母盘快照失败', 'error');
+    } else {
+      if (vmSnapLabel) vmSnapLabel.value = '';
+      const m = res.snapshot?.method === 'apfs_clonefile' ? 'APFS clonefile' : '复制回退';
+      showBanner(`已保存整机母盘「${res.snapshot?.label || label}」（${m}）`, 'success');
+    }
+  });
+
+  btnVmSnapCancel?.addEventListener('click', hideVmSnapDrawer);
+  btnVmSnapConfirm?.addEventListener('click', async () => {
+    if (!pendingVmSnapRestore || !api.restoreVmSnapshot) return;
+    const { snapshotId, label } = pendingVmSnapRestore;
+    btnVmSnapConfirm.disabled = true;
+    const res = await api.restoreVmSnapshot(snapshotId);
+    btnVmSnapConfirm.disabled = false;
+    hideVmSnapDrawer();
+    if (!res?.ok) {
+      showBanner(res?.error || '还原整机母盘失败', 'error');
+    } else {
+      showBanner(
+        `已毫秒还原整机至「${label}」（已自动保存还原前备份 ${res.undoSnapshotId || ''}）`,
+        'success',
+      );
+    }
   });
 
   btnAddFolder?.addEventListener('click', async () => {

@@ -8,8 +8,10 @@ import { fileURLToPath } from 'node:url';
 import { BrowserWindow, dialog, ipcMain, screen, type IpcMainInvokeEvent } from 'electron';
 import type {
   FolderAccessMode,
+  FolderChangeWatchItem,
   SharedFolderGrant,
   VmAutoPlan,
+  VmDiskSnapshotMeta,
   VmHostProfile,
   VmLifecycleState,
   VmProgressInfo,
@@ -22,6 +24,8 @@ import {
   computeVmAutoPlan,
   DEFAULT_VM_STORAGE_ROOT,
   FolderGrantStore,
+  SharedFolderChangeRadar,
+  VmDiskSnapshotManager,
 } from '@batonpass/core';
 import { BATONPASS_UI_ORIGIN } from './protocol-scheme.js';
 import {
@@ -64,6 +68,9 @@ export interface VmStudioPayload {
   selectedConfig: VmSelectedConfig;
   configEditMode: VmConfigEditMode;
   diskWarning: string | null;
+  vmSnapshots: VmDiskSnapshotMeta[];
+  folderChanges: FolderChangeWatchItem[];
+  totalChangedCount: number;
   availability: VmActionAvailability;
   vmHostBinaryReady: boolean;
   cloneBinaryReady: boolean;
@@ -72,6 +79,7 @@ export interface VmStudioPayload {
 export interface VmSummaryForTray {
   state: VmLifecycleState;
   windowMode: VmWindowMode;
+  folderChangedCount: number;
 }
 
 export interface VmManagerOptions {
@@ -129,6 +137,8 @@ export class VmManager {
   private readonly binaries: VmBinaryPaths;
   private readonly folderStore: FolderGrantStore;
   private readonly timeMachine: ApfsFolderTimeMachine;
+  private readonly vmDiskSnapshots: VmDiskSnapshotManager;
+  private readonly folderRadar: SharedFolderChangeRadar;
   private readonly onSummaryChange?: (summary: VmSummaryForTray) => void;
 
   private studioWindow: BrowserWindow | null = null;
@@ -157,6 +167,7 @@ export class VmManager {
   private vmControlSockPath: string | null = null;
   private vmControlToken: string | null = null;
   private rpcSeq = 1;
+  private vmSnapshotBusy = false;
   private shuttingDown = false;
 
   constructor(opts: VmManagerOptions = {}) {
@@ -169,7 +180,18 @@ export class VmManager {
     this.timeMachine = new ApfsFolderTimeMachine({
       cloneBinaryPath: this.binaries.cloneBin,
     });
+    this.vmDiskSnapshots = new VmDiskSnapshotManager({
+      cloneBinaryPath: this.binaries.cloneBin,
+    });
+    this.folderRadar = new SharedFolderChangeRadar({
+      onChange: () => {
+        if (this.shuttingDown) return;
+        this.emitStateUpdate();
+        void this.syncHudInfoToRunningVm();
+      },
+    });
     this.refreshInstalledDiskState();
+    this.syncFolderRadar();
   }
 
   installIpcHandlers(): void {
@@ -210,7 +232,20 @@ export class VmManager {
     return {
       state: this.state,
       windowMode: this.windowMode,
+      folderChangedCount: this.folderRadar.getTotalChangedCount(),
     };
+  }
+
+  private syncFolderRadar(): void {
+    if (this.shuttingDown) return;
+    try {
+      this.folderRadar.syncGrants(this.folderStore.list(), this.timeMachine);
+    } catch (err) {
+      console.error(
+        '[batonpass:vm] folder radar sync error:',
+        err instanceof Error ? err.message : err,
+      );
+    }
   }
 
   private emitStateUpdate(): void {
@@ -334,13 +369,32 @@ export class VmManager {
       errorMessage: this.errorMessage,
     };
 
-    const availability = computeVmActionAvailability({
+    const rawAvailability = computeVmActionAvailability({
       state: this.state,
       hasSavedState: disk.hasSavedState,
       vmHostBinaryReady: this.binaries.vmHostExists,
       virtualizationSupported: Boolean(this.profile?.virtualizationSupported ?? false),
       hasInstalledImage: disk.installed,
     });
+    const availability: VmActionAvailability = this.vmSnapshotBusy
+      ? {
+          ...rawAvailability,
+          canInstall: false,
+          canStart: false,
+          canSnapshotVm: false,
+        }
+      : rawAvailability;
+
+    let vmSnapshots: VmDiskSnapshotMeta[] = [];
+    if (disk.installed) {
+      try {
+        vmSnapshots = this.vmDiskSnapshots.listVmSnapshots(vmDir);
+      } catch {
+        vmSnapshots = [];
+      }
+    }
+    const folderChanges = this.folderRadar.getChanges();
+    const totalChangedCount = this.folderRadar.getTotalChangedCount();
 
     return {
       vm,
@@ -352,6 +406,9 @@ export class VmManager {
       selectedConfig,
       configEditMode,
       diskWarning: getVmDiskWarning(selectedConfig.diskGb),
+      vmSnapshots,
+      folderChanges,
+      totalChangedCount,
       availability,
       vmHostBinaryReady: this.binaries.vmHostExists,
       cloneBinaryReady: this.binaries.cloneExists,
@@ -484,6 +541,9 @@ export class VmManager {
 
   /** Validates and updates target VM storage directory (internal default or detected mounted volume). */
   setStorageDir(rawDir: string): VmStudioPayload {
+    if (this.vmSnapshotBusy) {
+      throw new Error('正在执行整机快照/还原操作，请稍候');
+    }
     if (this.state === 'downloading' || this.state === 'installing' || this.vmProc) {
       throw new Error('安装或运行期间不可切换存储路径');
     }
@@ -518,6 +578,9 @@ export class VmManager {
     memoryGb?: unknown;
     diskGb?: unknown;
   }): VmStudioPayload {
+    if (this.vmSnapshotBusy) {
+      throw new Error('正在执行整机快照/还原操作，请稍候');
+    }
     const vmDir = this.getVmDir();
     const disk = inspectVmBundleOnDisk(vmDir);
     const editMode = computeVmConfigEditMode(this.state, disk.installed, disk.hasSavedState);
@@ -567,6 +630,9 @@ export class VmManager {
 
   /** Starts user-initiated one-click macOS VM installation (or from local `.ipsw`). */
   async startInstall(localIpswPath?: string): Promise<VmStudioPayload> {
+    if (this.vmSnapshotBusy) {
+      throw new Error('正在执行整机快照/还原操作，请稍候');
+    }
     if (!this.binaries.vmHostExists) {
       throw new Error('未找到 packages/macos-vm/bin/batonpass-vmhost，请先运行 npm run build -w @batonpass/macos-vm');
     }
@@ -715,6 +781,9 @@ export class VmManager {
 
   /** Starts (or restores from `state.vzsave`) the isolated macOS VM via authenticated UDS control channel. */
   async startVm(): Promise<VmStudioPayload> {
+    if (this.vmSnapshotBusy) {
+      throw new Error('正在执行整机快照/还原操作，请稍候');
+    }
     if (!this.binaries.vmHostExists) {
       throw new Error('未找到 packages/macos-vm/bin/batonpass-vmhost');
     }
@@ -777,13 +846,24 @@ export class VmManager {
           if (ev.windowMode) this.windowMode = ev.windowMode;
           this.errorMessage = null;
           this.emitStateUpdate();
-          // Immediately hot-sync all authorized shared folders into VirtioFS
-          void this.syncFoldersToRunningVm().catch((err) => {
-            console.error(
-              '[batonpass:vm] initial vm.set_folders failed:',
-              err instanceof Error ? err.message : err,
-            );
-          });
+          // Immediately hot-sync all authorized shared folders & HUD badge counts into VirtioFS / GlassPanel
+          void this.syncFoldersToRunningVm()
+            .then(() => this.syncHudInfoToRunningVm())
+            .catch((err) => {
+              console.error(
+                '[batonpass:vm] initial vm.set_folders failed:',
+                err instanceof Error ? err.message : err,
+              );
+            });
+        } else if (ev.event === 'ui_action') {
+          if (ev.action === 'open_studio') {
+            void this.openStudioWindow().catch((err) => {
+              console.error(
+                '[batonpass:vm] openStudioWindow from VM HUD failed:',
+                err instanceof Error ? err.message : err,
+              );
+            });
+          }
         } else if (ev.event === 'state') {
           this.state = ev.state;
           if (ev.windowMode) this.windowMode = ev.windowMode;
@@ -920,6 +1000,20 @@ export class VmManager {
     }
     const folders = this.folderStore.toActiveVmShares();
     await this.sendVmRpc('vm.set_folders', { folders });
+  }
+
+  /** Pushes live folder count & pending change count to the native VM GlassPanel HUD bar (#134). */
+  async syncHudInfoToRunningVm(): Promise<void> {
+    if (!this.vmProc || (this.state !== 'running' && this.state !== 'paused')) {
+      return;
+    }
+    const activeFolderCount = this.folderStore.list().filter((g) => g.enabled).length;
+    const pendingChangeCount = this.folderRadar.getTotalChangedCount();
+    try {
+      await this.sendVmRpc('vm.set_hud_info', { activeFolderCount, pendingChangeCount }, 5_000);
+    } catch {
+      // Older batonpass-vmhost builds without vm.set_hud_info fail gracefully without disrupting VM ops
+    }
   }
 
   async pauseVm(): Promise<VmStudioPayload> {
@@ -1072,6 +1166,94 @@ export class VmManager {
         return { ok: true, payload };
       }
 
+      case 'vm.snapshot_create': {
+        if (this.vmSnapshotBusy) {
+          return { ok: false, error: '正在执行整机快照/还原操作，请稍候' };
+        }
+        if (this.installProc || this.vmProc) {
+          return { ok: false, error: '请先关机后再创建整机干净母盘快照' };
+        }
+        this.refreshInstalledDiskState();
+        const vmDir = this.getVmDir();
+        const disk = inspectVmBundleOnDisk(vmDir);
+        if (!disk.installed) {
+          return { ok: false, error: '尚未部署隔离 macOS 虚拟机' };
+        }
+        if (disk.hasSavedState || this.state !== 'stopped') {
+          return { ok: false, error: '仅在已关机（且无挂起内存态）时允许创建整机干净母盘快照' };
+        }
+        const label =
+          typeof req?.label === 'string' && req.label.trim()
+            ? req.label.trim().slice(0, 48)
+            : '干净母盘';
+        const isGolden = typeof req?.isGolden === 'boolean' ? req.isGolden : true;
+        this.vmSnapshotBusy = true;
+        this.emitStateUpdate();
+        try {
+          const snapshot = await this.vmDiskSnapshots.createVmSnapshot(vmDir, {
+            label,
+            isGolden,
+            vmState: this.state,
+          });
+          this.vmSnapshotBusy = false;
+          return { ok: true, snapshot, payload: this.buildStudioPayload() };
+        } finally {
+          this.vmSnapshotBusy = false;
+          this.emitStateUpdate();
+        }
+      }
+
+      case 'vm.snapshot_restore': {
+        if (this.vmSnapshotBusy) {
+          return { ok: false, error: '正在执行整机快照/还原操作，请稍候' };
+        }
+        if (this.installProc || this.vmProc) {
+          return { ok: false, error: '请先关机后再还原整机母盘快照' };
+        }
+        if (typeof req?.snapshotId !== 'string' || !req.snapshotId.trim()) {
+          return { ok: false, error: 'Missing snapshotId' };
+        }
+        this.refreshInstalledDiskState();
+        const vmDir = this.getVmDir();
+        const disk = inspectVmBundleOnDisk(vmDir);
+        if (!disk.installed || this.state !== 'stopped') {
+          return { ok: false, error: '请先关闭隔离 macOS 虚拟机后再还原整机母盘' };
+        }
+        this.vmSnapshotBusy = true;
+        this.emitStateUpdate();
+        try {
+          const res = await this.vmDiskSnapshots.restoreVmSnapshot(vmDir, req.snapshotId.trim(), {
+            vmState: this.state,
+          });
+          this.refreshInstalledDiskState();
+          this.vmSnapshotBusy = false;
+          return {
+            ok: true,
+            restoredSnapshotId: res.restoredSnapshotId,
+            undoSnapshotId: res.undoSnapshotId,
+            payload: this.buildStudioPayload(),
+          };
+        } finally {
+          this.vmSnapshotBusy = false;
+          this.emitStateUpdate();
+        }
+      }
+
+      case 'vm.snapshot_delete': {
+        if (this.vmSnapshotBusy) {
+          return { ok: false, error: '正在执行整机快照/还原操作，请稍候' };
+        }
+        if (this.installProc || this.vmProc) {
+          return { ok: false, error: '安装或运行期间不可删除整机快照' };
+        }
+        if (typeof req?.snapshotId !== 'string' || !req.snapshotId.trim()) {
+          return { ok: false, error: 'Missing snapshotId' };
+        }
+        const deleted = this.vmDiskSnapshots.deleteVmSnapshot(this.getVmDir(), req.snapshotId.trim());
+        this.emitStateUpdate();
+        return { ok: deleted, payload: this.buildStudioPayload() };
+      }
+
       case 'pick_and_add_folder': {
         const mode: FolderAccessMode = req?.mode === 'rw' ? 'rw' : 'ro';
         const dialogOpts = {
@@ -1086,7 +1268,9 @@ export class VmManager {
           return { ok: false, cancelled: true };
         }
         const grant = this.folderStore.add(picked.filePaths[0]!, mode);
+        this.syncFolderRadar();
         await this.syncFoldersToRunningVm();
+        await this.syncHudInfoToRunningVm();
         this.emitStateUpdate();
         return { ok: true, grant, payload: this.buildStudioPayload() };
       }
@@ -1096,7 +1280,9 @@ export class VmManager {
           return { ok: false, error: 'Invalid folder mode parameters' };
         }
         const grant = this.folderStore.setMode(req.id, req.mode);
+        this.syncFolderRadar();
         await this.syncFoldersToRunningVm();
+        await this.syncHudInfoToRunningVm();
         this.emitStateUpdate();
         return { ok: true, grant, payload: this.buildStudioPayload() };
       }
@@ -1106,7 +1292,9 @@ export class VmManager {
           return { ok: false, error: 'Invalid folder enabled parameters' };
         }
         const grant = this.folderStore.setEnabled(req.id, req.enabled);
+        this.syncFolderRadar();
         await this.syncFoldersToRunningVm();
+        await this.syncHudInfoToRunningVm();
         this.emitStateUpdate();
         return { ok: true, grant, payload: this.buildStudioPayload() };
       }
@@ -1116,7 +1304,9 @@ export class VmManager {
           return { ok: false, error: 'Missing folder grant id' };
         }
         const removed = this.folderStore.remove(req.id);
+        this.syncFolderRadar();
         await this.syncFoldersToRunningVm();
+        await this.syncHudInfoToRunningVm();
         this.emitStateUpdate();
         return { ok: removed, payload: this.buildStudioPayload() };
       }
@@ -1129,6 +1319,9 @@ export class VmManager {
         const label = typeof req?.label === 'string' ? req.label.slice(0, 64) : undefined;
         const snapshot = await this.timeMachine.createSnapshot(grant, label);
         this.folderStore.recordSnapshot(grant.id, snapshot.snapshotId, snapshot.createdAt);
+        this.syncFolderRadar();
+        this.folderRadar.refreshNow(grant.id);
+        await this.syncHudInfoToRunningVm();
         this.emitStateUpdate();
         return { ok: true, snapshot, payload: this.buildStudioPayload() };
       }
@@ -1156,11 +1349,19 @@ export class VmManager {
         }
         const grant = this.requireRwGrant(req.id);
         const res = await this.timeMachine.restoreSnapshot(grant, req.snapshotId);
+        // Point baseline lastSnapshotId to the restored snapshot so SharedFolderChangeRadar clears to 0 immediately
+        // (while res.undoSnapshot remains safely persisted in ApfsFolderTimeMachine for optional undo).
+        const restoredSnap = this.timeMachine
+          .listSnapshots(grant.id)
+          .find((s) => s.snapshotId === req.snapshotId);
         this.folderStore.recordSnapshot(
           grant.id,
-          res.undoSnapshot.snapshotId,
-          res.undoSnapshot.createdAt,
+          restoredSnap?.snapshotId ?? req.snapshotId,
+          restoredSnap?.createdAt ?? Date.now(),
         );
+        this.syncFolderRadar();
+        this.folderRadar.refreshNow(grant.id);
+        await this.syncHudInfoToRunningVm();
         this.emitStateUpdate();
         return {
           ok: true,
@@ -1186,9 +1387,12 @@ export class VmManager {
     return grant;
   }
 
-  /** Gracefully stops any running VM/install child process and removes private UDS control dirs. */
+  /** Gracefully stops folder watchers, running VM/install child process, and removes private UDS control dirs. */
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
+    try {
+      this.folderRadar.stopAll();
+    } catch {}
 
     if (this.studioWindow && !this.studioWindow.isDestroyed()) {
       try {

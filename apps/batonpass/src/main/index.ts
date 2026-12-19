@@ -191,12 +191,21 @@ async function main(): Promise<void> {
   let trayHost: BatonPassTrayHost | null = null;
   let vmManager: VmManager | null = null;
   const pushMergedTraySummary = () => {
+    const vmSummary = vmManager?.getSummaryForTray();
+    if (seatManager && vmSummary) {
+      seatManager.setVmFolderChangeBadge(vmSummary.folderChangedCount);
+    }
     if (!trayHost || !seatManager) return;
     const seatSummary = seatManager.getTraySummary();
-    const vmSummary = vmManager?.getSummaryForTray();
     trayHost.update({
       ...seatSummary,
-      ...(vmSummary ? { vmState: vmSummary.state, vmWindowMode: vmSummary.windowMode } : {}),
+      ...(vmSummary
+        ? {
+            vmState: vmSummary.state,
+            vmWindowMode: vmSummary.windowMode,
+            vmFolderChangedCount: vmSummary.folderChangedCount,
+          }
+        : {}),
     });
   };
   if (realWebMode) {
@@ -356,10 +365,19 @@ async function main(): Promise<void> {
     });
 
     const initVm = vmManager?.getSummaryForTray();
+    if (initVm) {
+      seatManager.setVmFolderChangeBadge(initVm.folderChangedCount);
+    }
     trayHost = new BatonPassTrayHost({
       initialSummary: {
         ...seatManager.getTraySummary(),
-        ...(initVm ? { vmState: initVm.state, vmWindowMode: initVm.windowMode } : {}),
+        ...(initVm
+          ? {
+              vmState: initVm.state,
+              vmWindowMode: initVm.windowMode,
+              vmFolderChangedCount: initVm.folderChangedCount,
+            }
+          : {}),
       },
       mcpConfigJson,
       onSetDisplayMode: (mode) => {

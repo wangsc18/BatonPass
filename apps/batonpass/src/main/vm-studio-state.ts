@@ -49,6 +49,10 @@ export type VmHostNdjsonEvent =
       message?: string;
     }
   | {
+      event: 'ui_action';
+      action: 'open_studio';
+    }
+  | {
       event: 'error';
       message: string;
     };
@@ -62,6 +66,7 @@ export interface VmActionAvailability {
   canSuspend: boolean;
   canStop: boolean;
   canSwitchWindowMode: boolean;
+  canSnapshotVm: boolean;
 }
 
 const VALID_VM_STATES = new Set<VmLifecycleState>([
@@ -198,6 +203,13 @@ export function parseVmHostNdjsonLine(rawLine: string): VmHostNdjsonEvent | null
       ...(windowMode ? { windowMode } : {}),
       ...(typeof obj.message === 'string' ? { message: obj.message } : {}),
     };
+  }
+
+  if (ev === 'ui_action') {
+    if (obj.action === 'open_studio') {
+      return { event: 'ui_action', action: 'open_studio' };
+    }
+    return null;
   }
 
   if (ev === 'error') {
@@ -404,6 +416,7 @@ export function computeVmActionAvailability(ctx: {
     canSuspend: isActiveVm,
     canStop: isActiveVm || st === 'starting',
     canSwitchWindowMode: isActiveVm,
+    canSnapshotVm: ctx.hasInstalledImage && !ctx.hasSavedState && st === 'stopped',
   };
 }
 

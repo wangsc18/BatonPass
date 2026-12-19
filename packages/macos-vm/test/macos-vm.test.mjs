@@ -5,11 +5,16 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { buildMacosVmBinaries, parseCli } from '../scripts/build-vmhost.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = path.resolve(__dirname, '..');
-const cloneBin = path.join(pkgRoot, 'bin', 'batonpass-clone');
-const vmhostBin = path.join(pkgRoot, 'bin', 'batonpass-vmhost');
+const cloneBin = process.env.BATONPASS_CLONE_BIN
+  ? path.resolve(process.env.BATONPASS_CLONE_BIN)
+  : path.join(pkgRoot, 'bin', 'batonpass-clone');
+const vmhostBin = process.env.BATONPASS_VMHOST_BIN
+  ? path.resolve(process.env.BATONPASS_VMHOST_BIN)
+  : path.join(pkgRoot, 'bin', 'batonpass-vmhost');
 const entitlementsPath = path.join(pkgRoot, 'entitlements.plist');
 const setupCliPath = path.join(pkgRoot, 'scripts', 'vm-setup-cli.mjs');
 
@@ -240,4 +245,70 @@ test('vm-setup-cli dry-run (--no-fetch --json) computes adaptive VmAutoPlan with
   assert.ok(parsed.plan.diskSizeBytes >= 48 * 1024 ** 3);
   assert.equal(typeof parsed.vmDir, 'string');
   assert.ok(parsed.vmDir.length > 0);
+});
+
+test('build-vmhost.mjs --out-dir flag parses safely and rejects symlink output directories (#134)', () => {
+  const defaultParsed = parseCli([]);
+  assert.equal(defaultParsed.sign, true);
+  assert.equal(defaultParsed.force, false);
+  assert.equal(defaultParsed.outDir, path.join(pkgRoot, 'bin'));
+
+  const spaceParsed = parseCli(['--force', '--no-sign', '--out-dir', '/tmp/bp-custom-out']);
+  assert.equal(spaceParsed.force, true);
+  assert.equal(spaceParsed.sign, false);
+  assert.equal(spaceParsed.outDir, path.resolve('/tmp/bp-custom-out'));
+
+  const eqParsed = parseCli(['--out-dir=/tmp/bp-custom-eq']);
+  assert.equal(eqParsed.outDir, path.resolve('/tmp/bp-custom-eq'));
+
+  assert.throws(() => parseCli(['--out-dir']), /--out-dir requires/);
+  assert.throws(() => parseCli(['--out-dir', '--force']), /--out-dir requires/);
+  assert.throws(() => parseCli(['--out-dir=']), /--out-dir requires/);
+
+  if (isDarwinArm64) {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-outdir-sec-'));
+    try {
+      const realDir = path.join(tmpBase, 'real');
+      const symDir = path.join(tmpBase, 'sym');
+      fs.mkdirSync(realDir, { mode: 0o700 });
+      fs.symlinkSync(realDir, symDir);
+      assert.throws(
+        () => buildMacosVmBinaries({ outDir: symDir, sign: false, force: false }),
+        /symlink/i,
+      );
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  }
+});
+
+test('native VM HUD topbar & UDS RPC contracts (vm.set_hud_info, vm.set_pin, ui_action:open_studio) + entitlements (#134)', { skip: !isDarwinArm64 }, () => {
+  const glassSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'GlassPanel.swift'), 'utf8');
+  const runnerSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'VmRunner.swift'), 'utf8');
+  const ctlSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'ControlServer.swift'), 'utf8');
+
+  // Non-activating HUD topbar invariants
+  assert.match(glassSrc, /fullHudHeight:\s*CGFloat\s*=\s*36/);
+  assert.match(glassSrc, /miniHudHeight:\s*CGFloat\s*=\s*28/);
+  assert.match(glassSrc, /refusesFirstResponder\s*=\s*true/);
+  assert.match(glassSrc, /override var acceptsFirstResponder:\s*Bool\s*\{\s*false\s*\}/);
+  assert.match(glassSrc, /\.nonactivatingPanel/);
+  assert.match(glassSrc, /vmView\.topAnchor\.constraint\(equalTo:\s*hudBar\.bottomAnchor\)/);
+  assert.match(glassSrc, /performDrag\(with:\s*event\)/);
+
+  // RPC + stdout NDJSON event contracts & HUD/RPC transition mutual exclusion (#134, #140)
+  assert.match(runnerSrc, /case\s+"vm\.set_hud_info":/);
+  assert.match(runnerSrc, /case\s+"vm\.set_pin":/);
+  assert.match(runnerSrc, /"event":\s*"ui_action"/);
+  assert.match(runnerSrc, /"action":\s*"open_studio"/);
+  const mutexGuards = runnerSrc.match(/!self\.shuttingDown\s*&&\s*!self\.suspendInFlight\s*&&\s*!self\.pauseToggleInFlight/g) ?? [];
+  assert.ok(mutexGuards.length >= 3, `Expected unified transition mutex guard in pause/resume/suspend, found ${mutexGuards.length}`);
+  assert.match(ctlSrc, /CFBooleanGetTypeID\(\)/);
+
+  // Target vmhost binary must carry com.apple.security.virtualization entitlement
+  const entOut = execFileSync('codesign', ['-d', '--entitlements', '-', vmhostBin], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  assert.match(entOut, /com\.apple\.security\.virtualization/);
 });

@@ -59,6 +59,29 @@ export interface FolderDiffSummary {
   skippedGit: boolean;
 }
 
+export interface VmDiskSnapshotMeta {
+  snapshotId: string;
+  label: string;
+  createdAt: number;
+  diskBytes: number;
+  method: 'apfs_clonefile' | 'copy_fallback';
+  macosVersion?: string;
+  hasAuxiliaryStorage: boolean;
+  isGolden: boolean;
+}
+
+export interface FolderChangeWatchItem {
+  grantId: string;
+  mountName: string;
+  hostPath: string;
+  changedCount: number;
+  added: number;
+  modified: number;
+  deleted: number;
+  skippedGit: boolean;
+  updatedAt: number;
+}
+
 export interface HostVolumeInfo {
   name: string;
   path: string;

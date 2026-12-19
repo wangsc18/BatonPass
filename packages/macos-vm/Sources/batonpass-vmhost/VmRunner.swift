@@ -17,7 +17,12 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
   private var controlServer: ControlServer?
   private var currentState: String = "starting"
   private var currentWindowMode: VmWindowMode
+  private var isPinned: Bool = true
   private var activeFolders: [ValidatedFolderShare]
+  private var activeFolderCount: Int = 0
+  private var pendingChangeCount: Int = 0
+  private var pauseToggleInFlight = false
+  private var suspendInFlight = false
   private var sigintSource: DispatchSourceSignal?
   private var sigtermSource: DispatchSourceSignal?
   private var shuttingDown = false
@@ -38,6 +43,7 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
     self.bundleConfig = try readVmBundleConfig(vmDir: self.vmDir)
     self.currentWindowMode = initialWindowMode
     self.activeFolders = initialFolders
+    self.activeFolderCount = initialFolders.count
     super.init()
   }
 
@@ -125,12 +131,22 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
     let panelCtrl = GlassPanelController(
       title: "⬡ \(bundleConfig.name) · macOS \(bundleConfig.macosVersion)",
       initialMode: currentWindowMode,
+      initialFolderCount: activeFolderCount,
       onWindowModeChanged: { [weak self] nextMode in
         guard let self = self else { return }
         self.vmQueue.async {
           self.currentWindowMode = nextMode
           self.emitStateEvent(message: "window_mode:\(nextMode.rawValue)")
         }
+      },
+      onPinChanged: { [weak self] nextPinned in
+        guard let self = self else { return }
+        self.vmQueue.async {
+          self.isPinned = nextPinned
+        }
+      },
+      onHudAction: { [weak self] action in
+        self?.handleHudAction(action)
       }
     )
     self.panel = panelCtrl
@@ -262,7 +278,7 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
               switch result {
               case .success:
                 unlink(saveURL.path)
-                self.currentState = "running"
+                self.setState("running")
                 self.emitReady(restoredFromSavedState: true)
               case .failure(let err):
                 logStderr("resume after restore failed (\(err.localizedDescription)); cold booting")
@@ -275,7 +291,7 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
           self.coldStart(vm: vm)
         }
       } catch {
-        self.currentState = "error"
+        self.setState("error")
         JsonEmitter.shared.emit([
           "event": "error",
           "message": "Failed to initialize VM: \(error.localizedDescription)",
@@ -285,20 +301,77 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
     }
   }
 
+  private func setState(_ next: String) {
+    currentState = next
+    panel?.updateState(next)
+  }
+
   private func coldStart(vm: VZVirtualMachine) {
     vm.start { [weak self] result in
       guard let self = self else { return }
       switch result {
       case .success:
-        self.currentState = "running"
+        self.setState("running")
         self.emitReady(restoredFromSavedState: false)
       case .failure(let err):
-        self.currentState = "error"
+        self.setState("error")
         JsonEmitter.shared.emit([
           "event": "error",
           "message": "VM failed to start: \(err.localizedDescription)",
         ])
         self.finishAndExit(code: 1)
+      }
+    }
+  }
+
+  private func handleHudAction(_ action: VmHudAction) {
+    switch action {
+    case .openStudio:
+      JsonEmitter.shared.emit([
+        "event": "ui_action",
+        "action": "open_studio",
+      ])
+
+    case .togglePause:
+      vmQueue.async { [weak self] in
+        guard let self = self,
+              let vm = self.vm,
+              !self.shuttingDown,
+              !self.suspendInFlight,
+              !self.pauseToggleInFlight
+        else {
+          return
+        }
+        if vm.state == .running && vm.canPause {
+          self.pauseToggleInFlight = true
+          vm.pause { result in
+            self.pauseToggleInFlight = false
+            if case .success = result {
+              self.setState("paused")
+              self.emitStateEvent(message: "paused")
+            } else if case .failure(let err) = result {
+              logStderr("HUD pause failed: \(err.localizedDescription)")
+            }
+          }
+        } else if vm.state == .paused && vm.canResume {
+          self.pauseToggleInFlight = true
+          vm.resume { result in
+            self.pauseToggleInFlight = false
+            if case .success = result {
+              self.setState("running")
+              self.emitStateEvent(message: "running")
+            } else if case .failure(let err) = result {
+              logStderr("HUD resume failed: \(err.localizedDescription)")
+            }
+          }
+        }
+      }
+
+    case .suspend:
+      executeSuspend { resp in
+        if case .failure(_, let msg) = resp {
+          logStderr("HUD suspend failed: \(msg)")
+        }
       }
     }
   }
@@ -329,13 +402,13 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
   // MARK: - VZVirtualMachineDelegate
 
   func guestDidStop(_ virtualMachine: VZVirtualMachine) {
-    currentState = "stopped"
+    setState("stopped")
     emitStateEvent(message: "guest_stopped")
     finishAndExit(code: 0)
   }
 
   func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
-    currentState = "error"
+    setState("error")
     JsonEmitter.shared.emit([
       "event": "error",
       "message": "VM stopped with error: \(error.localizedDescription)",
@@ -375,6 +448,11 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
         // Live hot-swap directory share on running guest — ZERO reboot required!
         fsDev.share = Self.buildDirectoryShare(from: validated)
         self.activeFolders = validated
+        self.activeFolderCount = validated.count
+        self.panel?.updateHud(
+          activeFolderCount: self.activeFolderCount,
+          pendingChangeCount: self.pendingChangeCount
+        )
         return .success([
           "ok": true,
           "count": validated.count,
@@ -386,8 +464,12 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
 
     case "vm.pause":
       return performAsyncVmOp { vm, done in
+        guard !self.shuttingDown && !self.suspendInFlight && !self.pauseToggleInFlight else {
+          done(.failure(code: -32003, message: "VM state transition already in progress (\(self.currentState))"))
+          return
+        }
         if vm.state == .paused {
-          self.currentState = "paused"
+          self.setState("paused")
           done(.success(["ok": true, "state": "paused"]))
           return
         }
@@ -395,10 +477,12 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
           done(.failure(code: -32003, message: "VM cannot pause in current state (\(self.currentState))"))
           return
         }
+        self.pauseToggleInFlight = true
         vm.pause { result in
+          self.pauseToggleInFlight = false
           switch result {
           case .success:
-            self.currentState = "paused"
+            self.setState("paused")
             self.emitStateEvent(message: "paused")
             done(.success(["ok": true, "state": "paused"]))
           case .failure(let err):
@@ -409,8 +493,12 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
 
     case "vm.resume":
       return performAsyncVmOp { vm, done in
+        guard !self.shuttingDown && !self.suspendInFlight && !self.pauseToggleInFlight else {
+          done(.failure(code: -32003, message: "VM state transition already in progress (\(self.currentState))"))
+          return
+        }
         if vm.state == .running {
-          self.currentState = "running"
+          self.setState("running")
           done(.success(["ok": true, "state": "running"]))
           return
         }
@@ -418,10 +506,12 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
           done(.failure(code: -32003, message: "VM cannot resume in current state (\(self.currentState))"))
           return
         }
+        self.pauseToggleInFlight = true
         vm.resume { result in
+          self.pauseToggleInFlight = false
           switch result {
           case .success:
-            self.currentState = "running"
+            self.setState("running")
             self.emitStateEvent(message: "running")
             done(.success(["ok": true, "state": "running"]))
           case .failure(let err):
@@ -434,7 +524,7 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
       return performSuspend()
 
     case "vm.stop":
-      let force = (params["force"] as? Bool) ?? false
+      let force = ControlServer.parseJsonBool(params["force"]) ?? false
       return performStop(force: force)
 
     case "vm.window_mode":
@@ -451,6 +541,43 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
       panel?.reveal()
       vmQueue.sync { self.currentWindowMode = .full }
       return .success(["ok": true, "windowMode": "full"])
+
+    case "vm.set_hud_info":
+      var nextActive: Int?
+      var nextPending: Int?
+      if let rawActive = params["activeFolderCount"], !(rawActive is NSNull) {
+        guard let parsed = ControlServer.parseJsonNonNegativeInt(rawActive) else {
+          return .failure(code: -32602, message: "vm.set_hud_info activeFolderCount must be a non-negative integer")
+        }
+        nextActive = parsed
+      }
+      if let rawPending = params["pendingChangeCount"], !(rawPending is NSNull) {
+        guard let parsed = ControlServer.parseJsonNonNegativeInt(rawPending) else {
+          return .failure(code: -32602, message: "vm.set_hud_info pendingChangeCount must be a non-negative integer")
+        }
+        nextPending = parsed
+      }
+      return vmQueue.sync {
+        if let a = nextActive { self.activeFolderCount = a }
+        if let p = nextPending { self.pendingChangeCount = p }
+        self.panel?.updateHud(
+          activeFolderCount: self.activeFolderCount,
+          pendingChangeCount: self.pendingChangeCount
+        )
+        return .success([
+          "ok": true,
+          "activeFolderCount": self.activeFolderCount,
+          "pendingChangeCount": self.pendingChangeCount,
+        ])
+      }
+
+    case "vm.set_pin":
+      guard let pinned = ControlServer.parseJsonBool(params["pinned"]) else {
+        return .failure(code: -32602, message: "vm.set_pin requires boolean params.pinned")
+      }
+      panel?.setPinned(pinned, notify: false)
+      vmQueue.sync { self.isPinned = pinned }
+      return .success(["ok": true, "pinned": pinned])
 
     default:
       return .failure(code: -32601, message: "Method not found: \(method)")
@@ -475,6 +602,9 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
       "memoryBytes": bundleConfig.memoryBytes,
       "macosVersion": bundleConfig.macosVersion,
       "windowMode": currentWindowMode.rawValue,
+      "pinned": isPinned,
+      "activeFolderCount": activeFolderCount,
+      "pendingChangeCount": pendingChangeCount,
       "folders": activeFolders.map {
         ["mountName": $0.mountName, "hostPath": $0.hostPath, "readOnly": $0.readOnly]
       },
@@ -504,14 +634,26 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
   private func performSuspend() -> RpcResponse {
     let sem = DispatchSemaphore(value: 0)
     var resp: RpcResponse = .failure(code: -32000, message: "Suspend timed out")
+    executeSuspend { result in
+      resp = result
+      sem.signal()
+    }
+    _ = sem.wait(timeout: .now() + 120)
+    return resp
+  }
 
+  private func executeSuspend(completion: @escaping (RpcResponse) -> Void) {
     vmQueue.async { [weak self] in
       guard let self = self, let vm = self.vm else {
-        resp = .failure(code: -32001, message: "VM not initialized")
-        sem.signal()
+        completion(.failure(code: -32001, message: "VM not initialized"))
         return
       }
-      self.currentState = "suspending"
+      guard !self.shuttingDown && !self.suspendInFlight && !self.pauseToggleInFlight else {
+        completion(.failure(code: -32004, message: "VM state transition already in progress (\(self.currentState))"))
+        return
+      }
+      self.suspendInFlight = true
+      self.setState("suspending")
       self.emitStateEvent(message: "saving_state")
 
       let saveBlock = {
@@ -523,33 +665,34 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
         vm.saveMachineStateTo(url: tmpSaveURL) { saveErr in
           if let saveErr = saveErr {
             unlink(tmpSaveURL.path)
-            self.currentState = vm.state == .paused ? "paused" : "running"
+            self.suspendInFlight = false
+            self.setState(vm.state == .paused ? "paused" : "running")
             self.emitStateEvent(message: "suspend_failed")
-            resp = .failure(code: -32004, message: "saveMachineStateTo failed: \(saveErr.localizedDescription)")
-            sem.signal()
+            completion(.failure(code: -32004, message: "saveMachineStateTo failed: \(saveErr.localizedDescription)"))
             return
           }
           _ = chmod(tmpSaveURL.path, 0o600)
           var existingSave = stat()
           if lstat(finalSaveURL.path, &existingSave) == 0 && (existingSave.st_mode & S_IFMT) == S_IFLNK {
             unlink(tmpSaveURL.path)
-            self.currentState = vm.state == .paused ? "paused" : "running"
+            self.suspendInFlight = false
+            self.setState(vm.state == .paused ? "paused" : "running")
             self.emitStateEvent(message: "suspend_failed")
-            resp = .failure(code: -32010, message: "Refusing to replace symlink state.vzsave")
-            sem.signal()
+            completion(.failure(code: -32010, message: "Refusing to replace symlink state.vzsave"))
             return
           }
           if rename(tmpSaveURL.path, finalSaveURL.path) != 0 {
             let err = errno
             unlink(tmpSaveURL.path)
-            resp = .failure(code: -32004, message: "Failed finalizing state.vzsave: \(String(cString: strerror(err)))")
-            sem.signal()
+            self.suspendInFlight = false
+            self.setState(vm.state == .paused ? "paused" : "running")
+            self.emitStateEvent(message: "suspend_failed")
+            completion(.failure(code: -32004, message: "Failed finalizing state.vzsave: \(String(cString: strerror(err)))"))
             return
           }
-          self.currentState = "suspended"
+          self.setState("suspended")
           self.emitStateEvent(message: "suspended")
-          resp = .success(["ok": true, "state": "suspended", "hasSavedState": true])
-          sem.signal()
+          completion(.success(["ok": true, "state": "suspended", "hasSavedState": true]))
 
           // Stop VM and exit cleanly after RPC reply flushes
           self.vmQueue.asyncAfter(deadline: .now() + 0.15) {
@@ -570,26 +713,24 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
           case .success:
             saveBlock()
           case .failure(let err):
-            self.currentState = "running"
-            resp = .failure(code: -32004, message: "Pause before suspend failed: \(err.localizedDescription)")
-            sem.signal()
+            self.suspendInFlight = false
+            self.setState("running")
+            completion(.failure(code: -32004, message: "Pause before suspend failed: \(err.localizedDescription)"))
           }
         }
       } else {
-        resp = .failure(code: -32004, message: "VM cannot suspend from state \(self.currentState)")
-        sem.signal()
+        self.suspendInFlight = false
+        self.setState(vm.state == .paused ? "paused" : "running")
+        completion(.failure(code: -32004, message: "VM cannot suspend from state \(self.currentState)"))
       }
     }
-
-    _ = sem.wait(timeout: .now() + 120)
-    return resp
   }
 
   private func performStop(force: Bool) -> RpcResponse {
     return performAsyncVmOp { vm, done in
       if force {
         guard vm.canStop else {
-          self.currentState = "stopped"
+          self.setState("stopped")
           done(.success(["ok": true, "state": "stopped", "forced": true]))
           self.vmQueue.asyncAfter(deadline: .now() + 0.1) { self.finishAndExit(code: 0) }
           return
@@ -599,7 +740,7 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
             done(.failure(code: -32005, message: "Force stop failed: \(err.localizedDescription)"))
             return
           }
-          self.currentState = "stopped"
+          self.setState("stopped")
           self.emitStateEvent(message: "force_stopped")
           done(.success(["ok": true, "state": "stopped", "forced": true]))
           self.vmQueue.asyncAfter(deadline: .now() + 0.1) { self.finishAndExit(code: 0) }
@@ -622,12 +763,13 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
               done(.failure(code: -32005, message: "Stop failed: \(err.localizedDescription)"))
               return
             }
-            self.currentState = "stopped"
+            self.setState("stopped")
             self.emitStateEvent(message: "stopped")
             done(.success(["ok": true, "state": "stopped", "forced": true]))
             self.vmQueue.asyncAfter(deadline: .now() + 0.1) { self.finishAndExit(code: 0) }
           }
         } else {
+          self.setState("stopped")
           done(.success(["ok": true, "state": "stopped"]))
           self.vmQueue.asyncAfter(deadline: .now() + 0.1) { self.finishAndExit(code: 0) }
         }

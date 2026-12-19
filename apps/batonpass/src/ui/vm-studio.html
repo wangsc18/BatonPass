@@ -147,6 +147,49 @@
           <div class="vm-ctrl-hint" id="vm-ctrl-hint">
             虚拟 macOS 运行在非激活 NSPanel 中，绝不抢宿主机焦点；支持随时冻结、挂起到磁盘释放全部内存。
           </div>
+
+          <!-- 整机干净母盘快照（APFS < 2ms CoW） -->
+          <div class="vm-snapshots-box" id="vm-snapshots-box">
+            <div class="vm-snap-head">
+              <div>
+                <h3>整机干净母盘快照（APFS &lt; 2ms）</h3>
+                <p class="vm-snap-hint" id="vm-snap-hint">APFS CoW 零增量克隆整机磁盘与配置，随时回滚至干净母盘（需先关机）。</p>
+              </div>
+            </div>
+            <div class="vm-snap-create-row">
+              <input
+                class="text-input compact"
+                id="vm-snap-label"
+                type="text"
+                maxlength="48"
+                placeholder="干净母盘"
+                aria-label="整机快照备注"
+              >
+              <label class="golden-check" for="vm-snap-golden">
+                <input id="vm-snap-golden" type="checkbox" checked>
+                <span>⭐ 黄金母盘（防裁剪）</span>
+              </label>
+              <button class="btn sky small" id="btn-vm-snap-create" type="button">📸 存为干净母盘</button>
+            </div>
+
+            <!-- 整机还原轻量确认抽屉 -->
+            <div class="diff-drawer hidden" id="vm-snap-drawer">
+              <div class="diff-head">
+                <strong id="vm-snap-drawer-title">确认还原整机母盘</strong>
+                <span class="diff-git-badge">自动保留还原前备份</span>
+              </div>
+              <div class="diff-summary" id="vm-snap-drawer-summary"></div>
+              <div class="diff-actions">
+                <button class="btn ghost small" id="btn-vm-snap-cancel" type="button">取消</button>
+                <button class="btn amber small" id="btn-vm-snap-confirm" type="button">确认还原母盘</button>
+              </div>
+            </div>
+
+            <div class="vm-snap-empty" id="vm-snap-empty">
+              尚未保存整机母盘 — 首次初始化完成并关机后，点击「📸 存为干净母盘」即可毫秒备份，后续随时一键重置。
+            </div>
+            <ul class="vm-snap-list" id="vm-snap-list"></ul>
+          </div>
         </div>
       </section>
 
@@ -154,7 +197,7 @@
       <section class="panel" aria-labelledby="sec-folders-title">
         <div class="panel-head">
           <div>
-            <h2 id="sec-folders-title">2. 共享文件夹访问控制（热生效）</h2>
+            <h2 id="sec-folders-title">2. 共享文件夹访问控制（热生效）<span class="folder-radar-summary hidden" id="folder-radar-summary"></span></h2>
             <p class="panel-desc">运行中增删或切换只读/读写立即生效（零重启），映射到虚拟 macOS 的 <code>/Volumes/My Shared Files</code>。系统盘、用户主目录、<code>~/.ssh</code>、钥匙串与浏览器数据永久硬拦截。</p>
           </div>
           <button class="btn primary" id="btn-add-folder" type="button">+ 授权文件夹</button>

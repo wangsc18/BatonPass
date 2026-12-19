@@ -5,7 +5,7 @@
  * - `bin/batonpass-vmhost` (Swift Apple `Virtualization.framework` host)
  *
  * Usage:
- *   node packages/macos-vm/scripts/build-vmhost.mjs [--no-sign]
+ *   node packages/macos-vm/scripts/build-vmhost.mjs [--no-sign] [--force] [--out-dir <path>]
  *
  * On non-macOS or non-arm64 hosts, prints an informational skip message and exits 0.
  */
@@ -18,17 +18,32 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = path.resolve(__dirname, '..');
-const binDir = path.join(pkgRoot, 'bin');
+const defaultBinDir = path.join(pkgRoot, 'bin');
 const entitlementsPath = path.join(pkgRoot, 'entitlements.plist');
 
-function parseCli(argv) {
+export function parseCli(argv) {
   let sign = true;
   let force = false;
-  for (const arg of argv) {
+  let outDir = defaultBinDir;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
     if (arg === '--no-sign') sign = false;
     else if (arg === '--force') force = true;
+    else if (arg === '--out-dir') {
+      const next = argv[++i];
+      if (!next || next.startsWith('--')) {
+        throw new Error('--out-dir requires a non-empty directory path');
+      }
+      outDir = path.resolve(next);
+    } else if (arg.startsWith('--out-dir=')) {
+      const val = arg.slice('--out-dir='.length).trim();
+      if (!val) {
+        throw new Error('--out-dir requires a non-empty directory path');
+      }
+      outDir = path.resolve(val);
+    }
   }
-  return { sign, force };
+  return { sign, force, outDir };
 }
 
 function isBinaryUpToDate(binPath, inputFiles) {
@@ -50,7 +65,7 @@ function commandExists(bin) {
   }
 }
 
-export function buildMacosVmBinaries({ sign = true, force = false } = {}) {
+export function buildMacosVmBinaries({ sign = true, force = false, outDir = defaultBinDir } = {}) {
   if (process.platform !== 'darwin' || process.arch !== 'arm64') {
     console.log(
       `[macos-vm] Skipping native Apple Virtualization build on ${process.platform}/${process.arch} (requires darwin/arm64).`,
@@ -65,11 +80,20 @@ export function buildMacosVmBinaries({ sign = true, force = false } = {}) {
     process.exit(1);
   }
 
-  fs.mkdirSync(binDir, { recursive: true });
+  const targetDir = path.resolve(outDir || defaultBinDir);
+  try {
+    const st = fs.lstatSync(targetDir);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`Refusing unsafe symlink or non-directory --out-dir: ${targetDir}`);
+    }
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') throw err;
+    fs.mkdirSync(targetDir, { recursive: true, mode: 0o755 });
+  }
 
   const buildScriptPath = fileURLToPath(import.meta.url);
   const cloneSrc = path.join(pkgRoot, 'Sources', 'batonpass-clone', 'main.c');
-  const cloneOut = path.join(binDir, 'batonpass-clone');
+  const cloneOut = path.join(targetDir, 'batonpass-clone');
   const swiftDir = path.join(pkgRoot, 'Sources', 'batonpass-vmhost');
   const swiftFiles = fs
     .readdirSync(swiftDir)
@@ -80,7 +104,7 @@ export function buildMacosVmBinaries({ sign = true, force = false } = {}) {
   if (swiftFiles.length === 0) {
     throw new Error(`No Swift source files found in ${swiftDir}`);
   }
-  const vmhostOut = path.join(binDir, 'batonpass-vmhost');
+  const vmhostOut = path.join(targetDir, 'batonpass-vmhost');
 
   const cloneUpToDate = !force && isBinaryUpToDate(cloneOut, [cloneSrc, buildScriptPath]);
   const vmhostUpToDate = !force && isBinaryUpToDate(vmhostOut, [...swiftFiles, entitlementsPath, buildScriptPath]);

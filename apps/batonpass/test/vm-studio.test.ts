@@ -87,6 +87,10 @@ test('parseVmHostNdjsonLine parses all batonpass-vmhost NDJSON events safely and
   assert.ok(errEv && errEv.event === 'error');
   assert.equal(errEv.message, 'Disk full');
 
+  const uiAct = parseVmHostNdjsonLine(JSON.stringify({ event: 'ui_action', action: 'open_studio' }));
+  assert.deepEqual(uiAct, { event: 'ui_action', action: 'open_studio' });
+  assert.equal(parseVmHostNdjsonLine(JSON.stringify({ event: 'ui_action', action: 'unknown' })), null);
+
   // Non-JSON, malformed, or unknown events return null without throwing
   assert.equal(parseVmHostNdjsonLine(''), null);
   assert.equal(parseVmHostNdjsonLine('[debug] noisy log line'), null);
@@ -197,7 +201,7 @@ test('computeVmActionAvailability, buildVmRpcRequestLine, and resolveVmBinaryPat
   assert.equal(running.canStop, true);
   assert.equal(running.canSwitchWindowMode, true);
 
-  // Installed & suspended -> canStart (resume from saved state) enabled
+  // Installed & suspended -> canStart (resume from saved state) enabled, canSnapshotVm locked
   const suspended = computeVmActionAvailability({
     state: 'suspended',
     hasSavedState: true,
@@ -207,6 +211,28 @@ test('computeVmActionAvailability, buildVmRpcRequestLine, and resolveVmBinaryPat
   });
   assert.equal(suspended.canStart, true);
   assert.equal(suspended.canPause, false);
+  assert.equal(suspended.canSnapshotVm, false, 'Suspended VM with state.vzsave must not allow disk snapshot');
+
+  // Installed & cleanly stopped (no state.vzsave) -> canSnapshotVm enabled (#134)
+  const stoppedClean = computeVmActionAvailability({
+    state: 'stopped',
+    hasSavedState: false,
+    vmHostBinaryReady: true,
+    virtualizationSupported: true,
+    hasInstalledImage: true,
+  });
+  assert.equal(stoppedClean.canStart, true);
+  assert.equal(stoppedClean.canSnapshotVm, true);
+
+  // Installed & stopped WITH stray state.vzsave -> canSnapshotVm locked
+  const stoppedWithSave = computeVmActionAvailability({
+    state: 'stopped',
+    hasSavedState: true,
+    vmHostBinaryReady: true,
+    virtualizationSupported: true,
+    hasInstalledImage: true,
+  });
+  assert.equal(stoppedWithSave.canSnapshotVm, false);
 
   // Missing binary or unsupported host -> cannot install or start
   const noBin = computeVmActionAvailability({
@@ -301,8 +327,12 @@ test('VM Studio enforces protocol-scheme whitelist, strict CSP, env-only VM toke
 
   // 4. SeatManager (BatonPassBackend exposed to MCP) MUST NEVER expose VM or folder-grant methods!
   const seatMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'seat-manager.ts'), 'utf8');
-  assert.ok(!/FolderGrantStore|ApfsFolderTimeMachine|VmManager|vm\.set_folders|startInstall/.test(seatMgrSrc),
-    'SeatManager / MCP backend must have ZERO VM or folder-grant exposure');
+  assert.ok(
+    !/FolderGrantStore|ApfsFolderTimeMachine|VmDiskSnapshotManager|SharedFolderChangeRadar|VmManager|vm\.set_folders|vm\.snapshot_|startInstall/.test(
+      seatMgrSrc,
+    ),
+    'SeatManager / MCP backend must have ZERO VM or folder-grant exposure',
+  );
 
   // 5. index.ts initializes VmManager and shuts it down cleanly before exit/relaunch
   const indexSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'index.ts'), 'utf8');
@@ -517,6 +547,35 @@ test('VM Studio opens strictly above Glass/Mini-HUD (modal-panel) and exposes ad
   const studioHtml = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'vm-studio.html'), 'utf8');
   assert.match(studioHtml, /id="cfg-disk-input"[\s\S]*?min="24"[\s\S]*?max="512"/);
   assert.match(studioHtml, /id="vm-disk-warning"/);
+
+  // #134 Whole-VM golden snapshots, folder change radar, HUD sync & backward-compatible UI guards
+  assert.match(vmMgrSrc, /new VmDiskSnapshotManager\(/);
+  assert.match(vmMgrSrc, /new SharedFolderChangeRadar\(/);
+  assert.match(vmMgrSrc, /case 'vm\.snapshot_create':/);
+  assert.match(vmMgrSrc, /case 'vm\.snapshot_restore':/);
+  assert.match(vmMgrSrc, /case 'vm\.snapshot_delete':/);
+  assert.match(vmMgrSrc, /sendVmRpc\('vm\.set_hud_info'/);
+  assert.match(vmMgrSrc, /ev\.event === 'ui_action'/);
+  assert.match(vmMgrSrc, /this\.folderRadar\.stopAll\(\)/);
+  assert.match(vmMgrSrc, /private vmSnapshotBusy = false;/);
+  assert.ok(
+    (vmMgrSrc.match(/if \(this\.vmSnapshotBusy\)/g) ?? []).length >= 7,
+    'vmSnapshotBusy must mutually exclude setStorageDir, setVmConfig, startInstall, startVm, and snapshot create/restore/delete (#140)',
+  );
+
+  const studioJs = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'vm-studio.js'), 'utf8');
+  assert.match(studioHtml, /id="vm-snapshots-box"/);
+  assert.match(studioHtml, /id="btn-vm-snap-create"/);
+  assert.match(studioHtml, /id="vm-snap-drawer"/);
+  assert.match(studioHtml, /id="folder-radar-summary"/);
+  assert.match(studioJs, /Array\.isArray\(payload\.vmSnapshots\)/);
+  assert.match(studioJs, /Array\.isArray\(payload\.folderChanges\)/);
+  assert.match(studioJs, /folder-change-pill/);
+  assert.ok(!/innerHTML/i.test(studioJs), 'vm-studio.js must never use innerHTML');
+
+  const glassJs = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.js'), 'utf8');
+  assert.match(glassJs, /vmFolderChangedCount/);
+  assert.match(glassJs, /🖥 macOS · \$\{changed\}/);
 
   const clampedNan = validateVmCustomConfig(
     { cpuCount: Number.NaN, memoryGb: Number.POSITIVE_INFINITY, diskGb: 'evil' },
