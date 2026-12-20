@@ -15,8 +15,10 @@ import type {
 } from '@batonpass/protocol';
 import { BatonPassIpcClient, BatonPassIpcServer } from '@batonpass/core';
 import {
+  diffVmTextSnapshots,
   formatVmActionSubtitle,
   normalizeOverlayCoord,
+  normalizeOverlayRect,
   sanitizeFolderChangesForAgent,
   sanitizeOverlayText,
   toSanitizedSharedFolderViews,
@@ -31,7 +33,10 @@ const appRoot = path.resolve(__dirname, '..');
 function makeTestHarness(opts?: {
   initialVmState?: VmLifecycleState;
   holdTimeoutMs?: number;
+  hoverBrakeTimeoutMs?: number;
+  ghostPreviewMs?: number;
   callGuest?: (method: string, params: Record<string, unknown>, timeoutMs: number) => Promise<Record<string, unknown>>;
+  onOverlayEvent?: (payload: VmAgentOverlayPayload) => void;
 }) {
   let vmState: VmLifecycleState = opts?.initialVmState ?? 'stopped';
   const folders: SharedFolderGrant[] = [
@@ -127,6 +132,8 @@ function makeTestHarness(opts?: {
   const controller = new VmAgentController({
     principalId: 'agent-main',
     holdTimeoutMs: opts?.holdTimeoutMs ?? 5_000,
+    ...(opts?.hoverBrakeTimeoutMs !== undefined ? { hoverBrakeTimeoutMs: opts.hoverBrakeTimeoutMs } : {}),
+    ...(opts?.ghostPreviewMs !== undefined ? { ghostPreviewMs: opts.ghostPreviewMs } : {}),
     getVmState: () => vmState,
     getEnabledFolders: () => folders.filter((f) => f.enabled),
     getFolderChanges: () => folderChanges,
@@ -137,6 +144,7 @@ function makeTestHarness(opts?: {
     onHoldResolved: (tx) => {
       holdsResolved.push(tx);
     },
+    ...(opts?.onOverlayEvent ? { onOverlayEvent: opts.onOverlayEvent } : {}),
   });
 
   return {
@@ -328,11 +336,14 @@ test('VmAgentController enforces FloorArbiter privacy blinding, post-RPC takeove
 
 test('VmAgentController enforces vm.act idempotency, bounds, and guest error mapping (#181)', async () => {
   let failMode: string | null = null;
-  let calls = 0;
+  let actCalls = 0;
+  let probeCalls = 0;
   const h = makeTestHarness({
     initialVmState: 'running',
+    ghostPreviewMs: 0,
     callGuest: async (method) => {
-      calls += 1;
+      if (method === 'guest.probe_point') probeCalls += 1;
+      if (method === 'guest.act') actCalls += 1;
       if (failMode) throw new Error(failMode);
       return { ok: true, method };
     },
@@ -344,7 +355,7 @@ test('VmAgentController enforces vm.act idempotency, bounds, and guest error map
   });
   const ep = h.controller.getFloorSnapshot().epoch;
 
-  // Idempotent replay caches result without re-calling guest
+  // Idempotent replay caches result without re-calling guest.probe_point or guest.act
   const first = await h.controller.vmAct('agent-main', {
     epoch: ep,
     idempotencyKey: 'k-click-1',
@@ -352,7 +363,8 @@ test('VmAgentController enforces vm.act idempotency, bounds, and guest error map
   });
   assert.equal(first.ok, true);
   assert.equal(first.replayedFromCache, undefined);
-  assert.equal(calls, 1);
+  assert.equal(probeCalls, 1);
+  assert.equal(actCalls, 1);
 
   const replay = await h.controller.vmAct('agent-main', {
     epoch: ep,
@@ -361,7 +373,8 @@ test('VmAgentController enforces vm.act idempotency, bounds, and guest error map
   });
   assert.equal(replay.ok, true);
   assert.equal(replay.replayedFromCache, true);
-  assert.equal(calls, 1, 'Idempotent replay must NOT re-dispatch guest.act');
+  assert.equal(probeCalls, 1, 'Idempotent replay must NOT re-probe guest');
+  assert.equal(actCalls, 1, 'Idempotent replay must NOT re-dispatch guest.act');
 
   // Same key + different payload -> IDEMPOTENCY_CONFLICT
   const conflict = await h.controller.vmAct('agent-main', {
@@ -567,7 +580,7 @@ test('VmAgentController enforces vm.exec ALLOW / DENY / HOLD Commit Card approva
   assert.equal(rejectedRes.code, 'APPROVAL_REJECTED');
   assert.equal(h.guestCalls.length, callsBeforeReject);
 
-  // 5. HOLD -> Human clicks Takeover while held -> synchronously cancelled (APPROVAL_CANCELLED)
+  // 5. HOLD -> Human clicks Takeover while held -> synchronously cancelled (APPROVAL_CANCELLED_TAKEOVER)
   const callsBeforeCancel = h.guestCalls.length;
   const cancelPromise = h.controller.vmExec('agent-main', {
     epoch: ep,
@@ -579,7 +592,7 @@ test('VmAgentController enforces vm.exec ALLOW / DENY / HOLD Commit Card approva
   assert.equal(h.controller.hasActiveHold(), false);
   const cancelledRes = await cancelPromise;
   assert.equal(cancelledRes.ok, false);
-  assert.equal(cancelledRes.code, 'APPROVAL_CANCELLED');
+  assert.equal(cancelledRes.code, 'APPROVAL_CANCELLED_TAKEOVER');
   assert.equal(h.guestCalls.length, callsBeforeCancel);
 
   // 6. HOLD -> Timeout
@@ -1067,7 +1080,7 @@ test('VmAgentController emits normalized sanitized vm.agent_overlay trails, clea
   controller.beginHumanTakeover();
   const resAfterTakeover = await holdExec;
   assert.equal(resAfterTakeover.ok, false);
-  assert.equal(resAfterTakeover.code, 'APPROVAL_CANCELLED');
+  assert.equal(resAfterTakeover.code, 'APPROVAL_CANCELLED_TAKEOVER');
   const lastOverlay = overlays[overlays.length - 1];
   assert.deepEqual(lastOverlay, { visible: false, clear: true, kind: 'clear' });
 
@@ -1138,4 +1151,738 @@ test('VmAgentController emits normalized sanitized vm.agent_overlay trails, clea
   assert.equal(raceCtrl.getFloorSnapshot().canAgentObserve, false);
   assert.equal(raceCtrl.getFloorSnapshot().epoch, secondHuman.epoch);
   assert.equal(raceOverlays[raceOverlays.length - 1]?.clear, true);
+});
+
+test('Semantic VmHumanDelta diffs visible text controls, enforces password/secret redaction & 12-item cap, and pins human edits (#211)', async () => {
+  // 1. Pure diffVmTextSnapshots unit tests (redaction, cleared fields, inline secrets, cap)
+  const manyBefore = Array.from({ length: 15 }, (_, i) => ({
+    appName: 'Notes',
+    role: 'AXTextField',
+    label: `Field ${i}`,
+    value: `old-${i}`,
+  }));
+  const manyAfter = Array.from({ length: 15 }, (_, i) => ({
+    appName: 'Notes',
+    role: 'AXTextField',
+    label: `Field ${i}`,
+    value: `new-${i}`,
+  }));
+  const capped = diffVmTextSnapshots(manyBefore, manyAfter);
+  assert.equal(capped.textChanges.length, 12, 'textChanges must be strictly capped at 12 items');
+  assert.equal(capped.privacyRedacted, false);
+
+  const sensitiveDiff = diffVmTextSnapshots(
+    [
+      { appName: 'Mail', role: 'AXTextField', label: 'Subject', value: 'Draft v1' },
+      { appName: 'Mail', role: 'AXTextField', label: 'CC', value: 'alice@example.com' },
+      { appName: 'Mail', role: 'AXSecureTextField', label: 'Password', value: 'hunter2-secret' },
+      { appName: 'Keychain Access', role: 'AXTextField', label: 'Account', value: 'root-key-value' },
+    ],
+    [
+      {
+        appName: 'Mail',
+        role: 'AXTextField',
+        label: 'Subject',
+        value: 'Final v2 token=sk-live1234567890abcd',
+      },
+      { appName: 'Mail', role: 'AXSecureTextField', label: 'Password', value: 'hunter3-new-secret' },
+      { appName: 'Safari', role: 'AXTextField', label: '验证码', value: '654321' },
+    ],
+    [
+      {
+        mountName: 'demo-repo',
+        guestPath: '/Volumes/My Shared Files/demo-repo',
+        changedCount: 2,
+        added: 1,
+        modified: 1,
+        deleted: 0,
+        skippedGit: true,
+        updatedAt: Date.now(),
+      },
+    ],
+  );
+  assert.equal(sensitiveDiff.privacyRedacted, true);
+  assert.equal(sensitiveDiff.textChanges.length, 2, 'Subject changed + CC cleared; sensitive fields excluded');
+  const subjectCh = sensitiveDiff.textChanges.find((c) => c.label === 'Subject');
+  assert.ok(subjectCh);
+  assert.equal(subjectCh!.beforeValue, 'Draft v1');
+  assert.ok(subjectCh!.afterValue.includes('[REDACTED]'));
+  const ccCh = sensitiveDiff.textChanges.find((c) => c.label === 'CC');
+  assert.ok(ccCh && ccCh.beforeValue === 'alice@example.com' && ccCh.afterValue === '');
+  const diffStr = JSON.stringify(sensitiveDiff);
+  assert.ok(!diffStr.includes('hunter2-secret'));
+  assert.ok(!diffStr.includes('hunter3-new-secret'));
+  assert.ok(!diffStr.includes('root-key-value'));
+  assert.ok(!diffStr.includes('654321'));
+  assert.ok(!diffStr.includes('sk-live1234567890abcd'));
+  assert.ok(
+    sensitiveDiff.pinnedHumanEdits.some((p) => p.includes('[Mail] Subject:')),
+    'pinnedHumanEdits must include changed text control',
+  );
+  assert.ok(
+    sensitiveDiff.pinnedHumanEdits.some((p) => p.includes('/Volumes/My Shared Files/demo-repo')),
+    'pinnedHumanEdits must include shared folder guestPath changes',
+  );
+
+  // 2. End-to-end VmAgentController semantic VmHumanDelta across vmObserve -> takeover -> handoff -> ack
+  let phase: 'before' | 'after' = 'before';
+  const observeWants: unknown[] = [];
+  const h = makeTestHarness({
+    initialVmState: 'running',
+    callGuest: async (method, params) => {
+      if (method === 'guest.observe') {
+        observeWants.push(params.want);
+        if (phase === 'before') {
+          return {
+            displaySize: { width: 1440, height: 900, scale: 2 },
+            apps: [{ name: 'Mail', pid: 300, active: true, hidden: false }],
+            windows: [
+              {
+                windowId: 1,
+                ownerName: 'Mail',
+                ownerPid: 300,
+                title: 'Compose',
+                bounds: { x: 0, y: 0, width: 900, height: 600 },
+                isOnScreen: true,
+                layer: 0,
+              },
+            ],
+            focusedElement: {
+              appName: 'Mail',
+              role: 'AXTextField',
+              label: 'To',
+              value: 'bob@example.com',
+            },
+            textSnapshot: [
+              { appName: 'Mail', role: 'AXTextField', label: 'To', value: 'bob@example.com' },
+              { appName: 'Mail', role: 'AXTextArea', label: 'Body', value: 'Hello Bob' },
+              { appName: 'Mail', role: 'AXSecureTextField', label: 'SMTP Password', value: 'very-secret-pw' },
+            ],
+          };
+        }
+        return {
+          displaySize: { width: 1440, height: 900, scale: 2 },
+          apps: [{ name: 'Mail', pid: 300, active: true, hidden: false }],
+          windows: [
+            {
+              windowId: 1,
+              ownerName: 'Mail',
+              ownerPid: 300,
+              title: 'Compose',
+              bounds: { x: 0, y: 0, width: 900, height: 600 },
+              isOnScreen: true,
+              layer: 0,
+            },
+          ],
+          focusedElement: {
+            appName: 'Mail',
+            role: 'AXTextArea',
+            label: 'Body',
+            value: 'Hello Bob, updated by human!',
+          },
+          textSnapshot: [
+            { appName: 'Mail', role: 'AXTextField', label: 'To', value: 'bob@example.com' },
+            { appName: 'Mail', role: 'AXTextArea', label: 'Body', value: 'Hello Bob, updated by human!' },
+            { appName: 'Mail', role: 'AXSecureTextField', label: 'SMTP Password', value: 'human-changed-pw' },
+          ],
+        };
+      }
+      return { ok: true };
+    },
+  });
+  h.controller.onVmStartedFresh();
+  h.controller.handleGuestAgentEvent({
+    connected: true,
+    permissions: { accessibility: true, screenRecording: true },
+    displaySize: { width: 1440, height: 900, scale: 2 },
+  });
+
+  // Agent observes (even without explicitly passing 'focused'!) -> primes pre-takeover baseline
+  const obsBefore = await h.controller.vmObserve('agent-main', { want: ['apps'] });
+  assert.ok(Array.isArray(observeWants[0]) && (observeWants[0] as string[]).includes('focused'));
+  assert.equal(obsBefore.focusedElement?.label, 'To');
+  assert.equal(obsBefore.privacyRedacted, true);
+  assert.ok(!JSON.stringify(obsBefore).includes('very-secret-pw'));
+
+  // Human takes over -> edits Body & SMTP Password while blinded -> clicks Handoff
+  h.controller.beginHumanTakeover();
+  phase = 'after';
+  const { delta } = await h.controller.completeHumanHandoff();
+  assert.equal(delta.beforeFocused?.label, 'To');
+  assert.equal(delta.afterFocused?.label, 'Body');
+  assert.equal(delta.textChanges?.length, 1);
+  assert.equal(delta.textChanges?.[0]?.label, 'Body');
+  assert.equal(delta.textChanges?.[0]?.beforeValue, 'Hello Bob');
+  assert.equal(delta.textChanges?.[0]?.afterValue, 'Hello Bob, updated by human!');
+  assert.equal(delta.privacyRedacted, true);
+  assert.match(delta.summary, /界面文本改动 1 处/);
+  assert.ok(delta.pinnedHumanEdits?.some((s) => s.includes('[Mail] Body:')));
+  assert.ok(!JSON.stringify(delta).includes('very-secret-pw'));
+  assert.ok(!JSON.stringify(delta).includes('human-changed-pw'));
+
+  const ack = await h.controller.vmFloorAckDelta('agent-main', { deltaVersion: delta.deltaVersion });
+  assert.equal(ack.ok, true);
+  assert.equal(h.controller.getPendingVmDelta(), null);
+
+  // 3. Audit #218 regression: privacyRedacted MUST NOT stay sticky across subsequent normal observations/handoffs,
+  //    and obs.focusedElement === null MUST clear cached lastFocusedElement!
+  let cleanPhase: 'clean_before' | 'clean_after_null' | 'clean_next' = 'clean_before';
+  const cleanH = makeTestHarness({
+    initialVmState: 'running',
+    callGuest: async (method) => {
+      if (method === 'guest.observe') {
+        if (cleanPhase === 'clean_before') {
+          return {
+            apps: [{ name: 'Safari', pid: 400, active: true, hidden: false }],
+            windows: [],
+            focusedElement: { appName: 'Safari', role: 'AXSecureTextField', label: 'Password', value: 'sec1' },
+            textSnapshot: [{ appName: 'Safari', role: 'AXSecureTextField', label: 'Password', value: 'sec1' }],
+          };
+        }
+        if (cleanPhase === 'clean_after_null') {
+          return {
+            apps: [{ name: 'Notes', pid: 401, active: true, hidden: false }],
+            windows: [],
+            focusedElement: null,
+            textSnapshot: [{ appName: 'Notes', role: 'AXTextArea', label: 'Note', value: 'hello plain' }],
+          };
+        }
+        return {
+          apps: [{ name: 'Notes', pid: 401, active: true, hidden: false }],
+          windows: [],
+          focusedElement: { appName: 'Notes', role: 'AXTextArea', label: 'Note', value: 'hello plain 2' },
+          textSnapshot: [{ appName: 'Notes', role: 'AXTextArea', label: 'Note', value: 'hello plain 2' }],
+        };
+      }
+      return { ok: true };
+    },
+  });
+  cleanH.controller.onVmStartedFresh();
+  cleanH.controller.handleGuestAgentEvent({
+    connected: true,
+    permissions: { accessibility: true, screenRecording: true },
+  });
+  // First observe hits password field -> privacyRedacted=true
+  const sensitiveObs = await cleanH.controller.vmObserve('agent-main', { want: ['apps'] });
+  assert.equal(sensitiveObs.privacyRedacted, true);
+  // Second observe on plain Notes with focusedElement: null -> resets privacyRedacted & clears focusedElement
+  cleanPhase = 'clean_after_null';
+  const plainObs = await cleanH.controller.vmObserve('agent-main', { want: ['apps'] });
+  assert.equal(plainObs.privacyRedacted, undefined);
+  assert.equal(plainObs.focusedElement, null);
+  // Takeover & handoff on plain Notes -> delta.privacyRedacted MUST be false and beforeFocused MUST be null!
+  cleanH.controller.beginHumanTakeover();
+  cleanPhase = 'clean_next';
+  const { delta: cleanDelta } = await cleanH.controller.completeHumanHandoff();
+  assert.equal(cleanDelta.privacyRedacted, false);
+  assert.equal(cleanDelta.beforeFocused, null);
+  assert.equal(cleanDelta.afterFocused?.label, 'Note');
+  // Next handoff returning focusedElement: null MUST clear lastFocusedElement so a following takeover sees null
+  await cleanH.controller.vmFloorAckDelta('agent-main', { deltaVersion: cleanDelta.deltaVersion });
+  cleanH.controller.beginHumanTakeover();
+  cleanPhase = 'clean_after_null';
+  const { delta: nullFocusDelta } = await cleanH.controller.completeHumanHandoff();
+  assert.equal(nullFocusDelta.afterFocused, null);
+  await cleanH.controller.vmFloorAckDelta('agent-main', { deltaVersion: nullFocusDelta.deltaVersion });
+  cleanH.controller.beginHumanTakeover();
+  cleanPhase = 'clean_next';
+  const { delta: afterNullDelta } = await cleanH.controller.completeHumanHandoff();
+  assert.equal(afterNullDelta.beforeFocused, null, 'focusedElement: null during handoff must clear cached lastFocusedElement');
+});
+
+test('Hover soft-brake yields/resumes/aborts/times out cleanly and 200ms ghost preview is interruptible (#211)', async () => {
+  const overlays: VmAgentOverlayPayload[] = [];
+  let actCount = 0;
+  let probeCount = 0;
+
+  const h = makeTestHarness({
+    initialVmState: 'running',
+    hoverBrakeTimeoutMs: 5_000,
+    ghostPreviewMs: 80,
+    onOverlayEvent: (p) => overlays.push(p),
+    callGuest: async (method) => {
+      if (method === 'guest.probe_point') {
+        probeCount += 1;
+        return { found: false };
+      }
+      if (method === 'guest.act') {
+        actCount += 1;
+        return { ok: true };
+      }
+      return { ok: true };
+    },
+  });
+  h.controller.onVmStartedFresh();
+  h.controller.handleGuestAgentEvent({
+    connected: true,
+    permissions: { accessibility: true, screenRecording: true },
+    displaySize: { width: 1440, height: 900, scale: 2 },
+  });
+  const ep = h.controller.getFloorSnapshot().epoch;
+
+  // 1. Hover soft-brake active -> vmAct yields until mouse leaves, then completes click
+  overlays.length = 0;
+  h.controller.setHoverBrake(true);
+  assert.equal(h.controller.isHoverBrakeActive(), true);
+  assert.ok(overlays.some((o) => o.visible && o.hoverBrake === true));
+
+  const yieldedClick = h.controller.vmAct('agent-main', {
+    epoch: ep,
+    idempotencyKey: 'brake-resume-1',
+    action: { kind: 'click', x: 720, y: 450 },
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(probeCount, 0, 'Must NOT probe guest while hover soft-brake is active');
+  assert.equal(actCount, 0, 'Must NOT click while hover soft-brake is active');
+
+  h.controller.setHoverBrake(false);
+  assert.equal(h.controller.isHoverBrakeActive(), false);
+  const resumedRes = await yieldedClick;
+  assert.equal(resumedRes.ok, true);
+  assert.equal(actCount, 1);
+  assert.ok(
+    overlays.some((o) => o.visible && o.preview === true && o.nx === 0.5 && o.ny === 0.5),
+    'Ghost preview overlay must be emitted before landing click',
+  );
+
+  // 2. Hover soft-brake interrupted by human takeover -> immediate HUMAN_TAKEOVER_ACTIVE, zero clicks
+  actCount = 0;
+  h.controller.setHoverBrake(true);
+  const takeoverDuringBrake = h.controller.vmAct('agent-main', {
+    epoch: ep,
+    idempotencyKey: 'brake-takeover-1',
+    action: { kind: 'click', x: 100, y: 100 },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  h.controller.beginHumanTakeover();
+  const brakeTakeoverRes = await takeoverDuringBrake;
+  assert.equal(brakeTakeoverRes.ok, false);
+  assert.equal(brakeTakeoverRes.code, 'HUMAN_TAKEOVER_ACTIVE');
+  assert.equal(actCount, 0);
+
+  // 3. Human takeover during 200ms ghost preview -> immediate HUMAN_TAKEOVER_ACTIVE, zero clicks
+  h.controller.onVmStartedFresh();
+  h.controller.handleGuestAgentEvent({
+    connected: true,
+    permissions: { accessibility: true, screenRecording: true },
+    displaySize: { width: 1440, height: 900, scale: 2 },
+  });
+  const ep2 = h.controller.getFloorSnapshot().epoch;
+  actCount = 0;
+  overlays.length = 0;
+  const previewClick = h.controller.vmAct('agent-main', {
+    epoch: ep2,
+    idempotencyKey: 'preview-takeover-1',
+    action: { kind: 'click', x: 360, y: 450 },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(overlays.some((o) => o.preview === true), 'Ghost preview should be visible before takeover');
+  h.controller.beginHumanTakeover();
+  const previewTakeoverRes = await previewClick;
+  assert.equal(previewTakeoverRes.ok, false);
+  assert.equal(previewTakeoverRes.code, 'HUMAN_TAKEOVER_ACTIVE');
+  assert.equal(actCount, 0, 'Takeover during ghost preview must abort BEFORE guest.act');
+
+  // 4. Hover brake activated mid-ghost-preview pauses until cleared, then executes
+  h.controller.onVmStartedFresh();
+  h.controller.handleGuestAgentEvent({
+    connected: true,
+    permissions: { accessibility: true, screenRecording: true },
+    displaySize: { width: 1440, height: 900, scale: 2 },
+  });
+  const ep3 = h.controller.getFloorSnapshot().epoch;
+  actCount = 0;
+  const midBrakeDrag = h.controller.vmAct('agent-main', {
+    epoch: ep3,
+    idempotencyKey: 'preview-brake-drag-1',
+    action: { kind: 'drag', fromX: 100, fromY: 100, toX: 500, toY: 500 },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  h.controller.setHoverBrake(true);
+  await new Promise((r) => setTimeout(r, 90));
+  assert.equal(actCount, 0, 'Hover brake mid-preview must hold drag until mouse leaves');
+  h.controller.setHoverBrake(false);
+  const dragRes = await midBrakeDrag;
+  assert.equal(dragRes.ok, true);
+  assert.equal(actCount, 1);
+
+  // 5. Hover soft-brake timeout fails closed with ACTION_BLOCKED
+  const shortBrake = makeTestHarness({
+    initialVmState: 'running',
+    hoverBrakeTimeoutMs: 50,
+    ghostPreviewMs: 0,
+  });
+  shortBrake.controller.onVmStartedFresh();
+  shortBrake.controller.handleGuestAgentEvent({
+    connected: true,
+    permissions: { accessibility: true, screenRecording: true },
+  });
+  shortBrake.controller.setHoverBrake(true);
+  const timeoutRes = await shortBrake.controller.vmAct('agent-main', {
+    epoch: shortBrake.controller.getFloorSnapshot().epoch,
+    idempotencyKey: 'brake-timeout-1',
+    action: { kind: 'click', x: 50, y: 50 },
+  });
+  assert.equal(timeoutRes.ok, false);
+  assert.equal(timeoutRes.code, 'ACTION_BLOCKED');
+  assert.equal(shortBrake.guestCalls.length, 0);
+});
+
+test('Stage A native macOS click gate: probe -> ALLOW/HOLD spotlight -> approve/reject/takeover/timeout, legacy degrade & Wave 1 invariants (#211)', async () => {
+  // 1. normalizeOverlayRect checks (including strict nx+nw <= 1 & ny+nh <= 1 rounding guard for Swift AgentOverlayUpdate)
+  assert.deepEqual(
+    normalizeOverlayRect({ x: 1080, y: 90, width: 144, height: 45 }, { width: 1440, height: 900, scale: 2 }),
+    { nx: 0.75, ny: 0.1, nw: 0.1, nh: 0.05 },
+  );
+  const edgeRect = normalizeOverlayRect(
+    { x: 720.072, y: 450.045, width: 719.928, height: 449.955 },
+    { width: 1440, height: 900, scale: 2 },
+  );
+  assert.ok(edgeRect && edgeRect.nx + edgeRect.nw <= 1 && edgeRect.ny + edgeRect.nh <= 1);
+  assert.equal(normalizeOverlayRect({ x: 0, y: 0, width: 0, height: 20 }, { width: 1440, height: 900, scale: 2 }), undefined);
+  assert.equal(normalizeOverlayRect({ x: 10, y: 10, width: 20, height: 20 }, undefined), undefined);
+
+  // 2. Stage A probe scenarios
+  let nextProbe: Record<string, unknown> | Error = { found: false };
+  let actDispatches = 0;
+  const overlays: VmAgentOverlayPayload[] = [];
+  const h = makeTestHarness({
+    initialVmState: 'running',
+    holdTimeoutMs: 5_000,
+    ghostPreviewMs: 0,
+    onOverlayEvent: (p) => overlays.push(p),
+    callGuest: async (method) => {
+      if (method === 'guest.probe_point') {
+        if (nextProbe instanceof Error) throw nextProbe;
+        return nextProbe;
+      }
+      if (method === 'guest.act') {
+        actDispatches += 1;
+        return { ok: true };
+      }
+      return { ok: true };
+    },
+  });
+  h.controller.onVmStartedFresh();
+  h.controller.handleGuestAgentEvent({
+    connected: true,
+    permissions: { accessibility: true, screenRecording: true },
+    displaySize: { width: 1440, height: 900, scale: 2 },
+  });
+  const ep = h.controller.getFloorSnapshot().epoch;
+
+  // 2a. Safe everyday control (Calculator digit "7") -> ALLOW, zero HOLD
+  nextProbe = {
+    found: true,
+    role: 'AXButton',
+    label: '7',
+    appName: 'Calculator',
+    bundleId: 'com.apple.calculator',
+    bounds: { x: 100, y: 200, width: 60, height: 40 },
+  };
+  const safeRes = await h.controller.vmAct('agent-main', {
+    epoch: ep,
+    idempotencyKey: 'gui-allow-1',
+    action: { kind: 'click', x: 130, y: 220 },
+  });
+  assert.equal(safeRes.ok, true);
+  assert.equal(safeRes.decision, 'ALLOW');
+  assert.equal(h.holdsCreated.length, 0);
+  assert.equal(actDispatches, 1);
+
+  // 2b. High-risk button ("发送" in Mail) -> HOLD + Spotlight targetRect -> Human approves -> clears spotlight & executes!
+  overlays.length = 0;
+  nextProbe = {
+    found: true,
+    role: 'AXButton',
+    label: '发送',
+    appName: 'Mail',
+    bundleId: 'com.apple.mail',
+    bounds: { x: 1080, y: 90, width: 144, height: 45 },
+  };
+  const approvePromise = h.controller.vmAct('agent-main', {
+    epoch: ep,
+    idempotencyKey: 'gui-hold-approve',
+    action: { kind: 'click', x: 1152, y: 112 },
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.holdsCreated.length, 1);
+  const { tx: holdTx, nonce: holdNonce } = h.holdsCreated[0]!;
+  assert.equal(holdTx.target.method, 'GUI_CLICK');
+  assert.equal(holdTx.target.operationId, 'vm.gui_click');
+  assert.equal(holdTx.businessFields.controlLabel, '发送');
+  assert.equal(holdTx.businessFields.appName, 'Mail');
+  const spotlightEv = overlays.find((o) => o.spotlight === true);
+  assert.ok(spotlightEv, 'HOLD must emit spotlight: true overlay');
+  assert.deepEqual(spotlightEv!.targetRect, { nx: 0.75, ny: 0.1, nw: 0.1, nh: 0.05 });
+  // Hover brake must NOT arm while active HOLD spotlight is up
+  h.controller.setHoverBrake(true);
+  assert.equal(h.controller.isHoverBrakeActive(), false);
+
+  const approveDecision = h.controller.approvalManager.resolveDecision({
+    txId: holdTx.txId,
+    decision: 'approve',
+    expectedBusinessFields: holdTx.businessFields,
+    expectedPolicyVersion: holdTx.policyVersion,
+    trustedUiNonce: holdNonce,
+    expectedTarget: {
+      origin: holdTx.target.origin,
+      method: holdTx.target.method,
+      pathname: holdTx.target.pathname,
+    },
+    expectedSeatInstanceId: holdTx.seatInstanceId,
+    expectedEpoch: holdTx.epoch,
+    expectedDocGen: holdTx.docGen,
+  });
+  assert.equal(approveDecision.ok, true);
+
+  const approvedRes = await approvePromise;
+  assert.equal(approvedRes.ok, true);
+  assert.equal(approvedRes.decision, 'HOLD');
+  assert.equal(approvedRes.approvalTxId, holdTx.txId);
+  assert.equal(actDispatches, 2);
+  assert.equal(h.controller.getOutbox(holdTx.txId, 'agent-main')?.deliveryOutcome, 'delivered');
+  assert.ok(
+    overlays.some((o) => o.spotlight === false),
+    'Approving HOLD must clear spotlight overlay',
+  );
+
+  // 2c. High-risk button ("Delete") -> HOLD -> Human rejects -> APPROVAL_DENIED, clears spotlight, zero click!
+  overlays.length = 0;
+  nextProbe = {
+    found: true,
+    role: 'AXButton',
+    label: 'Delete',
+    appName: 'Finder',
+    bundleId: 'com.apple.finder',
+    bounds: { x: 500, y: 400, width: 100, height: 32 },
+  };
+  const rejectPromise = h.controller.vmAct('agent-main', {
+    epoch: ep,
+    idempotencyKey: 'gui-hold-reject',
+    action: { kind: 'click', x: 550, y: 416 },
+  });
+  await new Promise((r) => setImmediate(r));
+  const rejHold = h.holdsCreated[1]!;
+  h.controller.approvalManager.resolveDecision({
+    txId: rejHold.tx.txId,
+    decision: 'reject',
+    expectedBusinessFields: rejHold.tx.businessFields,
+    expectedPolicyVersion: rejHold.tx.policyVersion,
+    trustedUiNonce: rejHold.nonce,
+  });
+  const rejectRes = await rejectPromise;
+  assert.equal(rejectRes.ok, false);
+  assert.equal(rejectRes.decision, 'HOLD');
+  assert.equal(rejectRes.code, 'APPROVAL_DENIED');
+  assert.equal(actDispatches, 2, 'Rejected GUI click MUST NEVER dispatch guest.act');
+  assert.equal(overlays[overlays.length - 1]?.spotlight, false);
+
+  // 2d. Password field -> HOLD -> One-click `✋ 我来操作` (cancel('human_takeover') + beginHumanTakeover) -> APPROVAL_CANCELLED_TAKEOVER
+  overlays.length = 0;
+  nextProbe = {
+    found: true,
+    role: 'AXSecureTextField',
+    isPasswordField: true,
+    label: 'Password',
+    appName: 'Safari',
+    bounds: { x: 400, y: 300, width: 240, height: 30 },
+  };
+  const takeoverPromise = h.controller.vmAct('agent-main', {
+    epoch: ep,
+    idempotencyKey: 'gui-hold-takeover',
+    action: { kind: 'click', x: 480, y: 315 },
+  });
+  await new Promise((r) => setImmediate(r));
+  const pwHold = h.holdsCreated[2]!;
+  assert.equal(pwHold.tx.businessFields.ruleId, 'vm-gui-password-field');
+  // Simulate VmCommitCardHost `batonpass:commit:takeover` handler
+  h.controller.approvalManager.cancel(pwHold.tx.txId, 'human_takeover');
+  h.controller.beginHumanTakeover();
+  const takeoverRes = await takeoverPromise;
+  assert.equal(takeoverRes.ok, false);
+  assert.equal(takeoverRes.decision, 'HOLD');
+  assert.equal(takeoverRes.code, 'APPROVAL_CANCELLED_TAKEOVER');
+  assert.equal(actDispatches, 2, 'Takeover from Commit Card MUST NEVER dispatch guest.act');
+  assert.equal(overlays[overlays.length - 1]?.clear, true);
+
+  // 2e. HOLD timeout -> APPROVAL_TIMEOUT + clears spotlight
+  const shortHoldOverlays: VmAgentOverlayPayload[] = [];
+  const shortHold = makeTestHarness({
+    initialVmState: 'running',
+    holdTimeoutMs: 50,
+    ghostPreviewMs: 0,
+    onOverlayEvent: (p) => shortHoldOverlays.push(p),
+    callGuest: async (method) => {
+      if (method === 'guest.probe_point') {
+        return {
+          found: true,
+          role: 'AXButton',
+          label: 'Allow',
+          appName: 'SecurityAgent',
+          bundleId: 'com.apple.SecurityAgent',
+          bounds: { x: 600, y: 500, width: 100, height: 32 },
+        };
+      }
+      return { ok: true };
+    },
+  });
+  shortHold.controller.onVmStartedFresh();
+  shortHold.controller.handleGuestAgentEvent({
+    connected: true,
+    permissions: { accessibility: true, screenRecording: true },
+    displaySize: { width: 1440, height: 900, scale: 2 },
+  });
+  const timeoutRes = await shortHold.controller.vmAct('agent-main', {
+    epoch: shortHold.controller.getFloorSnapshot().epoch,
+    idempotencyKey: 'gui-hold-timeout',
+    action: { kind: 'click', x: 650, y: 516 },
+  });
+  assert.equal(timeoutRes.ok, false);
+  assert.equal(timeoutRes.decision, 'HOLD');
+  assert.equal(timeoutRes.code, 'APPROVAL_TIMEOUT');
+  assert.equal(shortHoldOverlays[shortHoldOverlays.length - 1]?.spotlight, false);
+
+  // 2f. Older Guest Agent lacking `guest.probe_point` degrades gracefully to ALLOW
+  h.controller.onVmStartedFresh();
+  h.controller.handleGuestAgentEvent({
+    connected: true,
+    permissions: { accessibility: true, screenRecording: true },
+  });
+  nextProbe = new Error('Unknown method: guest.probe_point');
+  const legacyRes = await h.controller.vmAct('agent-main', {
+    epoch: h.controller.getFloorSnapshot().epoch,
+    idempotencyKey: 'gui-legacy-degrade',
+    action: { kind: 'click', x: 200, y: 200 },
+  });
+  assert.equal(legacyRes.ok, true);
+  assert.equal(actDispatches, 3);
+
+  // 3. Structural invariants for Wave 1 Commit Card takeover, hover soft-brake, miniLoupe & UI copy (zero innerHTML)
+  const commitHtml = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'commit-card.html'), 'utf8');
+  const commitJs = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'commit-card.js'), 'utf8');
+  const commitPreload = fs.readFileSync(
+    path.join(appRoot, 'src', 'main', 'preload', 'commit-card-preload.cts'),
+    'utf8',
+  );
+  const commitHostSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'vm-commit-card.ts'), 'utf8');
+  const vmMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'vm-manager.ts'), 'utf8');
+  const glassJs = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.js'), 'utf8');
+
+  assert.match(commitHtml, /id="btn-takeover"/);
+  assert.match(commitHtml, /我来操作/);
+  assert.match(commitJs, /operationId === 'vm\.gui_click'/);
+  assert.match(commitJs, /批准点击/);
+  assert.match(commitJs, /__batonpassCommit\?\.takeover/);
+  assert.ok(!/innerHTML/i.test(commitJs));
+  assert.match(commitPreload, /batonpass:commit:takeover/);
+  assert.match(commitHostSrc, /batonpass:commit:takeover/);
+  assert.match(commitHostSrc, /timingSafeNonceEqual/);
+  assert.match(commitHostSrc, /onTakeoverFromHold/);
+  assert.match(commitHostSrc, /isTrustedSender/);
+  assert.match(vmMgrSrc, /ev\.action === 'hover_brake'/);
+  assert.match(vmMgrSrc, /handleHoverBrakeEvent/);
+  assert.match(vmMgrSrc, /vmMiniLoupe/);
+  assert.match(vmMgrSrc, /onTakeoverFromHold/);
+  assert.match(vmMgrSrc, /ctx\.activeSurface !== 'macos' \|\| ctx\.displayMode !== 'full'/);
+  assert.match(glassJs, /悬停软刹车已触发/);
+  assert.match(glassJs, /聚光灯气闸拦截/);
+  assert.ok(!/innerHTML/i.test(glassJs));
+
+  // 4. Audit #218 regressions:
+  // 4a. Ghost preview MUST emit preview: false when guest.probe_point throws (never stuck on screen)
+  const errOverlays: VmAgentOverlayPayload[] = [];
+  const errHarness = makeTestHarness({
+    initialVmState: 'running',
+    ghostPreviewMs: 15,
+    onOverlayEvent: (p) => errOverlays.push(p),
+    callGuest: async (method) => {
+      if (method === 'guest.probe_point') {
+        throw new Error('ACCESSIBILITY_DENIED: missing AX permission');
+      }
+      return { ok: true };
+    },
+  });
+  errHarness.controller.onVmStartedFresh();
+  errHarness.controller.handleGuestAgentEvent({
+    connected: true,
+    permissions: { accessibility: true, screenRecording: true },
+    displaySize: { width: 1440, height: 900, scale: 2 },
+  });
+  errOverlays.length = 0;
+  const probeFailRes = await errHarness.controller.vmAct('agent-main', {
+    epoch: errHarness.controller.getFloorSnapshot().epoch,
+    idempotencyKey: 'probe-err-clears-preview',
+    action: { kind: 'click', x: 720, y: 450 },
+  });
+  assert.equal(probeFailRes.ok, false);
+  assert.equal(probeFailRes.code, 'ACCESSIBILITY_DENIED');
+  assert.ok(errOverlays.some((o) => o.preview === true));
+  assert.equal(
+    errOverlays[errOverlays.length - 1]?.preview,
+    false,
+    'Failed guest.probe_point after ghost preview MUST clear preview: false',
+  );
+
+  // 4b. Hover soft-brake arriving concurrently during async guest.probe_point MUST clear on entering HOLD so approve never deadlocks
+  let releaseAsyncProbe: (() => void) | null = null;
+  const raceHoldOverlays: VmAgentOverlayPayload[] = [];
+  let raceActDispatches = 0;
+  const raceHoldH = makeTestHarness({
+    initialVmState: 'running',
+    ghostPreviewMs: 0,
+    hoverBrakeTimeoutMs: 2_000,
+    onOverlayEvent: (p) => raceHoldOverlays.push(p),
+    callGuest: async (method) => {
+      if (method === 'guest.probe_point') {
+        await new Promise<void>((r) => {
+          releaseAsyncProbe = r;
+        });
+        return {
+          found: true,
+          role: 'AXButton',
+          label: '发送',
+          appName: 'Mail',
+          bounds: { x: 100, y: 100, width: 80, height: 32 },
+        };
+      }
+      if (method === 'guest.act') {
+        raceActDispatches += 1;
+        return { ok: true };
+      }
+      return { ok: true };
+    },
+  });
+  raceHoldH.controller.onVmStartedFresh();
+  raceHoldH.controller.handleGuestAgentEvent({
+    connected: true,
+    permissions: { accessibility: true, screenRecording: true },
+    displaySize: { width: 1440, height: 900, scale: 2 },
+  });
+  const raceClickP = raceHoldH.controller.vmAct('agent-main', {
+    epoch: raceHoldH.controller.getFloorSnapshot().epoch,
+    idempotencyKey: 'probe-hover-race-1',
+    action: { kind: 'click', x: 140, y: 116 },
+  });
+  await new Promise((r) => setImmediate(r));
+  // Mouse enters VM glass right while guest.probe_point is in flight
+  raceHoldH.controller.setHoverBrake(true);
+  assert.equal(raceHoldH.controller.isHoverBrakeActive(), true);
+  releaseAsyncProbe?.();
+  await new Promise((r) => setImmediate(r));
+  // Entering HOLD MUST synchronously clear hoverBrakeActive and emit hoverBrake: false + spotlight: true
+  assert.equal(raceHoldH.controller.isHoverBrakeActive(), false);
+  const raceSpotlight = raceHoldOverlays.find((o) => o.spotlight === true);
+  assert.ok(raceSpotlight && raceSpotlight.hoverBrake === false);
+  const raceTx = raceHoldH.holdsCreated[0]!;
+  raceHoldH.controller.approvalManager.resolveDecision({
+    txId: raceTx.tx.txId,
+    decision: 'approve',
+    expectedBusinessFields: raceTx.tx.businessFields,
+    expectedPolicyVersion: raceTx.tx.policyVersion,
+    trustedUiNonce: raceTx.nonce,
+  });
+  const raceClickRes = await raceClickP;
+  assert.equal(raceClickRes.ok, true);
+  assert.equal(raceActDispatches, 1);
 });

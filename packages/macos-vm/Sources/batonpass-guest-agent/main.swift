@@ -55,6 +55,8 @@ func dispatchGuestRpc(method: String, params: [String: Any]) -> Result<[String: 
     return .success(ScreenAndAx.permissionsPayload())
   case "guest.observe":
     return ScreenAndAx.handleObserve(params: params)
+  case "guest.probe_point":
+    return ScreenAndAx.handleProbePoint(params: params)
   case "guest.act":
     return InputDriver.handleAct(params: params)
   case "guest.exec":

@@ -558,8 +558,11 @@ do {
         "clear": parsedUpdate.clear,
         "pulse": parsedUpdate.pulse,
         "doublePulse": parsedUpdate.doublePulse,
+        "preview": parsedUpdate.preview,
+        "spotlight": parsedUpdate.spotlight,
         "activityCount": parsedUpdate.activity?.count ?? -1,
       ]
+      if let hb = parsedUpdate.hoverBrake { resp["hoverBrake"] = hb }
       if let k = parsedUpdate.kind { resp["kind"] = k }
       if let b = parsedUpdate.badge { resp["badge"] = b }
       if let nx = parsedUpdate.nx, let ny = parsedUpdate.ny {
@@ -569,6 +572,9 @@ do {
       if let fx = parsedUpdate.fromNx, let fy = parsedUpdate.fromNy {
         resp["fromNx"] = fx
         resp["fromNy"] = fy
+      }
+      if let tr = parsedUpdate.targetRect {
+        resp["targetRect"] = ["nx": tr.nx, "ny": tr.ny, "nw": tr.nw, "nh": tr.nh]
       }
       JsonEmitter.shared.emit(resp)
       exit(0)

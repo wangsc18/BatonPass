@@ -15,6 +15,7 @@ enum VmHudAction {
   case togglePause
   case suspend
   case humanTakeoverInput(String)
+  case hoverBrake(Bool)
 }
 
 struct DockFrameState {
@@ -22,6 +23,7 @@ struct DockFrameState {
   let visible: Bool
   let windowMode: VmWindowMode
   let pinned: Bool
+  let miniLoupe: Bool
 }
 
 struct ElectronDipRect {
@@ -116,6 +118,53 @@ private final class DraggableHudBarView: NSView {
 
   override func mouseDown(with event: NSEvent) {
     window?.performDrag(with: event)
+  }
+}
+
+/// Masks `VZVirtualMachineView` + `AgentOverlayView` (enabling zero-CPU 1:1 Focus Loupe panning)
+/// and installs a non-activating `.activeAlways` hover tracking area for the Hover-Brake safety rail.
+private final class ViewportTrackingContainerView: NSView {
+  var onMouseEntered: (() -> Void)?
+  var onMouseExited: (() -> Void)?
+  var onLayoutChanged: (() -> Void)?
+  private var trackingRef: NSTrackingArea?
+
+  override init(frame frameRect: NSRect) {
+    super.init(frame: frameRect)
+    wantsLayer = true
+    layer?.masksToBounds = true
+  }
+
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) not supported")
+  }
+
+  override func updateTrackingAreas() {
+    super.updateTrackingAreas()
+    if let old = trackingRef {
+      removeTrackingArea(old)
+    }
+    let area = NSTrackingArea(
+      rect: .zero,
+      options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+      owner: self,
+      userInfo: nil
+    )
+    addTrackingArea(area)
+    trackingRef = area
+  }
+
+  override func mouseEntered(with event: NSEvent) {
+    onMouseEntered?()
+  }
+
+  override func mouseExited(with event: NSEvent) {
+    onMouseExited?()
+  }
+
+  override func layout() {
+    super.layout()
+    onLayoutChanged?()
   }
 }
 
@@ -248,8 +297,10 @@ private final class HudPillButton: NSButton {
 
 final class GlassPanelController: NSObject, NSWindowDelegate {
   private let panel: NonActivatingVmPanel
+  private let vmViewportContainer = ViewportTrackingContainerView()
   private let vmView: VZVirtualMachineView
   private let overlayView = AgentOverlayView()
+  private let viewportHudOverlay = ViewportHudOverlayView()
   private let hudBar = DraggableHudBarView()
   private var hudHeightConstraint: NSLayoutConstraint?
 
@@ -259,6 +310,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
   private let pauseButton = HudPillButton()
   private let pinButton = HudPillButton()
   private let redockButton = HudPillButton()
+  private let loupeButton = HudPillButton()
   private let modeButton = HudPillButton()
   private let suspendButton = HudPillButton()
 
@@ -268,7 +320,13 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
   private(set) var isDocked: Bool = false
   private(set) var isDockVisible: Bool = false
   private(set) var isHumanControl: Bool = false
+  private(set) var isMiniLoupe: Bool = false
   private var humanControlManaged: Bool = false
+  private var isHoverBrakeActive: Bool = false
+  private var isSpotlightHold: Bool = false
+  private var hoverExitDebounceWork: DispatchWorkItem?
+  private var guestLogicalSize: CGSize = CGSize(width: 1440, height: 900)
+  private var loupeFocusNorm: CGPoint = CGPoint(x: 0.5, y: 0.5)
   private var wasDockedBeforeMini: Bool = false
   private var isBorderlessChrome: Bool = false
   private var lastDockedCocoaRect: NSRect?
@@ -280,13 +338,17 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
   private let onWindowModeChanged: (VmWindowMode, Bool) -> Void
   private let onPinChanged: (Bool) -> Void
   private let onHumanControlChanged: (Bool) -> Void
+  private let onMiniLoupeChanged: (Bool) -> Void
   private let onHudAction: (VmHudAction) -> Void
 
   private static let fullHudHeight: CGFloat = 36
   private static let miniHudHeight: CGFloat = 28
   private static let miniWidth: CGFloat = 380
   private static let miniHeight: CGFloat = 240
+  private static let miniLoupeHeight: CGFloat = 156
   private static let miniMargin: CGFloat = 18
+  private static let hoverExitDebounceSeconds: TimeInterval = 0.50
+  private static let loupePanDuration: TimeInterval = 0.18
 
   static let minDockWidth: Double = 160
   static let minDockHeight: Double = 120
@@ -339,6 +401,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
     onWindowModeChanged: @escaping (VmWindowMode, Bool) -> Void,
     onPinChanged: @escaping (Bool) -> Void,
     onHumanControlChanged: @escaping (Bool) -> Void,
+    onMiniLoupeChanged: @escaping (Bool) -> Void = { _ in },
     onHudAction: @escaping (VmHudAction) -> Void
   ) {
     self.windowTitle = title
@@ -347,6 +410,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
     self.onWindowModeChanged = onWindowModeChanged
     self.onPinChanged = onPinChanged
     self.onHumanControlChanged = onHumanControlChanged
+    self.onMiniLoupeChanged = onMiniLoupeChanged
     self.onHudAction = onHudAction
 
     let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 80, y: 80, width: 1440, height: 900)
@@ -385,20 +449,40 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
       self?.handleDirectMouseInput(event)
     }
 
-    vmView.translatesAutoresizingMaskIntoConstraints = false
+    vmView.translatesAutoresizingMaskIntoConstraints = true
     vmView.capturesSystemKeys = false
     if #available(macOS 14.0, *) {
       vmView.automaticallyReconfiguresDisplay = true
+    }
+
+    overlayView.translatesAutoresizingMaskIntoConstraints = true
+    overlayView.onInactivityFade = { [weak self] in
+      self?.viewportHudOverlay.fadeOutActivityIfNotHeld()
+    }
+
+    vmViewportContainer.onMouseEntered = { [weak self] in
+      self?.handleViewportMouseEntered()
+    }
+    vmViewportContainer.onMouseExited = { [weak self] in
+      self?.handleViewportMouseExited()
+    }
+    vmViewportContainer.onLayoutChanged = { [weak self] in
+      self?.layoutViewportContent(animated: false)
     }
 
     setupHudBar()
 
     if let contentView = panel.contentView {
       hudBar.translatesAutoresizingMaskIntoConstraints = false
-      overlayView.translatesAutoresizingMaskIntoConstraints = false
+      vmViewportContainer.translatesAutoresizingMaskIntoConstraints = false
+      viewportHudOverlay.translatesAutoresizingMaskIntoConstraints = false
+
       contentView.addSubview(hudBar)
-      contentView.addSubview(vmView)
-      contentView.addSubview(overlayView)
+      contentView.addSubview(vmViewportContainer)
+
+      vmViewportContainer.addSubview(vmView)
+      vmViewportContainer.addSubview(overlayView)
+      vmViewportContainer.addSubview(viewportHudOverlay)
 
       let hudHeight = hudBar.heightAnchor.constraint(equalToConstant: Self.fullHudHeight)
       self.hudHeightConstraint = hudHeight
@@ -409,15 +493,15 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
         hudBar.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
         hudHeight,
 
-        vmView.topAnchor.constraint(equalTo: hudBar.bottomAnchor),
-        vmView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
-        vmView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
-        vmView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+        vmViewportContainer.topAnchor.constraint(equalTo: hudBar.bottomAnchor),
+        vmViewportContainer.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+        vmViewportContainer.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+        vmViewportContainer.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
 
-        overlayView.topAnchor.constraint(equalTo: vmView.topAnchor),
-        overlayView.leadingAnchor.constraint(equalTo: vmView.leadingAnchor),
-        overlayView.trailingAnchor.constraint(equalTo: vmView.trailingAnchor),
-        overlayView.bottomAnchor.constraint(equalTo: vmView.bottomAnchor),
+        viewportHudOverlay.topAnchor.constraint(equalTo: vmViewportContainer.topAnchor),
+        viewportHudOverlay.leadingAnchor.constraint(equalTo: vmViewportContainer.leadingAnchor),
+        viewportHudOverlay.trailingAnchor.constraint(equalTo: vmViewportContainer.trailingAnchor),
+        viewportHudOverlay.bottomAnchor.constraint(equalTo: vmViewportContainer.bottomAnchor),
       ])
     }
 
@@ -459,16 +543,18 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
     pinButton.action = #selector(handlePinToggleClick)
     redockButton.target = self
     redockButton.action = #selector(handleRedockClick)
+    loupeButton.target = self
+    loupeButton.action = #selector(handleLoupeToggleClick)
     modeButton.target = self
     modeButton.action = #selector(handleModeToggleClick)
     suspendButton.target = self
     suspendButton.action = #selector(handleSuspendClick)
 
-    for btn in [pauseButton, pinButton, redockButton, modeButton, suspendButton] {
+    for btn in [pauseButton, pinButton, redockButton, loupeButton, modeButton, suspendButton] {
       btn.setContentCompressionResistancePriority(.required, for: .horizontal)
     }
 
-    let rightStack = NSStackView(views: [pauseButton, pinButton, redockButton, modeButton, suspendButton])
+    let rightStack = NSStackView(views: [pauseButton, pinButton, redockButton, loupeButton, modeButton, suspendButton])
     rightStack.orientation = .horizontal
     rightStack.alignment = .centerY
     rightStack.spacing = 6
@@ -498,21 +584,22 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
   }
 
   func setWindowMode(_ next: VmWindowMode) -> DockFrameState {
-    var result = DockFrameState(docked: false, visible: false, windowMode: next, pinned: true)
+    var result = DockFrameState(docked: false, visible: false, windowMode: next, pinned: true, miniLoupe: false)
     runOnMainSync {
       self.applyMode(next, notify: true)
       result = DockFrameState(
         docked: self.isDocked,
         visible: self.isDocked ? self.isDockVisible : (self.mode != .hidden),
         windowMode: self.mode,
-        pinned: self.isPinned
+        pinned: self.isPinned,
+        miniLoupe: self.isMiniLoupe
       )
     }
     return result
   }
 
   func reveal() -> DockFrameState {
-    var result = DockFrameState(docked: false, visible: true, windowMode: .full, pinned: true)
+    var result = DockFrameState(docked: false, visible: true, windowMode: .full, pinned: true, miniLoupe: false)
     runOnMainSync {
       if self.isDocked {
         self.applyDockedVisibility(visible: true, cocoaRect: self.lastDockedCocoaRect)
@@ -524,7 +611,8 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
         docked: self.isDocked,
         visible: self.isDocked ? self.isDockVisible : (self.mode != .hidden),
         windowMode: self.mode,
-        pinned: self.isPinned
+        pinned: self.isPinned,
+        miniLoupe: self.isMiniLoupe
       )
     }
     return result
@@ -533,6 +621,34 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
   func setPinned(_ pinned: Bool, notify: Bool) {
     runOnMainSync {
       self.applyPinned(pinned, notify: notify)
+    }
+  }
+
+  /// Toggles 1:1 Dynamic Focus Loupe strip (`380×156`) vs Overview (`380×240`) in `mini` mode.
+  func setMiniLoupe(_ enabled: Bool, notify: Bool) -> DockFrameState {
+    var result = DockFrameState(docked: false, visible: false, windowMode: .full, pinned: true, miniLoupe: enabled)
+    runOnMainSync {
+      self.applyMiniLoupeOnMain(enabled, notify: notify)
+      result = DockFrameState(
+        docked: self.isDocked,
+        visible: self.isDocked ? self.isDockVisible : (self.mode != .hidden),
+        windowMode: self.mode,
+        pinned: self.isPinned,
+        miniLoupe: self.isMiniLoupe
+      )
+    }
+    return result
+  }
+
+  func updateGuestDisplaySize(_ size: CGSize) {
+    guard size.width >= 320, size.height >= 240, size.width.isFinite, size.height.isFinite else {
+      return
+    }
+    DispatchQueue.main.async {
+      self.guestLogicalSize = size
+      if self.mode == .mini && self.isMiniLoupe {
+        self.layoutViewportContent(animated: false)
+      }
     }
   }
 
@@ -555,19 +671,55 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
     }
   }
 
-  /// Renders or clears the host-side Agent cursor/activity visualization overlay.
+  /// Renders or clears the host-side Agent cursor/activity/spotlight visualization overlay.
   /// Always enforces privacy: refuses/clears overlay whenever human control is active,
   /// the VM is not running, or the panel is hidden.
   func applyAgentOverlay(_ update: AgentOverlayUpdate) -> Bool {
     var displayed = false
     runOnMainSync {
       let currentlyVisible = self.isDocked ? self.isDockVisible : (self.mode != .hidden)
-      if update.clear || !update.visible || self.isHumanControl || !currentlyVisible || self.vmState != "running" {
+      if update.clear || !update.visible {
+        self.isSpotlightHold = false
         self.overlayView.clearImmediate()
+        self.viewportHudOverlay.clearActivityImmediate()
+        if update.hoverBrake == false {
+          self.clearHoverBrakeOnMain(emitIfChanged: false)
+        }
         displayed = false
         return
       }
+      if self.isHumanControl || !currentlyVisible || self.vmState != "running" {
+        self.isSpotlightHold = false
+        self.clearHoverBrakeOnMain(emitIfChanged: false)
+        self.overlayView.clearImmediate()
+        self.viewportHudOverlay.clearAllImmediate()
+        displayed = false
+        return
+      }
+
+      self.isSpotlightHold = update.spotlight
+      if self.isSpotlightHold {
+        self.clearHoverBrakeOnMain(emitIfChanged: true)
+      } else if let explicitBrake = update.hoverBrake {
+        if explicitBrake && self.mode != .mini {
+          self.viewportHudOverlay.setHoverBrake(true)
+        } else {
+          self.clearHoverBrakeOnMain(emitIfChanged: false)
+        }
+      }
+
+      if let incomingActivity = update.activity {
+        self.viewportHudOverlay.setCompactMini(self.mode == .mini)
+        self.viewportHudOverlay.updateActivity(incomingActivity)
+      }
+
       self.overlayView.setCompactMini(self.mode == .mini)
+      if let focus = update.focusNormPoint {
+        self.loupeFocusNorm = focus
+        if self.mode == .mini && self.isMiniLoupe {
+          self.layoutViewportContent(animated: true)
+        }
+      }
       self.overlayView.apply(update)
       displayed = true
     }
@@ -577,7 +729,131 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
   /// Async overlay clear safe to call from `vmQueue` without ever nesting `vmQueue -> main.sync`.
   func clearAgentOverlayAsync() {
     DispatchQueue.main.async {
+      self.isSpotlightHold = false
+      self.clearHoverBrakeOnMain(emitIfChanged: true)
       self.overlayView.clearImmediate()
+      self.viewportHudOverlay.clearAllImmediate()
+    }
+  }
+
+  // MARK: - Hover-Brake Safety Rail (Zero Focus Steal)
+
+  private func handleViewportMouseEntered() {
+    hoverExitDebounceWork?.cancel()
+    hoverExitDebounceWork = nil
+
+    let currentlyVisible = isDocked ? isDockVisible : (mode != .hidden)
+    guard currentlyVisible,
+          mode != .mini,
+          vmState == "running",
+          !isHumanControl,
+          !isSpotlightHold,
+          panel.alphaValue > 0.01,
+          !panel.ignoresMouseEvents
+    else {
+      return
+    }
+
+    if !isHoverBrakeActive {
+      isHoverBrakeActive = true
+      viewportHudOverlay.setHoverBrake(true)
+      onHudAction(.hoverBrake(true))
+    }
+  }
+
+  private func handleViewportMouseExited() {
+    guard isHoverBrakeActive else { return }
+    hoverExitDebounceWork?.cancel()
+
+    let work = DispatchWorkItem { [weak self] in
+      guard let self = self else { return }
+      self.hoverExitDebounceWork = nil
+      guard self.isHoverBrakeActive else { return }
+      self.isHoverBrakeActive = false
+      self.viewportHudOverlay.setHoverBrake(false)
+      self.onHudAction(.hoverBrake(false))
+    }
+    hoverExitDebounceWork = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + Self.hoverExitDebounceSeconds, execute: work)
+  }
+
+  private func clearHoverBrakeOnMain(emitIfChanged: Bool) {
+    hoverExitDebounceWork?.cancel()
+    hoverExitDebounceWork = nil
+    let wasActive = isHoverBrakeActive
+    isHoverBrakeActive = false
+    viewportHudOverlay.setHoverBrake(false)
+    if emitIfChanged && wasActive {
+      onHudAction(.hoverBrake(false))
+    }
+  }
+
+  // MARK: - 1:1 Dynamic Focus Loupe Layout (Direction 4)
+
+  private func applyMiniLoupeOnMain(_ enabled: Bool, notify: Bool) {
+    let changed = (isMiniLoupe != enabled)
+    isMiniLoupe = enabled
+
+    if mode == .mini {
+      let targetH: CGFloat = isMiniLoupe ? Self.miniLoupeHeight : Self.miniHeight
+      let screenFrame = (panel.screen ?? NSScreen.main)?.visibleFrame
+        ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+      let cur = panel.frame
+      let newX = round(max(screenFrame.minX, min(screenFrame.maxX - Self.miniWidth, cur.origin.x)))
+      let anchoredY = cur.maxY - targetH
+      let newY = round(max(screenFrame.minY, min(screenFrame.maxY - targetH, anchoredY)))
+      let nextRect = NSRect(x: newX, y: newY, width: Self.miniWidth, height: targetH)
+      panel.setFrame(nextRect, display: true, animate: false)
+      layoutViewportContent(animated: false)
+    }
+
+    refreshHudControls()
+    if notify && changed {
+      onMiniLoupeChanged(isMiniLoupe)
+    }
+  }
+
+  private func layoutViewportContent(animated: Bool) {
+    let clip = vmViewportContainer.bounds
+    guard clip.width >= 10, clip.height >= 10 else { return }
+
+    if mode == .mini && isMiniLoupe {
+      let fullW = max(clip.width, min(3840.0, max(960.0, guestLogicalSize.width)))
+      let fullH = max(clip.height, min(2400.0, max(600.0, guestLogicalSize.height)))
+
+      // Convert top-left normalized (nx, ny) -> AppKit bottom-left container origin
+      let targetX = min(1.0, max(0.0, loupeFocusNorm.x)) * fullW
+      let targetFromBottom = (1.0 - min(1.0, max(0.0, loupeFocusNorm.y))) * fullH
+
+      let rawOriginX = (clip.width * 0.5) - targetX
+      let rawOriginY = (clip.height * 0.5) - targetFromBottom
+      let originX = round(max(clip.width - fullW, min(0.0, rawOriginX)))
+      let originY = round(max(clip.height - fullH, min(0.0, rawOriginY)))
+
+      let targetFrame = NSRect(x: originX, y: originY, width: round(fullW), height: round(fullH))
+      let visX = -originX
+      let visY = (fullH - clip.height) + originY
+      overlayView.visibleViewportRect = NSRect(x: visX, y: visY, width: clip.width, height: clip.height)
+
+      if animated && vmView.frame.size == targetFrame.size {
+        NSAnimationContext.runAnimationGroup { ctx in
+          ctx.duration = Self.loupePanDuration
+          ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+          vmView.animator().frame = targetFrame
+          overlayView.animator().frame = targetFrame
+        }
+      } else {
+        vmView.frame = targetFrame
+        overlayView.frame = targetFrame
+      }
+    } else {
+      overlayView.visibleViewportRect = nil
+      if vmView.frame != clip {
+        vmView.frame = clip
+      }
+      if overlayView.frame != clip {
+        overlayView.frame = clip
+      }
     }
   }
 
@@ -608,7 +884,11 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
       }
     }
 
-    // Trigger ONLY when the pointer lands strictly inside the VM framebuffer view
+    // Trigger ONLY when the pointer lands strictly inside the visible VM framebuffer viewport
+    let viewportPt = vmViewportContainer.convert(event.locationInWindow, from: nil)
+    guard vmViewportContainer.bounds.contains(viewportPt) else {
+      return
+    }
     let vmPt = vmView.convert(event.locationInWindow, from: nil)
     guard vmView.bounds.contains(vmPt) else {
       return
@@ -617,7 +897,10 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
     let trigger = (event.type == .scrollWheel) ? "wheel" : "pointer"
     humanControlManaged = true
     isHumanControl = true
+    isSpotlightHold = false
+    clearHoverBrakeOnMain(emitIfChanged: true)
     overlayView.clearImmediate()
+    viewportHudOverlay.clearAllImmediate()
     panel.allowKey = true
     vmView.capturesSystemKeys = true
     panel.orderFrontRegardless()
@@ -635,7 +918,10 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
     self.isHumanControl = nextActive
 
     if nextActive {
+      self.isSpotlightHold = false
+      self.clearHoverBrakeOnMain(emitIfChanged: true)
       self.overlayView.clearImmediate()
+      self.viewportHudOverlay.clearAllImmediate()
       self.panel.allowKey = true
       self.vmView.capturesSystemKeys = true
       self.panel.orderFrontRegardless()
@@ -660,7 +946,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
     dipRect: ElectronDipRect?,
     pinnedOnTop: Bool?
   ) -> DockFrameState {
-    var result = DockFrameState(docked: false, visible: false, windowMode: .full, pinned: true)
+    var result = DockFrameState(docked: false, visible: false, windowMode: .full, pinned: true, miniLoupe: false)
     runOnMainSync {
       if let pinned = pinnedOnTop {
         self.isPinned = pinned
@@ -687,7 +973,8 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
           docked: true,
           visible: self.isDockVisible,
           windowMode: self.mode,
-          pinned: self.isPinned
+          pinned: self.isPinned,
+          miniLoupe: self.isMiniLoupe
         )
       } else {
         // Undock back to standalone floating panel with native HUD topbar & shadow
@@ -713,7 +1000,8 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
           docked: false,
           visible: targetMode != .hidden,
           windowMode: self.mode,
-          pinned: self.isPinned
+          pinned: self.isPinned,
+          miniLoupe: self.isMiniLoupe
         )
       }
     }
@@ -724,7 +1012,10 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
     DispatchQueue.main.async {
       self.vmState = nextState
       if nextState != "running" {
+        self.isSpotlightHold = false
+        self.clearHoverBrakeOnMain(emitIfChanged: true)
         self.overlayView.clearImmediate()
+        self.viewportHudOverlay.clearAllImmediate()
       }
       self.refreshHudControls()
     }
@@ -740,7 +1031,10 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
 
   func closePanel() {
     runOnMainSync {
+      self.isSpotlightHold = false
+      self.clearHoverBrakeOnMain(emitIfChanged: false)
       self.overlayView.clearImmediate()
+      self.viewportHudOverlay.clearAllImmediate()
       self.panel.orderOut(nil)
       self.panel.close()
     }
@@ -768,9 +1062,12 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
       let desiredMask: NSWindow.StyleMask = resizable
         ? [.nonactivatingPanel, .titled, .closable, .resizable, .fullSizeContentView]
         : [.nonactivatingPanel, .titled, .closable, .fullSizeContentView]
+      let desiredMinSize = resizable
+        ? NSSize(width: 360, height: 220)
+        : NSSize(width: 360, height: 140)
       if isBorderlessChrome || panel.styleMask != desiredMask {
         panel.styleMask = desiredMask
-        panel.minSize = NSSize(width: 360, height: 220)
+        panel.minSize = desiredMinSize
         panel.title = windowTitle
         panel.titleVisibility = .hidden
         panel.titlebarAppearsTransparent = true
@@ -780,6 +1077,8 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
         panel.standardWindowButton(.zoomButton)?.isHidden = true
         panel.hasShadow = true
         isBorderlessChrome = false
+      } else {
+        panel.minSize = desiredMinSize
       }
       hudBar.isHidden = false
       hudHeightConstraint?.constant = (mode == .mini) ? Self.miniHudHeight : Self.fullHudHeight
@@ -793,8 +1092,13 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
       isDockVisible = true
       mode = .full
       overlayView.setCompactMini(false)
+      viewportHudOverlay.setCompactMini(false)
       if let rect = cocoaRect, panel.frame != rect {
         panel.setFrame(rect, display: true, animate: false)
+      }
+      layoutViewportContent(animated: false)
+      if #available(macOS 14.0, *) {
+        vmView.automaticallyReconfiguresDisplay = true
       }
       panel.allowKey = isHumanControl
       vmView.capturesSystemKeys = isHumanControl
@@ -813,7 +1117,10 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
       // keeps macOS guest rendering & executing with zero freeze and zero click/focus interference.
       isDockVisible = false
       mode = .hidden
+      isSpotlightHold = false
+      clearHoverBrakeOnMain(emitIfChanged: true)
       overlayView.clearImmediate()
+      viewportHudOverlay.clearAllImmediate()
       if let rect = cocoaRect, panel.frame != rect {
         panel.setFrame(rect, display: false, animate: false)
       }
@@ -856,12 +1163,17 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
         mode = .full
         setBorderlessChrome(false, resizable: true)
         overlayView.setCompactMini(false)
+        viewportHudOverlay.setCompactMini(false)
         panel.allowKey = humanControlManaged ? isHumanControl : true
         vmView.capturesSystemKeys = isHumanControl
         panel.ignoresMouseEvents = false
         panel.level = isPinned ? .floating : .normal
         panel.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 1.0)
         panel.setFrame(savedFullFrame, display: true, animate: false)
+        layoutViewportContent(animated: false)
+        if #available(macOS 14.0, *) {
+          vmView.automaticallyReconfiguresDisplay = true
+        }
         panel.alphaValue = 1.0
         panel.orderFrontRegardless()
       }
@@ -872,19 +1184,27 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
         isDocked = false
         isDockVisible = false
       }
+      // Disable guest display auto-reconfiguration BEFORE shrinking to mini so guest resolution never thrashes
+      if #available(macOS 14.0, *) {
+        vmView.automaticallyReconfiguresDisplay = false
+      }
       mode = .mini
+      clearHoverBrakeOnMain(emitIfChanged: true)
       setBorderlessChrome(false, resizable: false)
       overlayView.setCompactMini(true)
+      viewportHudOverlay.setCompactMini(true)
       let screenFrame = (panel.screen ?? NSScreen.main)?.visibleFrame
         ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+      let targetMiniH: CGFloat = isMiniLoupe ? Self.miniLoupeHeight : Self.miniHeight
       let x = round(max(screenFrame.minX, screenFrame.maxX - Self.miniWidth - Self.miniMargin))
-      let y = round(max(screenFrame.minY, screenFrame.maxY - Self.miniHeight - Self.miniMargin))
-      let miniRect = NSRect(x: x, y: y, width: Self.miniWidth, height: Self.miniHeight)
+      let y = round(max(screenFrame.minY, screenFrame.maxY - targetMiniH - Self.miniMargin))
+      let miniRect = NSRect(x: x, y: y, width: Self.miniWidth, height: targetMiniH)
       _ = applyHumanControlOnMain(false, notify: true)
       panel.ignoresMouseEvents = false
       panel.level = isPinned ? .floating : .normal
       panel.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 1.0)
       panel.setFrame(miniRect, display: true, animate: false)
+      layoutViewportContent(animated: false)
       panel.alphaValue = 1.0
       panel.orderFrontRegardless()
 
@@ -894,7 +1214,10 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
       } else {
         // Invisible background parking: keeps VM display active & unthrottled without stealing clicks or focus
         mode = .hidden
+        isSpotlightHold = false
+        clearHoverBrakeOnMain(emitIfChanged: true)
         overlayView.clearImmediate()
+        viewportHudOverlay.clearAllImmediate()
         _ = applyHumanControlOnMain(false, notify: true)
         panel.ignoresMouseEvents = true
         panel.level = .normal
@@ -1013,6 +1336,28 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
       )
     }
 
+    // 5b. 1:1 Dynamic Focus Loupe toggle button (shown ONLY in mini mode 28px HUD topbar)
+    loupeButton.isHidden = !isMini
+    if isMini {
+      if isMiniLoupe {
+        loupeButton.configure(
+          title: "🖥 全览",
+          style: .accentBlue,
+          compact: true,
+          enabled: true,
+          tooltip: "切换回 380×240 迷你全览缩略窗"
+        )
+      } else {
+        loupeButton.configure(
+          title: "🔍 1:1 焦点",
+          style: .neutral,
+          compact: true,
+          enabled: true,
+          tooltip: "切换为 380×156 1:1 Retina 动态焦点放大条（零编码自动跟随 Agent 操作区域）"
+        )
+      }
+    }
+
     // 6. Mini / Expand mode toggle button
     if isMini {
       modeButton.configure(
@@ -1059,6 +1404,10 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
 
   @objc private func handlePinToggleClick() {
     applyPinned(!isPinned, notify: true)
+  }
+
+  @objc private func handleLoupeToggleClick() {
+    applyMiniLoupeOnMain(!isMiniLoupe, notify: true)
   }
 
   @objc private func handleModeToggleClick() {

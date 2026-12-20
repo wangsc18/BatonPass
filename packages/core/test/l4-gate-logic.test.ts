@@ -963,7 +963,7 @@ describe('BatonPassIpcServer pure RPC dispatch & MCP tool surface', () => {
       id: 11,
       token: vmToken,
       method: 'vm.observe',
-      params: { want: ['screenshot', 'windows', 'ax', 'apps'], maxWidth: 1280 },
+      params: { want: ['screenshot', 'windows', 'ax', 'apps', 'focused'], maxWidth: 1280 },
     });
     assert.equal(rObs.error, undefined);
 

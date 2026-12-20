@@ -11,14 +11,18 @@ import type {
   VmAgentStatusResult,
   VmAppInfo,
   VmAxNode,
+  VmBounds,
   VmCommandRiskAssessment,
   VmDisplaySize,
   VmExecParams,
   VmExecResult,
   VmFloorAckDeltaParams,
   VmFloorAckDeltaResult,
+  VmFocusedElementSummary,
   VmFolderChangePublicItem,
   VmGuestPermissions,
+  VmGuiClickProbe,
+  VmGuiRiskAssessment,
   VmHumanDelta,
   VmLifecycleState,
   VmObserveChannel,
@@ -26,6 +30,8 @@ import type {
   VmObserveResult,
   VmScreenshotInfo,
   VmSharedFolderPublicView,
+  VmTextChangeItem,
+  VmTextSnapshotItem,
   VmWindowInfo,
 } from '@batonpass/protocol';
 import {
@@ -35,13 +41,18 @@ import {
   FloorArbiter,
   type HoldReleaseOutcome,
 } from '@batonpass/core';
-import { assessVmCommandRisk } from '@batonpass/policy';
+import { assessVmCommandRisk, assessVmGuiClickRisk } from '@batonpass/policy';
 
 export const VM_MACOS_SEAT_ID = 'vm_macos';
 export const VM_EXEC_POLICY_VERSION = 'vm-command-policy-v1';
+export const VM_GUI_CLICK_POLICY_VERSION = 'vm-gui-policy-v1';
 export const VM_GUEST_SHARED_ROOT = '/Volumes/My Shared Files';
 
 const DEFAULT_HOLD_TIMEOUT_MS = 60_000;
+const DEFAULT_HOVER_BRAKE_TIMEOUT_MS = 15_000;
+const DEFAULT_GHOST_PREVIEW_MS = 200;
+const MAX_TEXT_DIFF_ITEMS = 12;
+const MAX_PINNED_EDITS = 16;
 const MIN_EXEC_TIMEOUT_MS = 1_000;
 const MAX_EXEC_TIMEOUT_MS = 60_000;
 const DEFAULT_EXEC_TIMEOUT_MS = 20_000;
@@ -56,7 +67,13 @@ const MAX_IDEMPOTENCY_ENTRIES = 1_000;
 const MAX_ACTIVITY_ITEMS = 4;
 const MAX_OVERLAY_TEXT_CHARS = 120;
 
-const VALID_OBSERVE_CHANNELS = new Set<VmObserveChannel>(['screenshot', 'windows', 'ax', 'apps']);
+const VALID_OBSERVE_CHANNELS = new Set<VmObserveChannel>([
+  'screenshot',
+  'windows',
+  'ax',
+  'apps',
+  'focused',
+]);
 
 export type VmAgentOverlayKind =
   | 'click'
@@ -79,6 +96,13 @@ export interface VmAgentOverlayActivityItem {
   text: string;
 }
 
+export interface VmAgentOverlayTargetRect {
+  nx: number;
+  ny: number;
+  nw: number;
+  nh: number;
+}
+
 export interface VmAgentOverlayPayload {
   visible: boolean;
   clear?: boolean;
@@ -88,6 +112,10 @@ export interface VmAgentOverlayPayload {
   fromNy?: number;
   pulse?: boolean;
   doublePulse?: boolean;
+  preview?: boolean;
+  hoverBrake?: boolean;
+  spotlight?: boolean;
+  targetRect?: VmAgentOverlayTargetRect;
   kind?: VmAgentOverlayKind;
   badge?: string;
   activity?: VmAgentOverlayActivityItem[];
@@ -104,14 +132,21 @@ export type VmCommandRiskEvaluator = (
   cwd?: string,
 ) => VmCommandRiskAssessment;
 
+export type VmGuiClickRiskEvaluator = (
+  probe: VmGuiClickProbe,
+) => VmGuiRiskAssessment;
+
 export interface VmAgentControllerOptions {
   principalId?: string;
   holdTimeoutMs?: number;
+  hoverBrakeTimeoutMs?: number;
+  ghostPreviewMs?: number;
   getVmState: () => VmLifecycleState;
   getEnabledFolders: () => SharedFolderGrant[];
   getFolderChanges: () => FolderChangeWatchItem[];
   callGuest: VmGuestRpcCaller;
   assessCommandRisk?: VmCommandRiskEvaluator;
+  assessGuiClickRisk?: VmGuiClickRiskEvaluator;
   onHoldCreated?: (tx: ApprovalTransaction, trustedUiNonce: string) => void;
   onHoldResolved?: (tx: ApprovalTransaction) => void;
   onCancelPendingHolds?: () => void;
@@ -306,6 +341,219 @@ export function normalizeOverlayCoord(value: number, extent: number | undefined)
   return Math.round(clamped * 10_000) / 10_000;
 }
 
+/** Normalizes a guest UI control bounding box into `[0, 1]` viewport coordinates for spotlight cutouts (#211). */
+export function normalizeOverlayRect(
+  bounds: VmBounds | undefined,
+  displaySize: VmDisplaySize | undefined,
+): VmAgentOverlayTargetRect | undefined {
+  if (!bounds || !displaySize || displaySize.width <= 0 || displaySize.height <= 0) {
+    return undefined;
+  }
+  if (
+    !Number.isFinite(bounds.x) ||
+    !Number.isFinite(bounds.y) ||
+    !Number.isFinite(bounds.width) ||
+    !Number.isFinite(bounds.height) ||
+    bounds.width <= 0 ||
+    bounds.height <= 0
+  ) {
+    return undefined;
+  }
+  const x0 = Math.max(0, Math.min(1, bounds.x / displaySize.width));
+  const y0 = Math.max(0, Math.min(1, bounds.y / displaySize.height));
+  const x1 = Math.max(x0, Math.min(1, (bounds.x + bounds.width) / displaySize.width));
+  const y1 = Math.max(y0, Math.min(1, (bounds.y + bounds.height) / displaySize.height));
+  const ix0 = Math.round(x0 * 10_000);
+  const iy0 = Math.round(y0 * 10_000);
+  const ix1 = Math.round(x1 * 10_000);
+  const iy1 = Math.round(y1 * 10_000);
+  let inw = Math.min(10_000 - ix0, Math.max(0, ix1 - ix0));
+  let inh = Math.min(10_000 - iy0, Math.max(0, iy1 - iy0));
+  while (inw > 0 && ix0 / 10_000 + inw / 10_000 > 1) inw -= 1;
+  while (inh > 0 && iy0 / 10_000 + inh / 10_000 > 1) inh -= 1;
+  if (inw <= 0 || inh <= 0) return undefined;
+  return {
+    nx: ix0 / 10_000,
+    ny: iy0 / 10_000,
+    nw: inw / 10_000,
+    nh: inh / 10_000,
+  };
+}
+
+const SENSITIVE_TEXT_CONTROL_RE =
+  /password|passwd|pwd|secret|token|otp|totp|passcode|pin\b|cvv|card.?number|verification|api.?key|private.?key|验证码|密码|密钥|口令|卡号/i;
+
+function isSensitiveTextItem(item: VmTextSnapshotItem): boolean {
+  if (item.redacted) return true;
+  if (/AXSecureTextField/i.test(item.role)) return true;
+  if (item.label && SENSITIVE_TEXT_CONTROL_RE.test(item.label)) return true;
+  if (item.appName && SENSITIVE_WINDOW_APP_RE.test(item.appName)) return true;
+  return false;
+}
+
+function sanitizeFocusedElement(
+  raw: VmFocusedElementSummary | null | undefined,
+): { focused: VmFocusedElementSummary | null; privacyRedacted: boolean } {
+  if (!raw || typeof raw !== 'object' || typeof raw.role !== 'string') {
+    return { focused: null, privacyRedacted: false };
+  }
+  const sensitive =
+    Boolean(raw.redacted) ||
+    /AXSecureTextField/i.test(raw.role) ||
+    Boolean(raw.label && SENSITIVE_TEXT_CONTROL_RE.test(raw.label)) ||
+    Boolean(raw.title && SENSITIVE_TEXT_CONTROL_RE.test(raw.title)) ||
+    Boolean(raw.appName && SENSITIVE_WINDOW_APP_RE.test(raw.appName));
+  return {
+    privacyRedacted: sensitive,
+    focused: {
+      ...(raw.appName !== undefined ? { appName: raw.appName } : {}),
+      ...(raw.bundleId !== undefined ? { bundleId: raw.bundleId } : {}),
+      ...(raw.windowTitle !== undefined
+        ? {
+            windowTitle:
+              raw.appName && SENSITIVE_WINDOW_APP_RE.test(raw.appName)
+                ? null
+                : raw.windowTitle
+                  ? sanitizeOverlayText(raw.windowTitle, 120)
+                  : raw.windowTitle,
+          }
+        : {}),
+      role: raw.role,
+      ...(raw.subrole ? { subrole: raw.subrole } : {}),
+      ...(raw.label ? { label: sanitizeOverlayText(raw.label, 80) } : {}),
+      ...(raw.title ? { title: sanitizeOverlayText(raw.title, 80) } : {}),
+      ...(sensitive
+        ? { redacted: true }
+        : raw.value !== undefined
+          ? { value: sanitizeOverlayText(raw.value, 120) }
+          : {}),
+      ...(raw.bounds ? { bounds: raw.bounds } : {}),
+    },
+  };
+}
+
+function sanitizeTextSnapshotItems(rawItems: VmTextSnapshotItem[]): {
+  items: VmTextSnapshotItem[];
+  privacyRedacted: boolean;
+} {
+  let privacyRedacted = false;
+  const items: VmTextSnapshotItem[] = [];
+  for (const item of rawItems) {
+    if (!item || typeof item.role !== 'string') continue;
+    if (isSensitiveTextItem(item)) {
+      privacyRedacted = true;
+      items.push({
+        ...(item.appName !== undefined ? { appName: item.appName } : {}),
+        role: item.role,
+        ...(item.label ? { label: sanitizeOverlayText(item.label, 64) } : {}),
+        value: '',
+        redacted: true,
+      });
+      continue;
+    }
+    items.push({
+      ...(item.appName !== undefined ? { appName: item.appName } : {}),
+      role: item.role,
+      ...(item.label ? { label: sanitizeOverlayText(item.label, 64) } : {}),
+      value: sanitizeOverlayText(typeof item.value === 'string' ? item.value : '', 120),
+    });
+  }
+  return { items, privacyRedacted };
+}
+
+/**
+ * Pure semantic diff between pre-takeover and post-handoff visible text snapshots (#211).
+ * Never emits values from password/sensitive controls and applies secondary credential redaction.
+ */
+export function diffVmTextSnapshots(
+  before: VmTextSnapshotItem[],
+  after: VmTextSnapshotItem[],
+  folderChanges: VmFolderChangePublicItem[] = [],
+): {
+  textChanges: VmTextChangeItem[];
+  pinnedHumanEdits: string[];
+  privacyRedacted: boolean;
+} {
+  let privacyRedacted = false;
+
+  const indexItems = (items: VmTextSnapshotItem[]) => {
+    const map = new Map<string, { appName: string; role: string; label: string; value: string }>();
+    const counts = new Map<string, number>();
+    for (const item of items) {
+      if (!item || typeof item.role !== 'string') continue;
+      if (isSensitiveTextItem(item)) {
+        privacyRedacted = true;
+        continue;
+      }
+      const appName = sanitizeOverlayText(item.appName ?? '', 48);
+      const role = item.role;
+      const label = sanitizeOverlayText(item.label ?? '', 64);
+      const baseKey = `${appName}\0${role}\0${label}`;
+      const occ = counts.get(baseKey) ?? 0;
+      counts.set(baseKey, occ + 1);
+      const value = sanitizeOverlayText(typeof item.value === 'string' ? item.value : '', 120);
+      map.set(`${baseKey}\0${occ}`, { appName, role, label, value });
+    }
+    return map;
+  };
+
+  const beforeMap = indexItems(before);
+  const afterMap = indexItems(after);
+  const textChanges: VmTextChangeItem[] = [];
+
+  for (const [key, afterEntry] of afterMap.entries()) {
+    if (textChanges.length >= MAX_TEXT_DIFF_ITEMS) break;
+    const beforeEntry = beforeMap.get(key);
+    const beforeVal = beforeEntry?.value ?? '';
+    const afterVal = afterEntry.value;
+    if (beforeVal !== afterVal && (beforeVal.length > 0 || afterVal.length > 0)) {
+      textChanges.push({
+        appName: afterEntry.appName || 'App',
+        role: afterEntry.role,
+        label: afterEntry.label || afterEntry.role,
+        beforeValue: beforeVal,
+        afterValue: afterVal,
+      });
+    }
+  }
+
+  // Also capture controls that had text before takeover and were cleared/removed
+  for (const [key, beforeEntry] of beforeMap.entries()) {
+    if (textChanges.length >= MAX_TEXT_DIFF_ITEMS) break;
+    if (!afterMap.has(key) && beforeEntry.value.length > 0) {
+      textChanges.push({
+        appName: beforeEntry.appName || 'App',
+        role: beforeEntry.role,
+        label: beforeEntry.label || beforeEntry.role,
+        beforeValue: beforeEntry.value,
+        afterValue: '',
+      });
+    }
+  }
+
+  const pinnedHumanEdits: string[] = [];
+  for (const ch of textChanges) {
+    if (pinnedHumanEdits.length >= MAX_PINNED_EDITS) break;
+    const beforeShort = ch.beforeValue.slice(0, 32);
+    const afterShort = ch.afterValue.slice(0, 32);
+    pinnedHumanEdits.push(
+      beforeShort
+        ? `[${ch.appName}] ${ch.label}: "${beforeShort}" → "${afterShort}"`
+        : `[${ch.appName}] ${ch.label}: "${afterShort}"`,
+    );
+  }
+  for (const fc of folderChanges) {
+    if (pinnedHumanEdits.length >= MAX_PINNED_EDITS) break;
+    if (fc.changedCount > 0) {
+      pinnedHumanEdits.push(
+        `[共享目录] ${fc.guestPath} (+${fc.added}/~${fc.modified}/-${fc.deleted})`,
+      );
+    }
+  }
+
+  return { textChanges, pinnedHumanEdits, privacyRedacted };
+}
+
 export function formatVmActionSubtitle(action: VmActAction): string {
   switch (action.kind) {
     case 'click':
@@ -382,11 +630,14 @@ export class VmAgentController {
   readonly approvalManager: ApprovalManager;
   private readonly principalId: string;
   private readonly holdTimeoutMs: number;
+  private readonly hoverBrakeTimeoutMs: number;
+  private readonly ghostPreviewMs: number;
   private readonly getVmState: () => VmLifecycleState;
   private readonly getEnabledFolders: () => SharedFolderGrant[];
   private readonly getFolderChanges: () => FolderChangeWatchItem[];
   private readonly callGuest: VmGuestRpcCaller;
   private readonly assessCommandRisk: VmCommandRiskEvaluator;
+  private readonly assessGuiClickRisk: VmGuiClickRiskEvaluator;
   private readonly onOverlayEvent?: (payload: VmAgentOverlayPayload) => void;
   private readonly onStateChange?: () => void;
 
@@ -398,21 +649,35 @@ export class VmAgentController {
   private displaySize: VmDisplaySize | undefined;
   private activeApp: string | null = null;
   private lastKnownApps: string[] = [];
+  private lastFocusedElement: VmFocusedElementSummary | null = null;
+  private lastTextSnapshot: VmTextSnapshotItem[] = [];
+  private lastPrivacyRedacted = false;
   private preTakeoverActiveApp: string | null = null;
   private preTakeoverApps: string[] = [];
+  private preTakeoverFocusedElement: VmFocusedElementSummary | null = null;
+  private preTakeoverTextSnapshot: VmTextSnapshotItem[] = [];
+  private preTakeoverPrivacyRedacted = false;
   private pendingVmDelta: VmHumanDelta | null = null;
   private agentActionText: string | null = null;
+  private hoverBrakeActive = false;
+  private readonly hoverBrakeWaiters = new Set<(reason: 'cleared' | 'takeover' | 'stopped') => void>();
+  private readonly previewInterruptWaiters = new Set<
+    (reason: 'hover_brake' | 'takeover' | 'stopped') => void
+  >();
   private activitySeq = 1;
   private activityRing: Array<{ id: number; status: VmAgentOverlayActivityStatus; text: string }> = [];
 
   constructor(opts: VmAgentControllerOptions) {
     this.principalId = opts.principalId ?? 'agent-default';
     this.holdTimeoutMs = opts.holdTimeoutMs ?? DEFAULT_HOLD_TIMEOUT_MS;
+    this.hoverBrakeTimeoutMs = opts.hoverBrakeTimeoutMs ?? DEFAULT_HOVER_BRAKE_TIMEOUT_MS;
+    this.ghostPreviewMs = opts.ghostPreviewMs ?? DEFAULT_GHOST_PREVIEW_MS;
     this.getVmState = opts.getVmState;
     this.getEnabledFolders = opts.getEnabledFolders;
     this.getFolderChanges = opts.getFolderChanges;
     this.callGuest = opts.callGuest;
     this.assessCommandRisk = opts.assessCommandRisk ?? assessVmCommandRisk;
+    this.assessGuiClickRisk = opts.assessGuiClickRisk ?? assessVmGuiClickRisk;
     this.onOverlayEvent = opts.onOverlayEvent;
     this.onStateChange = opts.onStateChange;
 
@@ -473,6 +738,40 @@ export class VmAgentController {
     return this.agentActionText;
   }
 
+  isHoverBrakeActive(): boolean {
+    return this.hoverBrakeActive;
+  }
+
+  /**
+   * Host-only hover soft-brake gate (#211 Direction 2):
+   * When human pointer enters the live macOS VM glass without clicking, Agent actions softly yield
+   * until the mouse leaves (or wake immediately with `HUMAN_TAKEOVER_ACTIVE` if human clicks to take over).
+   */
+  setHoverBrake(active: boolean): void {
+    const floor = this.getFloorSnapshot();
+    const next = Boolean(active) && floor.state === 'Agent' && !this.hasActiveHold();
+    if (next === this.hoverBrakeActive) return;
+    this.hoverBrakeActive = next;
+    if (next) {
+      this.wakePreviewWaiters('hover_brake');
+      this.emitVisibleOverlay({
+        hoverBrake: true,
+        kind: 'observe',
+        badge: '⏸ 悬停软刹车 · 移开继续 / 点击接管',
+      });
+    } else {
+      this.wakeHoverBrakeWaiters('cleared');
+      if (floor.canAgentObserve) {
+        this.emitVisibleOverlay({
+          hoverBrake: false,
+          kind: 'observe',
+          badge: 'Agent · 协作已恢复',
+        });
+      }
+    }
+    this.notifyStateChange();
+  }
+
   getPendingVmDelta(): VmHumanDelta | null {
     const snap = this.getFloorSnapshot();
     return snap.canAgentObserve ? this.pendingVmDelta : null;
@@ -495,6 +794,9 @@ export class VmAgentController {
     }
     if (!this.guestConnected) {
       this.activeApp = null;
+      this.hoverBrakeActive = false;
+      this.wakeHoverBrakeWaiters('stopped');
+      this.wakePreviewWaiters('stopped');
       this.approvalManager.cancelForSeat(VM_MACOS_SEAT_ID, 'seat_closed');
       this.clearOverlay(false);
     }
@@ -504,12 +806,22 @@ export class VmAgentController {
   onVmStartedFresh(): void {
     this.actIdem.clear();
     this.execIdem.clear();
+    this.hoverBrakeActive = false;
+    this.wakeHoverBrakeWaiters('stopped');
+    this.wakePreviewWaiters('stopped');
     this.pendingVmDelta = null;
     this.agentActionText = null;
     this.activeApp = null;
     this.lastKnownApps = [];
+    this.lastFocusedElement = null;
+    this.lastTextSnapshot = [];
+    this.lastPrivacyRedacted = false;
+    this.preTakeoverPrivacyRedacted = false;
     this.preTakeoverActiveApp = null;
     this.preTakeoverApps = [];
+    this.preTakeoverFocusedElement = null;
+    this.preTakeoverTextSnapshot = [];
+    this.preTakeoverPrivacyRedacted = false;
     this.arbiter.unregisterSeat(VM_MACOS_SEAT_ID);
     this.arbiter.registerSeat({
       seatId: VM_MACOS_SEAT_ID,
@@ -522,6 +834,9 @@ export class VmAgentController {
   }
 
   onVmPaused(reason = 'vm_paused'): void {
+    this.hoverBrakeActive = false;
+    this.wakeHoverBrakeWaiters('stopped');
+    this.wakePreviewWaiters('stopped');
     this.agentActionText = null;
     this.pendingVmDelta = null;
     this.arbiter.pauseSeat(VM_MACOS_SEAT_ID, reason, 'policy_revoked');
@@ -566,11 +881,18 @@ export class VmAgentController {
   onVmStopped(reason = 'vm_stopped'): void {
     this.actIdem.clear();
     this.execIdem.clear();
+    this.hoverBrakeActive = false;
+    this.wakeHoverBrakeWaiters('stopped');
+    this.wakePreviewWaiters('stopped');
     this.guestConnected = false;
     this.guestPermissions = { accessibility: false, screenRecording: false };
     this.displaySize = undefined;
     this.activeApp = null;
     this.lastKnownApps = [];
+    this.lastFocusedElement = null;
+    this.lastTextSnapshot = [];
+    this.lastPrivacyRedacted = false;
+    this.preTakeoverPrivacyRedacted = false;
     this.pendingVmDelta = null;
     this.agentActionText = null;
     this.arbiter.pauseSeat(VM_MACOS_SEAT_ID, reason, 'seat_closed');
@@ -580,11 +902,16 @@ export class VmAgentController {
 
   /**
    * Synchronously revokes Agent observation & write leases, cancels all pending VM Commit Card HOLDs,
-   * clears host Agent visual overlay, and transitions `vm_macos` into `Human` (privacy-blinded).
+   * wakes any hover soft-brake / ghost-preview waiters, clears host Agent visual overlay,
+   * and transitions `vm_macos` into `Human` (privacy-blinded).
    */
   beginHumanTakeover(): FloorSnapshot {
     this.preTakeoverActiveApp = this.activeApp;
     this.preTakeoverApps = [...this.lastKnownApps];
+    this.preTakeoverFocusedElement = this.lastFocusedElement ? { ...this.lastFocusedElement } : null;
+    this.preTakeoverTextSnapshot = this.lastTextSnapshot.map((item) => ({ ...item }));
+    this.preTakeoverPrivacyRedacted = this.lastPrivacyRedacted;
+    this.hoverBrakeActive = false;
     this.pendingVmDelta = null;
     this.agentActionText = null;
 
@@ -594,6 +921,8 @@ export class VmAgentController {
       begin.snapshot.epoch,
       begin.focusSeq,
     );
+    this.wakeHoverBrakeWaiters('takeover');
+    this.wakePreviewWaiters('takeover');
     this.clearOverlay(true);
     this.notifyStateChange();
     return confirmed.snapshot;
@@ -606,6 +935,9 @@ export class VmAgentController {
   pauseHumanOnSurfaceSwitch(): void {
     const cur = this.getFloorSnapshot();
     if (cur.state === 'Human' || cur.state === 'TakingOver') {
+      this.hoverBrakeActive = false;
+      this.wakeHoverBrakeWaiters('stopped');
+      this.wakePreviewWaiters('stopped');
       this.arbiter.pauseSeat(VM_MACOS_SEAT_ID, 'switched_away_from_macos', 'human_takeover');
       this.clearOverlay(true);
       this.notifyStateChange();
@@ -628,13 +960,17 @@ export class VmAgentController {
     let afterActiveApp: string | null = this.activeApp;
     let afterApps: string[] = [...this.lastKnownApps];
     let changedWindows: string[] = [];
+    let afterFocused: VmFocusedElementSummary | null = null;
+    let afterTextSnapshot: VmTextSnapshotItem[] = [];
+    let privacyRedacted = this.preTakeoverPrivacyRedacted;
+    let postPrivacyRedacted = false;
 
     // Best-effort post-handoff snapshot (ONLY after human explicitly clicked Handoff!)
     if (this.guestConnected && this.getVmState() === 'running') {
       try {
         const obs = await this.callGuest(
           'guest.observe',
-          { want: ['apps', 'windows'] },
+          { want: ['apps', 'windows', 'focused'] },
           2_500,
         );
         // Re-verify epoch/instance/state BEFORE storing observed metadata or transitioning state (#192 #2)
@@ -669,6 +1005,29 @@ export class VmAgentController {
               return `${w.ownerName}: ${w.title}`;
             });
         }
+        if (obs.privacyRedacted === true) {
+          postPrivacyRedacted = true;
+          privacyRedacted = true;
+        }
+        if (obs.focusedElement !== undefined) {
+          const san = sanitizeFocusedElement(obs.focusedElement as VmFocusedElementSummary | null);
+          afterFocused = san.focused;
+          if (san.privacyRedacted) {
+            postPrivacyRedacted = true;
+            privacyRedacted = true;
+          }
+          this.lastFocusedElement = afterFocused;
+        }
+        if (Array.isArray(obs.textSnapshot)) {
+          const sanText = sanitizeTextSnapshotItems(obs.textSnapshot as VmTextSnapshotItem[]);
+          afterTextSnapshot = sanText.items;
+          if (sanText.privacyRedacted) {
+            postPrivacyRedacted = true;
+            privacyRedacted = true;
+          }
+          this.lastTextSnapshot = afterTextSnapshot.map((item) => ({ ...item }));
+        }
+        this.lastPrivacyRedacted = postPrivacyRedacted;
       } catch (err) {
         if (err instanceof Error && err.message.startsWith('Handoff superseded')) {
           throw err;
@@ -701,6 +1060,14 @@ export class VmAgentController {
 
     const folderChanges = sanitizeFolderChangesForAgent(this.getFolderChanges());
     const totalFolderChangedCount = folderChanges.reduce((sum, item) => sum + item.changedCount, 0);
+    const textDiff = diffVmTextSnapshots(
+      this.preTakeoverTextSnapshot,
+      afterTextSnapshot,
+      folderChanges,
+    );
+    if (textDiff.privacyRedacted) {
+      privacyRedacted = true;
+    }
 
     const summaryParts: string[] = [];
     if (afterActiveApp && afterActiveApp !== this.preTakeoverActiveApp) {
@@ -709,6 +1076,9 @@ export class VmAgentController {
           ? `前景应用 ${this.preTakeoverActiveApp} → ${afterActiveApp}`
           : `当前应用 ${afterActiveApp}`,
       );
+    }
+    if (textDiff.textChanges.length > 0) {
+      summaryParts.push(`界面文本改动 ${textDiff.textChanges.length} 处`);
     }
     if (changedApps.length > 0) {
       summaryParts.push(`应用变化: ${changedApps.slice(0, 4).join(', ')}`);
@@ -727,7 +1097,7 @@ export class VmAgentController {
       urlBefore: 'vm://macos',
       urlAfter: 'vm://macos',
       urlChanged: false,
-      redactedCount: 0,
+      redactedCount: privacyRedacted ? 1 : 0,
       capturedAt,
     });
 
@@ -744,6 +1114,11 @@ export class VmAgentController {
       changedWindows,
       folderChanges,
       totalFolderChangedCount,
+      beforeFocused: this.preTakeoverFocusedElement,
+      afterFocused,
+      textChanges: textDiff.textChanges,
+      pinnedHumanEdits: textDiff.pinnedHumanEdits,
+      privacyRedacted,
     };
     this.pendingVmDelta = delta;
     this.notifyStateChange();
@@ -798,8 +1173,9 @@ export class VmAgentController {
 
     const wantRaw = Array.isArray(params.want) && params.want.length > 0
       ? params.want
-      : (['screenshot', 'windows', 'apps'] as VmObserveChannel[]);
-    const want = [...new Set(wantRaw.filter((c) => VALID_OBSERVE_CHANNELS.has(c)))];
+      : (['screenshot', 'windows', 'apps', 'focused'] as VmObserveChannel[]);
+    // Always include lightweight read-only 'focused' when probing guest so pre-takeover semantic VmHumanDelta is primed (#211)
+    const want = [...new Set([...wantRaw.filter((c) => VALID_OBSERVE_CHANNELS.has(c)), 'focused' as VmObserveChannel])];
     const maxWidth =
       typeof params.maxWidth === 'number' && Number.isFinite(params.maxWidth)
         ? Math.max(MIN_MAX_WIDTH, Math.min(MAX_MAX_WIDTH, Math.round(params.maxWidth)))
@@ -861,6 +1237,24 @@ export class VmAgentController {
       this.activeApp = active ? active.name : null;
     }
 
+    let focusedElement: VmFocusedElementSummary | null | undefined;
+    let privacyRedacted: boolean | undefined =
+      typeof raw.privacyRedacted === 'boolean' ? raw.privacyRedacted : undefined;
+    if (raw.focusedElement !== undefined) {
+      const san = sanitizeFocusedElement(raw.focusedElement as VmFocusedElementSummary | null);
+      focusedElement = san.focused;
+      if (san.privacyRedacted) privacyRedacted = true;
+      this.lastFocusedElement = san.focused;
+    }
+    let textSnapshot: VmTextSnapshotItem[] | undefined;
+    if (Array.isArray(raw.textSnapshot)) {
+      const sanText = sanitizeTextSnapshotItems(raw.textSnapshot as VmTextSnapshotItem[]);
+      textSnapshot = sanText.items;
+      if (sanText.privacyRedacted) privacyRedacted = true;
+      this.lastTextSnapshot = textSnapshot.map((item) => ({ ...item }));
+    }
+    this.lastPrivacyRedacted = Boolean(privacyRedacted);
+
     this.updateActivity(obsActId, 'done', '观察虚拟桌面');
     this.emitVisibleOverlay({
       kind: 'observe',
@@ -891,6 +1285,9 @@ export class VmAgentController {
             },
           }
         : {}),
+      ...(focusedElement !== undefined ? { focusedElement } : {}),
+      ...(textSnapshot !== undefined ? { textSnapshot } : {}),
+      ...(privacyRedacted !== undefined ? { privacyRedacted } : {}),
       pendingDelta: this.pendingVmDelta,
     };
     return result;
@@ -989,9 +1386,337 @@ export class VmAgentController {
     const actOverlayKind: VmAgentOverlayKind =
       params.action.kind === 'wait' ? 'observe' : params.action.kind;
     let actEntryId: number | null = null;
+    let previewShown = false;
+    let guiDecision: 'ALLOW' | 'HOLD' | undefined;
+    let guiRisk: VmGuiRiskAssessment | undefined;
+    let approvalTxId: string | undefined;
+    const clearGhostPreviewIfShown = (badgeText: string) => {
+      if (!previewShown) return;
+      previewShown = false;
+      this.emitVisibleOverlay({
+        ...coords,
+        preview: false,
+        spotlight: false,
+        pulse: false,
+        doublePulse: false,
+        kind: actOverlayKind,
+        badge: badgeText,
+      });
+    };
     this.setAgentActionText(subtitle);
     try {
-      // Pre-dispatch lease re-check
+      // 1. Hover soft-brake gate for interactive actions (#211 Direction 2)
+      if (params.action.kind !== 'wait') {
+        const brake = await this.waitForHoverBrakeClear(
+          principalId,
+          params.epoch,
+          params.seatInstanceId,
+        );
+        if (!brake.ok) {
+          this.actIdem.abortInFlight(
+            principalId,
+            VM_MACOS_SEAT_ID,
+            seatInstanceId,
+            params.idempotencyKey,
+            payloadHash,
+          );
+          return {
+            ok: false,
+            seatId: VM_MACOS_SEAT_ID,
+            seatInstanceId: brake.snapshot?.seatInstanceId,
+            epoch: brake.snapshot?.epoch ?? params.epoch,
+            idempotencyKey: params.idempotencyKey,
+            code: brake.code,
+            message: brake.message,
+            snapshot: brake.snapshot,
+            pendingDelta: brake.snapshot?.canAgentObserve ? this.pendingVmDelta : null,
+          };
+        }
+      }
+
+      // 2. 200ms interruptible ghost preview before landing clicks/drags (#211 Direction 2)
+      if (
+        params.action.kind === 'click' ||
+        params.action.kind === 'double_click' ||
+        params.action.kind === 'drag'
+      ) {
+        if (this.ghostPreviewMs > 0) {
+          previewShown = true;
+          this.emitVisibleOverlay({
+            ...coords,
+            preview: true,
+            pulse: false,
+            doublePulse: false,
+            kind: actOverlayKind,
+            badge: `预告 · ${subtitle}`,
+          });
+          const previewOutcome = await this.sleepInterruptible(this.ghostPreviewMs);
+          if (previewOutcome === 'takeover') {
+            previewShown = false;
+            this.actIdem.abortInFlight(
+              principalId,
+              VM_MACOS_SEAT_ID,
+              seatInstanceId,
+              params.idempotencyKey,
+              payloadHash,
+            );
+            const snap = this.getFloorSnapshot();
+            return {
+              ok: false,
+              seatId: VM_MACOS_SEAT_ID,
+              seatInstanceId: snap.seatInstanceId,
+              epoch: snap.epoch,
+              idempotencyKey: params.idempotencyKey,
+              code: 'HUMAN_TAKEOVER_ACTIVE',
+              message: 'Human took over during action ghost preview',
+              snapshot: snap,
+              pendingDelta: null,
+            };
+          }
+          if (previewOutcome === 'stopped') {
+            previewShown = false;
+            this.actIdem.abortInFlight(
+              principalId,
+              VM_MACOS_SEAT_ID,
+              seatInstanceId,
+              params.idempotencyKey,
+              payloadHash,
+            );
+            const snap = this.getFloorSnapshot();
+            return {
+              ok: false,
+              seatId: VM_MACOS_SEAT_ID,
+              seatInstanceId: snap.seatInstanceId,
+              epoch: snap.epoch,
+              idempotencyKey: params.idempotencyKey,
+              code: 'SEAT_PAUSED',
+              message: 'VM paused or stopped during action ghost preview',
+              snapshot: snap,
+            };
+          }
+          if (previewOutcome === 'hover_brake') {
+            const brakeAfterPreview = await this.waitForHoverBrakeClear(
+              principalId,
+              params.epoch,
+              params.seatInstanceId,
+            );
+            if (!brakeAfterPreview.ok) {
+              clearGhostPreviewIfShown(`Agent · ${subtitle} 已取消`);
+              this.actIdem.abortInFlight(
+                principalId,
+                VM_MACOS_SEAT_ID,
+                seatInstanceId,
+                params.idempotencyKey,
+                payloadHash,
+              );
+              return {
+                ok: false,
+                seatId: VM_MACOS_SEAT_ID,
+                seatInstanceId: brakeAfterPreview.snapshot?.seatInstanceId,
+                epoch: brakeAfterPreview.snapshot?.epoch ?? params.epoch,
+                idempotencyKey: params.idempotencyKey,
+                code: brakeAfterPreview.code,
+                message: brakeAfterPreview.message,
+                snapshot: brakeAfterPreview.snapshot,
+                pendingDelta: brakeAfterPreview.snapshot?.canAgentObserve
+                  ? this.pendingVmDelta
+                  : null,
+              };
+            }
+          }
+        }
+      }
+
+      // 3. Stage A Native macOS Pre-Click Probe + Spotlight Micro-Approval (#211 Shortcoming 2 + Direction 2)
+      if (params.action.kind === 'click' || params.action.kind === 'double_click') {
+        const probe = await this.probeGuestPointSafe(params.action.x, params.action.y);
+
+        // Re-check lease right after async probe_point RPC
+        const postProbeLease = this.arbiter.checkActLease(
+          VM_MACOS_SEAT_ID,
+          principalId,
+          params.epoch,
+          params.seatInstanceId,
+        );
+        if (!postProbeLease.allowed || !postProbeLease.snapshot) {
+          clearGhostPreviewIfShown(`Agent · ${subtitle} 已中止`);
+          this.actIdem.abortInFlight(
+            principalId,
+            VM_MACOS_SEAT_ID,
+            seatInstanceId,
+            params.idempotencyKey,
+            payloadHash,
+          );
+          const code: VmAgentErrorCode =
+            postProbeLease.code === 'HUMAN_ACTIVE' || postProbeLease.code === 'TAKING_OVER'
+              ? 'HUMAN_TAKEOVER_ACTIVE'
+              : (postProbeLease.code ?? 'FLOOR_PREEMPTED');
+          return {
+            ok: false,
+            seatId: VM_MACOS_SEAT_ID,
+            seatInstanceId: postProbeLease.snapshot?.seatInstanceId,
+            epoch: postProbeLease.snapshot?.epoch ?? params.epoch,
+            idempotencyKey: params.idempotencyKey,
+            code,
+            message: postProbeLease.message ?? 'VM write lease revoked during click probe',
+            snapshot: postProbeLease.snapshot,
+            pendingDelta: postProbeLease.snapshot?.canAgentObserve ? this.pendingVmDelta : null,
+          };
+        }
+
+        if (probe && (probe.found || probe.isPasswordField === true)) {
+          guiRisk = this.assessGuiClickRisk(probe);
+          guiDecision = guiRisk.decision;
+          if (guiRisk.decision === 'HOLD') {
+            // Clear any hover soft-brake that arrived concurrently during async probe_point (#218)
+            if (this.hoverBrakeActive) {
+              this.hoverBrakeActive = false;
+              this.wakeHoverBrakeWaiters('cleared');
+            }
+            previewShown = false;
+            const targetRect = normalizeOverlayRect(
+              guiRisk.bounds ?? probe.bounds,
+              this.displaySize,
+            );
+            const controlDesc = sanitizeOverlayText(
+              guiRisk.controlLabel || probe.label || probe.title || subtitle,
+              48,
+            );
+            actEntryId = this.pushActivity('hold', `待确认点击: ${controlDesc}`);
+            this.emitVisibleOverlay({
+              ...coords,
+              preview: false,
+              hoverBrake: false,
+              spotlight: true,
+              ...(targetRect ? { targetRect } : {}),
+              kind: 'hold',
+              badge: `⛨ 待确认点击 · ${controlDesc}`,
+            });
+
+            let resolveOutcome!: (outcome: HoldReleaseOutcome) => void;
+            const outcomePromise = new Promise<HoldReleaseOutcome>((resolve) => {
+              resolveOutcome = resolve;
+            });
+
+            const created = this.approvalManager.hold(
+              {
+                principalId,
+                seatId: VM_MACOS_SEAT_ID,
+                seatInstanceId,
+                epoch: postProbeLease.snapshot.epoch,
+                docGen: postProbeLease.snapshot.docGen,
+                policyVersion: VM_GUI_CLICK_POLICY_VERSION,
+                target: {
+                  url: 'vm://macos/gui/click',
+                  origin: 'vm://macos',
+                  pathname: '/gui/click',
+                  method: 'GUI_CLICK',
+                  operationId: 'vm.gui_click',
+                },
+                businessFields: {
+                  appName: sanitizeOverlayText(guiRisk.appName ?? probe.appName ?? '(unknown)', 64),
+                  controlLabel: controlDesc,
+                  role: probe.role || 'AXUnknown',
+                  coordinates: `(${Math.round(params.action.x)}, ${Math.round(params.action.y)})`,
+                  riskLevel: guiRisk.riskLevel,
+                  ruleId: guiRisk.ruleId,
+                  reason: sanitizeOverlayText(guiRisk.reason, 120),
+                },
+                summaryText: `vm.act click: ${controlDesc}`,
+                idempotencyKey: params.idempotencyKey,
+                timeoutMs: this.holdTimeoutMs,
+              },
+              (outcome) => resolveOutcome(outcome),
+            );
+            approvalTxId = created.transaction.txId;
+
+            const outcome = await outcomePromise;
+            if (!outcome.allow) {
+              this.actIdem.abortInFlight(
+                principalId,
+                VM_MACOS_SEAT_ID,
+                seatInstanceId,
+                params.idempotencyKey,
+                payloadHash,
+              );
+              const code: VmAgentErrorCode =
+                outcome.status === 'rejected'
+                  ? 'APPROVAL_DENIED'
+                  : outcome.status === 'timeout'
+                    ? 'APPROVAL_TIMEOUT'
+                    : outcome.reason === 'human_takeover'
+                      ? 'APPROVAL_CANCELLED_TAKEOVER'
+                      : 'APPROVAL_CANCELLED';
+              const snap = this.getFloorSnapshot();
+              if (snap.canAgentObserve) {
+                if (actEntryId !== null) {
+                  this.updateActivity(actEntryId, 'error', `点击未批准: ${controlDesc}`);
+                }
+                this.emitVisibleOverlay({
+                  ...coords,
+                  spotlight: false,
+                  kind: 'hold',
+                  badge: `✕ 点击未批准 · ${controlDesc}`,
+                });
+              }
+              return {
+                ok: false,
+                seatId: VM_MACOS_SEAT_ID,
+                seatInstanceId: snap.seatInstanceId,
+                epoch: snap.epoch,
+                idempotencyKey: params.idempotencyKey,
+                decision: 'HOLD',
+                risk: guiRisk,
+                approvalTxId,
+                code,
+                message: `GUI click approval ${outcome.status} (${outcome.reason})`,
+                snapshot: snap,
+                pendingDelta: snap.canAgentObserve ? this.pendingVmDelta : null,
+              };
+            }
+
+            // Clear spotlight immediately after human approval and re-check hover brake & lease
+            this.emitVisibleOverlay({
+              ...coords,
+              spotlight: false,
+              kind: actOverlayKind,
+              badge: `Agent · 已批准点击 ${controlDesc}`,
+            });
+            const brakeAfterApprove = await this.waitForHoverBrakeClear(
+              principalId,
+              params.epoch,
+              params.seatInstanceId,
+            );
+            if (!brakeAfterApprove.ok) {
+              this.actIdem.abortInFlight(
+                principalId,
+                VM_MACOS_SEAT_ID,
+                seatInstanceId,
+                params.idempotencyKey,
+                payloadHash,
+              );
+              return {
+                ok: false,
+                seatId: VM_MACOS_SEAT_ID,
+                seatInstanceId: brakeAfterApprove.snapshot?.seatInstanceId,
+                epoch: brakeAfterApprove.snapshot?.epoch ?? params.epoch,
+                idempotencyKey: params.idempotencyKey,
+                decision: 'HOLD',
+                risk: guiRisk,
+                approvalTxId,
+                code: brakeAfterApprove.code,
+                message: brakeAfterApprove.message,
+                snapshot: brakeAfterApprove.snapshot,
+                pendingDelta: brakeAfterApprove.snapshot?.canAgentObserve
+                  ? this.pendingVmDelta
+                  : null,
+              };
+            }
+          }
+        }
+      }
+
+      // 4. Pre-dispatch lease & connection re-check
       const pre = this.arbiter.checkActLease(
         VM_MACOS_SEAT_ID,
         principalId,
@@ -999,6 +1724,7 @@ export class VmAgentController {
         params.seatInstanceId,
       );
       if (!pre.allowed || !pre.snapshot) {
+        clearGhostPreviewIfShown(`Agent · ${subtitle} 已中止`);
         this.actIdem.abortInFlight(
           principalId,
           VM_MACOS_SEAT_ID,
@@ -1012,16 +1738,49 @@ export class VmAgentController {
           seatInstanceId: pre.snapshot?.seatInstanceId,
           epoch: pre.snapshot?.epoch ?? params.epoch,
           idempotencyKey: params.idempotencyKey,
+          ...(guiDecision ? { decision: guiDecision } : {}),
+          ...(guiRisk ? { risk: guiRisk } : {}),
+          ...(approvalTxId ? { approvalTxId } : {}),
           code: pre.code ?? 'FLOOR_PREEMPTED',
           message: pre.message ?? 'VM write lease revoked before dispatch',
           snapshot: pre.snapshot,
           pendingDelta: pre.snapshot?.canAgentObserve ? this.pendingVmDelta : null,
         };
       }
+      if (this.getVmState() !== 'running' || !this.guestConnected) {
+        clearGhostPreviewIfShown(`Agent · ${subtitle} 已中止`);
+        this.actIdem.abortInFlight(
+          principalId,
+          VM_MACOS_SEAT_ID,
+          seatInstanceId,
+          params.idempotencyKey,
+          payloadHash,
+        );
+        return {
+          ok: false,
+          seatId: VM_MACOS_SEAT_ID,
+          seatInstanceId: pre.snapshot.seatInstanceId,
+          epoch: pre.snapshot.epoch,
+          idempotencyKey: params.idempotencyKey,
+          ...(guiDecision ? { decision: guiDecision } : {}),
+          ...(guiRisk ? { risk: guiRisk } : {}),
+          ...(approvalTxId ? { approvalTxId } : {}),
+          code: this.getVmState() !== 'running' ? 'VM_UNAVAILABLE' : 'GUEST_DISCONNECTED',
+          message: 'VM or Guest Agent disconnected before action dispatch',
+          snapshot: pre.snapshot,
+        };
+      }
 
-      actEntryId = this.pushActivity('active', subtitle);
+      if (actEntryId !== null) {
+        this.updateActivity(actEntryId, 'active', subtitle);
+      } else {
+        actEntryId = this.pushActivity('active', subtitle);
+      }
+      previewShown = false;
       this.emitVisibleOverlay({
         ...coords,
+        preview: false,
+        spotlight: false,
         pulse: params.action.kind === 'click',
         doublePulse: params.action.kind === 'double_click',
         kind: actOverlayKind,
@@ -1036,10 +1795,15 @@ export class VmAgentController {
             : 15_000;
 
       await this.callGuest('guest.act', { action: params.action }, rpcTimeout);
+      if (approvalTxId) {
+        this.approvalManager.markDeliveryOutcome(approvalTxId, 'delivered');
+      }
       if (actEntryId !== null) {
         this.updateActivity(actEntryId, 'done', subtitle);
         this.emitVisibleOverlay({
           ...coords,
+          preview: false,
+          spotlight: false,
           pulse: false,
           doublePulse: false,
           kind: actOverlayKind,
@@ -1053,6 +1817,9 @@ export class VmAgentController {
         seatInstanceId: postSnap.seatInstanceId,
         epoch: postSnap.epoch,
         idempotencyKey: params.idempotencyKey,
+        ...(guiDecision ? { decision: guiDecision } : {}),
+        ...(guiRisk ? { risk: guiRisk } : {}),
+        ...(approvalTxId ? { approvalTxId } : {}),
         snapshot: postSnap,
       };
       this.actIdem.record(
@@ -1065,6 +1832,9 @@ export class VmAgentController {
       );
       return result;
     } catch (err) {
+      if (approvalTxId) {
+        this.approvalManager.markDeliveryOutcome(approvalTxId, 'unknown');
+      }
       this.actIdem.abortInFlight(
         principalId,
         VM_MACOS_SEAT_ID,
@@ -1075,13 +1845,18 @@ export class VmAgentController {
       const mapped = classifyGuestRpcError(err);
       if (actEntryId !== null) {
         this.updateActivity(actEntryId, 'error', `${subtitle} 失败`);
+        previewShown = false;
         this.emitVisibleOverlay({
           ...coords,
+          preview: false,
+          spotlight: false,
           pulse: false,
           doublePulse: false,
           kind: actOverlayKind,
           badge: `Agent · ${subtitle} 失败`,
         });
+      } else {
+        clearGhostPreviewIfShown(`Agent · ${subtitle} 失败`);
       }
       const snap = this.getFloorSnapshot();
       return {
@@ -1090,6 +1865,9 @@ export class VmAgentController {
         seatInstanceId: snap.seatInstanceId,
         epoch: snap.epoch,
         idempotencyKey: params.idempotencyKey,
+        ...(guiDecision ? { decision: guiDecision } : {}),
+        ...(guiRisk ? { risk: guiRisk } : {}),
+        ...(approvalTxId ? { approvalTxId } : {}),
         code: mapped.code,
         message: mapped.message,
         snapshot: snap,
@@ -1228,8 +2006,13 @@ export class VmAgentController {
     let approvalTxId: string | undefined;
     let execEntryId: number | null = null;
     if (risk.decision === 'HOLD') {
+      if (this.hoverBrakeActive) {
+        this.hoverBrakeActive = false;
+        this.wakeHoverBrakeWaiters('cleared');
+      }
       execEntryId = this.pushActivity('hold', `待审批: ${safeCmdPreview}`);
       this.emitVisibleOverlay({
+        hoverBrake: false,
         kind: 'hold',
         badge: `⛨ 待审批 · ${safeCmdPreview}`,
       });
@@ -1283,7 +2066,9 @@ export class VmAgentController {
             ? 'APPROVAL_REJECTED'
             : outcome.status === 'timeout'
               ? 'APPROVAL_TIMEOUT'
-              : 'APPROVAL_CANCELLED';
+              : outcome.reason === 'human_takeover'
+                ? 'APPROVAL_CANCELLED_TAKEOVER'
+                : 'APPROVAL_CANCELLED';
         const snap = this.getFloorSnapshot();
         if (execEntryId !== null && snap.canAgentObserve) {
           this.updateActivity(execEntryId, 'error', `审批未通过: ${safeCmdPreview}`);
@@ -1640,6 +2425,140 @@ export class VmAgentController {
     }));
   }
 
+  private wakeHoverBrakeWaiters(reason: 'cleared' | 'takeover' | 'stopped'): void {
+    for (const resolve of [...this.hoverBrakeWaiters]) {
+      this.hoverBrakeWaiters.delete(resolve);
+      resolve(reason);
+    }
+  }
+
+  private wakePreviewWaiters(reason: 'hover_brake' | 'takeover' | 'stopped'): void {
+    for (const resolve of [...this.previewInterruptWaiters]) {
+      this.previewInterruptWaiters.delete(resolve);
+      resolve(reason);
+    }
+  }
+
+  private sleepInterruptible(
+    ms: number,
+  ): Promise<'elapsed' | 'hover_brake' | 'takeover' | 'stopped'> {
+    if (ms <= 0) return Promise.resolve('elapsed');
+    if (this.hoverBrakeActive) return Promise.resolve('hover_brake');
+    const st = this.getFloorSnapshot().state;
+    if (st === 'Human' || st === 'TakingOver') return Promise.resolve('takeover');
+    if (st !== 'Agent') return Promise.resolve('stopped');
+    return new Promise((resolve) => {
+      const onInterrupt = (reason: 'hover_brake' | 'takeover' | 'stopped') => {
+        clearTimeout(timer);
+        this.previewInterruptWaiters.delete(onInterrupt);
+        resolve(reason);
+      };
+      const timer = setTimeout(() => {
+        this.previewInterruptWaiters.delete(onInterrupt);
+        resolve('elapsed');
+      }, ms);
+      timer.unref?.();
+      this.previewInterruptWaiters.add(onInterrupt);
+    });
+  }
+
+  private async waitForHoverBrakeClear(
+    principalId: string,
+    expectedEpoch: number,
+    expectedSeatInstanceId?: string,
+  ): Promise<
+    | { ok: true; snapshot: FloorSnapshot }
+    | { ok: false; code: VmAgentErrorCode; message: string; snapshot?: FloorSnapshot }
+  > {
+    const deadline = Date.now() + this.hoverBrakeTimeoutMs;
+    while (true) {
+      const lease = this.arbiter.checkActLease(
+        VM_MACOS_SEAT_ID,
+        principalId,
+        expectedEpoch,
+        expectedSeatInstanceId,
+      );
+      if (!lease.allowed || !lease.snapshot) {
+        const code: VmAgentErrorCode =
+          lease.code === 'HUMAN_ACTIVE' || lease.code === 'TAKING_OVER'
+            ? 'HUMAN_TAKEOVER_ACTIVE'
+            : (lease.code ?? 'FLOOR_PREEMPTED');
+        return {
+          ok: false,
+          code,
+          message: lease.message ?? 'VM write lease revoked',
+          snapshot: lease.snapshot,
+        };
+      }
+      if (!this.hoverBrakeActive) {
+        return { ok: true, snapshot: lease.snapshot };
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        return {
+          ok: false,
+          code: 'ACTION_BLOCKED',
+          message: 'Human pointer remained hovering over VM glass (hover soft-brake timeout)',
+          snapshot: lease.snapshot,
+        };
+      }
+      const reason = await new Promise<'cleared' | 'takeover' | 'stopped' | 'timeout'>((resolve) => {
+        const onWake = (r: 'cleared' | 'takeover' | 'stopped') => {
+          clearTimeout(timer);
+          this.hoverBrakeWaiters.delete(onWake);
+          resolve(r);
+        };
+        const timer = setTimeout(() => {
+          this.hoverBrakeWaiters.delete(onWake);
+          resolve('timeout');
+        }, remaining);
+        timer.unref?.();
+        this.hoverBrakeWaiters.add(onWake);
+      });
+      if (reason === 'takeover') {
+        return {
+          ok: false,
+          code: 'HUMAN_TAKEOVER_ACTIVE',
+          message: 'Human took over while hover soft-brake was active',
+          snapshot: this.getFloorSnapshot(),
+        };
+      }
+      if (reason === 'stopped') {
+        return {
+          ok: false,
+          code: 'SEAT_PAUSED',
+          message: 'VM paused or stopped while hover soft-brake was active',
+          snapshot: this.getFloorSnapshot(),
+        };
+      }
+      if (reason === 'timeout') {
+        return {
+          ok: false,
+          code: 'ACTION_BLOCKED',
+          message: 'Human pointer remained hovering over VM glass (hover soft-brake timeout)',
+          snapshot: this.getFloorSnapshot(),
+        };
+      }
+    }
+  }
+
+  private async probeGuestPointSafe(x: number, y: number): Promise<VmGuiClickProbe | null> {
+    try {
+      const raw = await this.callGuest('guest.probe_point', { x, y }, 3_000);
+      if (!raw || typeof raw !== 'object' || (raw.found !== true && raw.isPasswordField !== true)) {
+        return null;
+      }
+      return raw as unknown as VmGuiClickProbe;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      // Gracefully degrade to ALLOW on older Guest Agent binaries that do not implement guest.probe_point (#211)
+      if (/unknown method|method not found|unsupported|not implemented|unimplemented/i.test(msg)) {
+        return null;
+      }
+      throw err;
+    }
+  }
+
   private emitVisibleOverlay(opts: {
     nx?: number;
     ny?: number;
@@ -1647,6 +2566,10 @@ export class VmAgentController {
     fromNy?: number;
     pulse?: boolean;
     doublePulse?: boolean;
+    preview?: boolean;
+    hoverBrake?: boolean;
+    spotlight?: boolean;
+    targetRect?: VmAgentOverlayTargetRect;
     kind: VmAgentOverlayKind;
     badge: string;
   }): void {
@@ -1663,6 +2586,10 @@ export class VmAgentController {
         : {}),
       ...(opts.pulse !== undefined ? { pulse: opts.pulse } : {}),
       ...(opts.doublePulse !== undefined ? { doublePulse: opts.doublePulse } : {}),
+      ...(opts.preview !== undefined ? { preview: opts.preview } : {}),
+      ...(opts.hoverBrake !== undefined ? { hoverBrake: opts.hoverBrake } : {}),
+      ...(opts.spotlight !== undefined ? { spotlight: opts.spotlight } : {}),
+      ...(opts.targetRect ? { targetRect: opts.targetRect } : {}),
       kind: opts.kind,
       badge: sanitizeOverlayText(opts.badge, MAX_OVERLAY_TEXT_CHARS),
       activity: this.snapshotActivity(),

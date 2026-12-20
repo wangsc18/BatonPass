@@ -8,6 +8,7 @@
   const countdownEl = document.getElementById('countdown');
   const btnApprove = document.getElementById('btn-approve');
   const btnReject = document.getElementById('btn-reject');
+  const btnTakeover = document.getElementById('btn-takeover');
 
   let currentPayload = null;
   let decided = false;
@@ -24,6 +25,10 @@
     decided = false;
     if (btnApprove) btnApprove.disabled = !payload;
     if (btnReject) btnReject.disabled = !payload;
+    if (btnTakeover) {
+      btnTakeover.disabled = !payload;
+      btnTakeover.classList.add('hidden');
+    }
     if (timer) {
       clearInterval(timer);
       timer = null;
@@ -32,19 +37,41 @@
 
     const tx = payload.transaction;
     const isVmExec = tx.target?.operationId === 'vm.exec' || tx.target?.method === 'EXEC';
+    const isVmGuiClick =
+      tx.target?.operationId === 'vm.gui_click' || tx.target?.method === 'GUI_CLICK';
     const isPreClick = tx.target?.operationId === 'stage_a.pre_click' || tx.target?.method === 'CLICK';
+    const isVmSeat = tx.seatId === 'vm_macos' || isVmExec || isVmGuiClick;
     const titleEl = document.getElementById('card-title');
     if (titleEl) {
-      titleEl.textContent = isVmExec
-        ? '确认虚拟 macOS 高危命令'
-        : isPreClick
-          ? '确认高风险点击操作'
-          : '确认外部提交';
+      titleEl.textContent = isVmGuiClick
+        ? '确认虚拟 macOS 高危点击'
+        : isVmExec
+          ? '确认虚拟 macOS 高危命令'
+          : isPreClick
+            ? '确认高风险点击操作'
+            : '确认外部提交';
     }
     if (btnApprove) {
-      btnApprove.textContent = isVmExec ? '批准执行' : isPreClick ? '批准点击' : '批准提交';
+      btnApprove.textContent = isVmGuiClick
+        ? '批准点击'
+        : isVmExec
+          ? '批准执行'
+          : isPreClick
+            ? '批准点击'
+            : '批准提交';
     }
-    if (methodEl) methodEl.textContent = isVmExec ? 'EXEC' : isPreClick ? 'CLICK' : (tx.target?.method || 'POST');
+    if (btnTakeover) {
+      btnTakeover.classList.toggle('hidden', !isVmSeat);
+    }
+    if (methodEl) {
+      methodEl.textContent = isVmGuiClick
+        ? 'CLICK'
+        : isVmExec
+          ? 'EXEC'
+          : isPreClick
+            ? 'CLICK'
+            : (tx.target?.method || 'POST');
+    }
     if (urlEl) urlEl.textContent = tx.target?.url || '';
     if (metaEl) {
       metaEl.textContent = `tx=${tx.txId} · seat=${tx.seatId} · ep=${tx.epoch} · docGen=${tx.docGen} · policy=${tx.policyVersion}`;
@@ -72,6 +99,9 @@
             k === 'button' ||
             k === 'command' ||
             k === 'cwd' ||
+            k === 'controlLabel' ||
+            k === 'appName' ||
+            k === 'coordinates' ||
             k === 'riskLevel' ||
             k === 'reason' ||
             k === 'ruleId'
@@ -91,6 +121,7 @@
     decided = true;
     if (btnApprove) btnApprove.disabled = true;
     if (btnReject) btnReject.disabled = true;
+    if (btnTakeover) btnTakeover.disabled = true;
 
     const tx = currentPayload.transaction;
     window.__batonpassCommit?.decide({
@@ -108,8 +139,21 @@
     });
   }
 
+  function submitTakeover() {
+    if (decided || !currentPayload || !currentPayload.transaction) return;
+    decided = true;
+    if (btnApprove) btnApprove.disabled = true;
+    if (btnReject) btnReject.disabled = true;
+    if (btnTakeover) btnTakeover.disabled = true;
+    window.__batonpassCommit?.takeover?.({
+      txId: currentPayload.transaction.txId,
+      trustedUiNonce: currentPayload.trustedUiNonce,
+    });
+  }
+
   btnApprove?.addEventListener('click', () => submitDecision('approve'));
   btnReject?.addEventListener('click', () => submitDecision('reject'));
+  btnTakeover?.addEventListener('click', submitTakeover);
 
   window.__batonpassCommit?.onTransaction(render);
 })();

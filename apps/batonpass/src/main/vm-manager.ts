@@ -205,6 +205,8 @@ export class VmManager {
   private windowMode: VmWindowMode = 'full';
   private vmDocked = true;
   private vmHumanTakeover = false;
+  private vmHoverBrake = false;
+  private vmMiniLoupe = false;
   private vmHandoffNotice: string | null = null;
   private vmHandoffNoticeTimer: ReturnType<typeof setTimeout> | null = null;
   private vmTakeoverOpBusy = false;
@@ -288,6 +290,9 @@ export class VmManager {
       approvalManager: this.agentController.approvalManager,
       onRequestRestoreHostFocus: () => {
         this.onRequestRestoreHostFocus?.();
+      },
+      onTakeoverFromHold: () => {
+        void this.takeoverVm();
       },
     });
     this.refreshInstalledDiskState();
@@ -379,6 +384,8 @@ export class VmManager {
       hasSavedState: disk.hasSavedState,
       docked: this.vmDocked,
       humanTakeover: this.vmHumanTakeover,
+      hoverBrake: this.agentController.isHoverBrakeActive(),
+      miniLoupe: this.vmMiniLoupe,
       vmHostPid: this.vmProc?.pid ?? null,
       floorState: floor.state,
       floorEpoch: floor.epoch,
@@ -1085,6 +1092,8 @@ export class VmManager {
         if (ev.event === 'vm_ready') {
           this.state = ev.state;
           if (ev.windowMode) this.windowMode = ev.windowMode;
+          if (typeof ev.miniLoupe === 'boolean') this.vmMiniLoupe = ev.miniLoupe;
+          this.vmHoverBrake = false;
           this.errorMessage = null;
           this.agentController.onVmStartedFresh();
           this.emitStateUpdate();
@@ -1128,12 +1137,17 @@ export class VmManager {
             // Direct click/wheel through the glass into VZVirtualMachineView (#199):
             // synchronously revoke Agent lease, cancel pending HOLDs, clear overlay, flip UI to amber ○ YOU!
             this.handleDirectGlassHumanTakeover(ev.trigger ?? 'pointer');
+          } else if (ev.action === 'hover_brake') {
+            // Hover soft-brake when human pointer enters/leaves VM glass without clicking (#211)
+            this.handleHoverBrakeEvent(ev.active);
           }
         } else if (ev.event === 'state') {
           const prevState = this.state;
           this.state = ev.state;
           if (ev.windowMode) this.windowMode = ev.windowMode;
+          if (typeof ev.miniLoupe === 'boolean') this.vmMiniLoupe = ev.miniLoupe;
           if (ev.state === 'paused') {
+            this.vmHoverBrake = false;
             this.agentController.onVmPaused('vm_paused');
           } else if (ev.state === 'running' && prevState === 'paused') {
             // Preserve privacy-blinded Human floor if human froze & resumed without clicking Handoff (#191/#192 #1)
@@ -1145,12 +1159,16 @@ export class VmManager {
               this.agentController.onVmResumedFromPause();
             }
           } else if (ev.state === 'stopped' || ev.state === 'suspended' || ev.state === 'error') {
+            this.vmHoverBrake = false;
+            this.vmMiniLoupe = false;
             this.agentController.onVmStopped(`vm_${ev.state}`);
           }
           this.emitStateUpdate();
         } else if (ev.event === 'error') {
           this.errorMessage = ev.message;
           this.state = 'error';
+          this.vmHoverBrake = false;
+          this.vmMiniLoupe = false;
           this.agentController.onVmStopped('vm_error');
           this.emitStateUpdate();
         }
@@ -1166,6 +1184,8 @@ export class VmManager {
         this.vmProc = null;
       }
       this.vmHumanTakeover = false;
+      this.vmHoverBrake = false;
+      this.vmMiniLoupe = false;
       this.setVmHandoffNotice(null);
       this.lastSentDockKey = null;
       this.pendingDockPayload = null;
@@ -1307,6 +1327,7 @@ export class VmManager {
   async pauseVm(): Promise<VmStudioPayload> {
     await this.sendVmRpc('vm.pause');
     this.state = 'paused';
+    this.vmHoverBrake = false;
     this.agentController.onVmPaused('vm_paused');
     this.emitStateUpdate();
     return this.buildStudioPayload();
@@ -1334,6 +1355,7 @@ export class VmManager {
       this.vmHumanTakeover = false;
       await this.setVmHumanControlRpc(false);
     }
+    this.vmHoverBrake = false;
     this.setVmHandoffNotice(null);
     this.agentController.onVmStopped('vm_suspending');
     this.state = 'suspending';
@@ -1347,6 +1369,7 @@ export class VmManager {
       this.vmHumanTakeover = false;
       await this.setVmHumanControlRpc(false);
     }
+    this.vmHoverBrake = false;
     this.setVmHandoffNotice(null);
     this.agentController.onVmStopped('vm_stopping');
     await this.sendVmRpc('vm.stop', { force }, 15_000);
@@ -1412,9 +1435,17 @@ export class VmManager {
     // Automatically release human keyboard capture & pause floor fail-closed when switching away (#164/#181)
     if (this.vmHumanTakeover && (ctx.activeSurface !== 'macos' || ctx.displayMode !== 'full')) {
       this.vmHumanTakeover = false;
+      this.vmHoverBrake = false;
       this.agentController.pauseHumanOnSurfaceSwitch();
       void this.setVmHumanControlRpc(false);
       this.emitStateUpdate();
+    } else if (
+      (ctx.activeSurface !== 'macos' || ctx.displayMode !== 'full') &&
+      this.agentController.isHoverBrakeActive()
+    ) {
+      // Clear hover soft-brake if user switched away from docked macOS tab or entered mini/hidden (#218)
+      this.vmHoverBrake = false;
+      this.agentController.setHoverBrake(false);
     }
 
     // Main glass entered 'mini' while on 🖥 macOS tab -> hand off to native 380x240 VM PiP HUD
@@ -1597,12 +1628,25 @@ export class VmManager {
    * here we synchronously revoke Agent FloorArbiter lease, cancel all pending HOLDs, update Glass border to `○ YOU`,
    * lock external host focus PID in SeatManager, and asynchronously ensure RW APFS baselines.
    */
+  private handleHoverBrakeEvent(active: boolean): void {
+    const next =
+      Boolean(active) &&
+      !this.vmHumanTakeover &&
+      !this.vmTakeoverOpBusy &&
+      this.state === 'running' &&
+      !this.agentController.hasActiveHold();
+    this.vmHoverBrake = next;
+    this.agentController.setHoverBrake(next);
+    this.emitStateUpdate();
+  }
+
   private handleDirectGlassHumanTakeover(_trigger: 'pointer' | 'wheel'): void {
     if (!this.vmProc || (this.state !== 'running' && this.state !== 'paused')) {
       return;
     }
     const wasHuman = this.vmHumanTakeover;
     this.setVmHandoffNotice(null);
+    this.vmHoverBrake = false;
     this.vmHumanTakeover = true;
     // Always bump epoch via beginHumanTakeover when transitioning from !wasHuman (e.g. interrupting in-flight handoffVm, #202 #1)
     if (!wasHuman || this.agentController.getFloorSnapshot().state !== 'Human') {
@@ -1655,8 +1699,9 @@ export class VmManager {
     this.vmTakeoverOpBusy = true;
     try {
       this.setVmHandoffNotice(null);
+      this.vmHoverBrake = false;
       this.vmHumanTakeover = true;
-      // Synchronously revoke Agent observe/act lease, cancel pending VM Commit Card HOLDs & clear overlay (#181/#199)
+      // Synchronously revoke Agent observe/act lease, cancel pending VM Commit Card HOLDs & clear overlay (#181/#199/#211)
       this.agentController.beginHumanTakeover();
       this.emitStateUpdate();
       await this.setVmHumanControlRpc(true);
@@ -1682,6 +1727,8 @@ export class VmManager {
     const handoffStartEpoch = this.agentController.getFloorSnapshot().epoch;
     try {
       this.vmHumanTakeover = false;
+      this.vmHoverBrake = false;
+      this.agentController.setHoverBrake(false);
       await this.setVmHumanControlRpc(false);
       if (this.vmHumanTakeover) return;
 
@@ -2353,6 +2400,8 @@ export class VmManager {
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
     this.vmHumanTakeover = false;
+    this.vmHoverBrake = false;
+    this.vmMiniLoupe = false;
     this.setVmHandoffNotice(null);
     this.agentController.onVmStopped('shutdown');
     this.commitCardHost.destroy();

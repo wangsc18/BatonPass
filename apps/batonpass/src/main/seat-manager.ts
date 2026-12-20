@@ -111,6 +111,8 @@ export interface GlassVmDisplaySnapshot {
   hasSavedState: boolean;
   docked: boolean;
   humanTakeover: boolean;
+  hoverBrake?: boolean;
+  miniLoupe?: boolean;
   vmHostPid?: number | null;
   floorState?: 'Agent' | 'TakingOver' | 'Human' | 'Reconciling' | 'Paused';
   floorEpoch?: number;

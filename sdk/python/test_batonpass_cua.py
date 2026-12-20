@@ -746,6 +746,130 @@ class TestCuaClientProtocolAndCollaboration(unittest.TestCase):
         self.assertEqual(wc.outbox_get("tx-1")["status"], "held")
         self.assertTrue(wc.web_close("seat-w1")["closed"])
 
+    def test_wave1_semantic_human_delta_and_gui_hold_approval_error_mapping(self) -> None:
+        """Verifies Wave 1 HumanDelta semantic fields and click/double_click/hotkey HOLD & takeover exceptions."""
+        raw_delta = {
+            "deltaVersion": 2,
+            "seatId": "vm_macos",
+            "seatInstanceId": "vm-inst-w1",
+            "epoch": 4,
+            "capturedAt": 1700000001000,
+            "summary": "TextEdit 标题改动 + 1 处密码脱敏",
+            "beforeActiveApp": "Notes",
+            "afterActiveApp": "TextEdit",
+            "changedApps": ["+TextEdit"],
+            "changedWindows": ["TextEdit: draft.txt"],
+            "folderChanges": [],
+            "totalFolderChangedCount": 0,
+            "beforeFocused": {"appName": "Notes", "role": "AXTextArea", "label": "Body"},
+            "afterFocused": {"appName": "TextEdit", "role": "AXTextArea", "label": "Document", "value": "Updated draft"},
+            "textChanges": [
+                {
+                    "appName": "TextEdit",
+                    "role": "AXTextArea",
+                    "label": "Document",
+                    "beforeValue": "Old draft",
+                    "afterValue": "Updated draft",
+                }
+            ],
+            "pinnedHumanEdits": ["TextEdit/Document: Old draft → Updated draft"],
+            "privacyRedacted": True,
+        }
+        delta = HumanDelta.from_dict(raw_delta)
+        self.assertEqual(delta.before_focused["appName"], "Notes")
+        self.assertEqual(delta.after_focused["value"], "Updated draft")
+        self.assertEqual(len(delta.text_changes), 1)
+        self.assertEqual(delta.text_changes[0]["afterValue"], "Updated draft")
+        self.assertEqual(delta.pinned_human_edits, ("TextEdit/Document: Old draft → Updated draft",))
+        self.assertTrue(delta.privacy_redacted)
+
+        # Verify click / double_click / hotkey exception mapping matches exec_command
+        responses = [
+            {
+                "ok": False,
+                "seatId": "vm_macos",
+                "epoch": 4,
+                "idempotencyKey": "k1",
+                "decision": "HOLD",
+                "approvalTxId": "tx-gui-1",
+                "risk": {"decision": "HOLD", "ruleId": "vm-gui-destructive-action", "riskLevel": "high", "reason": "Delete"},
+                "code": "APPROVAL_DENIED",
+                "message": "Human denied Delete click",
+            },
+            {
+                "ok": False,
+                "seatId": "vm_macos",
+                "epoch": 4,
+                "idempotencyKey": "k2",
+                "decision": "HOLD",
+                "approvalTxId": "tx-gui-2",
+                "code": "APPROVAL_TIMEOUT",
+                "message": "Spotlight approval timed out",
+            },
+            {
+                "ok": False,
+                "seatId": "vm_macos",
+                "epoch": 5,
+                "idempotencyKey": "k3",
+                "decision": "HOLD",
+                "approvalTxId": "tx-gui-3",
+                "code": "APPROVAL_CANCELLED_TAKEOVER",
+                "message": "Human chose 'I will take over'",
+                "snapshot": {"state": "Human", "epoch": 5, "seatInstanceId": "vm-inst-w1"},
+            },
+            {
+                "ok": False,
+                "seatId": "vm_macos",
+                "epoch": 5,
+                "idempotencyKey": "k4",
+                "code": "HUMAN_TAKEOVER_ACTIVE",
+                "message": "Hover brake upgraded to human takeover",
+                "snapshot": {"state": "Human", "epoch": 5, "seatInstanceId": "vm-inst-w1"},
+            },
+        ]
+        idx = [0]
+        seen_timeouts: list[float] = []
+
+        def gui_transport(_ep: LiveHostEndpoint, payload: dict, timeout: float) -> dict:
+            if payload["method"] == "vm.status":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "state": "running",
+                        "guestConnected": True,
+                        "guestPermissions": {"accessibility": True, "screenRecording": True},
+                        "sharedFolders": [],
+                        "floor": {"seatId": "vm_macos", "seatInstanceId": "vm-inst-w1", "epoch": 4, "state": "Agent"},
+                    },
+                }
+            seen_timeouts.append(timeout)
+            r = responses[idx[0]]
+            idx[0] += 1
+            return {"jsonrpc": "2.0", "id": payload["id"], "result": r}
+
+        c = BatonPassCuaClient(socket_path="/tmp/mock.sock", token="tok-w1", transport=gui_transport)
+        with self.assertRaises(ApprovalDeniedError) as d1:
+            c.click(400, 300)
+        self.assertEqual(d1.exception.code, "APPROVAL_DENIED")
+        self.assertEqual(d1.exception.approval_tx_id, "tx-gui-1")
+        self.assertEqual(d1.exception.risk["ruleId"], "vm-gui-destructive-action")
+        self.assertGreaterEqual(seen_timeouts[-1], 180.0)
+
+        with self.assertRaises(ApprovalDeniedError) as d2:
+            c.double_click(410, 310)
+        self.assertEqual(d2.exception.code, "APPROVAL_TIMEOUT")
+
+        with self.assertRaises(HumanTakeoverError) as d3:
+            c.hotkey("return", modifiers=("command",))
+        self.assertEqual(d3.exception.code, "APPROVAL_CANCELLED_TAKEOVER")
+        self.assertEqual(d3.exception.floor_state, "Human")
+        self.assertEqual(c.cached_epoch, 5)
+
+        with self.assertRaises(HumanTakeoverError) as d4:
+            c.click(420, 320)
+        self.assertEqual(d4.exception.code, "HUMAN_TAKEOVER_ACTIVE")
+
 
 if __name__ == "__main__":
     unittest.main()

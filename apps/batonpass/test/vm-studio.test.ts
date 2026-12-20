@@ -75,6 +75,7 @@ test('parseVmHostNdjsonLine parses all batonpass-vmhost NDJSON events safely and
       pid: 4242,
       state: 'running',
       windowMode: 'mini',
+      miniLoupe: true,
       socketPath: '/tmp/vm.sock',
       restoredFromSavedState: true,
     }),
@@ -82,13 +83,21 @@ test('parseVmHostNdjsonLine parses all batonpass-vmhost NDJSON events safely and
   assert.ok(ready && ready.event === 'vm_ready');
   assert.equal(ready.restoredFromSavedState, true);
   assert.equal(ready.windowMode, 'mini');
+  assert.equal(ready.miniLoupe, true);
 
   const st = parseVmHostNdjsonLine(
-    JSON.stringify({ event: 'state', state: 'paused', windowMode: 'mini', message: 'Paused by user' }),
+    JSON.stringify({
+      event: 'state',
+      state: 'paused',
+      windowMode: 'mini',
+      miniLoupe: false,
+      message: 'Paused by user',
+    }),
   );
   assert.ok(st && st.event === 'state');
   assert.equal(st.state, 'paused');
   assert.equal(st.windowMode, 'mini');
+  assert.equal(st.miniLoupe, false);
 
   const errEv = parseVmHostNdjsonLine(JSON.stringify({ event: 'error', message: 'Disk full' }));
   assert.ok(errEv && errEv.event === 'error');
@@ -121,6 +130,24 @@ test('parseVmHostNdjsonLine parses all batonpass-vmhost NDJSON events safely and
       JSON.stringify({ event: 'ui_action', action: 'human_takeover_input', trigger: 'invalid' }),
     ),
     { event: 'ui_action', action: 'human_takeover_input' },
+  );
+  assert.deepEqual(
+    parseVmHostNdjsonLine(JSON.stringify({ event: 'ui_action', action: 'hover_brake', active: true })),
+    { event: 'ui_action', action: 'hover_brake', active: true },
+  );
+  assert.deepEqual(
+    parseVmHostNdjsonLine(JSON.stringify({ event: 'ui_action', action: 'hover_brake', active: false })),
+    { event: 'ui_action', action: 'hover_brake', active: false },
+  );
+  assert.equal(
+    parseVmHostNdjsonLine(JSON.stringify({ event: 'ui_action', action: 'hover_brake', active: 1 })),
+    null,
+    'hover_brake requires strict boolean active',
+  );
+  assert.equal(
+    parseVmHostNdjsonLine(JSON.stringify({ event: 'ui_action', action: 'hover_brake' })),
+    null,
+    'hover_brake missing active must be rejected',
   );
   assert.equal(parseVmHostNdjsonLine(JSON.stringify({ event: 'ui_action', action: 'unknown' })), null);
 
@@ -361,7 +388,7 @@ test('VM Studio enforces protocol-scheme whitelist, strict CSP, env-only VM toke
   // 4. SeatManager (BatonPassBackend exposed to MCP) MUST NEVER expose host-admin VM, clipboard, or folder-grant methods!
   const seatMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'seat-manager.ts'), 'utf8');
   assert.ok(
-    !/FolderGrantStore|ApfsFolderTimeMachine|VmDiskSnapshotManager|SharedFolderChangeRadar|buildFolderHandoffBrief|expandVmSparseDiskOnDisk|gpt-relocate|relocateTrailingRecoveryPartitionInFd|inspectGptRecoveryLayout|sendClipboardToGuest|guest\.set_clipboard|clipboard\.readText|VmManager|vm\.set_folders|vm\.agent_overlay|vm\.snapshot_|vm\.folder_handoff_|vm\.expand_disk|vm\.relocate_recovery|vm\.copy_disk_resize_cmd|startInstall/.test(
+    !/FolderGrantStore|ApfsFolderTimeMachine|VmDiskSnapshotManager|SharedFolderChangeRadar|buildFolderHandoffBrief|expandVmSparseDiskOnDisk|gpt-relocate|relocateTrailingRecoveryPartitionInFd|inspectGptRecoveryLayout|sendClipboardToGuest|guest\.set_clipboard|guest\.probe_point|clipboard\.readText|VmManager|vm\.set_folders|vm\.agent_overlay|vm\.set_mini_loupe|vm\.snapshot_|vm\.folder_handoff_|vm\.expand_disk|vm\.relocate_recovery|vm\.copy_disk_resize_cmd|hover_brake|mini_loupe|batonpass:commit:takeover|assessVmGuiClickRisk|startInstall/.test(
       seatMgrSrc,
     ),
     'SeatManager / MCP backend must have ZERO host-admin VM, clipboard, or folder-grant exposure',

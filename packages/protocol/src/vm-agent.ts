@@ -30,12 +30,19 @@ export interface VmSharedFolderPublicView {
   mode: FolderAccessMode;
 }
 
+export interface VmBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface VmWindowInfo {
   windowId: number;
   ownerName: string;
   ownerPid: number;
   title: string;
-  bounds: { x: number; y: number; width: number; height: number };
+  bounds: VmBounds;
   isOnScreen: boolean;
   layer: number;
 }
@@ -83,6 +90,38 @@ export interface VmFolderChangePublicItem {
   updatedAt: number;
 }
 
+/** Sanitized summary of the currently focused UI element inside the isolated macOS VM. */
+export interface VmFocusedElementSummary {
+  appName?: string | null;
+  bundleId?: string | null;
+  windowTitle?: string | null;
+  role: string;
+  subrole?: string;
+  label?: string;
+  title?: string;
+  value?: string;
+  redacted?: boolean;
+  bounds?: VmBounds;
+}
+
+/** Sanitized visible text control snapshot captured from the frontmost macOS VM window. */
+export interface VmTextSnapshotItem {
+  appName?: string | null;
+  role: string;
+  label?: string;
+  value: string;
+  redacted?: boolean;
+}
+
+/** Semantic text diff item captured across human takeover -> handoff inside the isolated macOS VM. */
+export interface VmTextChangeItem {
+  appName: string;
+  role: string;
+  label: string;
+  beforeValue: string;
+  afterValue: string;
+}
+
 /** Structured summary of what changed while the human held control of the isolated macOS VM. */
 export interface VmHumanDelta {
   deltaVersion: number;
@@ -97,6 +136,11 @@ export interface VmHumanDelta {
   changedWindows?: string[];
   folderChanges?: VmFolderChangePublicItem[];
   totalFolderChangedCount: number;
+  beforeFocused?: VmFocusedElementSummary | null;
+  afterFocused?: VmFocusedElementSummary | null;
+  textChanges?: VmTextChangeItem[];
+  pinnedHumanEdits?: string[];
+  privacyRedacted?: boolean;
 }
 
 export interface VmAgentStatusResult {
@@ -110,7 +154,7 @@ export interface VmAgentStatusResult {
   pendingDelta?: VmHumanDelta | null;
 }
 
-export type VmObserveChannel = 'screenshot' | 'windows' | 'ax' | 'apps';
+export type VmObserveChannel = 'screenshot' | 'windows' | 'ax' | 'apps' | 'focused';
 
 export interface VmObserveParams {
   want?: VmObserveChannel[];
@@ -136,6 +180,9 @@ export interface VmObserveResult {
     permissionMissing?: boolean;
     note?: string;
   };
+  focusedElement?: VmFocusedElementSummary | null;
+  textSnapshot?: VmTextSnapshotItem[];
+  privacyRedacted?: boolean;
   pendingDelta?: VmHumanDelta | null;
 }
 
@@ -159,18 +206,51 @@ export interface VmActParams {
   action: VmActAction;
 }
 
+/** Read-only AX hit-test metadata returned by `guest.probe_point(x, y)` before native macOS clicks. */
+export interface VmGuiClickProbe {
+  found: boolean;
+  role: string;
+  subrole?: string;
+  label?: string;
+  title?: string;
+  description?: string;
+  help?: string;
+  bounds?: VmBounds;
+  enabled?: boolean;
+  appName?: string | null;
+  bundleId?: string | null;
+  windowTitle?: string | null;
+  isPasswordField?: boolean;
+}
+
+export type VmGuiRiskDecision = 'ALLOW' | 'HOLD';
+
+/** Native macOS Stage A pre-click risk assessment produced by `assessVmGuiClickRisk`. */
+export interface VmGuiRiskAssessment {
+  decision: VmGuiRiskDecision;
+  riskLevel: VmCommandRiskLevel;
+  ruleId: string;
+  reason: string;
+  controlLabel?: string;
+  appName?: string | null;
+  bounds?: VmBounds;
+}
+
 export type VmAgentErrorCode =
   | LeaseCheckErrorCode
   | 'IDEMPOTENCY_CONFLICT'
   | 'ACTION_BLOCKED'
+  | 'HUMAN_TAKEOVER_ACTIVE'
   | 'VM_UNAVAILABLE'
   | 'GUEST_DISCONNECTED'
   | 'PERMISSION_DENIED'
   | 'SCREEN_RECORDING_DENIED'
   | 'ACCESSIBILITY_DENIED'
   | 'COMMAND_DENIED'
+  | 'APPROVAL_DENIED'
   | 'APPROVAL_REJECTED'
   | 'APPROVAL_CANCELLED'
+  | 'APPROVAL_CANCELLED_TAKEOVER'
   | 'APPROVAL_TIMEOUT'
   | 'INVALID_TARGET'
   | 'INTERNAL_ERROR';
@@ -182,6 +262,9 @@ export interface VmActResult {
   epoch: number;
   idempotencyKey: string;
   replayedFromCache?: boolean;
+  decision?: VmGuiRiskDecision;
+  approvalTxId?: string;
+  risk?: VmGuiRiskAssessment;
   code?: VmAgentErrorCode;
   message?: string;
   snapshot?: FloorSnapshot;

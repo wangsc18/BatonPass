@@ -23,6 +23,7 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
   private var isDocked: Bool = false
   private var isDockVisible: Bool = false
   private var isHumanControl: Bool = false
+  private var isMiniLoupe: Bool = false
   private var activeFolders: [ValidatedFolderShare]
   private var activeFolderCount: Int = 0
   private var pendingChangeCount: Int = 0
@@ -177,11 +178,21 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
           self.isHumanControl = nextHumanControl
         }
       },
+      onMiniLoupeChanged: { [weak self] nextMiniLoupe in
+        guard let self = self else { return }
+        self.vmQueue.async {
+          self.isMiniLoupe = nextMiniLoupe
+          self.emitStateEvent(message: "mini_loupe:\(nextMiniLoupe)")
+        }
+      },
       onHudAction: { [weak self] action in
         self?.handleHudAction(action)
       }
     )
     self.panel = panelCtrl
+    self.vsockBridge.onDisplaySizeChanged = { [weak panelCtrl] size in
+      panelCtrl?.updateGuestDisplaySize(size)
+    }
 
     do {
       let srv = try ControlServer(socketPath: controlSockPath, authToken: authToken) { [weak self] method, params in
@@ -386,6 +397,13 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
         "trigger": trigger,
       ])
 
+    case .hoverBrake(let active):
+      JsonEmitter.shared.emit([
+        "event": "ui_action",
+        "action": "hover_brake",
+        "active": active,
+      ])
+
     case .togglePause:
       vmQueue.async { [weak self] in
         guard let self = self,
@@ -448,6 +466,7 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
       "state": currentState,
       "windowMode": currentWindowMode.rawValue,
       "docked": isDocked,
+      "miniLoupe": isMiniLoupe,
     ]
     if let msg = message {
       ev["message"] = msg
@@ -735,6 +754,25 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
       vmQueue.sync { self.isPinned = pinned }
       return .success(["ok": true, "pinned": pinned])
 
+    case "vm.set_mini_loupe":
+      guard let enabled = ControlServer.parseJsonBool(params["enabled"]) else {
+        return .failure(code: -32602, message: "vm.set_mini_loupe requires boolean params.enabled")
+      }
+      guard let panelCtrl = panel else {
+        return .failure(code: -32001, message: "VM panel not initialized")
+      }
+      let nextState = panelCtrl.setMiniLoupe(enabled, notify: false)
+      vmQueue.sync {
+        self.isMiniLoupe = nextState.miniLoupe
+        self.currentWindowMode = nextState.windowMode
+        self.emitStateEvent(message: "mini_loupe:\(nextState.miniLoupe)")
+      }
+      return .success([
+        "ok": true,
+        "miniLoupe": nextState.miniLoupe,
+        "windowMode": nextState.windowMode.rawValue,
+      ])
+
     case "vm.set_human_control":
       guard let active = ControlServer.parseJsonBool(params["active"]) else {
         return .failure(code: -32602, message: "vm.set_human_control requires boolean params.active")
@@ -849,6 +887,7 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
       "dockVisible": isDockVisible,
       "pinned": isPinned,
       "humanControl": isHumanControl,
+      "miniLoupe": isMiniLoupe,
       "guestConnected": guestSnap.connected,
       "guestPermissions": guestSnap.permissionsDict(),
       "toolsDirMounted": toolsDir != nil,

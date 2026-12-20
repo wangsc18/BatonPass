@@ -95,13 +95,16 @@
   function buildMacosGuideText(vm) {
     if (!vm) return '隔离 macOS 虚拟桌面 — 点击按钮一键部署或管理共享文件夹';
     if (vm.hasActiveHold) {
-      return '⛔ 虚拟 macOS 高危命令已被气闸拦截 — 请核对审批卡中的精确命令与风险原因，点击【批准执行】或【拒绝】';
+      return '⛔ 虚拟 macOS 高危操作已被聚光灯气闸拦截 — 请核对审批卡，点【批准】/【拒绝】或【✋ 我来操作】接管';
     }
     if (vm.handoffNotice) {
       return vm.handoffNotice;
     }
     if (vm.humanTakeover && (vm.state === 'running' || vm.state === 'paused')) {
       return '已由你接管隔离 macOS（MCP 观察已隐私致盲）— 键鼠与系统快捷键直通虚拟 macOS；改完点右上角【交还】同步给 Agent 并还回焦点';
+    }
+    if (vm.hoverBrake && vm.state === 'running') {
+      return '⏸ 悬停软刹车已触发 — Agent 暂时礼让，移开鼠标即自动继续，直接点击画面立即接管';
     }
     if (vm.floorState === 'Reconciling' && vm.state === 'running') {
       return '已交还并生成人类改动摘要 — 等待外部 MCP Agent 调用 vm.floor.ack_delta 确认后恢复写入…';

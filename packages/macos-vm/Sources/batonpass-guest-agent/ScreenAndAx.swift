@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import Darwin
 import Foundation
 import ImageIO
 import ScreenCaptureKit
@@ -11,6 +12,22 @@ enum ScreenAndAx {
   private static let maxAxNodes = 200
   private static let maxWindows = 80
   private static let maxTextLength = 240
+  private static let maxSnapshotItems = 40
+  private static let maxSnapshotValueLength = 120
+  private static let maxSnapshotWalkDepth = 8
+  private static let maxSnapshotVisitedNodes = 400
+  private static let maxProbeParentClimb = 3
+
+  private static let probeInteractiveRoles: Set<String> = [
+    "AXButton", "AXMenuItem", "AXMenuBarItem", "AXLink",
+    "AXPopUpButton", "AXCheckBox", "AXRadioButton", "AXTab",
+    "AXMenuButton", "AXToolbarButton", "AXSecureTextField",
+    "AXTextField", "AXTextArea", "AXComboBox", "AXCell",
+  ]
+
+  private static let textSnapshotRoles: Set<String> = [
+    "AXTextField", "AXTextArea", "AXStaticText", "AXComboBox",
+  ]
 
   private static let sensitiveKeywords: [String] = [
     "password", "passwd", "passcode", "secret", "token", "api key", "apikey",
@@ -105,11 +122,187 @@ enum ScreenAndAx {
       result["apps"] = listRunningApps()
     }
 
+    var privacyRedacted = false
+
     if wantSet.contains("ax") {
-      result["ax"] = collectFrontmostAxTree()
+      let axTree = collectFrontmostAxTree()
+      result["ax"] = axTree
+      if let rc = axTree["redactedCount"] as? Int, rc > 0 {
+        privacyRedacted = true
+      }
+    }
+
+    if wantSet.contains("ax") || wantSet.contains("focused") {
+      let semantic = collectFocusedAndTextSnapshot()
+      if let focused = semantic.focusedElement {
+        result["focusedElement"] = focused
+      } else {
+        result["focusedElement"] = NSNull()
+      }
+      result["textSnapshot"] = semantic.textSnapshot
+      if semantic.privacyRedacted {
+        privacyRedacted = true
+      }
+      result["privacyRedacted"] = privacyRedacted
     }
 
     return .success(result)
+  }
+
+  // MARK: - Read-only Native macOS Click Hit-Test (`guest.probe_point`)
+
+  static func handleProbePoint(params: [String: Any]) -> Result<[String: Any], GuestAgentError> {
+    guard let x = GuestJson.parseFiniteDouble(params["x"]),
+          let y = GuestJson.parseFiniteDouble(params["y"]),
+          abs(x) <= 32_768, abs(y) <= 32_768
+    else {
+      return .failure(.invalidArguments("guest.probe_point requires finite numeric x and y"))
+    }
+
+    guard AXIsProcessTrusted() else {
+      return .success([
+        "found": false,
+        "role": "AXUnknown",
+        "permissionMissing": true,
+      ])
+    }
+
+    let systemWide = AXUIElementCreateSystemWide()
+    var hitRef: AXUIElement?
+    let err = AXUIElementCopyElementAtPosition(systemWide, Float(x), Float(y), &hitRef)
+    guard err == .success, let hitEl = hitRef else {
+      return .success([
+        "found": false,
+        "role": "AXUnknown",
+      ])
+    }
+
+    let hitMeta = readElementMeta(hitEl)
+    var isPasswordField = hitMeta.isSensitive
+    var chosenEl = hitEl
+    var chosenMeta = hitMeta
+
+    // Climb up to 3 parent levels to resolve clickable controls wrapping inner labels/icons
+    // and to detect enclosing password/sensitive containers.
+    var cursor = hitEl
+    for _ in 0..<maxProbeParentClimb {
+      guard let parent = axElementAttribute(cursor, kAXParentAttribute as CFString) else {
+        break
+      }
+      let pMeta = readElementMeta(parent)
+      if pMeta.isSensitive {
+        isPasswordField = true
+        if pMeta.role == "AXSecureTextField" || pMeta.subrole == "AXSecureTextField" {
+          chosenEl = parent
+          chosenMeta = pMeta
+        }
+      } else if !isPasswordField
+        && !probeInteractiveRoles.contains(chosenMeta.role)
+        && probeInteractiveRoles.contains(pMeta.role)
+      {
+        chosenEl = parent
+        chosenMeta = pMeta
+      }
+      cursor = parent
+    }
+
+    if chosenMeta.isSensitive {
+      isPasswordField = true
+    }
+
+    // Resolve owner app & window context BEFORE any AXStaticText fallback read so revealed rows
+    // inside password managers / Keychain Access can NEVER leak plaintext via kAXValueAttribute.
+    var pid: pid_t = 0
+    _ = AXUIElementGetPid(chosenEl, &pid)
+    let ownerInfo = resolveOwnerAppInfo(pid: pid)
+    let windowTitle = resolveWindowTitle(for: chosenEl)
+    let inSensitiveApp = isSensitiveAppContext(
+      appName: ownerInfo.appName,
+      bundleId: ownerInfo.bundleId,
+      windowTitle: windowTitle
+    )
+    let isDialogChromeControl = ["AXButton", "AXCheckBox", "AXSwitch", "AXRadioButton"].contains(chosenMeta.role)
+    let redactSensitiveContent = inSensitiveApp && !isDialogChromeControl
+    if redactSensitiveContent {
+      isPasswordField = true
+    }
+
+    var hitStaticText: String?
+    var childStaticText: String?
+    if !isPasswordField && !inSensitiveApp {
+      if !hitMeta.isSensitive && hitMeta.role == "AXStaticText" {
+        hitStaticText = extractStaticTextContent(hitEl, meta: hitMeta)
+      }
+      let hasDirectLabel = !(chosenMeta.title ?? "").isEmpty
+        || !(chosenMeta.description ?? "").isEmpty
+        || !(chosenMeta.linkedLabel ?? "").isEmpty
+      if !hasDirectLabel {
+        childStaticText = collectChildStaticText(chosenEl, maxDepth: 2, maxNodes: 12)
+      }
+    }
+
+    let synthesizedLabel: String?
+    if redactSensitiveContent {
+      synthesizedLabel = nil
+    } else if isPasswordField || inSensitiveApp {
+      synthesizedLabel = firstNonEmpty([
+        chosenMeta.title,
+        chosenMeta.description,
+        chosenMeta.linkedLabel,
+        chosenMeta.placeholder,
+        chosenMeta.help,
+      ])
+    } else {
+      synthesizedLabel = firstNonEmpty([
+        chosenMeta.title,
+        chosenMeta.description,
+        chosenMeta.linkedLabel,
+        childStaticText,
+        hitStaticText,
+        chosenMeta.placeholder,
+        chosenMeta.help,
+      ])
+    }
+
+    var probe: [String: Any] = [
+      "found": true,
+      "role": chosenMeta.role,
+      "isPasswordField": isPasswordField,
+    ]
+    if let sr = chosenMeta.subrole, !sr.isEmpty {
+      probe["subrole"] = sr
+    }
+    if !redactSensitiveContent {
+      if let lbl = synthesizedLabel, !lbl.isEmpty {
+        probe["label"] = truncateText(normalizeInlineText(lbl), limit: 160)
+      }
+      if let t = chosenMeta.title, !t.isEmpty {
+        probe["title"] = truncateText(normalizeInlineText(t), limit: 160)
+      }
+      if let d = chosenMeta.description, !d.isEmpty {
+        probe["description"] = truncateText(normalizeInlineText(d), limit: 160)
+      }
+      if let h = chosenMeta.help, !h.isEmpty {
+        probe["help"] = truncateText(normalizeInlineText(h), limit: 160)
+      }
+    }
+    if let bounds = axBoundsAttribute(chosenEl) {
+      probe["bounds"] = bounds
+    }
+    if let enabled = axBoolAttribute(chosenEl, kAXEnabledAttribute as CFString) {
+      probe["enabled"] = enabled
+    }
+    if let appName = ownerInfo.appName, !appName.isEmpty {
+      probe["appName"] = truncateText(appName, limit: 120)
+    }
+    if let bundleId = ownerInfo.bundleId, !bundleId.isEmpty {
+      probe["bundleId"] = truncateText(bundleId, limit: 160)
+    }
+    if let winTitle = windowTitle, !winTitle.isEmpty {
+      probe["windowTitle"] = truncateText(normalizeInlineText(winTitle), limit: 160)
+    }
+
+    return .success(probe)
   }
 
   // MARK: - ScreenCaptureKit Screenshot (macOS 14.0+)
@@ -435,6 +628,358 @@ enum ScreenAndAx {
     if let n = appName { out["appName"] = n }
     if let b = bundleId { out["bundleId"] = b }
     return out
+  }
+
+  // MARK: - Semantic Focused Element & Bounded Frontmost Text Snapshot
+
+  private struct ElementMeta {
+    let role: String
+    let subrole: String?
+    let title: String?
+    let description: String?
+    let placeholder: String?
+    let help: String?
+    let identifier: String?
+    let linkedLabel: String?
+    let isSensitive: Bool
+  }
+
+  private static func readElementMeta(_ el: AXUIElement) -> ElementMeta {
+    let role = axStringAttribute(el, kAXRoleAttribute as CFString) ?? "AXUnknown"
+    let subrole = axStringAttribute(el, kAXSubroleAttribute as CFString)
+    let title = axStringAttribute(el, kAXTitleAttribute as CFString)
+    let desc = axStringAttribute(el, kAXDescriptionAttribute as CFString)
+    let placeholder = axStringAttribute(el, kAXPlaceholderValueAttribute as CFString)
+    let help = axStringAttribute(el, kAXHelpAttribute as CFString)
+    let identifier = axStringAttribute(el, kAXIdentifierAttribute as CFString)
+    let linkedLabel = axLinkedStaticTextLabel(el)
+    let labelForCheck = desc ?? placeholder
+    let sensitive = isSensitiveAxElement(
+      role: role,
+      subrole: subrole,
+      title: title,
+      label: labelForCheck,
+      helpText: help,
+      linkedLabel: linkedLabel,
+      identifier: identifier
+    )
+    return ElementMeta(
+      role: role,
+      subrole: subrole,
+      title: title,
+      description: desc,
+      placeholder: placeholder,
+      help: help,
+      identifier: identifier,
+      linkedLabel: linkedLabel,
+      isSensitive: sensitive
+    )
+  }
+
+  private static let sensitiveAppKeywords: [String] = [
+    "keychain", "1password", "bitwarden", "keepass", "lastpass", "dashlane",
+    "passwords", "securityagent", "authenticator", "authy", "钥匙串", "密码",
+  ]
+
+  private static func isSensitiveAppContext(appName: String?, bundleId: String?, windowTitle: String?) -> Bool {
+    let combined = [appName ?? "", bundleId ?? "", windowTitle ?? ""]
+      .joined(separator: " ")
+      .lowercased()
+    for kw in sensitiveAppKeywords {
+      if combined.contains(kw) {
+        return true
+      }
+    }
+    return false
+  }
+
+  private static func hasSensitiveParent(_ el: AXUIElement) -> Bool {
+    var cur = el
+    for _ in 0..<2 {
+      guard let parent = axElementAttribute(cur, kAXParentAttribute as CFString) else { break }
+      if readElementMeta(parent).isSensitive {
+        return true
+      }
+      cur = parent
+    }
+    return false
+  }
+
+  private static func collectFocusedAndTextSnapshot() -> (
+    focusedElement: [String: Any]?,
+    textSnapshot: [[String: Any]],
+    privacyRedacted: Bool
+  ) {
+    guard AXIsProcessTrusted() else {
+      return (nil, [], false)
+    }
+
+    var frontApp: NSRunningApplication?
+    if Thread.isMainThread {
+      frontApp = NSWorkspace.shared.frontmostApplication
+    } else {
+      DispatchQueue.main.sync {
+        frontApp = NSWorkspace.shared.frontmostApplication
+      }
+    }
+
+    guard let app = frontApp else {
+      return (nil, [], false)
+    }
+
+    let appName = app.localizedName ?? app.bundleIdentifier
+    let bundleId = app.bundleIdentifier
+    let appElement = AXUIElementCreateApplication(app.processIdentifier)
+    var privacyRedacted = false
+
+    // 1. Focused UI element summary (NEVER reads kAXValueAttribute on password/sensitive controls)
+    var focusedDict: [String: Any]?
+    let focusedEl = axElementAttribute(appElement, kAXFocusedUIElementAttribute as CFString)
+      ?? axElementAttribute(AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute as CFString)
+
+    if let fEl = focusedEl {
+      let fMeta = readElementMeta(fEl)
+      var pid: pid_t = 0
+      _ = AXUIElementGetPid(fEl, &pid)
+      let fOwner = pid > 0 ? resolveOwnerAppInfo(pid: pid) : (appName: appName, bundleId: bundleId)
+      let fWinTitle = resolveWindowTitle(for: fEl)
+
+      var item: [String: Any] = ["role": fMeta.role]
+      if let an = fOwner.appName ?? appName, !an.isEmpty { item["appName"] = truncateText(an, limit: 120) }
+      if let bid = fOwner.bundleId ?? bundleId, !bid.isEmpty { item["bundleId"] = truncateText(bid, limit: 160) }
+      if let wt = fWinTitle, !wt.isEmpty { item["windowTitle"] = truncateText(normalizeInlineText(wt), limit: 160) }
+      if let sr = fMeta.subrole, !sr.isEmpty { item["subrole"] = sr }
+      if let t = fMeta.title, !t.isEmpty { item["title"] = truncateText(normalizeInlineText(t), limit: 120) }
+      if let lbl = firstNonEmpty([fMeta.description, fMeta.linkedLabel, fMeta.placeholder, fMeta.title]), !lbl.isEmpty {
+        item["label"] = truncateText(normalizeInlineText(lbl), limit: 120)
+      }
+      if let bounds = axBoundsAttribute(fEl) {
+        item["bounds"] = bounds
+      }
+
+      let fSensitive = fMeta.isSensitive
+        || hasSensitiveParent(fEl)
+        || isSensitiveAppContext(appName: fOwner.appName ?? appName, bundleId: fOwner.bundleId ?? bundleId, windowTitle: fWinTitle)
+
+      if fSensitive {
+        item["redacted"] = true
+        privacyRedacted = true
+      } else if let rawVal = axStringAttribute(fEl, kAXValueAttribute as CFString) {
+        let cleaned = normalizeInlineText(rawVal)
+        if !cleaned.isEmpty {
+          item["value"] = truncateText(cleaned, limit: maxSnapshotValueLength)
+        }
+      }
+      focusedDict = item
+    }
+
+    // 2. Bounded frontmost window textSnapshot (<= 40 visible non-password text controls, value <= 120 chars)
+    let rootWindow = axElementAttribute(appElement, kAXFocusedWindowAttribute as CFString)
+      ?? axArrayAttribute(appElement, kAXWindowsAttribute as CFString)?.first
+    let rootWinTitle = rootWindow.flatMap { axStringAttribute($0, kAXTitleAttribute as CFString) }
+    let windowIsSensitive = isSensitiveAppContext(appName: appName, bundleId: bundleId, windowTitle: rootWinTitle)
+
+    var snapshot: [[String: Any]] = []
+    if windowIsSensitive {
+      privacyRedacted = true
+    } else if let root = rootWindow {
+      var visited = 0
+
+      func walkText(_ el: AXUIElement, depth: Int) {
+        if snapshot.count >= maxSnapshotItems || visited >= maxSnapshotVisitedNodes {
+          return
+        }
+        visited += 1
+
+        if axBoolAttribute(el, kAXHiddenAttribute as CFString) == true {
+          return
+        }
+
+        let meta = readElementMeta(el)
+        // HARD SECURITY REDLINE: NEVER read kAXValueAttribute or descend into sensitive/password fields!
+        if meta.isSensitive {
+          privacyRedacted = true
+          return
+        }
+
+        if textSnapshotRoles.contains(meta.role) {
+          var isVisible = true
+          if let b = axBoundsAttribute(el),
+             let w = b["width"] as? Int,
+             let h = b["height"] as? Int,
+             (w <= 0 || h <= 0)
+          {
+            isVisible = false
+          }
+
+          if isVisible {
+            var rawVal = axStringAttribute(el, kAXValueAttribute as CFString)
+            if (rawVal == nil || rawVal!.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+              && meta.role == "AXStaticText"
+            {
+              rawVal = meta.title
+            }
+            if let v = rawVal {
+              let cleanedVal = normalizeInlineText(v)
+              if !cleanedVal.isEmpty {
+                let bestLabel = firstNonEmpty([
+                  meta.title,
+                  meta.description,
+                  meta.linkedLabel,
+                  meta.placeholder,
+                  meta.identifier,
+                  meta.role,
+                ]) ?? meta.role
+
+                var entry: [String: Any] = [
+                  "role": meta.role,
+                  "label": truncateText(normalizeInlineText(bestLabel), limit: maxSnapshotValueLength),
+                  "value": truncateText(cleanedVal, limit: maxSnapshotValueLength),
+                ]
+                if let an = appName, !an.isEmpty {
+                  entry["appName"] = truncateText(an, limit: 120)
+                }
+                snapshot.append(entry)
+              }
+            }
+          }
+        }
+
+        guard depth < maxSnapshotWalkDepth,
+              snapshot.count < maxSnapshotItems,
+              visited < maxSnapshotVisitedNodes
+        else {
+          return
+        }
+        if let kids = axArrayAttribute(el, kAXChildrenAttribute as CFString) {
+          for child in kids {
+            if snapshot.count >= maxSnapshotItems || visited >= maxSnapshotVisitedNodes {
+              break
+            }
+            walkText(child, depth: depth + 1)
+          }
+        }
+      }
+
+      walkText(root, depth: 0)
+    }
+
+    return (focusedDict, snapshot, privacyRedacted)
+  }
+
+  private static func extractStaticTextContent(_ el: AXUIElement, meta: ElementMeta) -> String? {
+    guard !meta.isSensitive, meta.role == "AXStaticText" else { return nil }
+    let raw = firstNonEmpty([
+      meta.title,
+      axStringAttribute(el, kAXValueAttribute as CFString),
+      meta.description,
+    ])
+    guard let text = raw else { return nil }
+    let cleaned = normalizeInlineText(text)
+    return cleaned.isEmpty ? nil : cleaned
+  }
+
+  private static func collectChildStaticText(_ el: AXUIElement, maxDepth: Int, maxNodes: Int) -> String? {
+    var parts: [String] = []
+    var visited = 0
+
+    func visit(_ node: AXUIElement, depth: Int) {
+      if depth > maxDepth || visited >= maxNodes { return }
+      guard let kids = axArrayAttribute(node, kAXChildrenAttribute as CFString) else { return }
+      for child in kids {
+        if visited >= maxNodes { break }
+        visited += 1
+        let meta = readElementMeta(child)
+        if meta.isSensitive { continue }
+        if meta.role == "AXStaticText", let text = extractStaticTextContent(child, meta: meta) {
+          if !parts.contains(text) {
+            parts.append(text)
+          }
+        } else if depth < maxDepth {
+          visit(child, depth: depth + 1)
+        }
+      }
+    }
+
+    visit(el, depth: 1)
+    guard !parts.isEmpty else { return nil }
+    return truncateText(parts.joined(separator: " "), limit: 160)
+  }
+
+  private static func resolveOwnerAppInfo(pid: pid_t) -> (appName: String?, bundleId: String?) {
+    guard pid > 0 else { return (nil, nil) }
+    var appName: String?
+    var bundleId: String?
+    let lookup = {
+      if let running = NSRunningApplication(processIdentifier: pid) {
+        appName = running.localizedName ?? running.executableURL?.lastPathComponent
+        bundleId = running.bundleIdentifier
+      }
+    }
+    if Thread.isMainThread {
+      lookup()
+    } else {
+      DispatchQueue.main.sync(execute: lookup)
+    }
+    if appName == nil || appName!.isEmpty {
+      var nameBuf = [CChar](repeating: 0, count: 256)
+      let len = proc_name(pid, &nameBuf, UInt32(nameBuf.count))
+      if len > 0 {
+        let procStr = String(cString: nameBuf)
+        if !procStr.isEmpty {
+          appName = procStr
+        }
+      }
+    }
+    return (appName, bundleId)
+  }
+
+  private static func resolveWindowTitle(for el: AXUIElement) -> String? {
+    if let win = axElementAttribute(el, kAXWindowAttribute as CFString),
+       let title = axStringAttribute(win, kAXTitleAttribute as CFString),
+       !title.isEmpty
+    {
+      return title
+    }
+    var cur = el
+    for _ in 0..<6 {
+      guard let parent = axElementAttribute(cur, kAXParentAttribute as CFString) else { break }
+      if axStringAttribute(parent, kAXRoleAttribute as CFString) == "AXWindow",
+         let title = axStringAttribute(parent, kAXTitleAttribute as CFString),
+         !title.isEmpty
+      {
+        return title
+      }
+      cur = parent
+    }
+    return nil
+  }
+
+  private static func firstNonEmpty(_ candidates: [String?]) -> String? {
+    for c in candidates {
+      if let s = c?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+        return s
+      }
+    }
+    return nil
+  }
+
+  private static func normalizeInlineText(_ raw: String) -> String {
+    var out = ""
+    out.reserveCapacity(raw.count)
+    var prevSpace = false
+    for scalar in raw.unicodeScalars {
+      if scalar == "\n" || scalar == "\r" || scalar == "\t" || scalar == " " {
+        if !prevSpace && !out.isEmpty {
+          out.append(" ")
+          prevSpace = true
+        }
+      } else if scalar.value >= 0x20 && scalar.value != 0x7F {
+        out.unicodeScalars.append(scalar)
+        prevSpace = false
+      }
+    }
+    return out.trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
   static func isSensitiveAxElement(

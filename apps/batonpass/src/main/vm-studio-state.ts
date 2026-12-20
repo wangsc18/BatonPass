@@ -56,6 +56,7 @@ export type VmHostNdjsonEvent =
       pid?: number;
       state: VmLifecycleState;
       windowMode?: VmWindowMode;
+      miniLoupe?: boolean;
       socketPath?: string;
       restoredFromSavedState?: boolean;
     }
@@ -63,6 +64,7 @@ export type VmHostNdjsonEvent =
       event: 'state';
       state: VmLifecycleState;
       windowMode?: VmWindowMode;
+      miniLoupe?: boolean;
       message?: string;
     }
   | {
@@ -79,6 +81,11 @@ export type VmHostNdjsonEvent =
       event: 'ui_action';
       action: 'human_takeover_input';
       trigger?: 'pointer' | 'wheel';
+    }
+  | {
+      event: 'ui_action';
+      action: 'hover_brake';
+      active: boolean;
     }
   | {
       event: 'error';
@@ -222,6 +229,7 @@ export function parseVmHostNdjsonLine(rawLine: string): VmHostNdjsonEvent | null
       ...(typeof obj.pid === 'number' ? { pid: obj.pid } : {}),
       state,
       ...(windowMode ? { windowMode } : {}),
+      ...(typeof obj.miniLoupe === 'boolean' ? { miniLoupe: obj.miniLoupe } : {}),
       ...(typeof obj.socketPath === 'string' ? { socketPath: obj.socketPath } : {}),
       ...(typeof obj.restoredFromSavedState === 'boolean'
         ? { restoredFromSavedState: obj.restoredFromSavedState }
@@ -241,6 +249,7 @@ export function parseVmHostNdjsonLine(rawLine: string): VmHostNdjsonEvent | null
       event: 'state',
       state: obj.state as VmLifecycleState,
       ...(windowMode ? { windowMode } : {}),
+      ...(typeof obj.miniLoupe === 'boolean' ? { miniLoupe: obj.miniLoupe } : {}),
       ...(typeof obj.message === 'string' ? { message: obj.message } : {}),
     };
   }
@@ -296,6 +305,14 @@ export function parseVmHostNdjsonLine(rawLine: string): VmHostNdjsonEvent | null
         event: 'ui_action',
         action: 'human_takeover_input',
         ...(trigger ? { trigger } : {}),
+      };
+    }
+    if (obj.action === 'hover_brake') {
+      if (typeof obj.active !== 'boolean') return null;
+      return {
+        event: 'ui_action',
+        action: 'hover_brake',
+        active: obj.active,
       };
     }
     return null;

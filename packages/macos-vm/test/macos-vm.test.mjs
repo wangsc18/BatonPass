@@ -299,7 +299,7 @@ test('native VM HUD topbar & UDS RPC contracts (vm.set_hud_info, vm.set_pin, ui_
   assert.match(glassSrc, /refusesFirstResponder\s*=\s*true/);
   assert.match(glassSrc, /override var acceptsFirstResponder:\s*Bool\s*\{\s*false\s*\}/);
   assert.match(glassSrc, /\.nonactivatingPanel/);
-  assert.match(glassSrc, /vmView\.topAnchor\.constraint\(equalTo:\s*hudBar\.bottomAnchor\)/);
+  assert.match(glassSrc, /vmViewportContainer\.topAnchor\.constraint\(equalTo:\s*hudBar\.bottomAnchor\)/);
   assert.match(glassSrc, /performDrag\(with:\s*event\)/);
 
   // RPC + stdout NDJSON event contracts & HUD/RPC transition mutual exclusion (#134, #140, #154, #164)
@@ -531,5 +531,106 @@ test('AgentOverlayView, direct click-through-glass takeover, vm.agent_overlay va
   for (const bad of invalidPayloads) {
     const res = spawnSync(vmhostBin, ['check-overlay', JSON.stringify(bad)], { encoding: 'utf8' });
     assert.notEqual(res.status, 0, `Expected invalid overlay payload rejected: ${JSON.stringify(bad)}`);
+  }
+});
+
+test('Wave 1: guest.probe_point, focused/textSnapshot, Hover-Brake, Spotlight, Ghost Preview, and 1:1 Focus Loupe (#211)', { skip: !isDarwinArm64 }, () => {
+  const overlaySrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'AgentOverlayView.swift'), 'utf8');
+  const glassSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'GlassPanel.swift'), 'utf8');
+  const runnerSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'VmRunner.swift'), 'utf8');
+  const vsockSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'VsockBridge.swift'), 'utf8');
+  const guestScreenSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-guest-agent', 'ScreenAndAx.swift'), 'utf8');
+  const guestMainSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-guest-agent', 'main.swift'), 'utf8');
+
+  // 1. Guest Agent: guest.probe_point + focusedElement + textSnapshot + strict password redaction
+  assert.match(vsockSrc, /"guest\.probe_point"/);
+  assert.match(guestMainSrc, /case\s+"guest\.probe_point":/);
+  assert.match(guestScreenSrc, /AXUIElementCopyElementAtPosition/);
+  assert.match(guestScreenSrc, /maxProbeParentClimb\s*=\s*3/);
+  assert.match(guestScreenSrc, /collectChildStaticText/);
+  assert.match(guestScreenSrc, /let redactSensitiveContent\s*=\s*inSensitiveApp\s*&&\s*!isDialogChromeControl/);
+  assert.match(guestScreenSrc, /"isPasswordField":\s*isPasswordField/);
+  assert.match(guestScreenSrc, /wantSet\.contains\("focused"\)/);
+  assert.match(guestScreenSrc, /"focusedElement"/);
+  assert.match(guestScreenSrc, /"textSnapshot"/);
+  assert.match(guestScreenSrc, /"privacyRedacted"/);
+  assert.match(guestScreenSrc, /maxSnapshotItems\s*=\s*40/);
+  assert.match(guestScreenSrc, /maxSnapshotValueLength\s*=\s*120/);
+
+  // 2. Host Overlay: preview ghost box, indigo hover-brake, even-odd spotlight cutout (#f97316), viewport-anchored HUD
+  assert.match(overlaySrc, /fillRule\s*=\s*\.evenOdd/);
+  assert.match(overlaySrc, /#f97316/);
+  assert.match(overlaySrc, /#6366f1/);
+  assert.match(overlaySrc, /⏸ 悬停软刹车 · 移开继续 \/ 点击接管/);
+  assert.match(overlaySrc, /class ViewportHudOverlayView:\s*NSView/);
+  assert.match(overlaySrc, /previewPulseDuration:\s*CFTimeInterval\s*=\s*0\.25/);
+  assert.match(overlaySrc, /visibleViewportRect:\s*NSRect\?/);
+
+  // 3. Host Hover-Brake (tracking area + 500ms exit debounce) & 1:1 Dynamic Focus Loupe (380x156)
+  assert.match(glassSrc, /options:\s*\[\.mouseEnteredAndExited,\s*\.activeAlways,\s*\.inVisibleRect\]/);
+  assert.match(glassSrc, /hoverExitDebounceSeconds:\s*TimeInterval\s*=\s*0\.50/);
+  assert.match(glassSrc, /miniLoupeHeight:\s*CGFloat\s*=\s*156/);
+  assert.match(glassSrc, /loupePanDuration:\s*TimeInterval\s*=\s*0\.18/);
+  assert.match(glassSrc, /🔍 1:1 焦点/);
+  assert.match(glassSrc, /🖥 全览/);
+  assert.match(glassSrc, /vmView\.automaticallyReconfiguresDisplay\s*=\s*false/);
+  assert.match(glassSrc, /masksToBounds\s*=\s*true/);
+  assert.match(runnerSrc, /"action":\s*"hover_brake"/);
+  assert.match(runnerSrc, /case\s+"vm\.set_mini_loupe":/);
+  assert.match(runnerSrc, /"miniLoupe":\s*isMiniLoupe/);
+
+  // 4. Real compiled binary validation for Wave 1 overlay fields (preview, hoverBrake, spotlight, targetRect)
+  const spotlightPayload = JSON.stringify({
+    visible: true,
+    nx: 0.65,
+    ny: 0.72,
+    preview: false,
+    hoverBrake: false,
+    spotlight: true,
+    targetRect: { nx: 0.60, ny: 0.70, nw: 0.12, nh: 0.05 },
+    kind: 'hold',
+    badge: '确认点击高危按钮：删除',
+    activity: [{ status: 'hold', text: '等待确认点击「删除」' }],
+  });
+  const spotRes = spawnSync(vmhostBin, ['check-overlay', spotlightPayload], { encoding: 'utf8' });
+  assert.equal(spotRes.status, 0, `Expected valid spotlight overlay accepted: ${spotRes.stdout} ${spotRes.stderr}`);
+  const spotJson = JSON.parse(spotRes.stdout.trim());
+  assert.equal(spotJson.ok, true);
+  assert.equal(spotJson.spotlight, true);
+  assert.equal(spotJson.preview, false);
+  assert.equal(spotJson.hoverBrake, false);
+  assert.equal(spotJson.targetRect.nx, 0.6);
+  assert.equal(spotJson.targetRect.nw, 0.12);
+
+  const previewPayload = JSON.stringify({
+    visible: true,
+    nx: 0.4,
+    ny: 0.5,
+    preview: true,
+    hoverBrake: true,
+    kind: 'click',
+    badge: '即将点击 (576, 450)',
+  });
+  const prevRes = spawnSync(vmhostBin, ['check-overlay', previewPayload], { encoding: 'utf8' });
+  assert.equal(prevRes.status, 0, `Expected valid preview overlay accepted: ${prevRes.stdout} ${prevRes.stderr}`);
+  const prevJson = JSON.parse(prevRes.stdout.trim());
+  assert.equal(prevJson.preview, true);
+  assert.equal(prevJson.hoverBrake, true);
+
+  // Reject malformed Wave 1 overlay payloads strictly
+  const invalidWave1Payloads = [
+    { preview: 1 }, // non-bool preview
+    { hoverBrake: 'yes' }, // non-bool hoverBrake
+    { spotlight: 1 }, // non-bool spotlight
+    { targetRect: { nx: 0.2, ny: 0.2, nw: 0, nh: 0.1 } }, // nw must be > 0
+    { targetRect: { nx: 0.2, ny: 0.2, nw: 0.1, nh: -0.05 } }, // negative nh
+    { targetRect: { nx: 0.9, ny: 0.2, nw: 0.2, nh: 0.1 } }, // nx + nw > 1
+    { targetRect: { nx: -0.1, ny: 0.2, nw: 0.1, nh: 0.1 } }, // negative nx
+    { targetRect: { nx: 0.2, ny: 0.2, nw: 0.1 } }, // missing nh
+    { targetRect: 'not-an-object' }, // invalid targetRect type
+  ];
+  for (const bad of invalidWave1Payloads) {
+    const res = spawnSync(vmhostBin, ['check-overlay', JSON.stringify(bad)], { encoding: 'utf8' });
+    assert.notEqual(res.status, 0, `Expected invalid Wave 1 overlay payload rejected: ${JSON.stringify(bad)}`);
   }
 });

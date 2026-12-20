@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BrowserWindow, ipcMain, screen, type IpcMainEvent } from 'electron';
@@ -8,6 +9,13 @@ import { VM_MACOS_SEAT_ID } from './vm-agent-controller.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+function timingSafeNonceEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
 interface QueuedVmHold {
   tx: ApprovalTransaction;
   trustedUiNonce: string;
@@ -16,6 +24,7 @@ interface QueuedVmHold {
 export interface VmCommitCardHostOptions {
   approvalManager: ApprovalManager;
   onRequestRestoreHostFocus?: () => void;
+  onTakeoverFromHold?: () => void;
 }
 
 /**
@@ -31,31 +40,36 @@ export interface VmCommitCardHostOptions {
 export class VmCommitCardHost {
   private readonly approvalManager: ApprovalManager;
   private readonly onRequestRestoreHostFocus?: () => void;
+  private readonly onTakeoverFromHold?: () => void;
   private win: BrowserWindow | null = null;
   private ready = false;
   private queue: QueuedVmHold[] = [];
   private activeTxId: string | null = null;
   private activePayload: { transaction: ApprovalTransaction; trustedUiNonce: string } | null = null;
   private ipcListener: ((event: IpcMainEvent, raw: unknown) => void) | null = null;
+  private takeoverListener: ((event: IpcMainEvent, raw: unknown) => void) | null = null;
   private destroyed = false;
 
   constructor(opts: VmCommitCardHostOptions) {
     this.approvalManager = opts.approvalManager;
     this.onRequestRestoreHostFocus = opts.onRequestRestoreHostFocus;
+    this.onTakeoverFromHold = opts.onTakeoverFromHold;
+  }
+
+  private isTrustedSender(event: IpcMainEvent): boolean {
+    if (this.destroyed || !this.win || this.win.isDestroyed()) return false;
+    if (event.sender.id !== this.win.webContents.id) return false;
+    return Boolean(
+      event.senderFrame &&
+        event.senderFrame === this.win.webContents.mainFrame &&
+        event.senderFrame.url.startsWith(`${BATONPASS_UI_ORIGIN}/commit-card.html`),
+    );
   }
 
   installIpcHandler(): void {
     if (this.ipcListener) return;
     this.ipcListener = (event: IpcMainEvent, raw: unknown) => {
-      if (this.destroyed || !this.win || this.win.isDestroyed()) return;
-      if (event.sender.id !== this.win.webContents.id) return;
-      if (
-        !event.senderFrame ||
-        event.senderFrame !== this.win.webContents.mainFrame ||
-        !event.senderFrame.url.startsWith(`${BATONPASS_UI_ORIGIN}/commit-card.html`)
-      ) {
-        return;
-      }
+      if (!this.isTrustedSender(event)) return;
       const input = raw as ApprovalDecisionInput | null;
       if (!input || typeof input.txId !== 'string' || this.activeTxId !== input.txId) {
         return;
@@ -64,7 +78,28 @@ export class VmCommitCardHost {
       if (!tx || tx.seatId !== VM_MACOS_SEAT_ID) return;
       this.approvalManager.resolveDecision(input);
     };
+    this.takeoverListener = (event: IpcMainEvent, raw: unknown) => {
+      if (!this.isTrustedSender(event)) return;
+      const input = raw as { txId?: unknown; trustedUiNonce?: unknown } | null;
+      if (
+        !input ||
+        typeof input.txId !== 'string' ||
+        typeof input.trustedUiNonce !== 'string' ||
+        this.activeTxId !== input.txId ||
+        !this.activePayload
+      ) {
+        return;
+      }
+      if (!timingSafeNonceEqual(input.trustedUiNonce, this.activePayload.trustedUiNonce)) {
+        return;
+      }
+      const tx = this.approvalManager.getTransaction(input.txId);
+      if (!tx || tx.seatId !== VM_MACOS_SEAT_ID) return;
+      this.approvalManager.cancel(input.txId, 'human_takeover');
+      this.onTakeoverFromHold?.();
+    };
     ipcMain.on('batonpass:commit:decision', this.ipcListener);
+    ipcMain.on('batonpass:commit:takeover', this.takeoverListener);
   }
 
   enqueueHold(tx: ApprovalTransaction, trustedUiNonce: string): void {
@@ -105,6 +140,10 @@ export class VmCommitCardHost {
     if (this.ipcListener) {
       ipcMain.removeListener('batonpass:commit:decision', this.ipcListener);
       this.ipcListener = null;
+    }
+    if (this.takeoverListener) {
+      ipcMain.removeListener('batonpass:commit:takeover', this.takeoverListener);
+      this.takeoverListener = null;
     }
     if (this.win && !this.win.isDestroyed()) {
       try {

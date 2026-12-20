@@ -27,6 +27,7 @@ final class VsockBridge: NSObject, VZVirtioSocketListenerDelegate {
   static let allowedMethods: Set<String> = [
     "guest.permissions",
     "guest.observe",
+    "guest.probe_point",
     "guest.act",
     "guest.exec",
     "guest.set_clipboard",
@@ -69,6 +70,7 @@ final class VsockBridge: NSObject, VZVirtioSocketListenerDelegate {
   private var pendingCalls: [Int: PendingCall] = [:]
   private var guestState = GuestAgentState()
   private var stopped = false
+  var onDisplaySizeChanged: ((CGSize) -> Void)?
 
   init(port: UInt32 = VsockBridge.defaultPort) {
     self.port = port
@@ -340,6 +342,12 @@ final class VsockBridge: NSObject, VZVirtioSocketListenerDelegate {
         screenRecording: snap.screenRecording,
         displaySize: snap.displaySize
       )
+    }
+    if let disp = parsedDisplay,
+       let w = disp["width"] as? Int, w > 0,
+       let h = disp["height"] as? Int, h > 0
+    {
+      onDisplaySizeChanged?(CGSize(width: CGFloat(w), height: CGFloat(h)))
     }
   }
 

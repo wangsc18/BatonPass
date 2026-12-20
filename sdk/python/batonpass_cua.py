@@ -57,12 +57,15 @@ _HUMAN_TAKEOVER_CODES = frozenset(
         "DELTA_UNACKED",
         "OBSERVATION_BLOCKED",
         "SEAT_PAUSED",
+        "HUMAN_TAKEOVER_ACTIVE",
+        "APPROVAL_CANCELLED_TAKEOVER",
     }
 )
 
 _APPROVAL_DENIED_CODES = frozenset(
     {
         "COMMAND_DENIED",
+        "APPROVAL_DENIED",
         "APPROVAL_REJECTED",
         "APPROVAL_CANCELLED",
         "APPROVAL_TIMEOUT",
@@ -257,10 +260,19 @@ class HumanDelta:
     changed_windows: tuple[str, ...] = ()
     folder_changes: tuple[dict[str, Any], ...] = ()
     total_folder_changed_count: int = 0
+    before_focused: dict[str, Any] | None = None
+    after_focused: dict[str, Any] | None = None
+    text_changes: tuple[dict[str, Any], ...] = ()
+    pinned_human_edits: tuple[str, ...] = ()
+    privacy_redacted: bool = False
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> HumanDelta:
+        raw_before_focused = raw.get("beforeFocused")
+        raw_after_focused = raw.get("afterFocused")
+        raw_text_changes = raw.get("textChanges")
+        raw_pinned_edits = raw.get("pinnedHumanEdits")
         return cls(
             delta_version=int(raw.get("deltaVersion") or 0),
             seat_id=str(raw.get("seatId") or "vm_macos"),
@@ -274,6 +286,11 @@ class HumanDelta:
             changed_windows=tuple(raw.get("changedWindows") or ()),
             folder_changes=tuple(raw.get("folderChanges") or ()),
             total_folder_changed_count=int(raw.get("totalFolderChangedCount") or 0),
+            before_focused=dict(raw_before_focused) if isinstance(raw_before_focused, dict) else None,
+            after_focused=dict(raw_after_focused) if isinstance(raw_after_focused, dict) else None,
+            text_changes=tuple(item for item in (raw_text_changes or ()) if isinstance(item, dict)),
+            pinned_human_edits=tuple(str(item) for item in (raw_pinned_edits or ())),
+            privacy_redacted=bool(raw.get("privacyRedacted", False)),
             raw=dict(raw),
         )
 
@@ -1010,7 +1027,14 @@ class BatonPassCuaClient:
         if eff_instance:
             params["seatInstanceId"] = eff_instance
 
-        res = self.call_rpc("vm.act", params, timeout=45.0)
+        # Generous timeout for clicks/double_clicks so Stage A Spotlight Commit Card HOLD never times out early
+        kind = action.get("kind")
+        act_timeout = (
+            max(180.0, self._request_timeout)
+            if kind in ("click", "double_click", "hotkey", "drag")
+            else max(45.0, self._request_timeout)
+        )
+        res = self.call_rpc("vm.act", params, timeout=act_timeout)
         if isinstance(res, dict):
             snap = res.get("snapshot") if isinstance(res.get("snapshot"), dict) else None
             self._update_vm_floor_cache(snap)
@@ -1020,6 +1044,9 @@ class BatonPassCuaClient:
                     code=res.get("code"),
                     snapshot=snap,
                     pending_delta=res.get("pendingDelta") if isinstance(res.get("pendingDelta"), dict) else None,
+                    decision=res.get("decision"),
+                    risk=res.get("risk") if isinstance(res.get("risk"), dict) else None,
+                    approval_tx_id=res.get("approvalTxId"),
                 )
         return res
 
