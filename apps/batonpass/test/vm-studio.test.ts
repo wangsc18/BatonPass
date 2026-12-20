@@ -1237,4 +1237,14 @@ test('Lossless sparse VM disk expansion enforces grow-only APFS ftruncate, recov
   assert.match(studioJs, /relocateVmRecovery/);
   assert.match(studioJs, /expandGuideCmd\.textContent/);
   assert.ok(!/innerHTML/i.test(studioJs));
+
+  // BatonPass Inbox must live strictly outside Library/Application Support/BatonPass so Swift HostFolderPolicy accepts it
+  assert.match(
+    vmMgrSrc,
+    /path\.join\(os\.homedir\(\),\s*'Library',\s*'Caches',\s*'BatonPass',\s*'membrane-inbox',\s*DEFAULT_VM_ID\)/,
+  );
+  assert.ok(
+    !/return path\.join\(this\.getVmDir\(\),\s*'membrane-inbox'\)/.test(vmMgrSrc),
+    'membrane-inbox must never be placed inside Library/Application Support/BatonPass (rejected by HostFolderPolicy)',
+  );
 });

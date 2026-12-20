@@ -523,8 +523,30 @@ export class VmManager {
     return path.join(this.storageDir, DEFAULT_VM_ID);
   }
 
+  /**
+   * Dedicated private host directory for Permeable File Membrane CoW drops.
+   * Kept strictly outside `~/Library/Application Support/BatonPass` so Swift `HostFolderPolicy`
+   * keeps VM disks/config 100% sealed while remaining on the same Macintosh HD APFS volume for `<2ms` `clonefile(2)`.
+   */
   private getMembraneInboxDir(): string {
-    return path.join(this.getVmDir(), 'membrane-inbox');
+    return path.join(os.homedir(), 'Library', 'Caches', 'BatonPass', 'membrane-inbox', DEFAULT_VM_ID);
+  }
+
+  private ensureMembraneInboxDirSafe(): string | null {
+    const inboxDir = this.getMembraneInboxDir();
+    try {
+      fs.mkdirSync(inboxDir, { recursive: true, mode: 0o700 });
+      const st = fs.lstatSync(inboxDir);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        return null;
+      }
+      if ((st.mode & 0o077) !== 0) {
+        fs.chmodSync(inboxDir, 0o700);
+      }
+      return inboxDir;
+    } catch {
+      return null;
+    }
   }
 
   private refreshInstalledDiskState(): void {
@@ -1434,27 +1456,18 @@ export class VmManager {
     });
   }
 
-  /** Hot-syncs all active shared folder grants (plus lazy `BatonPass Inbox` when populated) to the running VM with zero restart. */
+  /** Hot-syncs all active shared folder grants (plus `BatonPass Inbox`) to the running VM with zero restart. */
   async syncFoldersToRunningVm(): Promise<void> {
     if (!this.vmProc || (this.state !== 'running' && this.state !== 'paused')) {
       return;
     }
     const folders = this.folderStore.toActiveVmShares();
-    const inboxDir = this.getMembraneInboxDir();
-    let includeInbox = this.membraneInboxMounted;
-    if (!includeInbox) {
-      try {
-        const st = fs.lstatSync(inboxDir);
-        includeInbox = !st.isSymbolicLink() && st.isDirectory();
-        if (includeInbox) {
-          this.membraneInboxMounted = true;
-        }
-      } catch {
-        includeInbox = false;
-      }
+    const inboxDir = this.ensureMembraneInboxDirSafe();
+    if (inboxDir) {
+      this.membraneInboxMounted = true;
     }
     if (
-      includeInbox &&
+      inboxDir &&
       !folders.some((f) => f.mountName.toLowerCase() === MEMBRANE_INBOX_MOUNT_NAME.toLowerCase())
     ) {
       folders.push({
@@ -1963,22 +1976,14 @@ export class VmManager {
 
   /**
    * Human-only APFS Copy-on-Write sandbox drop ingestor (#237 Wave 3).
-   * Clones dropped/picked host paths into private `0o700` `<vmDir>/membrane-inbox` (host originals 100% read-only),
+   * Clones dropped/picked host paths into private `0o700` `~/Library/Caches/BatonPass/membrane-inbox/<vmId>`
+   * (host originals 100% read-only; strictly outside `Library/Application Support/BatonPass`),
    * hot-mounts `BatonPass Inbox` over VirtioFS with zero VM restart, records sanitized guestPaths on `agentController`,
    * and flashes confirmation pill on both Glass toolbar and native VM HUD.
    */
   private async ingestMembraneHostPaths(hostPaths: string[]): Promise<void> {
     if (!this.vmProc || (this.state !== 'running' && this.state !== 'paused')) {
       return;
-    }
-    const vmDir = this.getVmDir();
-    try {
-      const vmSt = fs.lstatSync(vmDir);
-      if (vmSt.isSymbolicLink() || !vmSt.isDirectory()) {
-        throw new Error('Refusing unsafe symlink or non-directory VM path');
-      }
-    } catch (err) {
-      if (err && (err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
     }
 
     const res = await ingestHostPathsIntoMembraneInbox(hostPaths, {
@@ -1988,7 +1993,16 @@ export class VmManager {
 
     if (res.drops.length > 0) {
       this.membraneInboxMounted = true;
-      await this.syncFoldersToRunningVm();
+      try {
+        await this.syncFoldersToRunningVm();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.errorMessage = `沙盒投喂箱挂载同步失败：${msg}`;
+        this.enqueueMembraneHud({ flashDrop: '⚠ 沙盒投喂箱同步失败' });
+        this.setVmHandoffNotice(`⚠ 文件已克隆但挂载同步失败：${msg}`);
+        this.emitStateUpdate();
+        throw err;
+      }
       this.agentController.recordMembraneDrops(res.drops);
       const first = res.drops[0]!;
       const cloneTag = res.drops.every((d) => d.cloneMethod === 'apfs_clone')
