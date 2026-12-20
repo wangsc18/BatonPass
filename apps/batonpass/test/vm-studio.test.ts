@@ -247,6 +247,59 @@ test('parseVmHostNdjsonLine parses all batonpass-vmhost NDJSON events safely and
     ),
     null,
   );
+  // Wave 3 Permeable File Membrane drop event (#237)
+  assert.deepEqual(
+    parseVmHostNdjsonLine(
+      JSON.stringify({
+        event: 'ui_action',
+        action: 'membrane_file_drop',
+        paths: ['/tmp/report.pdf', '/tmp/assets'],
+      }),
+    ),
+    {
+      event: 'ui_action',
+      action: 'membrane_file_drop',
+      paths: ['/tmp/report.pdf', '/tmp/assets'],
+    },
+  );
+  assert.equal(
+    parseVmHostNdjsonLine(JSON.stringify({ event: 'ui_action', action: 'membrane_file_drop', paths: [] })),
+    null,
+    'Empty membrane_file_drop paths must be rejected',
+  );
+  assert.equal(
+    parseVmHostNdjsonLine(
+      JSON.stringify({
+        event: 'ui_action',
+        action: 'membrane_file_drop',
+        paths: Array.from({ length: 13 }, (_, i) => `/tmp/f${i}.txt`),
+      }),
+    ),
+    null,
+    'membrane_file_drop with >12 paths must be rejected',
+  );
+  assert.equal(
+    parseVmHostNdjsonLine(
+      JSON.stringify({
+        event: 'ui_action',
+        action: 'membrane_file_drop',
+        paths: ['relative/path.txt'],
+      }),
+    ),
+    null,
+    'Relative path in membrane_file_drop must be rejected',
+  );
+  assert.equal(
+    parseVmHostNdjsonLine(
+      JSON.stringify({
+        event: 'ui_action',
+        action: 'membrane_file_drop',
+        paths: ['/tmp/bad\0file.txt'],
+      }),
+    ),
+    null,
+    'NUL byte in membrane_file_drop path must be rejected',
+  );
   assert.equal(parseVmHostNdjsonLine(JSON.stringify({ event: 'ui_action', action: 'unknown' })), null);
 
   // Non-JSON, malformed, or unknown events return null without throwing
@@ -486,7 +539,7 @@ test('VM Studio enforces protocol-scheme whitelist, strict CSP, env-only VM toke
   // 4. SeatManager (BatonPassBackend exposed to MCP) MUST NEVER expose host-admin VM, clipboard, or folder-grant methods!
   const seatMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'seat-manager.ts'), 'utf8');
   assert.ok(
-    !/FolderGrantStore|ApfsFolderTimeMachine|VmDiskSnapshotManager|SharedFolderChangeRadar|buildFolderHandoffBrief|expandVmSparseDiskOnDisk|gpt-relocate|relocateTrailingRecoveryPartitionInFd|inspectGptRecoveryLayout|sendClipboardToGuest|guest\.set_clipboard|guest\.probe_point|guest\.probe_region|clipboard\.readText|VmManager|vm\.set_folders|vm\.agent_overlay|vm\.set_mini_loupe|vm\.set_spatial_tool|vm\.set_spatial_state|vm\.snapshot_|vm\.folder_handoff_|vm\.expand_disk|vm\.relocate_recovery|vm\.copy_disk_resize_cmd|hover_brake|mini_loupe|batonpass:commit:takeover|assessVmGuiClickRisk|evaluateVmSpatialGeofence|addSpatialFence|addSpatialDirective|clearSpatialState|startInstall/.test(
+    !/FolderGrantStore|ApfsFolderTimeMachine|VmDiskSnapshotManager|SharedFolderChangeRadar|buildFolderHandoffBrief|expandVmSparseDiskOnDisk|gpt-relocate|relocateTrailingRecoveryPartitionInFd|inspectGptRecoveryLayout|sendClipboardToGuest|guest\.set_clipboard|guest\.probe_point|guest\.probe_region|clipboard\.readText|VmManager|vm\.set_folders|vm\.agent_overlay|vm\.set_mini_loupe|vm\.set_spatial_tool|vm\.set_spatial_state|vm\.set_membrane_hud|vm\.snapshot_|vm\.folder_handoff_|vm\.expand_disk|vm\.relocate_recovery|vm\.copy_disk_resize_cmd|hover_brake|mini_loupe|batonpass:commit:takeover|assessVmGuiClickRisk|evaluateVmSpatialGeofence|addSpatialFence|addSpatialDirective|clearSpatialState|ingestHostPathsIntoMembraneInbox|CoEditMembraneTracker|detectCoEditCommandConflict|membrane_file_drop|membrane-inbox|recordMembraneDrops|startInstall/.test(
       seatMgrSrc,
     ),
     'SeatManager / MCP backend must have ZERO host-admin VM, clipboard, or folder-grant exposure',

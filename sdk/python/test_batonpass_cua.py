@@ -28,6 +28,9 @@ from batonpass_cua import (  # noqa: E402
     ApprovalDeniedError,
     BatonPassCuaClient,
     BatonPassError,
+    CoEditConflictError,
+    CoEditDiffEvent,
+    CoEditLock,
     ExecResult,
     GuestPermissionError,
     HostUnavailableError,
@@ -36,6 +39,7 @@ from batonpass_cua import (  # noqa: E402
     LiveHostEndpoint,
     LiveStateSecurityError,
     MAX_LIVE_STATE_BYTES,
+    MembraneDrop,
     Screenshot,
     SpatialDirective,
     SpatialDirectiveError,
@@ -1108,6 +1112,171 @@ class TestCuaClientProtocolAndCollaboration(unittest.TestCase):
             if m == "vm.act" and p["action"]["kind"] == "move"
         ]
         self.assertIn((432.0, 270.0), moved_coords)
+
+    def test_wave3_permeable_file_membrane_coedit_conflict_and_demo_tour(self) -> None:
+        """Verifies Wave 3 MembraneDrop/CoEditLock/CoEditDiffEvent, CoEditConflictError, ack_membrane, and demo."""
+        drop_item = {
+            "id": "drop_1a2b3c4d",
+            "fileName": "Q4-Summary.pdf",
+            "guestPath": "/Volumes/My Shared Files/BatonPass Inbox/Q4-Summary.pdf",
+            "isDirectory": False,
+            "sizeBytes": 18432,
+            "cloneMethod": "apfs_clone",
+            "status": "pending",
+            "droppedAt": 1700000003000,
+        }
+        lock_item = {
+            "guestPath": "/Volumes/My Shared Files/Project/budget.xlsx",
+            "mountName": "Project",
+            "relativePath": "budget.xlsx",
+            "reason": "editor_lock",
+            "lockedAt": 1700000003100,
+            "expiresAt": 1700000063100,
+        }
+        diff_item = {
+            "id": "coedit_99887766",
+            "guestPath": "/Volumes/My Shared Files/Project/notes.md",
+            "mountName": "Project",
+            "relativePath": "notes.md",
+            "changeType": "modified",
+            "summary": "宿主机保存文本 (+1/-1 行)",
+            "diffPreview": "- Price: 100\n+ Price: 88",
+            "privacyRedacted": False,
+            "status": "pending",
+            "capturedAt": 1700000003200,
+        }
+
+        seen_calls: list[tuple[str, dict]] = []
+        acked_drops: set[str] = set()
+        acked_coedits: set[str] = set()
+
+        def membrane_transport(_ep: LiveHostEndpoint, payload: dict, _timeout: float) -> dict:
+            method = payload["method"]
+            params = payload.get("params") or {}
+            seen_calls.append((method, params))
+            if method == "vm.status":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "state": "running",
+                        "guestConnected": True,
+                        "guestPermissions": {"accessibility": True, "screenRecording": True},
+                        "sharedFolders": [],
+                        "floor": {"seatId": "vm_macos", "seatInstanceId": "vm-w3", "epoch": 11, "state": "Agent"},
+                        "membrane": {
+                            "inboxMountName": "BatonPass Inbox",
+                            "inboxGuestRoot": "/Volumes/My Shared Files/BatonPass Inbox",
+                            "drops": [
+                                {**drop_item, "status": "acknowledged" if drop_item["id"] in acked_drops else "pending"}
+                            ],
+                            "activeLocks": [lock_item],
+                            "recentDiffs": [
+                                {**diff_item, "status": "acknowledged" if diff_item["id"] in acked_coedits else "pending"}
+                            ],
+                        },
+                    },
+                }
+            if method == "vm.observe":
+                for d_id in params.get("ackDropIds") or []:
+                    acked_drops.add(d_id)
+                for c_id in params.get("ackCoEditIds") or []:
+                    acked_coedits.add(c_id)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "seatId": "vm_macos",
+                        "seatInstanceId": "vm-w3",
+                        "epoch": 11,
+                        "state": "Agent",
+                    },
+                }
+            if method == "vm.exec":
+                cmd = params.get("command") or ""
+                if "budget.xlsx" in cmd:
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": payload["id"],
+                        "result": {
+                            "ok": False,
+                            "seatId": "vm_macos",
+                            "seatInstanceId": "vm-w3",
+                            "epoch": 11,
+                            "idempotencyKey": params["idempotencyKey"],
+                            "code": "COEDIT_CONFLICT",
+                            "message": "协编防撞拦截：/Volumes/My Shared Files/Project/budget.xlsx 正处于宿主机编辑器锁定",
+                            "coEditLock": lock_item,
+                        },
+                    }
+                return {
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "error": {
+                        "code": -32010,
+                        "message": "COEDIT_CONFLICT via JSON-RPC error",
+                        "data": {"errorCode": "COEDIT_CONFLICT", "coEditLock": lock_item},
+                    },
+                }
+            raise AssertionError(f"Unexpected RPC {method}")
+
+        client = BatonPassCuaClient(socket_path="/tmp/mock.sock", token="tok-w3", transport=membrane_transport)
+
+        # 1. membrane_state() returns typed MembraneDrop / CoEditLock / CoEditDiffEvent
+        mem = client.membrane_state()
+        self.assertEqual(mem["inbox_mount_name"], "BatonPass Inbox")
+        self.assertEqual(len(mem["drops"]), 1)
+        self.assertIsInstance(mem["drops"][0], MembraneDrop)
+        self.assertEqual(mem["drops"][0].file_name, "Q4-Summary.pdf")
+        self.assertEqual(mem["drops"][0].clone_method, "apfs_clone")
+
+        self.assertEqual(len(mem["active_locks"]), 1)
+        self.assertIsInstance(mem["active_locks"][0], CoEditLock)
+        self.assertEqual(mem["active_locks"][0].reason, "editor_lock")
+
+        self.assertEqual(len(mem["recent_diffs"]), 1)
+        self.assertIsInstance(mem["recent_diffs"][0], CoEditDiffEvent)
+        self.assertEqual(mem["recent_diffs"][0].diff_preview, "- Price: 100\n+ Price: 88")
+
+        # 2. ack_membrane sends want=[] + ackDropIds + ackCoEditIds (zero screenshot overhead)
+        client.ack_membrane(drop_ids=[drop_item["id"]], coedit_ids=[diff_item["id"]])
+        obs_calls = [p for m, p in seen_calls if m == "vm.observe"]
+        self.assertEqual(obs_calls[-1]["want"], [])
+        self.assertEqual(obs_calls[-1]["ackDropIds"], ["drop_1a2b3c4d"])
+        self.assertEqual(obs_calls[-1]["ackCoEditIds"], ["coedit_99887766"])
+
+        # 3. CoEditConflictError maps from both VmExecResult and JSON-RPC error paths
+        with self.assertRaises(CoEditConflictError) as c1:
+            client.exec_command('echo x > "/Volumes/My Shared Files/Project/budget.xlsx"')
+        self.assertEqual(c1.exception.code, "COEDIT_CONFLICT")
+        self.assertIsInstance(c1.exception.lock, CoEditLock)
+        self.assertEqual(c1.exception.guest_path, lock_item["guestPath"])
+        self.assertEqual(c1.exception.reason, "editor_lock")
+
+        with self.assertRaises(CoEditConflictError) as c2:
+            client.exec_command("echo other")
+        self.assertEqual(c2.exception.guest_path, lock_item["guestPath"])
+
+        # 4. Demo helper prints drop & co-edit diff and auto-acknowledges cleanly
+        demo_path = SDK_ROOT / "examples" / "demo_visual_cua.py"
+        spec = importlib.util.spec_from_file_location("demo_visual_cua_w3_testmod", demo_path)
+        assert spec and spec.loader
+        demo_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(demo_mod)
+
+        acked_drops.clear()
+        acked_coedits.clear()
+        seen_locks: set[str] = set()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            demo_mod._poll_and_ack_membrane(client, seen_locks)
+        out = buf.getvalue()
+        self.assertIn("Q4-Summary.pdf", out)
+        self.assertIn("APFS 写时复制", out)
+        self.assertIn("Price: 88", out)
+        self.assertIn("budget.xlsx", out)
+        self.assertIn("drop_1a2b3c4d", acked_drops)
+        self.assertIn("coedit_99887766", acked_coedits)
 
 
 if __name__ == "__main__":

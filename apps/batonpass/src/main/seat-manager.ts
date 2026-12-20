@@ -117,6 +117,9 @@ export interface GlassVmDisplaySnapshot {
   spatialFenceCount?: number;
   spatialDirectiveCount?: number;
   pendingDirectiveCount?: number;
+  membraneDropCount?: number;
+  coEditLockCount?: number;
+  coEditBadge?: string | null;
   vmHostPid?: number | null;
   floorState?: 'Agent' | 'TakingOver' | 'Human' | 'Reconciling' | 'Paused';
   floorEpoch?: number;
@@ -152,7 +155,8 @@ export type GlassVmUiActionKind =
   | 'spatial_tool_steer'
   | 'spatial_tool_allow'
   | 'spatial_tool_deny'
-  | 'spatial_clear';
+  | 'spatial_clear'
+  | 'membrane_drop_picker';
 
 /**
  * Narrow capability interface exposing ONLY the 5 formal MCP VM tools (plus read-only outbox lookup)
@@ -198,6 +202,7 @@ const VALID_GLASS_VM_UI_ACTIONS = new Set<GlassVmUiActionKind>([
   'spatial_tool_allow',
   'spatial_tool_deny',
   'spatial_clear',
+  'membrane_drop_picker',
 ]);
 
 export interface SeatManagerOptions {

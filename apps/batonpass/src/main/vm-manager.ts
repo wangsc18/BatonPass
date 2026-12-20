@@ -24,9 +24,12 @@ import {
   ApfsFolderTimeMachine,
   buildFolderHandoffBrief,
   buildMultiFolderHandoffBrief,
+  CoEditMembraneTracker,
   computeVmAutoPlan,
   DEFAULT_VM_STORAGE_ROOT,
   FolderGrantStore,
+  ingestHostPathsIntoMembraneInbox,
+  MEMBRANE_INBOX_MOUNT_NAME,
   SharedFolderChangeRadar,
   VmDiskSnapshotManager,
   type FolderHandoffBuildInput,
@@ -39,6 +42,7 @@ import type {
   VmAgentBridge,
 } from './seat-manager.js';
 import {
+  sanitizeOverlayText,
   VmAgentController,
   type VmAgentOverlayPayload,
   type VmSpatialOverlayPayload,
@@ -187,6 +191,7 @@ export class VmManager {
   private readonly timeMachine: ApfsFolderTimeMachine;
   private readonly vmDiskSnapshots: VmDiskSnapshotManager;
   private readonly folderRadar: SharedFolderChangeRadar;
+  private readonly coEditTracker: CoEditMembraneTracker;
   private readonly agentController: VmAgentController;
   private readonly commitCardHost: VmCommitCardHost;
   private readonly onSummaryChange?: (summary: VmSummaryForTray) => void;
@@ -225,6 +230,13 @@ export class VmManager {
   private pendingOverlayPayload: VmAgentOverlayPayload | null = null;
   private spatialSyncInFlight = false;
   private pendingSpatialPayload: VmSpatialOverlayPayload | null = null;
+  private membraneHudSyncInFlight = false;
+  private pendingMembraneHudPayload: {
+    active?: boolean;
+    badge?: string;
+    flashDrop?: string;
+  } | null = null;
+  private membraneInboxMounted = false;
   private progress: VmProgressInfo | null = null;
   private errorMessage: string | null = null;
 
@@ -258,11 +270,37 @@ export class VmManager {
     this.vmDiskSnapshots = new VmDiskSnapshotManager({
       cloneBinaryPath: this.binaries.cloneBin,
     });
+    this.coEditTracker = new CoEditMembraneTracker({
+      ignoredMountNames: [MEMBRANE_INBOX_MOUNT_NAME],
+      onChange: (state) => {
+        if (this.shuttingDown) return;
+        this.agentController.updateCoEditState(state);
+        const summary = this.agentController.getMembraneSummary();
+        this.enqueueMembraneHud({
+          active: summary.activeLockCount > 0,
+          badge: summary.coEditBadge ?? '',
+        });
+        this.emitStateUpdate();
+      },
+    });
     this.folderRadar = new SharedFolderChangeRadar({
       onChange: () => {
         if (this.shuttingDown) return;
         this.emitStateUpdate();
         void this.syncHudInfoToRunningVm();
+      },
+      onRawFsEvent: (ev) => {
+        if (this.shuttingDown) return;
+        if (ev.grant.mountName.toLowerCase() === MEMBRANE_INBOX_MOUNT_NAME.toLowerCase()) {
+          return;
+        }
+        this.coEditTracker.handleFsEvent({
+          mountName: ev.grant.mountName,
+          hostRootDir: ev.grant.hostPath,
+          relativePath: ev.relativePath,
+          eventType: ev.eventType,
+          ...(ev.snapshotPath ? { snapshotPath: ev.snapshotPath } : {}),
+        });
       },
     });
     this.agentController = new VmAgentController({
@@ -290,6 +328,12 @@ export class VmManager {
       },
       onSpatialStateChange: (payload) => {
         this.enqueueSpatialState(payload);
+      },
+      onAgentExecStateChange: (active) => {
+        this.coEditTracker.setAgentExecActive(active);
+      },
+      onAckCoEditDiffs: (ids) => {
+        this.coEditTracker.ackDiffs(ids);
       },
       onStateChange: () => {
         if (!this.shuttingDown) {
@@ -390,6 +434,7 @@ export class VmManager {
     const guest = this.agentController.getGuestState();
     const floor = this.agentController.getFloorSnapshot();
     const spatial = this.agentController.getSpatialSummary();
+    const membrane = this.agentController.getMembraneSummary();
     return {
       state: this.state,
       installed: disk.installed,
@@ -402,6 +447,9 @@ export class VmManager {
       spatialFenceCount: spatial.fenceCount,
       spatialDirectiveCount: spatial.directiveCount,
       pendingDirectiveCount: spatial.pendingDirectiveCount,
+      membraneDropCount: membrane.pendingDropCount,
+      coEditLockCount: membrane.activeLockCount,
+      coEditBadge: membrane.coEditBadge,
       vmHostPid: this.vmProc?.pid ?? null,
       floorState: floor.state,
       floorEpoch: floor.epoch,
@@ -473,6 +521,10 @@ export class VmManager {
 
   private getVmDir(): string {
     return path.join(this.storageDir, DEFAULT_VM_ID);
+  }
+
+  private getMembraneInboxDir(): string {
+    return path.join(this.getVmDir(), 'membrane-inbox');
   }
 
   private refreshInstalledDiskState(): void {
@@ -1111,7 +1163,9 @@ export class VmManager {
           if (typeof ev.miniLoupe === 'boolean') this.vmMiniLoupe = ev.miniLoupe;
           this.vmHoverBrake = false;
           this.vmSpatialTool = 'none';
+          this.membraneInboxMounted = false;
           this.errorMessage = null;
+          this.coEditTracker.clear();
           this.agentController.onVmStartedFresh();
           this.emitStateUpdate();
           // Immediately hot-sync all authorized shared folders, HUD badges, and docked viewport frame (#154)
@@ -1199,6 +1253,14 @@ export class VmManager {
           } else if (ev.action === 'spatial_tool_changed') {
             this.vmSpatialTool = ev.tool;
             this.emitStateUpdate();
+          } else if (ev.action === 'membrane_file_drop') {
+            // Host-side drag-and-drop APFS CoW sandbox ingest (#237 Wave 3)
+            void this.ingestMembraneHostPaths(ev.paths).catch((err) => {
+              console.error(
+                '[batonpass:vm] membrane_file_drop failed:',
+                err instanceof Error ? err.message : err,
+              );
+            });
           }
         } else if (ev.event === 'state') {
           const prevState = this.state;
@@ -1222,6 +1284,8 @@ export class VmManager {
             this.vmHoverBrake = false;
             this.vmMiniLoupe = false;
             this.vmSpatialTool = 'none';
+            this.membraneInboxMounted = false;
+            this.coEditTracker.clear();
             this.agentController.onVmStopped(`vm_${ev.state}`);
           }
           this.emitStateUpdate();
@@ -1231,6 +1295,8 @@ export class VmManager {
           this.vmHoverBrake = false;
           this.vmMiniLoupe = false;
           this.vmSpatialTool = 'none';
+          this.membraneInboxMounted = false;
+          this.coEditTracker.clear();
           this.agentController.onVmStopped('vm_error');
           this.emitStateUpdate();
         }
@@ -1249,11 +1315,14 @@ export class VmManager {
       this.vmHoverBrake = false;
       this.vmMiniLoupe = false;
       this.vmSpatialTool = 'none';
+      this.membraneInboxMounted = false;
       this.setVmHandoffNotice(null);
       this.lastSentDockKey = null;
       this.pendingDockPayload = null;
       this.pendingOverlayPayload = null;
       this.pendingSpatialPayload = null;
+      this.pendingMembraneHudPayload = null;
+      this.coEditTracker.clear();
       this.cleanupControlSockDir();
       if (!this.shuttingDown && code !== 0 && code !== null && this.state !== 'error') {
         this.errorMessage = stderrTail.trim() || `batonpass-vmhost 异常退出 (code=${code})`;
@@ -1365,12 +1434,35 @@ export class VmManager {
     });
   }
 
-  /** Hot-syncs all active shared folder grants to the running VM with zero restart. */
+  /** Hot-syncs all active shared folder grants (plus lazy `BatonPass Inbox` when populated) to the running VM with zero restart. */
   async syncFoldersToRunningVm(): Promise<void> {
     if (!this.vmProc || (this.state !== 'running' && this.state !== 'paused')) {
       return;
     }
     const folders = this.folderStore.toActiveVmShares();
+    const inboxDir = this.getMembraneInboxDir();
+    let includeInbox = this.membraneInboxMounted;
+    if (!includeInbox) {
+      try {
+        const st = fs.lstatSync(inboxDir);
+        includeInbox = !st.isSymbolicLink() && st.isDirectory();
+        if (includeInbox) {
+          this.membraneInboxMounted = true;
+        }
+      } catch {
+        includeInbox = false;
+      }
+    }
+    if (
+      includeInbox &&
+      !folders.some((f) => f.mountName.toLowerCase() === MEMBRANE_INBOX_MOUNT_NAME.toLowerCase())
+    ) {
+      folders.push({
+        mountName: MEMBRANE_INBOX_MOUNT_NAME,
+        hostPath: inboxDir,
+        readOnly: false,
+      });
+    }
     await this.sendVmRpc('vm.set_folders', { folders });
   }
 
@@ -1783,6 +1875,165 @@ export class VmManager {
   }
 
   /**
+   * Coalesced single-flight `vm.set_membrane_hud` publisher to `batonpass-vmhost` (#237 Wave 3).
+   * Preserves both persistent co-edit badge (`active`/`badge`) and transient `flashDrop` across coalescing.
+   */
+  private enqueueMembraneHud(payload: {
+    active?: boolean;
+    badge?: string;
+    flashDrop?: string;
+  }): void {
+    if (!this.vmProc || this.shuttingDown) return;
+    if (this.state !== 'running' && this.state !== 'paused') return;
+    const sanitized: { active?: boolean; badge?: string; flashDrop?: string } = {};
+    if (typeof payload.active === 'boolean') {
+      sanitized.active = payload.active;
+    }
+    if (typeof payload.badge === 'string') {
+      sanitized.badge = payload.badge.trim() ? sanitizeOverlayText(payload.badge, 120) : '';
+    }
+    if (typeof payload.flashDrop === 'string' && payload.flashDrop.trim()) {
+      sanitized.flashDrop = sanitizeOverlayText(payload.flashDrop, 120);
+    }
+    if (
+      sanitized.active === undefined &&
+      sanitized.badge === undefined &&
+      sanitized.flashDrop === undefined
+    ) {
+      return;
+    }
+    const prev = this.pendingMembraneHudPayload;
+    this.pendingMembraneHudPayload = prev
+      ? {
+          ...(sanitized.active !== undefined
+            ? { active: sanitized.active }
+            : prev.active !== undefined
+              ? { active: prev.active }
+              : {}),
+          ...(sanitized.badge !== undefined
+            ? { badge: sanitized.badge }
+            : prev.badge !== undefined
+              ? { badge: prev.badge }
+              : {}),
+          ...(sanitized.flashDrop !== undefined
+            ? { flashDrop: sanitized.flashDrop }
+            : prev.flashDrop !== undefined
+              ? { flashDrop: prev.flashDrop }
+              : {}),
+        }
+      : sanitized;
+    if (!this.membraneHudSyncInFlight) {
+      void this.flushMembraneHudLoop();
+    }
+  }
+
+  private async flushMembraneHudLoop(): Promise<void> {
+    if (this.membraneHudSyncInFlight) return;
+    this.membraneHudSyncInFlight = true;
+    try {
+      while (this.pendingMembraneHudPayload) {
+        const next = this.pendingMembraneHudPayload;
+        this.pendingMembraneHudPayload = null;
+        if (!this.vmProc || this.shuttingDown) break;
+        try {
+          await this.sendVmRpc(
+            'vm.set_membrane_hud',
+            next as unknown as Record<string, unknown>,
+            2_500,
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          // Older batonpass-vmhost binaries without vm.set_membrane_hud fail gracefully
+          if (/unknown method|method not found|unsupported/i.test(msg)) {
+            this.pendingMembraneHudPayload = null;
+            break;
+          }
+          const queued = this.pendingMembraneHudPayload as {
+            active?: boolean;
+            badge?: string;
+            flashDrop?: string;
+          } | null;
+          if (!queued) break;
+        }
+      }
+    } finally {
+      this.membraneHudSyncInFlight = false;
+    }
+  }
+
+  /**
+   * Human-only APFS Copy-on-Write sandbox drop ingestor (#237 Wave 3).
+   * Clones dropped/picked host paths into private `0o700` `<vmDir>/membrane-inbox` (host originals 100% read-only),
+   * hot-mounts `BatonPass Inbox` over VirtioFS with zero VM restart, records sanitized guestPaths on `agentController`,
+   * and flashes confirmation pill on both Glass toolbar and native VM HUD.
+   */
+  private async ingestMembraneHostPaths(hostPaths: string[]): Promise<void> {
+    if (!this.vmProc || (this.state !== 'running' && this.state !== 'paused')) {
+      return;
+    }
+    const vmDir = this.getVmDir();
+    try {
+      const vmSt = fs.lstatSync(vmDir);
+      if (vmSt.isSymbolicLink() || !vmSt.isDirectory()) {
+        throw new Error('Refusing unsafe symlink or non-directory VM path');
+      }
+    } catch (err) {
+      if (err && (err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
+
+    const res = await ingestHostPathsIntoMembraneInbox(hostPaths, {
+      inboxDir: this.getMembraneInboxDir(),
+      cloneBinaryPath: this.binaries.cloneBin,
+    });
+
+    if (res.drops.length > 0) {
+      this.membraneInboxMounted = true;
+      await this.syncFoldersToRunningVm();
+      this.agentController.recordMembraneDrops(res.drops);
+      const first = res.drops[0]!;
+      const cloneTag = res.drops.every((d) => d.cloneMethod === 'apfs_clone')
+        ? 'APFS 写时复制'
+        : '沙盒隔离复制';
+      const rejectedSuffix =
+        res.rejected.length > 0 ? `（已安全拦截 ${res.rejected.length} 个敏感/不支持项）` : '';
+      const flashDrop =
+        res.drops.length === 1
+          ? `📥 已投喂沙盒：${first.fileName}`
+          : `📥 已投喂沙盒 ${res.drops.length} 项（${first.fileName} 等）`;
+      this.enqueueMembraneHud({ flashDrop });
+      this.setVmHandoffNotice(
+        res.drops.length === 1
+          ? `📥 已通过${cloneTag}投喂「${first.fileName}」到 ${first.guestPath}（宿主机原件 0 风险）${rejectedSuffix}`
+          : `📥 已通过${cloneTag}投喂 ${res.drops.length} 项到 ${res.inboxGuestRoot}（宿主机原件 0 风险）${rejectedSuffix}`,
+      );
+    } else if (res.rejected.length > 0) {
+      const firstRej = res.rejected[0]!;
+      this.enqueueMembraneHud({
+        flashDrop: `⛔ 已安全拦截 ${res.rejected.length} 项敏感/受限投喂`,
+      });
+      this.setVmHandoffNotice(
+        `⛔ 已安全拦截 ${res.rejected.length} 项投喂：${firstRej.displayName}（${firstRej.reason}）`,
+      );
+    }
+    this.emitStateUpdate();
+  }
+
+  /** Human-only native file/folder picker for Permeable File Membrane drop ingest (#237 Wave 3, 0 MCP exposure). */
+  private async openMembraneDropPicker(): Promise<void> {
+    if (!this.vmProc || (this.state !== 'running' && this.state !== 'paused')) {
+      return;
+    }
+    const picked = await dialog.showOpenDialog({
+      title: '选择要投喂到虚拟 macOS 沙盒的文件或文件夹（APFS 写时复制，宿主机原件 0 风险）',
+      properties: ['openFile', 'openDirectory', 'multiSelections'],
+    });
+    if (picked.canceled || picked.filePaths.length === 0) {
+      return;
+    }
+    await this.ingestMembraneHostPaths(picked.filePaths.slice(0, 12));
+  }
+
+  /**
    * Synchronously handles direct click/wheel takeover through the glass on `VZVirtualMachineView` (#199).
    * Swift's `NonActivatingVmPanel` already enabled `isHumanControl` + cleared overlay + passed first input through;
    * here we synchronously revoke Agent FloorArbiter lease, cancel all pending HOLDs, update Glass border to `○ YOU`,
@@ -2007,6 +2258,10 @@ export class VmManager {
           await this.setVmSpatialTool('none');
           this.setVmHandoffNotice('已清除所有电子围栏与空间指引');
           this.emitStateUpdate();
+          this.forceRaiseDockedVmIfVisible();
+          break;
+        case 'membrane_drop_picker':
+          await this.openMembraneDropPicker();
           this.forceRaiseDockedVmIfVisible();
           break;
       }
@@ -2591,10 +2846,15 @@ export class VmManager {
     this.vmHoverBrake = false;
     this.vmMiniLoupe = false;
     this.vmSpatialTool = 'none';
+    this.membraneInboxMounted = false;
     this.pendingSpatialPayload = null;
+    this.pendingMembraneHudPayload = null;
     this.setVmHandoffNotice(null);
     this.agentController.onVmStopped('shutdown');
     this.commitCardHost.destroy();
+    try {
+      this.coEditTracker.dispose();
+    } catch {}
     try {
       this.folderRadar.stopAll();
     } catch {}

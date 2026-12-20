@@ -20,6 +20,7 @@ enum VmHudAction {
   case spatialFenceAdd(SpatialFenceKind, NormalizedOverlayRect)
   case spatialClearSpatial
   case spatialToolChanged(SpatialToolMode)
+  case membraneFileDrop([String])
 }
 
 struct DockFrameState {
@@ -135,12 +136,18 @@ private final class ViewportTrackingContainerView: NSView {
   var onMouseEntered: (() -> Void)?
   var onMouseExited: (() -> Void)?
   var onLayoutChanged: (() -> Void)?
+  var onDragEntered: ((NSDraggingInfo) -> NSDragOperation)?
+  var onDragUpdated: ((NSDraggingInfo) -> NSDragOperation)?
+  var onDragExited: (() -> Void)?
+  var onDragEnded: (() -> Void)?
+  var onPerformDrop: ((NSDraggingInfo) -> Bool)?
   private var trackingRef: NSTrackingArea?
 
   override init(frame frameRect: NSRect) {
     super.init(frame: frameRect)
     wantsLayer = true
     layer?.masksToBounds = true
+    registerForDraggedTypes([.fileURL])
   }
 
   required init?(coder: NSCoder) {
@@ -168,6 +175,26 @@ private final class ViewportTrackingContainerView: NSView {
 
   override func mouseExited(with event: NSEvent) {
     onMouseExited?()
+  }
+
+  override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+    return onDragEntered?(sender) ?? []
+  }
+
+  override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+    return onDragUpdated?(sender) ?? []
+  }
+
+  override func draggingExited(_ sender: NSDraggingInfo?) {
+    onDragExited?()
+  }
+
+  override func draggingEnded(_ sender: NSDraggingInfo) {
+    onDragEnded?()
+  }
+
+  override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+    return onPerformDrop?(sender) ?? false
   }
 
   override func layout() {
@@ -381,6 +408,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
   private static let miniMargin: CGFloat = 18
   private static let hoverExitDebounceSeconds: TimeInterval = 0.50
   private static let loupePanDuration: TimeInterval = 0.18
+  private static let maxMembraneDropPaths = 12
 
   static let minDockWidth: Double = 160
   static let minDockHeight: Double = 120
@@ -486,6 +514,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
 
     vmView.translatesAutoresizingMaskIntoConstraints = true
     vmView.capturesSystemKeys = false
+    vmView.unregisterDraggedTypes()
     if #available(macOS 14.0, *) {
       vmView.automaticallyReconfiguresDisplay = true
     }
@@ -504,6 +533,21 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
     }
     vmViewportContainer.onLayoutChanged = { [weak self] in
       self?.layoutViewportContent(animated: false)
+    }
+    vmViewportContainer.onDragEntered = { [weak self] info in
+      self?.handleMembraneDragEnteredOrUpdated(info) ?? []
+    }
+    vmViewportContainer.onDragUpdated = { [weak self] info in
+      self?.handleMembraneDragEnteredOrUpdated(info) ?? []
+    }
+    vmViewportContainer.onDragExited = { [weak self] in
+      self?.viewportHudOverlay.setDropZoneHighlight(active: false, itemCount: 0)
+    }
+    vmViewportContainer.onDragEnded = { [weak self] in
+      self?.viewportHudOverlay.setDropZoneHighlight(active: false, itemCount: 0)
+    }
+    vmViewportContainer.onPerformDrop = { [weak self] info in
+      self?.handleMembranePerformDrop(info) ?? false
     }
 
     setupHudBar()
@@ -809,6 +853,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
       self.isSpotlightHold = update.spotlight
       if self.isSpotlightHold {
         self.clearHoverBrakeOnMain(emitIfChanged: true)
+        self.viewportHudOverlay.clearDropSeamImmediate()
       } else if let explicitBrake = update.hoverBrake {
         if explicitBrake && self.mode != .mini {
           self.viewportHudOverlay.setHoverBrake(true)
@@ -862,6 +907,92 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
     runOnMainSync {
       self.applySpatialToolOnMain(tool, notify: notify)
     }
+  }
+
+  /// Updates the Permeable File Membrane top-right HUD capsules (co-edit yield badge & drop flash toast).
+  func applyMembraneHud(_ update: MembraneHudUpdate) {
+    runOnMainSync {
+      let currentlyVisible = self.isDocked ? self.isDockVisible : (self.mode != .hidden)
+      if !currentlyVisible || self.vmState != "running" {
+        if update.active == false {
+          self.viewportHudOverlay.clearMembraneHudImmediate()
+        }
+        return
+      }
+      self.viewportHudOverlay.setCompactMini(self.mode == .mini)
+      self.viewportHudOverlay.applyMembraneHud(update)
+    }
+  }
+
+  // MARK: - Permeable File Membrane Drag-and-Drop (Zero Focus Steal, Zero Direct Guest Leak)
+
+  private func canAcceptMembraneDrop() -> Bool {
+    let currentlyVisible = isDocked ? isDockVisible : (mode != .hidden)
+    return currentlyVisible
+      && mode != .mini
+      && vmState == "running"
+      && !isSpotlightHold
+      && panel.alphaValue > 0.01
+      && !panel.ignoresMouseEvents
+  }
+
+  private func extractValidLocalFilePaths(from draggingInfo: NSDraggingInfo) -> [String] {
+    guard let urls = draggingInfo.draggingPasteboard.readObjects(
+      forClasses: [NSURL.self],
+      options: [.urlReadingFileURLsOnly: true]
+    ) as? [URL] else {
+      return []
+    }
+    var seen = Set<String>()
+    var out: [String] = []
+    out.reserveCapacity(min(Self.maxMembraneDropPaths, urls.count))
+    for url in urls {
+      guard url.isFileURL else { continue }
+      let path = url.standardizedFileURL.path
+      guard !path.isEmpty,
+            path.hasPrefix("/"),
+            !path.contains("\0"),
+            path.utf8.count <= 4096,
+            !seen.contains(path)
+      else {
+        continue
+      }
+      seen.insert(path)
+      out.append(path)
+      if out.count >= Self.maxMembraneDropPaths {
+        break
+      }
+    }
+    return out
+  }
+
+  private func handleMembraneDragEnteredOrUpdated(_ draggingInfo: NSDraggingInfo) -> NSDragOperation {
+    guard canAcceptMembraneDrop() else {
+      viewportHudOverlay.setDropZoneHighlight(active: false, itemCount: 0)
+      return []
+    }
+    let paths = extractValidLocalFilePaths(from: draggingInfo)
+    guard !paths.isEmpty else {
+      viewportHudOverlay.setDropZoneHighlight(active: false, itemCount: 0)
+      return []
+    }
+    clearHoverBrakeOnMain(emitIfChanged: true)
+    viewportHudOverlay.setDropZoneHighlight(active: true, itemCount: paths.count)
+    return .copy
+  }
+
+  private func handleMembranePerformDrop(_ draggingInfo: NSDraggingInfo) -> Bool {
+    viewportHudOverlay.setDropZoneHighlight(active: false, itemCount: 0)
+    guard canAcceptMembraneDrop() else {
+      return false
+    }
+    let paths = extractValidLocalFilePaths(from: draggingInfo)
+    guard !paths.isEmpty else {
+      return false
+    }
+    viewportHudOverlay.triggerDropConfirmPulse()
+    onHudAction(.membraneFileDrop(paths))
+    return true
   }
 
   private func applySpatialToolOnMain(_ tool: SpatialToolMode, notify: Bool) {
@@ -1519,6 +1650,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
         self.clearHoverBrakeOnMain(emitIfChanged: true)
         self.overlayView.clearImmediate()
         self.viewportHudOverlay.clearAllImmediate()
+        self.viewportHudOverlay.clearMembraneHudImmediate()
       }
       self.refreshHudControls()
     }
@@ -1540,6 +1672,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
       self.spatialOverlayView.clearAllImmediate()
       self.overlayView.clearImmediate()
       self.viewportHudOverlay.clearAllImmediate()
+      self.viewportHudOverlay.clearMembraneHudImmediate()
       self.panel.orderOut(nil)
       self.panel.close()
     }
@@ -1628,6 +1761,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
       clearHoverBrakeOnMain(emitIfChanged: true)
       overlayView.clearImmediate()
       viewportHudOverlay.clearAllImmediate()
+      viewportHudOverlay.clearMembraneHudImmediate()
       if let rect = cocoaRect, panel.frame != rect {
         panel.setFrame(rect, display: false, animate: false)
       }
@@ -1699,6 +1833,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
       mode = .mini
       cancelSpatialInteractionOnMain(resetTool: true)
       clearHoverBrakeOnMain(emitIfChanged: true)
+      viewportHudOverlay.clearDropSeamImmediate()
       setBorderlessChrome(false, resizable: false)
       spatialOverlayView.setCompactMini(true)
       overlayView.setCompactMini(true)
@@ -1729,6 +1864,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
         clearHoverBrakeOnMain(emitIfChanged: true)
         overlayView.clearImmediate()
         viewportHudOverlay.clearAllImmediate()
+        viewportHudOverlay.clearMembraneHudImmediate()
         _ = applyHumanControlOnMain(false, notify: true)
         panel.ignoresMouseEvents = true
         panel.level = .normal

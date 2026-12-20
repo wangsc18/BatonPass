@@ -40,7 +40,8 @@ contextBridge.exposeInMainWorld('__batonpassGlass', {
       | 'spatial_tool_steer'
       | 'spatial_tool_allow'
       | 'spatial_tool_deny'
-      | 'spatial_clear',
+      | 'spatial_clear'
+      | 'membrane_drop_picker',
   ) {
     ipcRenderer.send('batonpass:glass:action', { action: 'vm_action', vmAction });
   },

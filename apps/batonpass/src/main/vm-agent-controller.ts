@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import path from 'node:path';
 import type {
   ApprovalTransaction,
   FloorSnapshot,
@@ -12,6 +13,8 @@ import type {
   VmAppInfo,
   VmAxNode,
   VmBounds,
+  VmCoEditDiffEvent,
+  VmCoEditLockItem,
   VmCommandRiskAssessment,
   VmDisplaySize,
   VmExecParams,
@@ -25,6 +28,8 @@ import type {
   VmGuiRiskAssessment,
   VmHumanDelta,
   VmLifecycleState,
+  VmMembraneDropItem,
+  VmMembraneState,
   VmNormalizedRect,
   VmObserveChannel,
   VmObserveParams,
@@ -44,7 +49,10 @@ import {
   ApprovalManager,
   BatonPassIpcErrorResponse,
   canonicalizeJson,
+  detectCoEditCommandConflict,
   FloorArbiter,
+  MEMBRANE_INBOX_GUEST_ROOT,
+  MEMBRANE_INBOX_MOUNT_NAME,
   type HoldReleaseOutcome,
 } from '@batonpass/core';
 import {
@@ -81,6 +89,8 @@ const MAX_SPATIAL_DIRECTIVES = 6;
 const MAX_SPATIAL_INSTRUCTION_CHARS = 200;
 const MAX_SPATIAL_LABEL_CHARS = 60;
 const MAX_REGION_CONTROLS = 24;
+const MAX_MEMBRANE_DROPS = 12;
+const MAX_COEDIT_DIFFS = 12;
 
 const VALID_OBSERVE_CHANNELS = new Set<VmObserveChannel>([
   'screenshot',
@@ -194,6 +204,8 @@ export interface VmAgentControllerOptions {
   onCancelPendingHolds?: () => void;
   onOverlayEvent?: (payload: VmAgentOverlayPayload) => void;
   onSpatialStateChange?: (payload: VmSpatialOverlayPayload) => void;
+  onAgentExecStateChange?: (active: boolean) => void;
+  onAckCoEditDiffs?: (ids: string[]) => void;
   onStateChange?: () => void;
 }
 
@@ -722,6 +734,8 @@ export class VmAgentController {
   private readonly evaluateSpatialGeofence: VmSpatialGeofenceEvaluator;
   private readonly onOverlayEvent?: (payload: VmAgentOverlayPayload) => void;
   private readonly onSpatialStateChange?: (payload: VmSpatialOverlayPayload) => void;
+  private readonly onAgentExecStateChange?: (active: boolean) => void;
+  private readonly onAckCoEditDiffs?: (ids: string[]) => void;
   private readonly onStateChange?: () => void;
 
   private readonly actIdem = new VmIdempotencyStore<VmActResult>();
@@ -751,6 +765,9 @@ export class VmAgentController {
   private activityRing: Array<{ id: number; status: VmAgentOverlayActivityStatus; text: string }> = [];
   private spatialFences: VmSpatialFence[] = [];
   private spatialDirectives: VmSpatialDirective[] = [];
+  private membraneDrops: VmMembraneDropItem[] = [];
+  private coEditLocks: VmCoEditLockItem[] = [];
+  private coEditDiffs: VmCoEditDiffEvent[] = [];
 
   constructor(opts: VmAgentControllerOptions) {
     this.principalId = opts.principalId ?? 'agent-default';
@@ -766,6 +783,8 @@ export class VmAgentController {
     this.evaluateSpatialGeofence = opts.evaluateSpatialGeofence ?? evaluateVmSpatialGeofence;
     this.onOverlayEvent = opts.onOverlayEvent;
     this.onSpatialStateChange = opts.onSpatialStateChange;
+    this.onAgentExecStateChange = opts.onAgentExecStateChange;
+    this.onAckCoEditDiffs = opts.onAckCoEditDiffs;
     this.onStateChange = opts.onStateChange;
 
     this.approvalManager = new ApprovalManager({
@@ -1042,6 +1061,103 @@ export class VmAgentController {
     }
   }
 
+  // ---- Host-Only Permeable File Membrane & Co-Edit Control Plane (#237 Wave 3; ZERO MCP write exposure!) ----
+
+  /** Records sanitized host file drops cloned into the VM sandbox inbox (strictly guestPath, <= 12 items). */
+  recordMembraneDrops(items: readonly VmMembraneDropItem[]): void {
+    if (!Array.isArray(items) || items.length === 0) return;
+    for (const raw of items) {
+      if (!raw || typeof raw.id !== 'string' || typeof raw.guestPath !== 'string') continue;
+      while (this.membraneDrops.length >= MAX_MEMBRANE_DROPS) {
+        const ackIdx = this.membraneDrops.findIndex((d) => d.status === 'acknowledged');
+        if (ackIdx >= 0) {
+          this.membraneDrops.splice(ackIdx, 1);
+        } else {
+          this.membraneDrops.shift();
+        }
+      }
+      this.membraneDrops.push({
+        id: raw.id,
+        fileName: sanitizeOverlayText(raw.fileName, 96),
+        guestPath: raw.guestPath,
+        isDirectory: Boolean(raw.isDirectory),
+        sizeBytes: Math.max(0, Math.round(Number.isFinite(raw.sizeBytes) ? raw.sizeBytes : 0)),
+        cloneMethod: raw.cloneMethod === 'apfs_clone' ? 'apfs_clone' : 'copy_fallback',
+        status: raw.status === 'acknowledged' ? 'acknowledged' : 'pending',
+        droppedAt: Number.isFinite(raw.droppedAt) ? raw.droppedAt : Date.now(),
+      });
+    }
+    this.notifyStateChange();
+  }
+
+  /** Synchronizes host-tracked live co-edit locks & sanitized diff events from `CoEditMembraneTracker`. */
+  updateCoEditState(state: {
+    activeLocks: readonly VmCoEditLockItem[];
+    recentDiffs: readonly VmCoEditDiffEvent[];
+  }): void {
+    const nowTs = Date.now();
+    this.coEditLocks = (Array.isArray(state.activeLocks) ? state.activeLocks : [])
+      .filter((l) => l && typeof l.guestPath === 'string' && l.expiresAt > nowTs)
+      .map((l) => ({ ...l }));
+    this.coEditDiffs = (Array.isArray(state.recentDiffs) ? state.recentDiffs : [])
+      .filter((d) => d && typeof d.id === 'string' && typeof d.guestPath === 'string')
+      .slice(-MAX_COEDIT_DIFFS)
+      .map((d) => ({ ...d }));
+    this.notifyStateChange();
+  }
+
+  getMembraneSummary(): {
+    pendingDropCount: number;
+    totalDropCount: number;
+    activeLockCount: number;
+    coEditBadge: string | null;
+  } {
+    const nowTs = Date.now();
+    const liveLocks = this.coEditLocks.filter((l) => l.expiresAt > nowTs);
+    if (liveLocks.length !== this.coEditLocks.length) {
+      this.coEditLocks = liveLocks;
+    }
+    const pendingDropCount = this.membraneDrops.filter((d) => d.status === 'pending').length;
+    let coEditBadge: string | null = null;
+    if (liveLocks.length === 1) {
+      const base = path.posix.basename(liveLocks[0]!.relativePath);
+      coEditBadge = sanitizeOverlayText(`✏️ 协编避让：${base}`, 120);
+    } else if (liveLocks.length > 1) {
+      const base = path.posix.basename(liveLocks[0]!.relativePath);
+      coEditBadge = sanitizeOverlayText(`✏️ 协编避让：${base} 等 ${liveLocks.length} 个文件`, 120);
+    }
+    return {
+      pendingDropCount,
+      totalDropCount: this.membraneDrops.length,
+      activeLockCount: liveLocks.length,
+      coEditBadge,
+    };
+  }
+
+  getMembraneState(canObserve: boolean): VmMembraneState {
+    const nowTs = Date.now();
+    const liveLocks = this.coEditLocks
+      .filter((l) => l.expiresAt > nowTs)
+      .map((l) => ({ ...l }));
+    if (!canObserve) {
+      // Privacy blinding during Human takeover: hide recentDiffs & unacknowledged drops (#237)
+      return {
+        inboxMountName: MEMBRANE_INBOX_MOUNT_NAME,
+        inboxGuestRoot: MEMBRANE_INBOX_GUEST_ROOT,
+        drops: [],
+        activeLocks: liveLocks,
+        recentDiffs: [],
+      };
+    }
+    return {
+      inboxMountName: MEMBRANE_INBOX_MOUNT_NAME,
+      inboxGuestRoot: MEMBRANE_INBOX_GUEST_ROOT,
+      drops: this.membraneDrops.map((d) => ({ ...d })),
+      activeLocks: liveLocks,
+      recentDiffs: this.coEditDiffs.map((d) => ({ ...d })),
+    };
+  }
+
   handleGuestAgentEvent(ev: {
     connected: boolean;
     permissions: VmGuestPermissions;
@@ -1089,6 +1205,9 @@ export class VmAgentController {
     this.preTakeoverPrivacyRedacted = false;
     this.spatialFences = [];
     this.spatialDirectives = [];
+    this.membraneDrops = [];
+    this.coEditLocks = [];
+    this.coEditDiffs = [];
     this.arbiter.unregisterSeat(VM_MACOS_SEAT_ID);
     this.arbiter.registerSeat({
       seatId: VM_MACOS_SEAT_ID,
@@ -1165,6 +1284,9 @@ export class VmAgentController {
     this.agentActionText = null;
     this.spatialFences = [];
     this.spatialDirectives = [];
+    this.membraneDrops = [];
+    this.coEditLocks = [];
+    this.coEditDiffs = [];
     this.arbiter.pauseSeat(VM_MACOS_SEAT_ID, reason, 'seat_closed');
     this.clearOverlay(true);
     this.emitSpatialState();
@@ -1413,6 +1535,7 @@ export class VmAgentController {
       pendingDelta: canObserve ? this.pendingVmDelta : null,
       spatialFences: this.getSpatialFences(),
       activeDirectives: canObserve ? this.getSpatialDirectives() : [],
+      membrane: this.getMembraneState(canObserve),
     };
   }
 
@@ -1447,8 +1570,14 @@ export class VmAgentController {
     if (Array.isArray(params.ackDirectiveIds) && params.ackDirectiveIds.length > 0) {
       this.ackDirectivesById(params.ackDirectiveIds);
     }
+    if (Array.isArray(params.ackDropIds) && params.ackDropIds.length > 0) {
+      this.ackMembraneDropsById(params.ackDropIds);
+    }
+    if (Array.isArray(params.ackCoEditIds) && params.ackCoEditIds.length > 0) {
+      this.ackCoEditDiffsById(params.ackCoEditIds);
+    }
 
-    // Support ack-only observe (`want: []`) without forcing a redundant screenshot round-trip (#225)
+    // Support ack-only observe (`want: []`) without forcing a redundant screenshot round-trip (#225/#237)
     if (Array.isArray(params.want) && params.want.length === 0) {
       return {
         seatId: VM_MACOS_SEAT_ID,
@@ -1459,6 +1588,7 @@ export class VmAgentController {
         pendingDelta: this.pendingVmDelta,
         spatialFences: this.getSpatialFences(),
         activeDirectives: this.getSpatialDirectives(),
+        membrane: this.getMembraneState(true),
       };
     }
 
@@ -1582,6 +1712,7 @@ export class VmAgentController {
       pendingDelta: this.pendingVmDelta,
       spatialFences: this.getSpatialFences(),
       activeDirectives: this.getSpatialDirectives(),
+      membrane: this.getMembraneState(true),
     };
     return result;
   }
@@ -2390,6 +2521,41 @@ export class VmAgentController {
     const risk = this.assessCommandRisk(params.command, params.cwd);
     const safeCmdPreview = sanitizeOverlayText(params.command, 56);
 
+    // 0. Wave 3 Permeable File Membrane Co-Edit Collision Lock BEFORE HOLD/AF_VSOCK (#237)
+    const initialCoEdit = detectCoEditCommandConflict(
+      params.command,
+      params.cwd,
+      this.getLiveCoEditLocks(),
+    );
+    if (initialCoEdit.conflict) {
+      this.execIdem.abortInFlight(
+        principalId,
+        VM_MACOS_SEAT_ID,
+        seatInstanceId,
+        params.idempotencyKey,
+        payloadHash,
+      );
+      const lockedBase = sanitizeOverlayText(path.posix.basename(initialCoEdit.lock.relativePath), 40);
+      this.pushActivity('error', `✏️ 协编避让: ${lockedBase}`);
+      this.emitVisibleOverlay({
+        kind: 'hold',
+        badge: `✏️ 协编避让 · ${lockedBase} 正由人类编辑`,
+      });
+      const snap = this.getFloorSnapshot();
+      return {
+        ok: false,
+        seatId: VM_MACOS_SEAT_ID,
+        seatInstanceId: snap.seatInstanceId,
+        epoch: snap.epoch,
+        idempotencyKey: params.idempotencyKey,
+        code: 'COEDIT_CONFLICT',
+        message: initialCoEdit.reason,
+        coEditLock: initialCoEdit.lock,
+        snapshot: snap,
+        pendingDelta: snap.canAgentObserve ? this.pendingVmDelta : null,
+      };
+    }
+
     // 1. DENY -> immediately block without touching guest
     if (risk.decision === 'DENY') {
       this.execIdem.abortInFlight(
@@ -2561,6 +2727,46 @@ export class VmAgentController {
           snapshot: postApprovalLease.snapshot,
         };
       }
+
+      // Anti-TOCTOU post-HOLD co-edit lock re-check (#237)
+      const postHoldCoEdit = detectCoEditCommandConflict(
+        params.command,
+        params.cwd,
+        this.getLiveCoEditLocks(),
+      );
+      if (postHoldCoEdit.conflict) {
+        if (approvalTxId) {
+          this.approvalManager.markDeliveryOutcome(approvalTxId, 'failed');
+        }
+        this.execIdem.abortInFlight(
+          principalId,
+          VM_MACOS_SEAT_ID,
+          seatInstanceId,
+          params.idempotencyKey,
+          payloadHash,
+        );
+        const lockedBase = sanitizeOverlayText(path.posix.basename(postHoldCoEdit.lock.relativePath), 40);
+        this.pushActivity('error', `✏️ 协编避让: ${lockedBase}`);
+        this.emitVisibleOverlay({
+          kind: 'hold',
+          badge: `✏️ 协编避让 · ${lockedBase} 正由人类编辑`,
+        });
+        return {
+          ok: false,
+          seatId: VM_MACOS_SEAT_ID,
+          seatInstanceId: postApprovalLease.snapshot.seatInstanceId,
+          epoch: postApprovalLease.snapshot.epoch,
+          idempotencyKey: params.idempotencyKey,
+          decision: 'HOLD',
+          risk,
+          approvalTxId,
+          code: 'COEDIT_CONFLICT',
+          message: postHoldCoEdit.reason,
+          coEditLock: postHoldCoEdit.lock,
+          snapshot: postApprovalLease.snapshot,
+          pendingDelta: postApprovalLease.snapshot.canAgentObserve ? this.pendingVmDelta : null,
+        };
+      }
     }
 
     // 3. Execute via VSOCK guest.exec
@@ -2575,6 +2781,7 @@ export class VmAgentController {
       badge: `Agent · 执行命令: ${safeCmdPreview}`,
     });
     const t0 = Date.now();
+    this.onAgentExecStateChange?.(true);
     try {
       const raw = await this.callGuest(
         'guest.exec',
@@ -2683,6 +2890,7 @@ export class VmAgentController {
         snapshot: snap,
       };
     } finally {
+      this.onAgentExecStateChange?.(false);
       this.setAgentActionText(null);
     }
   }
@@ -3004,6 +3212,49 @@ export class VmAgentController {
     }
     if (changed) {
       this.emitSpatialState();
+      this.notifyStateChange();
+    }
+  }
+
+  private getLiveCoEditLocks(): VmCoEditLockItem[] {
+    const nowTs = Date.now();
+    const live = this.coEditLocks.filter((l) => l.expiresAt > nowTs);
+    if (live.length !== this.coEditLocks.length) {
+      this.coEditLocks = live;
+    }
+    return live;
+  }
+
+  private ackMembraneDropsById(ids: string[]): void {
+    const idSet = new Set(ids.filter((id) => typeof id === 'string' && id.length > 0));
+    if (idSet.size === 0) return;
+    let changed = false;
+    for (const d of this.membraneDrops) {
+      if (d.status === 'pending' && idSet.has(d.id)) {
+        d.status = 'acknowledged';
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.notifyStateChange();
+    }
+  }
+
+  private ackCoEditDiffsById(ids: string[]): void {
+    const cleanIds = ids.filter((id) => typeof id === 'string' && id.length > 0);
+    if (cleanIds.length === 0) return;
+    const idSet = new Set(cleanIds);
+    let changed = false;
+    for (const d of this.coEditDiffs) {
+      if (d.status === 'pending' && idSet.has(d.id)) {
+        d.status = 'acknowledged';
+        changed = true;
+      }
+    }
+    try {
+      this.onAckCoEditDiffs?.(cleanIds);
+    } catch {}
+    if (changed) {
       this.notifyStateChange();
     }
   }

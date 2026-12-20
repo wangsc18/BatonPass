@@ -30,6 +30,9 @@ __all__ = [
     "ApprovalDeniedError",
     "BatonPassCuaClient",
     "BatonPassError",
+    "CoEditConflictError",
+    "CoEditDiffEvent",
+    "CoEditLock",
     "DEFAULT_LIVE_STATE_PATH",
     "ExecResult",
     "GuestPermissionError",
@@ -38,6 +41,7 @@ __all__ = [
     "HumanTakeoverError",
     "LiveHostEndpoint",
     "LiveStateSecurityError",
+    "MembraneDrop",
     "Screenshot",
     "SpatialDirective",
     "SpatialDirectiveError",
@@ -367,6 +371,129 @@ class SpatialDirectiveError(BatonPassError):
             elif isinstance(item, dict):
                 parsed.append(SpatialDirective.from_dict(item))
         self.directives: tuple[SpatialDirective, ...] = tuple(parsed)
+
+
+@dataclass(frozen=True)
+class MembraneDrop:
+    """Read-only view of a host file/folder APFS-cloned into the VM sandbox inbox (strictly guestPath)."""
+
+    id: str
+    file_name: str
+    guest_path: str
+    is_directory: bool = False
+    size_bytes: int = 0
+    clone_method: str = "apfs_clone"
+    status: str = "pending"
+    dropped_at: int = 0
+    raw: dict[str, Any] = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> MembraneDrop:
+        return cls(
+            id=str(raw.get("id") or ""),
+            file_name=str(raw.get("fileName") or ""),
+            guest_path=str(raw.get("guestPath") or ""),
+            is_directory=bool(raw.get("isDirectory", False)),
+            size_bytes=int(raw.get("sizeBytes") or 0),
+            clone_method=str(raw.get("cloneMethod") or "apfs_clone"),
+            status=str(raw.get("status") or "pending"),
+            dropped_at=int(raw.get("droppedAt") or 0),
+            raw=dict(raw),
+        )
+
+
+@dataclass(frozen=True)
+class CoEditLock:
+    """Read-only view of an active cross-host/VM live co-edit lock (strictly guestPath)."""
+
+    guest_path: str
+    mount_name: str
+    relative_path: str
+    reason: str = "recent_save"
+    locked_at: int = 0
+    expires_at: int = 0
+    raw: dict[str, Any] = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> CoEditLock:
+        return cls(
+            guest_path=str(raw.get("guestPath") or ""),
+            mount_name=str(raw.get("mountName") or ""),
+            relative_path=str(raw.get("relativePath") or ""),
+            reason=str(raw.get("reason") or "recent_save"),
+            locked_at=int(raw.get("lockedAt") or 0),
+            expires_at=int(raw.get("expiresAt") or 0),
+            raw=dict(raw),
+        )
+
+
+@dataclass(frozen=True)
+class CoEditDiffEvent:
+    """Sanitized diff notification emitted when the human edits a shared file on the host."""
+
+    id: str
+    guest_path: str
+    mount_name: str
+    relative_path: str
+    change_type: str
+    summary: str
+    diff_preview: str | None = None
+    privacy_redacted: bool = False
+    status: str = "pending"
+    captured_at: int = 0
+    raw: dict[str, Any] = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> CoEditDiffEvent:
+        raw_preview = raw.get("diffPreview")
+        return cls(
+            id=str(raw.get("id") or ""),
+            guest_path=str(raw.get("guestPath") or ""),
+            mount_name=str(raw.get("mountName") or ""),
+            relative_path=str(raw.get("relativePath") or ""),
+            change_type=str(raw.get("changeType") or "modified"),
+            summary=str(raw.get("summary") or ""),
+            diff_preview=str(raw_preview) if isinstance(raw_preview, str) and raw_preview else None,
+            privacy_redacted=bool(raw.get("privacyRedacted", False)),
+            status=str(raw.get("status") or "pending"),
+            captured_at=int(raw.get("capturedAt") or 0),
+            raw=dict(raw),
+        )
+
+
+class CoEditConflictError(BatonPassError):
+    """Raised when `vm.exec` attempts to mutate a shared file currently locked by a host human edit."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        lock: CoEditLock | dict[str, Any] | None = None,
+        code: str | None = "COEDIT_CONFLICT",
+        rpc_code: int | None = None,
+        data: dict[str, Any] | None = None,
+        snapshot: dict[str, Any] | None = None,
+        pending_delta: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            code=code,
+            rpc_code=rpc_code,
+            data=data,
+            snapshot=snapshot,
+            pending_delta=pending_delta,
+        )
+        raw_lock = lock
+        if raw_lock is None and isinstance(data, dict):
+            raw_lock = data.get("coEditLock") if isinstance(data.get("coEditLock"), dict) else data.get("lock")
+        if isinstance(raw_lock, CoEditLock):
+            self.lock: CoEditLock | None = raw_lock
+        elif isinstance(raw_lock, dict):
+            self.lock = CoEditLock.from_dict(raw_lock)
+        else:
+            self.lock = None
+        self.guest_path: str | None = self.lock.guest_path if self.lock else None
+        self.reason: str | None = self.lock.reason if self.lock else None
 
 
 @dataclass(frozen=True)
@@ -985,10 +1112,21 @@ class BatonPassCuaClient:
         approval_tx_id: str | None = None,
         geofence: dict[str, Any] | None = None,
         directives: Sequence[dict[str, Any]] | None = None,
+        co_edit_lock: dict[str, Any] | None = None,
     ) -> None:
         if isinstance(snapshot, dict):
             self._update_vm_floor_cache(snapshot)
 
+        if code == "COEDIT_CONFLICT":
+            raise CoEditConflictError(
+                message,
+                lock=co_edit_lock,
+                code=code,
+                rpc_code=rpc_code,
+                data=data,
+                snapshot=snapshot,
+                pending_delta=pending_delta,
+            )
         if code == "SPATIAL_FENCE_BLOCKED":
             raise SpatialFenceBlockedError(
                 message,
@@ -1138,6 +1276,38 @@ class BatonPassCuaClient:
             return {"ok": True, "acknowledged": []}
         return self.observe(want=(), ack_directive_ids=clean_ids)
 
+    def membrane_state(self) -> dict[str, Any]:
+        """Returns read-only Permeable File Membrane state (sandbox drops, co-edit locks, sanitized host diffs)."""
+        st = self.status()
+        raw = st.get("membrane") if isinstance(st, dict) and isinstance(st.get("membrane"), dict) else {}
+        raw_drops = raw.get("drops") if isinstance(raw.get("drops"), list) else []
+        raw_locks = raw.get("activeLocks") if isinstance(raw.get("activeLocks"), list) else []
+        raw_diffs = raw.get("recentDiffs") if isinstance(raw.get("recentDiffs"), list) else []
+        return {
+            "inbox_mount_name": str(raw.get("inboxMountName") or "BatonPass Inbox"),
+            "inbox_guest_root": str(raw.get("inboxGuestRoot") or "/Volumes/My Shared Files/BatonPass Inbox"),
+            "drops": [MembraneDrop.from_dict(item) for item in raw_drops if isinstance(item, dict)],
+            "active_locks": [CoEditLock.from_dict(item) for item in raw_locks if isinstance(item, dict)],
+            "recent_diffs": [CoEditDiffEvent.from_dict(item) for item in raw_diffs if isinstance(item, dict)],
+        }
+
+    def ack_membrane(
+        self,
+        *,
+        drop_ids: Sequence[str] | None = None,
+        coedit_ids: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Acknowledges pending sandbox drop items and/or host co-edit diff events without re-capturing screenshot."""
+        clean_drops = [str(d).strip() for d in (drop_ids or ()) if isinstance(d, str) and d.strip()]
+        clean_coedits = [str(c).strip() for c in (coedit_ids or ()) if isinstance(c, str) and c.strip()]
+        if not clean_drops and not clean_coedits:
+            return {"ok": True, "acknowledged_drops": [], "acknowledged_coedits": []}
+        return self.observe(
+            want=(),
+            ack_drop_ids=clean_drops or None,
+            ack_coedit_ids=clean_coedits or None,
+        )
+
     def ack_delta(
         self,
         delta_version: int,
@@ -1231,8 +1401,10 @@ class BatonPassCuaClient:
         want: Sequence[str] | None = None,
         max_width: int = 1280,
         ack_directive_ids: Sequence[str] | None = None,
+        ack_drop_ids: Sequence[str] | None = None,
+        ack_coedit_ids: Sequence[str] | None = None,
     ) -> dict[str, Any]:
-        """Captures screenshot, visible windows, running apps, focused snapshot, and/or acknowledges directives."""
+        """Captures screenshot, visible windows, running apps, focused snapshot, and/or acknowledges directives/membrane."""
         params: dict[str, Any] = {}
         if want is not None:
             want_list = list(want)
@@ -1245,6 +1417,14 @@ class BatonPassCuaClient:
             clean_ids = [str(d).strip() for d in ack_directive_ids if isinstance(d, str) and d.strip()]
             if clean_ids:
                 params["ackDirectiveIds"] = clean_ids
+        if ack_drop_ids is not None:
+            clean_drops = [str(d).strip() for d in ack_drop_ids if isinstance(d, str) and d.strip()]
+            if clean_drops:
+                params["ackDropIds"] = clean_drops
+        if ack_coedit_ids is not None:
+            clean_coedits = [str(c).strip() for c in ack_coedit_ids if isinstance(c, str) and c.strip()]
+            if clean_coedits:
+                params["ackCoEditIds"] = clean_coedits
         res = self.call_rpc("vm.observe", params, timeout=45.0)
         if isinstance(res, dict):
             ep = res.get("epoch")
@@ -1484,6 +1664,7 @@ class BatonPassCuaClient:
                 decision=res.get("decision"),
                 risk=res.get("risk") if isinstance(res.get("risk"), dict) else None,
                 approval_tx_id=res.get("approvalTxId"),
+                co_edit_lock=res.get("coEditLock") if isinstance(res.get("coEditLock"), dict) else None,
             )
         return ExecResult.from_dict(res)
 

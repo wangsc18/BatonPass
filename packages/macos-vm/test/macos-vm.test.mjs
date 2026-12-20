@@ -742,3 +742,67 @@ test('Wave 2: guest.probe_region, SpatialOverlayView geofences/directives, Optio
     assert.notEqual(res.status, 0, `Expected invalid spatial payload rejected: ${JSON.stringify(bad)}`);
   }
 });
+
+test('Wave 3: Permeable File Membrane drop seam, vm.set_membrane_hud, co-edit HUD, and check-membrane (#237)', { skip: !isDarwinArm64 }, () => {
+  const overlaySrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'AgentOverlayView.swift'), 'utf8');
+  const glassSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'GlassPanel.swift'), 'utf8');
+  const runnerSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'VmRunner.swift'), 'utf8');
+
+  // 1. Drop seam, 1.4s emerald confirm pulse, top-right co-edit & drop toast capsules (hitTest -> nil)
+  assert.match(overlaySrc, /struct MembraneHudUpdate/);
+  assert.match(overlaySrc, /dropConfirmPulseSeconds:\s*CFTimeInterval\s*=\s*1\.4/);
+  assert.match(overlaySrc, /松手即写时复制投喂沙盒/);
+  assert.match(overlaySrc, /✏️ 协编避让：/);
+  assert.match(overlaySrc, /func setDropZoneHighlight\(/);
+  assert.match(overlaySrc, /func triggerDropConfirmPulse\(/);
+  assert.match(overlaySrc, /func applyMembraneHud\(/);
+
+  // 2. ViewportTrackingContainerView NSDraggingDestination + vmView.unregisterDraggedTypes() + path sanitization
+  assert.match(glassSrc, /registerForDraggedTypes\(\[\.fileURL\]\)/);
+  assert.match(glassSrc, /vmView\.unregisterDraggedTypes\(\)/);
+  assert.match(glassSrc, /override func draggingEntered\(/);
+  assert.match(glassSrc, /override func performDragOperation\(/);
+  assert.match(glassSrc, /maxMembraneDropPaths\s*=\s*12/);
+  assert.match(glassSrc, /!path\.contains\("\\0"\)/);
+  assert.match(glassSrc, /onHudAction\(\.membraneFileDrop\(paths\)\)/);
+
+  // 3. VmRunner UDS RPC vm.set_membrane_hud + ui_action membrane_file_drop
+  assert.match(runnerSrc, /"action":\s*"membrane_file_drop"/);
+  assert.match(runnerSrc, /case\s+"vm\.set_membrane_hud":/);
+
+  // 4. Real compiled binary validation for MembraneHudUpdate via `check-membrane`
+  const validMembrane = JSON.stringify({
+    active: true,
+    badge: 'report.docx（宿主机编辑中）\nline2',
+    flashDrop: '已写时复制投喂 2 项至沙盒',
+  });
+  const okRes = spawnSync(vmhostBin, ['check-membrane', validMembrane], { encoding: 'utf8' });
+  assert.equal(okRes.status, 0, `Expected valid membrane HUD accepted: ${okRes.stdout} ${okRes.stderr}`);
+  const okJson = JSON.parse(okRes.stdout.trim());
+  assert.equal(okJson.ok, true);
+  assert.equal(okJson.active, true);
+  assert.equal(okJson.badge, 'report.docx（宿主机编辑中） line2');
+  assert.equal(okJson.flashDrop, '已写时复制投喂 2 项至沙盒');
+
+  // Flash-only payload (keeps existing co-edit state intact)
+  const flashOnlyRes = spawnSync(vmhostBin, ['check-membrane', JSON.stringify({ flashDrop: '已投喂 notes.md' })], { encoding: 'utf8' });
+  assert.equal(flashOnlyRes.status, 0);
+  const flashOnlyJson = JSON.parse(flashOnlyRes.stdout.trim());
+  assert.equal(flashOnlyJson.ok, true);
+  assert.equal(flashOnlyJson.hasActive, false);
+  assert.equal(flashOnlyJson.flashDrop, '已投喂 notes.md');
+
+  // Reject malformed payloads strictly
+  const invalidMembranePayloads = [
+    { active: 1 }, // non-bool integer
+    { active: 'true' }, // non-bool string
+    { active: true, badge: 'b'.repeat(121) }, // badge > 120 chars
+    { active: false, flashDrop: 'f'.repeat(121) }, // flashDrop > 120 chars
+    { badge: 42 }, // non-string badge
+    { flashDrop: ['bad'] }, // non-string flashDrop
+  ];
+  for (const bad of invalidMembranePayloads) {
+    const res = spawnSync(vmhostBin, ['check-membrane', JSON.stringify(bad)], { encoding: 'utf8' });
+    assert.notEqual(res.status, 0, `Expected invalid membrane HUD rejected: ${JSON.stringify(bad)}`);
+  }
+});

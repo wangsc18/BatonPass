@@ -686,6 +686,21 @@ body[data-state="Reconciling"] .guide-text {
   color: #e2e8f0;
 }
 
+.macos-coedit-pill {
+  padding: 2px 8px;
+  font-size: 10.5px;
+  font-weight: 700;
+  border-radius: 999px;
+  border: 1px solid rgba(245, 158, 11, 0.72);
+  background: rgba(217, 119, 6, 0.24);
+  color: #fef3c7;
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .tb-divider {
   width: 1px;
   height: 16px;
@@ -770,6 +785,25 @@ body[data-state="Reconciling"] .guide-text {
   border-color: rgba(248, 113, 113, 0.9);
   background: rgba(220, 38, 38, 0.4);
   color: #ffffff;
+}
+
+.macos-tb-btn.membrane-btn {
+  padding: 3px 7px;
+  border-color: rgba(16, 185, 129, 0.52);
+  background: rgba(16, 185, 129, 0.16);
+  color: #d1fae5;
+}
+
+.macos-tb-btn.membrane-btn:hover {
+  border-color: rgba(16, 185, 129, 0.9);
+  background: rgba(16, 185, 129, 0.34);
+  color: #ffffff;
+}
+
+.macos-tb-btn.membrane-btn.has-drops {
+  border-color: rgba(16, 185, 129, 0.88);
+  background: rgba(16, 185, 129, 0.28);
+  color: #ecfdf5;
 }
 
 .viewport-slot {

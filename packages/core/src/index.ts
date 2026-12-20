@@ -9,5 +9,7 @@ export * from './apfs-clone.js';
 export * from './vm-disk-snapshot.js';
 export * from './folder-watcher.js';
 export * from './folder-handoff.js';
+export * from './file-membrane.js';
+export * from './coedit-membrane.js';
 export * from './mcp-server.js';
 export { parseBridgeArgs, startMcpStdioBridge } from './mcp-stdio-bridge.js';

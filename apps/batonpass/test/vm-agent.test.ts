@@ -41,6 +41,8 @@ function makeTestHarness(opts?: {
   callGuest?: (method: string, params: Record<string, unknown>, timeoutMs: number) => Promise<Record<string, unknown>>;
   onOverlayEvent?: (payload: VmAgentOverlayPayload) => void;
   onSpatialStateChange?: (payload: VmSpatialOverlayPayload) => void;
+  onAgentExecStateChange?: (active: boolean) => void;
+  onAckCoEditDiffs?: (ids: string[]) => void;
 }) {
   let vmState: VmLifecycleState = opts?.initialVmState ?? 'stopped';
   const folders: SharedFolderGrant[] = [
@@ -150,6 +152,8 @@ function makeTestHarness(opts?: {
     },
     ...(opts?.onOverlayEvent ? { onOverlayEvent: opts.onOverlayEvent } : {}),
     ...(opts?.onSpatialStateChange ? { onSpatialStateChange: opts.onSpatialStateChange } : {}),
+    ...(opts?.onAgentExecStateChange ? { onAgentExecStateChange: opts.onAgentExecStateChange } : {}),
+    ...(opts?.onAckCoEditDiffs ? { onAckCoEditDiffs: opts.onAckCoEditDiffs } : {}),
   });
 
   return {
@@ -2310,4 +2314,328 @@ test('Wave 2 Sketch-to-Steer directives probe region safely, blind Human state, 
   assert.match(vmMgrSrc, /ev\.action === 'spatial_fence_add'/);
   assert.match(vmMgrSrc, /ev\.action === 'spatial_clear_spatial'/);
   assert.match(vmMgrSrc, /ev\.action === 'spatial_tool_changed'/);
+});
+
+test('Wave 3 Permeable File Membrane enforces COEDIT_CONFLICT pre-VSOCK + post-HOLD TOCTOU, Human blinding, ackDropIds/ackCoEditIds, and zero MCP write exposure (#237)', async () => {
+  let observeCalls = 0;
+  let execCalls = 0;
+  const execActiveTransitions: boolean[] = [];
+  const ackedCoEditBatches: string[][] = [];
+
+  const h = makeTestHarness({
+    initialVmState: 'running',
+    holdTimeoutMs: 5_000,
+    ghostPreviewMs: 0,
+    onAgentExecStateChange: (active) => execActiveTransitions.push(active),
+    onAckCoEditDiffs: (ids) => ackedCoEditBatches.push(ids),
+    callGuest: async (method, params) => {
+      if (method === 'guest.observe') {
+        observeCalls += 1;
+        return {
+          displaySize: { width: 1440, height: 900, scale: 2 },
+          apps: [{ name: 'Terminal', pid: 500, active: true, hidden: false }],
+        };
+      }
+      if (method === 'guest.exec') {
+        execCalls += 1;
+        return {
+          exitCode: 0,
+          stdout: `ok:${String(params.command ?? '')}`,
+          stderr: '',
+          stdoutTruncated: false,
+          stderrTruncated: false,
+          timedOut: false,
+          durationMs: 5,
+        };
+      }
+      return { ok: true };
+    },
+  });
+  h.controller.onVmStartedFresh();
+  h.controller.handleGuestAgentEvent({
+    connected: true,
+    permissions: { accessibility: true, screenRecording: true },
+    displaySize: { width: 1440, height: 900, scale: 2 },
+  });
+  const ep = h.controller.getFloorSnapshot().epoch;
+
+  // 1. Record sanitized membrane drops & live co-edit state
+  const nowTs = Date.now();
+  h.controller.recordMembraneDrops([
+    {
+      id: 'drop_1',
+      fileName: 'Q4-budget.xlsx',
+      guestPath: '/Volumes/My Shared Files/BatonPass Inbox/Q4-budget.xlsx',
+      isDirectory: false,
+      sizeBytes: 42_000,
+      cloneMethod: 'apfs_clone',
+      status: 'pending',
+      droppedAt: nowTs,
+    },
+  ]);
+  h.controller.updateCoEditState({
+    activeLocks: [
+      {
+        guestPath: '/Volumes/My Shared Files/demo-repo/report.md',
+        mountName: 'demo-repo',
+        relativePath: 'report.md',
+        reason: 'editor_lock',
+        lockedAt: nowTs,
+        expiresAt: nowTs + 60_000,
+      },
+    ],
+    recentDiffs: [
+      {
+        id: 'coedit_1',
+        guestPath: '/Volumes/My Shared Files/demo-repo/report.md',
+        mountName: 'demo-repo',
+        relativePath: 'report.md',
+        changeType: 'modified',
+        summary: '宿主机保存文本 (+2/-1 行)',
+        diffPreview: '+ updated revenue figure',
+        status: 'pending',
+        capturedAt: nowTs,
+      },
+    ],
+  });
+
+  const summary = h.controller.getMembraneSummary();
+  assert.equal(summary.pendingDropCount, 1);
+  assert.equal(summary.activeLockCount, 1);
+  assert.equal(summary.coEditBadge, '✏️ 协编避让：report.md');
+
+  // vmStatus exposes read-only membrane state with ZERO hostPath
+  const st = await h.controller.vmStatus('agent-main');
+  assert.equal(st.membrane?.inboxMountName, 'BatonPass Inbox');
+  assert.equal(st.membrane?.drops.length, 1);
+  assert.equal(st.membrane?.activeLocks.length, 1);
+  assert.equal(st.membrane?.recentDiffs.length, 1);
+  assert.ok(!JSON.stringify(st.membrane).includes('secret-host-user'));
+
+  // 2. Co-Edit Collision Lock blocks mutating vm.exec with COEDIT_CONFLICT (0 AF_VSOCK calls, no setAgentExecActive!)
+  const conflictWrite = await h.controller.vmExec('agent-main', {
+    epoch: ep,
+    idempotencyKey: 'coedit-block-write-1',
+    command: 'echo "overwrite" > "/Volumes/My Shared Files/demo-repo/report.md"',
+  });
+  assert.equal(conflictWrite.ok, false);
+  assert.equal(conflictWrite.code, 'COEDIT_CONFLICT');
+  assert.equal(conflictWrite.coEditLock?.guestPath, '/Volumes/My Shared Files/demo-repo/report.md');
+  assert.equal(execCalls, 0, 'COEDIT_CONFLICT MUST send 0 bytes to AF_VSOCK');
+  assert.deepEqual(execActiveTransitions, []);
+
+  // Mutating relative command with cwd inside the mounted share is also blocked
+  const conflictRel = await h.controller.vmExec('agent-main', {
+    epoch: ep,
+    idempotencyKey: 'coedit-block-rel-2',
+    cwd: '/Volumes/My Shared Files/demo-repo',
+    command: "sed -i '' 's/old/new/' report.md",
+  });
+  assert.equal(conflictRel.ok, false);
+  assert.equal(conflictRel.code, 'COEDIT_CONFLICT');
+  assert.equal(execCalls, 0);
+
+  // Read-only inspection of the locked file IS allowed and toggles onAgentExecStateChange [true, false]
+  const readOnlyRes = await h.controller.vmExec('agent-main', {
+    epoch: ep,
+    idempotencyKey: 'coedit-read-ok-1',
+    command: 'cat "/Volumes/My Shared Files/demo-repo/report.md"',
+  });
+  assert.equal(readOnlyRes.ok, true);
+  assert.equal(execCalls, 1);
+  assert.deepEqual(execActiveTransitions, [true, false]);
+
+  // 3. Anti-TOCTOU post-HOLD re-check: lock arrives while Commit Card HOLD is pending -> blocks AFTER approve with 0 guest.exec!
+  h.controller.updateCoEditState({ activeLocks: [], recentDiffs: [] });
+  const holdExecP = h.controller.vmExec('agent-main', {
+    epoch: ep,
+    idempotencyKey: 'coedit-toctou-hold',
+    command: 'sudo tee "/Volumes/My Shared Files/demo-repo/notes.txt" < /dev/null',
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.holdsCreated.length, 1);
+  const holdItem = h.holdsCreated[0]!;
+  // Human starts editing notes.txt while Commit Card is open!
+  h.controller.updateCoEditState({
+    activeLocks: [
+      {
+        guestPath: '/Volumes/My Shared Files/demo-repo/notes.txt',
+        mountName: 'demo-repo',
+        relativePath: 'notes.txt',
+        reason: 'recent_save',
+        lockedAt: Date.now(),
+        expiresAt: Date.now() + 30_000,
+      },
+    ],
+    recentDiffs: [],
+  });
+  h.controller.approvalManager.resolveDecision({
+    txId: holdItem.tx.txId,
+    decision: 'approve',
+    expectedBusinessFields: holdItem.tx.businessFields,
+    expectedPolicyVersion: holdItem.tx.policyVersion,
+    trustedUiNonce: holdItem.nonce,
+  });
+  const toctouExecRes = await holdExecP;
+  assert.equal(toctouExecRes.ok, false);
+  assert.equal(toctouExecRes.code, 'COEDIT_CONFLICT');
+  assert.equal(execCalls, 1, 'Post-HOLD TOCTOU COEDIT_CONFLICT MUST NOT dispatch guest.exec');
+  assert.equal(h.controller.getOutbox(holdItem.tx.txId, 'agent-main')?.deliveryOutcome, 'failed');
+
+  // 4. Ack-only vmObserve({ want: [], ackDropIds, ackCoEditIds }) skips guest.observe & notifies onAckCoEditDiffs
+  h.controller.updateCoEditState({
+    activeLocks: [],
+    recentDiffs: [
+      {
+        id: 'coedit_2',
+        guestPath: '/Volumes/My Shared Files/demo-repo/report.md',
+        mountName: 'demo-repo',
+        relativePath: 'report.md',
+        changeType: 'modified',
+        summary: '宿主机保存文本 (+1/-0 行)',
+        status: 'pending',
+        capturedAt: Date.now(),
+      },
+    ],
+  });
+  const ackRes = await h.controller.vmObserve('agent-main', {
+    want: [],
+    ackDropIds: ['drop_1'],
+    ackCoEditIds: ['coedit_2'],
+  });
+  assert.equal(observeCalls, 0, 'Ack-only observe with want: [] must NOT invoke guest.observe');
+  assert.equal(ackRes.membrane?.drops[0]?.status, 'acknowledged');
+  assert.equal(ackRes.membrane?.recentDiffs[0]?.status, 'acknowledged');
+  assert.deepEqual(ackedCoEditBatches, [['coedit_2']]);
+  assert.equal(h.controller.getMembraneSummary().pendingDropCount, 0);
+
+  // 5. Privacy blinding during Human takeover: drops & recentDiffs MUST be hidden!
+  h.controller.recordMembraneDrops([
+    {
+      id: 'drop_secret_pending',
+      fileName: 'draft-plan.md',
+      guestPath: '/Volumes/My Shared Files/BatonPass Inbox/draft-plan.md',
+      isDirectory: false,
+      sizeBytes: 1200,
+      cloneMethod: 'apfs_clone',
+      status: 'pending',
+      droppedAt: Date.now(),
+    },
+  ]);
+  h.controller.beginHumanTakeover();
+  const stHuman = await h.controller.vmStatus('agent-main');
+  assert.deepEqual(stHuman.membrane?.drops, [], 'Membrane drops must be blinded in Human state');
+  assert.deepEqual(stHuman.membrane?.recentDiffs, [], 'Co-edit recentDiffs must be blinded in Human state');
+
+  // 6. End-to-end MCP IPC schema allows ackDropIds/ackCoEditIds & strictly rejects any membrane write RPC
+  h.controller.onVmStartedFresh();
+  h.controller.handleGuestAgentEvent({
+    connected: true,
+    permissions: { accessibility: true, screenRecording: true },
+    displaySize: { width: 1440, height: 900, scale: 2 },
+  });
+  h.controller.recordMembraneDrops([
+    {
+      id: 'drop_ipc_1',
+      fileName: 'deck.pdf',
+      guestPath: '/Volumes/My Shared Files/BatonPass Inbox/deck.pdf',
+      isDirectory: false,
+      sizeBytes: 1024,
+      cloneMethod: 'apfs_clone',
+      status: 'pending',
+      droppedAt: Date.now(),
+    },
+  ]);
+  const backend: BatonPassBackend = {
+    seatList: async () => ({ seats: [] }),
+    seatOpen: async () => { throw new Error('unused'); },
+    seatClose: async () => { throw new Error('unused'); },
+    observe: async () => { throw new Error('unused'); },
+    act: async () => { throw new Error('unused'); },
+    floorStatus: async () => { throw new Error('unused'); },
+    floorWait: async () => { throw new Error('unused'); },
+    floorAckDelta: async () => { throw new Error('unused'); },
+    outboxList: async (p) => ({ transactions: h.controller.listOutbox(p) }),
+    outboxGet: async (p, a) => ({ transaction: h.controller.getOutbox(a.txId, p) }),
+    vmStatus: (p) => h.controller.vmStatus(p),
+    vmObserve: (p, a) => h.controller.vmObserve(p, a),
+    vmAct: (p, a) => h.controller.vmAct(p, a),
+    vmExec: (p, a) => h.controller.vmExec(p, a),
+    vmFloorAckDelta: (p, a) => h.controller.vmFloorAckDelta(p, a),
+  };
+  const server = new BatonPassIpcServer({
+    socketPath: path.join(os.tmpdir(), 'unused-in-memory-membrane-ipc.sock'),
+    backend,
+  });
+  const token = server.issuePrincipalToken('agent-main');
+  const client = new BatonPassIpcClient({
+    socketPath: '/in-memory/membrane-ipc.sock',
+    token,
+    createConnection: () => {
+      let buf = '';
+      const stream = new Duplex({
+        read() {},
+        write(chunk, _enc, cb) {
+          buf += Buffer.from(chunk).toString('utf8');
+          const nl = buf.indexOf('\n');
+          if (nl !== -1) {
+            const raw = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            const req = JSON.parse(raw) as BatonPassIpcRequest;
+            void server.processRequest(req).then((resp) => {
+              stream.push(JSON.stringify(resp) + '\n');
+              stream.push(null);
+            });
+          }
+          cb();
+        },
+      });
+      queueMicrotask(() => stream.emit('connect'));
+      return stream;
+    },
+  });
+
+  const ipcObs = (await client.call('vm.observe', {
+    want: [],
+    ackDropIds: ['drop_ipc_1'],
+    ackCoEditIds: ['coedit_x'],
+  })) as { membrane?: { drops: Array<{ id: string; status: string }> } };
+  assert.equal(ipcObs.membrane?.drops[0]?.status, 'acknowledged');
+
+  for (const forbidden of [
+    'vm.set_membrane_hud',
+    'vm.membrane_drop',
+    'vm.drop_files',
+    'vm.clear_coedit_locks',
+    'membrane.ingest',
+  ]) {
+    await assert.rejects(
+      () => client.call(forbidden, {}),
+      (err: unknown) => (err as { errorCode?: string }).errorCode === 'METHOD_NOT_ALLOWED',
+    );
+  }
+
+  // 7. Structural Glass UI & host wiring checks (zero innerHTML, membrane button + co-edit pill)
+  const glassHtml = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.html'), 'utf8');
+  const glassJs = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.js'), 'utf8');
+  const glassPreload = fs.readFileSync(
+    path.join(appRoot, 'src', 'main', 'preload', 'glass-preload.cts'),
+    'utf8',
+  );
+  const vmMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'vm-manager.ts'), 'utf8');
+
+  assert.match(glassHtml, /id="btn-macos-membrane-drop"/);
+  assert.match(glassHtml, /id="macos-coedit-pill"/);
+  assert.match(glassJs, /membrane_drop_picker/);
+  assert.match(glassJs, /coEditBadge/);
+  assert.ok(!/innerHTML/i.test(glassJs));
+  assert.match(glassPreload, /'membrane_drop_picker'/);
+  assert.match(vmMgrSrc, /ingestHostPathsIntoMembraneInbox/);
+  assert.match(vmMgrSrc, /CoEditMembraneTracker/);
+  assert.match(vmMgrSrc, /onRawFsEvent/);
+  assert.match(vmMgrSrc, /'vm\.set_membrane_hud'/);
+  assert.match(vmMgrSrc, /ev\.action === 'membrane_file_drop'/);
+  assert.match(vmMgrSrc, /openMembraneDropPicker/);
+  assert.match(vmMgrSrc, /setAgentExecActive/);
+  assert.match(vmMgrSrc, /MEMBRANE_INBOX_MOUNT_NAME/);
 });

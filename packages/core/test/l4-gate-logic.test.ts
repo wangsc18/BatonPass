@@ -847,9 +847,15 @@ describe('BatonPassIpcServer pure RPC dispatch & MCP tool surface', () => {
       'vm.send_clipboard',
       'vm.set_spatial_state',
       'vm.set_spatial_tool',
+      'vm.set_membrane_hud',
       'spatial.add_fence',
       'spatial.add_directive',
       'spatial.clear',
+      'membrane.drop',
+      'membrane.ingest',
+      'membrane.clear',
+      'coedit.unlock',
+      'coedit.clear',
       'guest.probe_region',
       'clipboard.read',
       'folder.grant',
@@ -973,13 +979,18 @@ describe('BatonPassIpcServer pure RPC dispatch & MCP tool surface', () => {
     });
     assert.equal(rObs.error, undefined);
 
-    // Wave 2: vm.observe permits empty want[] when acknowledging spatial directives without re-capturing
+    // Wave 2 + Wave 3: vm.observe permits empty want[] when acknowledging directives, drops, or co-edit diffs
     const rObsAckOnly = await vmServer.processRequest({
       jsonrpc: '2.0',
       id: 12,
       token: vmToken,
       method: 'vm.observe',
-      params: { want: [], ackDirectiveIds: ['dir-2'] },
+      params: {
+        want: [],
+        ackDirectiveIds: ['dir-2'],
+        ackDropIds: ['drop_1'],
+        ackCoEditIds: ['coedit_1'],
+      },
     });
     assert.equal(rObsAckOnly.error, undefined);
 
@@ -1038,6 +1049,13 @@ describe('BatonPassIpcServer pure RPC dispatch & MCP tool surface', () => {
       { label: 'vm.observe empty ackDirectiveId', method: 'vm.observe', params: { ackDirectiveIds: [''] } },
       { label: 'vm.observe too many ackDirectiveIds', method: 'vm.observe', params: { ackDirectiveIds: Array.from({ length: 17 }, (_, i) => `d-${i}`) } },
       { label: 'vm.observe NUL in ackDirectiveIds', method: 'vm.observe', params: { ackDirectiveIds: ['dir\0evil'] } },
+      { label: 'vm.observe empty ackDropId', method: 'vm.observe', params: { ackDropIds: [''] } },
+      { label: 'vm.observe too many ackDropIds', method: 'vm.observe', params: { ackDropIds: Array.from({ length: 17 }, (_, i) => `drop_${i}`) } },
+      { label: 'vm.observe NUL in ackDropIds', method: 'vm.observe', params: { ackDropIds: ['drop\0evil'] } },
+      { label: 'vm.observe empty ackCoEditId', method: 'vm.observe', params: { ackCoEditIds: [''] } },
+      { label: 'vm.observe too many ackCoEditIds', method: 'vm.observe', params: { ackCoEditIds: Array.from({ length: 17 }, (_, i) => `co_${i}`) } },
+      { label: 'vm.observe NUL in ackCoEditIds', method: 'vm.observe', params: { ackCoEditIds: ['co\0evil'] } },
+      { label: 'vm.observe extra membrane write field', method: 'vm.observe', params: { membraneDrops: [] } },
       { label: 'vm.act empty ackDirectiveId', method: 'vm.act', params: { epoch: 1, idempotencyKey: 'k', action: { kind: 'wait', ms: 100 }, ackDirectiveIds: [''] } },
       { label: 'vm.act extra spatialFences write field', method: 'vm.act', params: { epoch: 1, idempotencyKey: 'k', action: { kind: 'wait', ms: 100 }, spatialFences: [] } },
       { label: 'vm.act wait < 10', method: 'vm.act', params: { epoch: 1, idempotencyKey: 'k', action: { kind: 'wait', ms: 5 } } },

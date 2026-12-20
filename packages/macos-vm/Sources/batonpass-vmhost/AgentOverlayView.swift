@@ -253,6 +253,61 @@ struct SpatialOverlayState {
   }
 }
 
+enum MembraneHudParseResult {
+  case valid(MembraneHudUpdate)
+  case invalid(String)
+}
+
+/// Host-side Permeable File Membrane HUD update (`vm.set_membrane_hud` UDS RPC & CLI `check-membrane`).
+struct MembraneHudUpdate {
+  static let maxBadgeChars = 120
+  static let maxFlashDropChars = 120
+
+  let active: Bool?
+  let badge: String?
+  let flashDrop: String?
+
+  static func parse(from params: [String: Any]) -> MembraneHudParseResult {
+    var active: Bool?
+    if let rawActive = params["active"], !(rawActive is NSNull) {
+      guard let parsed = ControlServer.parseJsonBool(rawActive) else {
+        return .invalid("vm.set_membrane_hud params.active must be boolean")
+      }
+      active = parsed
+    }
+
+    var badge: String?
+    if let rawBadge = params["badge"], !(rawBadge is NSNull) {
+      guard let rawStr = rawBadge as? String else {
+        return .invalid("vm.set_membrane_hud params.badge must be string")
+      }
+      let cleaned = SpatialOverlayState.sanitizeSingleLine(rawStr)
+      guard cleaned.count <= maxBadgeChars, cleaned.utf8.count <= maxBadgeChars * 4 else {
+        return .invalid("vm.set_membrane_hud params.badge exceeds \(maxBadgeChars) character limit")
+      }
+      if !cleaned.isEmpty {
+        badge = cleaned
+      }
+    }
+
+    var flashDrop: String?
+    if let rawFlash = params["flashDrop"], !(rawFlash is NSNull) {
+      guard let rawStr = rawFlash as? String else {
+        return .invalid("vm.set_membrane_hud params.flashDrop must be string")
+      }
+      let cleaned = SpatialOverlayState.sanitizeSingleLine(rawStr)
+      guard cleaned.count <= maxFlashDropChars, cleaned.utf8.count <= maxFlashDropChars * 4 else {
+        return .invalid("vm.set_membrane_hud params.flashDrop exceeds \(maxFlashDropChars) character limit")
+      }
+      if !cleaned.isEmpty {
+        flashDrop = cleaned
+      }
+    }
+
+    return .valid(MembraneHudUpdate(active: active, badge: badge, flashDrop: flashDrop))
+  }
+}
+
 enum OverlayParseResult {
   case valid(AgentOverlayUpdate)
   case invalid(String)
@@ -1392,13 +1447,34 @@ final class ViewportHudOverlayView: NSView {
   private let hoverBrakePill = NSView()
   private let hoverBrakeLabel = NSTextField(labelWithString: "⏸ 悬停软刹车 · 移开继续 / 点击接管")
 
+  private let dropSeamLayer = CAShapeLayer()
+  private let dropConfirmPulseLayer = CAShapeLayer()
+  private let dropSeamPill = NSView()
+  private let dropSeamLabel = NSTextField(labelWithString: "")
+
+  private let coEditPill = NSView()
+  private let coEditLabel = NSTextField(labelWithString: "")
+
+  private let dropToastPill = NSView()
+  private let dropToastLabel = NSTextField(labelWithString: "")
+
   private let activityContainer = NSView()
   private let activityStack = NSStackView()
 
   private var compactMini: Bool = false
   private var hoverBrakeVisible: Bool = false
+  private var dropSeamVisible: Bool = false
+  private var dropSeamCount: Int = 0
+  private var coEditActive: Bool = false
+  private var coEditBadgeText: String = ""
+  private var dropPulseGeneration: UInt64 = 0
+  private var dropToastGeneration: UInt64 = 0
+  private var dropToastWorkItem: DispatchWorkItem?
   private var activityGeneration: UInt64 = 0
   private var currentActivity: [AgentActivityEntry] = []
+
+  private static let dropConfirmPulseSeconds: CFTimeInterval = 1.4
+  private static let dropToastSeconds: TimeInterval = 2.6
 
   override init(frame frameRect: NSRect) {
     super.init(frame: frameRect)
@@ -1407,8 +1483,10 @@ final class ViewportHudOverlayView: NSView {
     layer?.masksToBounds = true
 
     setupHoverBrakeVisuals()
+    setupMembraneVisuals()
     setupActivityPill()
     clearAllImmediate()
+    clearMembraneHudImmediate()
   }
 
   required init?(coder: NSCoder) {
@@ -1458,6 +1536,104 @@ final class ViewportHudOverlayView: NSView {
     addSubview(hoverBrakePill)
   }
 
+  private func setupMembraneVisuals() {
+    guard let root = layer else { return }
+
+    // 1. Glowing dashed emerald permeable drop seam
+    dropSeamLayer.fillColor = Self.emeraldColor.withAlphaComponent(0.08).cgColor
+    dropSeamLayer.strokeColor = Self.emeraldColor.withAlphaComponent(0.95).cgColor
+    dropSeamLayer.lineWidth = 2.6
+    dropSeamLayer.lineDashPattern = [8, 6]
+    dropSeamLayer.shadowColor = Self.emeraldColor.cgColor
+    dropSeamLayer.shadowOpacity = 0.85
+    dropSeamLayer.shadowRadius = 10.0
+    dropSeamLayer.shadowOffset = .zero
+    dropSeamLayer.opacity = 0
+    dropSeamLayer.zPosition = 28
+    root.addSublayer(dropSeamLayer)
+
+    // 2. 1.4s emerald confirmation pulse on drop completion
+    dropConfirmPulseLayer.fillColor = Self.emeraldColor.withAlphaComponent(0.06).cgColor
+    dropConfirmPulseLayer.strokeColor = Self.emeraldColor.cgColor
+    dropConfirmPulseLayer.lineWidth = 3.2
+    dropConfirmPulseLayer.shadowColor = Self.emeraldColor.cgColor
+    dropConfirmPulseLayer.shadowOpacity = 0.92
+    dropConfirmPulseLayer.shadowRadius = 12.0
+    dropConfirmPulseLayer.shadowOffset = .zero
+    dropConfirmPulseLayer.opacity = 0
+    dropConfirmPulseLayer.zPosition = 29
+    root.addSublayer(dropConfirmPulseLayer)
+
+    // 3. Center drop seam banner pill
+    dropSeamPill.wantsLayer = true
+    dropSeamPill.layer?.backgroundColor = NSColor(calibratedRed: 0.024, green: 0.145, blue: 0.105, alpha: 0.94).cgColor
+    dropSeamPill.layer?.borderColor = Self.emeraldColor.withAlphaComponent(0.90).cgColor
+    dropSeamPill.layer?.borderWidth = 1.2
+    dropSeamPill.layer?.cornerRadius = 12.0
+    dropSeamPill.layer?.shadowColor = Self.emeraldColor.cgColor
+    dropSeamPill.layer?.shadowOpacity = 0.48
+    dropSeamPill.layer?.shadowRadius = 12.0
+    dropSeamPill.layer?.shadowOffset = .zero
+    dropSeamPill.isHidden = true
+
+    dropSeamLabel.isEditable = false
+    dropSeamLabel.isSelectable = false
+    dropSeamLabel.isBezeled = false
+    dropSeamLabel.drawsBackground = false
+    dropSeamLabel.lineBreakMode = .byTruncatingTail
+    dropSeamLabel.maximumNumberOfLines = 1
+    dropSeamLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+    dropSeamLabel.textColor = NSColor(calibratedRed: 0.84, green: 0.99, blue: 0.93, alpha: 0.99)
+    dropSeamPill.addSubview(dropSeamLabel)
+    addSubview(dropSeamPill)
+
+    // 4. Top-right Co-Edit yield capsule (`✏️ 协编避让：...`)
+    coEditPill.wantsLayer = true
+    coEditPill.layer?.backgroundColor = NSColor(calibratedRed: 0.125, green: 0.095, blue: 0.035, alpha: 0.91).cgColor
+    coEditPill.layer?.borderColor = Self.amberColor.withAlphaComponent(0.78).cgColor
+    coEditPill.layer?.borderWidth = 1.1
+    coEditPill.layer?.cornerRadius = 9.0
+    coEditPill.layer?.shadowColor = NSColor.black.cgColor
+    coEditPill.layer?.shadowOpacity = 0.40
+    coEditPill.layer?.shadowRadius = 8.0
+    coEditPill.layer?.shadowOffset = .zero
+    coEditPill.isHidden = true
+
+    coEditLabel.isEditable = false
+    coEditLabel.isSelectable = false
+    coEditLabel.isBezeled = false
+    coEditLabel.drawsBackground = false
+    coEditLabel.lineBreakMode = .byTruncatingTail
+    coEditLabel.maximumNumberOfLines = 1
+    coEditLabel.font = NSFont.systemFont(ofSize: 11.0, weight: .semibold)
+    coEditLabel.textColor = NSColor(calibratedRed: 0.996, green: 0.953, blue: 0.780, alpha: 0.98)
+    coEditPill.addSubview(coEditLabel)
+    addSubview(coEditPill)
+
+    // 5. Top-right drop confirmation flash toast (`📥 ...`)
+    dropToastPill.wantsLayer = true
+    dropToastPill.layer?.backgroundColor = NSColor(calibratedRed: 0.024, green: 0.145, blue: 0.105, alpha: 0.92).cgColor
+    dropToastPill.layer?.borderColor = Self.emeraldColor.withAlphaComponent(0.85).cgColor
+    dropToastPill.layer?.borderWidth = 1.1
+    dropToastPill.layer?.cornerRadius = 9.0
+    dropToastPill.layer?.shadowColor = NSColor.black.cgColor
+    dropToastPill.layer?.shadowOpacity = 0.42
+    dropToastPill.layer?.shadowRadius = 8.0
+    dropToastPill.layer?.shadowOffset = .zero
+    dropToastPill.isHidden = true
+
+    dropToastLabel.isEditable = false
+    dropToastLabel.isSelectable = false
+    dropToastLabel.isBezeled = false
+    dropToastLabel.drawsBackground = false
+    dropToastLabel.lineBreakMode = .byTruncatingTail
+    dropToastLabel.maximumNumberOfLines = 1
+    dropToastLabel.font = NSFont.systemFont(ofSize: 11.0, weight: .semibold)
+    dropToastLabel.textColor = NSColor(calibratedRed: 0.82, green: 0.99, blue: 0.92, alpha: 0.98)
+    dropToastPill.addSubview(dropToastLabel)
+    addSubview(dropToastPill)
+  }
+
   private func setupActivityPill() {
     activityContainer.wantsLayer = true
     activityContainer.layer?.backgroundColor = NSColor(
@@ -1498,6 +1674,162 @@ final class ViewportHudOverlayView: NSView {
     compactMini = mini
     rebuildActivityPill()
     positionHoverBrakeVisuals()
+    positionMembraneVisuals()
+  }
+
+  func setDropZoneHighlight(active: Bool, itemCount: Int) {
+    let clampedCount = max(1, min(12, itemCount))
+    if active {
+      let needsAnim = !dropSeamVisible
+      dropSeamVisible = true
+      dropSeamCount = clampedCount
+      dropSeamLabel.stringValue = "⬡ 松手即写时复制投喂沙盒（\(clampedCount) 项）· 宿主机原件 0 风险"
+      positionDropSeamVisuals()
+
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      dropSeamLayer.opacity = 1.0
+      if needsAnim {
+        dropSeamLayer.removeAnimation(forKey: "membraneDashMarch")
+        let march = CABasicAnimation(keyPath: "lineDashPhase")
+        march.fromValue = 0
+        march.toValue = 28
+        march.duration = 0.75
+        march.repeatCount = .infinity
+        dropSeamLayer.add(march, forKey: "membraneDashMarch")
+      }
+      CATransaction.commit()
+
+      dropSeamPill.isHidden = false
+      dropSeamPill.alphaValue = 1.0
+    } else {
+      clearDropSeamImmediate()
+    }
+  }
+
+  func clearDropSeamImmediate() {
+    dropSeamVisible = false
+    dropSeamCount = 0
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    dropSeamLayer.removeAllAnimations()
+    dropSeamLayer.opacity = 0.0
+    dropSeamLayer.path = nil
+    CATransaction.commit()
+    dropSeamPill.alphaValue = 0.0
+    dropSeamPill.isHidden = true
+    dropSeamLabel.stringValue = ""
+  }
+
+  func triggerDropConfirmPulse() {
+    clearDropSeamImmediate()
+    guard bounds.width >= 40, bounds.height >= 40 else { return }
+
+    dropPulseGeneration &+= 1
+    let expectedGen = dropPulseGeneration
+    let insetRect = bounds.insetBy(dx: 5.0, dy: 5.0)
+    let path = CGPath(roundedRect: insetRect, cornerWidth: 11.0, cornerHeight: 11.0, transform: nil)
+
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    dropConfirmPulseLayer.removeAllAnimations()
+    dropConfirmPulseLayer.path = path
+    dropConfirmPulseLayer.opacity = 0.0
+
+    let fade = CABasicAnimation(keyPath: "opacity")
+    fade.fromValue = Float(0.95)
+    fade.toValue = Float(0.0)
+    fade.duration = Self.dropConfirmPulseSeconds
+    fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+    fade.fillMode = .forwards
+    fade.isRemovedOnCompletion = false
+    dropConfirmPulseLayer.add(fade, forKey: "membraneConfirmPulse")
+    CATransaction.commit()
+
+    DispatchQueue.main.asyncAfter(deadline: .now() + Self.dropConfirmPulseSeconds + 0.05) { [weak self] in
+      guard let self = self, self.dropPulseGeneration == expectedGen else { return }
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      self.dropConfirmPulseLayer.removeAllAnimations()
+      self.dropConfirmPulseLayer.opacity = 0.0
+      self.dropConfirmPulseLayer.path = nil
+      CATransaction.commit()
+    }
+  }
+
+  func applyMembraneHud(_ update: MembraneHudUpdate) {
+    if let nextActive = update.active {
+      coEditActive = nextActive
+      if nextActive {
+        let raw = update.badge ?? "协编避让中"
+        coEditBadgeText = raw.hasPrefix("✏️") ? raw : "✏️ 协编避让：\(raw)"
+        coEditLabel.stringValue = coEditBadgeText
+        coEditPill.isHidden = false
+        coEditPill.alphaValue = 1.0
+      } else {
+        coEditBadgeText = ""
+        coEditPill.alphaValue = 0.0
+        coEditPill.isHidden = true
+        coEditLabel.stringValue = ""
+      }
+    } else if let raw = update.badge, coEditActive {
+      coEditBadgeText = raw.hasPrefix("✏️") ? raw : "✏️ 协编避让：\(raw)"
+      coEditLabel.stringValue = coEditBadgeText
+    }
+
+    if let flash = update.flashDrop, !flash.isEmpty {
+      showDropToast(flash)
+    }
+    positionMembraneVisuals()
+  }
+
+  private func showDropToast(_ rawText: String) {
+    dropToastGeneration &+= 1
+    let expectedGen = dropToastGeneration
+    dropToastWorkItem?.cancel()
+
+    dropToastLabel.stringValue = rawText.hasPrefix("📥") ? rawText : "📥 \(rawText)"
+    dropToastPill.isHidden = false
+    dropToastPill.alphaValue = 1.0
+    positionMembraneVisuals()
+
+    let work = DispatchWorkItem { [weak self] in
+      guard let self = self, self.dropToastGeneration == expectedGen else { return }
+      NSAnimationContext.runAnimationGroup({ ctx in
+        ctx.duration = 0.32
+        self.dropToastPill.animator().alphaValue = 0.0
+      }, completionHandler: { [weak self] in
+        guard let self = self, self.dropToastGeneration == expectedGen else { return }
+        self.dropToastPill.isHidden = true
+        self.dropToastLabel.stringValue = ""
+      })
+    }
+    dropToastWorkItem = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + Self.dropToastSeconds, execute: work)
+  }
+
+  func clearMembraneHudImmediate() {
+    clearDropSeamImmediate()
+    dropPulseGeneration &+= 1
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    dropConfirmPulseLayer.removeAllAnimations()
+    dropConfirmPulseLayer.opacity = 0.0
+    dropConfirmPulseLayer.path = nil
+    CATransaction.commit()
+
+    coEditActive = false
+    coEditBadgeText = ""
+    coEditPill.alphaValue = 0.0
+    coEditPill.isHidden = true
+    coEditLabel.stringValue = ""
+
+    dropToastGeneration &+= 1
+    dropToastWorkItem?.cancel()
+    dropToastWorkItem = nil
+    dropToastPill.alphaValue = 0.0
+    dropToastPill.isHidden = true
+    dropToastLabel.stringValue = ""
   }
 
   func setHoverBrake(_ active: Bool) {
@@ -1557,6 +1889,7 @@ final class ViewportHudOverlayView: NSView {
 
   func clearAllImmediate() {
     clearHoverBrakeImmediate()
+    clearDropSeamImmediate()
     clearActivityImmediate()
   }
 
@@ -1580,9 +1913,74 @@ final class ViewportHudOverlayView: NSView {
     super.layout()
     positionActivityPill()
     positionHoverBrakeVisuals()
+    positionMembraneVisuals()
   }
 
   // MARK: - Internal Layout
+
+  private func positionDropSeamVisuals() {
+    guard dropSeamVisible, bounds.width >= 40, bounds.height >= 40 else { return }
+    let insetRect = bounds.insetBy(dx: 6.0, dy: 6.0)
+    let path = CGPath(roundedRect: insetRect, cornerWidth: 12.0, cornerHeight: 12.0, transform: nil)
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    dropSeamLayer.path = path
+    CATransaction.commit()
+
+    let padX: CGFloat = 14.0
+    let padY: CGFloat = 7.0
+    let maxPillW = max(160.0, min(420.0, bounds.width - 28.0))
+    let measured = dropSeamLabel.sizeThatFits(NSSize(width: maxPillW - padX * 2, height: 26))
+    let lw = min(ceil(measured.width), maxPillW - padX * 2)
+    let lh = ceil(measured.height)
+    let pw = lw + padX * 2
+    let ph = lh + padY * 2
+    dropSeamLabel.frame = NSRect(x: padX, y: padY, width: lw, height: lh)
+    dropSeamPill.frame = NSRect(
+      x: round((bounds.width - pw) * 0.5),
+      y: round((bounds.height - ph) * 0.5),
+      width: pw,
+      height: ph
+    )
+  }
+
+  private func positionMembraneVisuals() {
+    positionDropSeamVisuals()
+    guard bounds.width >= 100, bounds.height >= 48 else { return }
+
+    let margin: CGFloat = compactMini ? 6.0 : 12.0
+    let topStart: CGFloat = compactMini ? 6.0 : 10.0
+    let maxW = max(96.0, min(compactMini ? 240.0 : 320.0, bounds.width - margin * 2))
+    let fontSize: CGFloat = compactMini ? 10.0 : 11.0
+    var nextY = topStart
+
+    if !coEditPill.isHidden {
+      coEditLabel.font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
+      let padX: CGFloat = compactMini ? 7.0 : 10.0
+      let padY: CGFloat = compactMini ? 3.5 : 5.0
+      let measured = coEditLabel.sizeThatFits(NSSize(width: maxW - padX * 2, height: 22))
+      let lw = min(ceil(measured.width), maxW - padX * 2)
+      let lh = ceil(measured.height)
+      let pw = lw + padX * 2
+      let ph = lh + padY * 2
+      coEditLabel.frame = NSRect(x: padX, y: padY, width: lw, height: lh)
+      coEditPill.frame = NSRect(x: round(bounds.width - pw - margin), y: round(nextY), width: pw, height: ph)
+      nextY += ph + 6.0
+    }
+
+    if !dropToastPill.isHidden {
+      dropToastLabel.font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
+      let padX: CGFloat = compactMini ? 7.0 : 10.0
+      let padY: CGFloat = compactMini ? 3.5 : 5.0
+      let measured = dropToastLabel.sizeThatFits(NSSize(width: maxW - padX * 2, height: 22))
+      let lw = min(ceil(measured.width), maxW - padX * 2)
+      let lh = ceil(measured.height)
+      let pw = lw + padX * 2
+      let ph = lh + padY * 2
+      dropToastLabel.frame = NSRect(x: padX, y: padY, width: lw, height: lh)
+      dropToastPill.frame = NSRect(x: round(bounds.width - pw - margin), y: round(nextY), width: pw, height: ph)
+    }
+  }
 
   private func positionHoverBrakeVisuals() {
     guard hoverBrakeVisible, bounds.width >= 40, bounds.height >= 40 else { return }

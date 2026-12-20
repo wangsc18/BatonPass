@@ -33,6 +33,7 @@ if str(SDK_ROOT) not in sys.path:
 from batonpass_cua import (  # noqa: E402
     ApprovalDeniedError,
     BatonPassCuaClient,
+    CoEditConflictError,
     GuestPermissionError,
     HostUnavailableError,
     HumanTakeoverError,
@@ -112,6 +113,63 @@ def _handle_spatial_directives(
     except HumanTakeoverError as takeover_exc:
         print(f"\n  ✋ 引导光标途中检测到人类接管（{takeover_exc.code or takeover_exc.floor_state}）— 静默等待交还…")
         _wait_ready_verbose(client, label="等待人类点击【交还】")
+
+
+def _format_size(size_bytes: int) -> str:
+    if size_bytes < 1024:
+        return f"{size_bytes} B"
+    kb = size_bytes / 1024.0
+    if kb < 1024.0:
+        return f"{kb:.1f} KB"
+    return f"{kb / 1024.0:.1f} MB"
+
+
+def _poll_and_ack_membrane(client: BatonPassCuaClient, seen_locks: set[str]) -> None:
+    """Announces newly dropped APFS sandbox files & host co-edit diffs and acknowledges them cleanly."""
+    try:
+        mem = client.membrane_state()
+    except (HumanTakeoverError, HostUnavailableError):
+        return
+
+    pending_drops = [d for d in mem.get("drops") or [] if d.status == "pending"]
+    pending_diffs = [ev for ev in mem.get("recent_diffs") or [] if ev.status == "pending"]
+    active_locks = mem.get("active_locks") or []
+
+    for drop in pending_drops:
+        kind_tag = "目录" if drop.is_directory else "文件"
+        method_tag = "APFS 写时复制" if drop.clone_method == "apfs_clone" else "安全拷贝"
+        print(
+            f"\n  📥 收到宿主机投喂{kind_tag} [{drop.id}]: {drop.file_name} "
+            f"({_format_size(drop.size_bytes)}, {method_tag})"
+        )
+        print(f"            沙盒路径: {drop.guest_path}")
+
+    for diff in pending_diffs:
+        redacted_tag = " [已隐私脱敏]" if diff.privacy_redacted else ""
+        print(
+            f"\n  ✏️ 宿主机协编变动 [{diff.id}] ({diff.change_type}){redacted_tag}: "
+            f"{diff.guest_path} — {diff.summary}"
+        )
+        if diff.diff_preview:
+            for line in diff.diff_preview.splitlines()[:4]:
+                print(f"            {line}")
+
+    current_lock_paths = {lk.guest_path for lk in active_locks}
+    for lk in active_locks:
+        if lk.guest_path not in seen_locks:
+            reason_cn = "宿主机编辑器锁定" if lk.reason == "editor_lock" else "宿主机刚保存"
+            print(f"  🔒 协编避让生效: {lk.guest_path} ({reason_cn})")
+    seen_locks.clear()
+    seen_locks.update(current_lock_paths)
+
+    if pending_drops or pending_diffs:
+        try:
+            client.ack_membrane(
+                drop_ids=[d.id for d in pending_drops] or None,
+                coedit_ids=[ev.id for ev in pending_diffs] or None,
+            )
+        except (HumanTakeoverError, HostUnavailableError):
+            pass
 
 
 def _safe_step(
@@ -211,14 +269,19 @@ def run_demo(args: argparse.Namespace) -> int:
     ]
 
     rounds = args.rounds if args.interactive_tour else 1
+    seen_locks: set[str] = set()
     if args.interactive_tour:
         print("\n✨ 交互式玻璃层协同演示已开启（共 %d 轮）！" % rounds)
         print("   👉 [接管] 随时直接点击虚拟 macOS 画面，青色光标立刻消失、边框变琥珀色 ○ YOU；点【交还】后自动续跑；")
         print("   👉 [指引] 按住 Option (⌥) + 拖拽/点击画面（或点顶栏 🎯 指引）画框输入批注，脚本会自动读取框内控件并转向；")
-        print("   👉 [围栏] 点顶栏 🚧 绿区 / ⛔ 红区 画电子围栏，路径点触碰围栏时将被宿主物理拦截并安全绕开。\n")
+        print("   👉 [围栏] 点顶栏 🚧 绿区 / ⛔ 红区 画电子围栏，路径点触碰围栏时将被宿主物理拦截并安全绕开；")
+        print("   👉 [半透膜] 直接把宿主机文件拖进虚拟 macOS 画面（或点 📥 投喂），或在宿主机保存共享文件，脚本实时播报。\n")
+        _poll_and_ack_membrane(client, seen_locks)
 
     for r in range(1, rounds + 1):
         for idx, (x, y) in enumerate(waypoints, start=1):
+            if args.interactive_tour:
+                _poll_and_ack_membrane(client, seen_locks)
             label = f"第 {r}/{rounds} 轮 · 平滑移动光标至 ({x}, {y}) [{idx}/{len(waypoints)}]"
             print(f"  [act] {label}")
             try:
@@ -232,6 +295,8 @@ def run_demo(args: argparse.Namespace) -> int:
             except GuestPermissionError as exc:
                 print(f"  [warn] 指针动作跳过（缺少辅助功能权限）: {exc}")
                 return 0
+            except CoEditConflictError as exc:
+                print(f"  🔒 协编防撞拦截: {exc}")
             time.sleep(args.step_delay)
 
     print("\n✅ 演示完成！")

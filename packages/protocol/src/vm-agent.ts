@@ -89,6 +89,51 @@ export interface VmSpatialGeofenceDecision {
   attemptedPoint?: { x: number; y: number };
 }
 
+/** Sanitized record of a host file/folder APFS-cloned into the VM sandbox inbox (NEVER exposes hostPath). */
+export interface VmMembraneDropItem {
+  id: string;
+  fileName: string;
+  guestPath: string;
+  isDirectory: boolean;
+  sizeBytes: number;
+  cloneMethod: 'apfs_clone' | 'copy_fallback';
+  status: 'pending' | 'acknowledged';
+  droppedAt: number;
+}
+
+/** Active co-edit safety lock on a shared host/VM file (strictly guestPath, NEVER hostPath). */
+export interface VmCoEditLockItem {
+  guestPath: string;
+  mountName: string;
+  relativePath: string;
+  reason: 'editor_lock' | 'recent_save';
+  lockedAt: number;
+  expiresAt: number;
+}
+
+/** Sanitized live diff event emitted when the human edits a shared file on the host (NEVER exposes hostPath). */
+export interface VmCoEditDiffEvent {
+  id: string;
+  guestPath: string;
+  mountName: string;
+  relativePath: string;
+  changeType: 'added' | 'modified' | 'deleted';
+  summary: string;
+  diffPreview?: string;
+  privacyRedacted?: boolean;
+  status: 'pending' | 'acknowledged';
+  capturedAt: number;
+}
+
+/** Read-only Permeable File Membrane state exposed to MCP Agents (strictly guest paths, NEVER hostPath). */
+export interface VmMembraneState {
+  inboxMountName: string;
+  inboxGuestRoot: string;
+  drops: VmMembraneDropItem[];
+  activeLocks: VmCoEditLockItem[];
+  recentDiffs: VmCoEditDiffEvent[];
+}
+
 export interface VmWindowInfo {
   windowId: number;
   ownerName: string;
@@ -206,6 +251,7 @@ export interface VmAgentStatusResult {
   pendingDelta?: VmHumanDelta | null;
   spatialFences?: VmSpatialFence[];
   activeDirectives?: VmSpatialDirective[];
+  membrane?: VmMembraneState;
 }
 
 export type VmObserveChannel = 'screenshot' | 'windows' | 'ax' | 'apps' | 'focused';
@@ -216,6 +262,10 @@ export interface VmObserveParams {
   maxWidth?: number;
   /** Optional IDs of pending human spatial directives to acknowledge (read-only ack, no fence write). */
   ackDirectiveIds?: string[];
+  /** Optional IDs of pending Permeable File Membrane drops to acknowledge. */
+  ackDropIds?: string[];
+  /** Optional IDs of pending host co-edit diff events to acknowledge. */
+  ackCoEditIds?: string[];
 }
 
 export interface VmObserveResult {
@@ -242,6 +292,7 @@ export interface VmObserveResult {
   pendingDelta?: VmHumanDelta | null;
   spatialFences?: VmSpatialFence[];
   activeDirectives?: VmSpatialDirective[];
+  membrane?: VmMembraneState;
 }
 
 export type VmKeyModifier = 'command' | 'control' | 'option' | 'shift';
@@ -309,6 +360,7 @@ export type VmAgentErrorCode =
   | 'SCREEN_RECORDING_DENIED'
   | 'ACCESSIBILITY_DENIED'
   | 'COMMAND_DENIED'
+  | 'COEDIT_CONFLICT'
   | 'APPROVAL_DENIED'
   | 'APPROVAL_REJECTED'
   | 'APPROVAL_CANCELLED'
@@ -364,6 +416,7 @@ export interface VmExecResult {
   decision?: VmCommandRiskDecision;
   risk?: VmCommandRiskAssessment;
   approvalTxId?: string;
+  coEditLock?: VmCoEditLockItem;
   exitCode?: number | null;
   stdout?: string;
   stderr?: string;

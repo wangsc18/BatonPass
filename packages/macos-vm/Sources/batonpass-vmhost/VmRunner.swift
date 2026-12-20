@@ -433,6 +433,13 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
         "tool": tool.rawValue,
       ])
 
+    case .membraneFileDrop(let paths):
+      JsonEmitter.shared.emit([
+        "event": "ui_action",
+        "action": "membrane_file_drop",
+        "paths": paths,
+      ])
+
     case .togglePause:
       vmQueue.async { [weak self] in
         guard let self = self,
@@ -901,6 +908,25 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
       return .success([
         "ok": true,
         "tool": tool.rawValue,
+      ])
+
+    case "vm.set_membrane_hud":
+      let parsed: MembraneHudUpdate
+      switch MembraneHudUpdate.parse(from: params) {
+      case .valid(let update):
+        parsed = update
+      case .invalid(let errMsg):
+        return .failure(code: -32602, message: errMsg)
+      }
+      guard let panelCtrl = panel else {
+        return .failure(code: -32001, message: "VM panel not initialized")
+      }
+      panelCtrl.applyMembraneHud(parsed)
+      return .success([
+        "ok": true,
+        "active": parsed.active ?? false,
+        "hasBadge": parsed.badge != nil,
+        "hasFlashDrop": parsed.flashDrop != nil,
       ])
 
     case "vm.guest_rpc":

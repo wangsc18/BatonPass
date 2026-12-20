@@ -5,9 +5,18 @@ import type { ApfsFolderTimeMachine } from './apfs-clone.js';
 
 export const DEFAULT_FOLDER_RADAR_DEBOUNCE_MS = 750;
 
+export interface SharedFolderRawFsEvent {
+  grant: SharedFolderGrant;
+  eventType: string;
+  relativePath: string;
+  snapshotPath?: string;
+}
+
 export interface SharedFolderChangeRadarOptions {
   debounceMs?: number;
   onChange?: (items: FolderChangeWatchItem[]) => void;
+  /** Optional raw FSEvents listener (post-`.git` filter) for live co-edit lock & diff tracking (#237). */
+  onRawFsEvent?: (event: SharedFolderRawFsEvent) => void;
 }
 
 interface WatchedGrantEntry {
@@ -78,6 +87,7 @@ function resolveSnapshotPathForGrant(
 export class SharedFolderChangeRadar {
   private readonly debounceMs: number;
   private readonly onChange?: (items: FolderChangeWatchItem[]) => void;
+  private readonly onRawFsEvent?: (event: SharedFolderRawFsEvent) => void;
   private readonly entries = new Map<string, WatchedGrantEntry>();
   private generation = 0;
   private lastEmittedSignature = '';
@@ -88,6 +98,7 @@ export class SharedFolderChangeRadar {
       Math.floor(opts.debounceMs ?? DEFAULT_FOLDER_RADAR_DEBOUNCE_MS),
     );
     this.onChange = opts.onChange;
+    this.onRawFsEvent = opts.onRawFsEvent;
   }
 
   /**
@@ -252,11 +263,29 @@ export class SharedFolderChangeRadar {
       const watcher = fs.watch(
         entry.grant.hostPath,
         { recursive: true },
-        (_eventType, filename) => {
+        (eventType, filename) => {
           if (this.generation !== gen) return;
           const live = this.entries.get(grantId);
           if (!live || live !== entry) return;
           if (isGitWatchPath(filename)) return;
+          if (this.onRawFsEvent && filename != null) {
+            const rel = (Buffer.isBuffer(filename) ? filename.toString('utf8') : String(filename))
+              .replaceAll('\\', '/')
+              .replace(/^\/+/, '');
+            if (rel && !rel.includes('\0')) {
+              const snapshotPath = resolveSnapshotPathForGrant(live.grant, live.timeMachine) ?? undefined;
+              try {
+                this.onRawFsEvent({
+                  grant: { ...live.grant },
+                  eventType: String(eventType || 'change'),
+                  relativePath: rel,
+                  ...(snapshotPath ? { snapshotPath } : {}),
+                });
+              } catch {
+                // Never allow raw FSEvent subscriber errors to break watcher loop
+              }
+            }
+          }
           this.scheduleDebouncedDiff(live, gen);
         },
       );

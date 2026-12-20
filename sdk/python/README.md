@@ -9,6 +9,7 @@
 - **3 行代码实现优雅人机协作**：人类随时直接点击虚拟 macOS 画面（穿玻璃接管）或点【接管】时，SDK 抛出 `HumanTakeoverError`；调用 `wait_until_ready(auto_ack_delta=True)` 即可静默等待，交还后自动确认 `vm.floor.ack_delta` 并返回脱敏后的 `HumanDelta` 摘要。
 - **高危终端与原生点击气闸审批闭环**：`exec_command()` 与 `click()`/`double_click()` 自动分级（`ALLOW` / `HOLD` / `DENY`），高危操作在宿主机弹出聚光灯 Commit Card 等待批准或一键 `✋ 我来操作`；被拒绝/取消/禁止时抛出 `ApprovalDeniedError`（接管则抛出 `HumanTakeoverError`）。
 - **玻璃层空间圈画指挥（Sketch-to-Steer）与可视化电子围栏（Visual Geofence）**：人类在宿主机玻璃层按 `Option (⌥) + 拖拽` 下发空间指引或画 `🚧 绿区` / `⛔ 红区` 围栏（100% 宿主机独占、零 MCP 写暴露）；SDK 通过 `spatial_fences()`、`pending_directives()`、`ack_directives(ids)` 读取与确认，并在 `act()` 遇未确认指引时抛出 `SpatialDirectiveError`（含 `.directives` 与框内脱敏 AX 控件）、遇围栏阻断时抛出 `SpatialFenceBlockedError`。
+- **可渗透半透膜文件投喂与跨宿主机协编防撞（Permeable File Membrane）**：人类把宿主机文件拖到虚拟 macOS 画面（或点 `📥 投喂`）即经 APFS 写时复制安全投入 `/Volumes/My Shared Files/BatonPass Inbox`（宿主机原件 0 修改、0 `hostPath` 泄露）；SDK 通过 `membrane_state()` 与 `ack_membrane(drop_ids=..., coedit_ids=...)` 读取投喂清单（`MembraneDrop`）、活文件协编锁（`CoEditLock`）及脱敏 Diff（`CoEditDiffEvent`），若 `exec_command()` 企图覆写宿主机人类正编辑的文件将抛出 `CoEditConflictError`。
 
 ## 快速运行可视化演示
 
@@ -16,7 +17,7 @@
 # 确保 BatonPass.app 已启动，隔离虚拟 macOS 运行中且顶栏显示「🟢 MCP 就绪」
 python3 sdk/python/examples/demo_visual_cua.py
 
-# 交互式体验「穿玻璃接管 + ⌥ 空间圈画指挥转向 + 绿/红电子围栏拦截绕行」
+# 交互式体验「穿玻璃接管 + ⌥ 空间圈画指挥转向 + 绿/红电子围栏 + 拖文件写时复制投喂与协编播报」
 python3 sdk/python/examples/demo_visual_cua.py --interactive-tour
 ```
 

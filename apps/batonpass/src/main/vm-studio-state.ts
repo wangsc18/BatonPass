@@ -119,6 +119,11 @@ export type VmHostNdjsonEvent =
       tool: VmSpatialToolKind;
     }
   | {
+      event: 'ui_action';
+      action: 'membrane_file_drop';
+      paths: string[];
+    }
+  | {
       event: 'error';
       message: string;
     };
@@ -427,6 +432,29 @@ export function parseVmHostNdjsonLine(rawLine: string): VmHostNdjsonEvent | null
         event: 'ui_action',
         action: 'spatial_tool_changed',
         tool: obj.tool as VmSpatialToolKind,
+      };
+    }
+    if (obj.action === 'membrane_file_drop') {
+      if (!Array.isArray(obj.paths) || obj.paths.length === 0 || obj.paths.length > 12) {
+        return null;
+      }
+      const validPaths: string[] = [];
+      for (const item of obj.paths) {
+        if (
+          typeof item !== 'string' ||
+          item.length === 0 ||
+          item.length > 4096 ||
+          item.includes('\0') ||
+          !item.startsWith('/')
+        ) {
+          return null;
+        }
+        validPaths.push(item);
+      }
+      return {
+        event: 'ui_action',
+        action: 'membrane_file_drop',
+        paths: validPaths,
       };
     }
     return null;

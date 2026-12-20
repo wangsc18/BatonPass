@@ -510,6 +510,7 @@ func printUsage() {
     batonpass-vmhost check-folder <path>
     batonpass-vmhost check-overlay <json>
     batonpass-vmhost check-spatial <json>
+    batonpass-vmhost check-membrane <json>
   """
   fputs(text + "\n", stderr)
 }
@@ -613,6 +614,30 @@ do {
         if let r = flash.reason { f["reason"] = r }
         resp["flashBlocked"] = f
       }
+      JsonEmitter.shared.emit(resp)
+      exit(0)
+    case .invalid(let errMsg):
+      JsonEmitter.shared.emit(["ok": false, "error": errMsg])
+      exit(1)
+    }
+
+  case "check-membrane":
+    guard let rawJson = parsed.positional.first, rawJson.utf8.count <= 65_536,
+          let data = rawJson.data(using: .utf8),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    else {
+      JsonEmitter.shared.emit(["ok": false, "error": "check-membrane requires a valid JSON object argument (<= 64 KiB)"])
+      exit(1)
+    }
+    switch MembraneHudUpdate.parse(from: obj) {
+    case .valid(let update):
+      var resp: [String: Any] = [
+        "ok": true,
+        "active": update.active ?? false,
+        "hasActive": update.active != nil,
+      ]
+      if let b = update.badge { resp["badge"] = b }
+      if let f = update.flashDrop { resp["flashDrop"] = f }
       JsonEmitter.shared.emit(resp)
       exit(0)
     case .invalid(let errMsg):

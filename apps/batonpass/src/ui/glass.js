@@ -11,11 +11,13 @@
   const macosToolbar = document.getElementById('macos-toolbar');
   const macosStatusPill = document.getElementById('macos-status-pill');
   const btnMacosGuestAgent = document.getElementById('btn-macos-guest-agent');
+  const macosCoEditPill = document.getElementById('macos-coedit-pill');
   const macosSpecLabel = document.getElementById('macos-spec-label');
   const btnMacosSpatialSteer = document.getElementById('btn-macos-spatial-steer');
   const btnMacosSpatialAllow = document.getElementById('btn-macos-spatial-allow');
   const btnMacosSpatialDeny = document.getElementById('btn-macos-spatial-deny');
   const btnMacosSpatialClear = document.getElementById('btn-macos-spatial-clear');
+  const btnMacosMembraneDrop = document.getElementById('btn-macos-membrane-drop');
   const btnMacosClipboard = document.getElementById('btn-macos-clipboard');
   const btnMacosFolders = document.getElementById('btn-macos-folders');
   const btnMacosHandoff = document.getElementById('btn-macos-handoff');
@@ -118,6 +120,9 @@
     }
     if (vm.hoverBrake && vm.state === 'running') {
       return '⏸ 悬停软刹车已触发 — Agent 暂时礼让，移开鼠标即自动继续，直接点击画面立即接管';
+    }
+    if (vm.coEditBadge && vm.state === 'running') {
+      return `${vm.coEditBadge} — 宿主机正在编辑共享文件，Agent 写入时将自动避让防覆盖`;
     }
     if (vm.floorState === 'Reconciling' && vm.state === 'running') {
       return '已交还并生成人类改动摘要 — 等待外部 MCP Agent 调用 vm.floor.ack_delta 确认后恢复写入…';
@@ -267,6 +272,32 @@
       btnMacosSpatialClear.classList.toggle('hidden', !(showSpatialTools && totalSpatialCount > 0));
       btnMacosSpatialClear.textContent =
         totalSpatialCount > 0 ? `✕ 清围栏 (${totalSpatialCount})` : '✕ 清围栏';
+    }
+    const membraneDropCount =
+      typeof vm.membraneDropCount === 'number' && vm.membraneDropCount > 0
+        ? Math.floor(vm.membraneDropCount)
+        : 0;
+    const coEditLockCount =
+      typeof vm.coEditLockCount === 'number' && vm.coEditLockCount > 0
+        ? Math.floor(vm.coEditLockCount)
+        : 0;
+    const coEditBadge = typeof vm.coEditBadge === 'string' && vm.coEditBadge.trim()
+      ? vm.coEditBadge.trim()
+      : null;
+    if (btnMacosMembraneDrop) {
+      btnMacosMembraneDrop.classList.toggle('hidden', !showSpatialTools);
+      btnMacosMembraneDrop.classList.toggle('has-drops', membraneDropCount > 0);
+      btnMacosMembraneDrop.textContent =
+        membraneDropCount > 0 ? `📥 投喂 (${membraneDropCount})` : '📥 投喂';
+    }
+    if (macosCoEditPill) {
+      const showCoEdit = showSpatialTools && (coEditLockCount > 0 || Boolean(coEditBadge));
+      macosCoEditPill.classList.toggle('hidden', !showCoEdit);
+      if (showCoEdit) {
+        const label = coEditBadge || `✏️ 协编避让 (${coEditLockCount})`;
+        macosCoEditPill.textContent = label;
+        macosCoEditPill.title = `${label} — 宿主机正在编辑共享文件，Agent 写入该文件时将自动避让`;
+      }
     }
     if (btnMacosClipboard) {
       btnMacosClipboard.classList.toggle('hidden', !isRunningOrPaused);
@@ -611,6 +642,7 @@
   btnMacosSpatialAllow?.addEventListener('click', () => window.__batonpassGlass?.vmAction('spatial_tool_allow'));
   btnMacosSpatialDeny?.addEventListener('click', () => window.__batonpassGlass?.vmAction('spatial_tool_deny'));
   btnMacosSpatialClear?.addEventListener('click', () => window.__batonpassGlass?.vmAction('spatial_clear'));
+  btnMacosMembraneDrop?.addEventListener('click', () => window.__batonpassGlass?.vmAction('membrane_drop_picker'));
   btnMacosGuestAgent?.addEventListener('click', () => window.__batonpassGlass?.vmAction('show_guest_agent_guide'));
   btnMacosClipboard?.addEventListener('click', () => window.__batonpassGlass?.vmAction('send_clipboard'));
   btnMacosFolders?.addEventListener('click', () => window.__batonpassGlass?.vmAction('open_studio'));
