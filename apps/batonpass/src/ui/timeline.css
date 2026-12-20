@@ -164,6 +164,53 @@ html, body {
   color: #fecaca;
 }
 
+.tl-btn.recording-warn {
+  border-color: rgba(245, 158, 11, 0.78);
+  background: rgba(217, 119, 6, 0.26);
+  color: #fef3c7;
+}
+
+.tl-recovery-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 16px;
+  background: rgba(127, 29, 29, 0.48);
+  border-bottom: 1px solid rgba(248, 113, 113, 0.62);
+  flex-shrink: 0;
+}
+
+.tl-recovery-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(220, 38, 38, 0.72);
+  border: 1px solid rgba(254, 202, 202, 0.6);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.tl-recovery-text {
+  color: #fee2e2;
+  font-size: 12px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tl-btn.recovery-btn {
+  border-color: rgba(252, 165, 165, 0.75);
+  background: rgba(185, 28, 28, 0.55);
+  color: #ffffff;
+}
+
+.tl-btn.recovery-btn:hover:not(:disabled) {
+  background: rgba(185, 28, 28, 0.8);
+}
+
 .tl-btn.rewind-btn {
   border-color: rgba(167, 139, 250, 0.85);
   background: linear-gradient(135deg, rgba(124, 58, 237, 0.72), rgba(139, 92, 246, 0.6));

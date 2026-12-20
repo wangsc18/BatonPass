@@ -8,8 +8,9 @@
  *
  * Security invariants:
  * - Private keys (`.key`) and PKCS#12 archives (`.p12`) are ONLY created inside a `0o700`
- *   temporary directory under `os.tmpdir()` with `0o600` permissions, zeroized and deleted
- *   in `finally`, and NEVER written to the repository, logs, or `guest-tools/`.
+ *   temporary directory under `os.tmpdir()` with `0o600` permissions, best-effort overwritten
+ *   before unlink and deleted in `finally` (note: APFS CoW / SSD wear-leveling may retain
+ *   physical blocks), and NEVER written to the repository, logs, or `guest-tools/`.
  * - Random 192-bit PKCS#12 passphrases NEVER appear in CLI argv (`ps`); passed solely via
  *   child env (`openssl -passout env:...`) and private stdin pipe (`/usr/bin/security -i`).
  * - Exported certificates for Guest VM trust contain strictly a single public X.509 PEM block.
@@ -288,6 +289,29 @@ export function listAvailableCodeSignIdentities() {
 }
 
 /**
+ * Strictly verifies that the newly imported identity exists in `availableIdentities` with the
+ * EXACT expected 40-hex SHA-1 fingerprint (never falls back to matching by Common Name alone).
+ */
+export function verifyImportedIdentitySha1(availableIdentities, expectedSha1) {
+  if (!Array.isArray(availableIdentities) || typeof expectedSha1 !== 'string') {
+    return null;
+  }
+  const normalized = expectedSha1.replace(/:/g, '').trim().toUpperCase();
+  if (!SHA1_HEX_RE.test(normalized)) {
+    return null;
+  }
+  return (
+    availableIdentities.find(
+      (item) =>
+        item &&
+        typeof item.sha1 === 'string' &&
+        SHA1_HEX_RE.test(item.sha1) &&
+        item.sha1.toUpperCase() === normalized,
+    ) ?? null
+  );
+}
+
+/**
  * Exports strictly the PUBLIC X.509 certificate PEM for `identityName` from macOS Keychain,
  * verifying exact SHA-1 match (if provided) and rejecting any private key markers.
  */
@@ -548,17 +572,30 @@ export function setupLocalCodesignIdentity({
     );
 
     const updated = listAvailableCodeSignIdentities();
-    const verified =
-      updated.find((id) => id.sha1 === certInfo.sha1) ??
-      updated.find((id) => id.name === safeCn) ??
-      null;
-    const finalSha1 = verified?.sha1 ?? certInfo.sha1;
+    // P0-6 fail-closed: require EXACT SHA-1 match (NEVER fuzzy fallback by same Common Name!)
+    const verified = verifyImportedIdentitySha1(updated, certInfo.sha1);
+    if (!verified) {
+      const failRes = {
+        ok: false,
+        exists: false,
+        created: false,
+        verified: false,
+        name: safeCn,
+        expectedSha1: certInfo.sha1,
+        error: `Imported certificate SHA-1 (${certInfo.sha1}) was not found as a valid trusted codesigning identity in ${loginKeychain}`,
+      };
+      if (json) {
+        console.log(JSON.stringify(failRes));
+      }
+      throw new Error(failRes.error);
+    }
 
+    const finalSha1 = verified.sha1;
     const res = {
       ok: true,
       exists: true,
       created: true,
-      verified: Boolean(verified),
+      verified: true,
       name: safeCn,
       sha1: finalSha1,
     };
@@ -566,13 +603,14 @@ export function setupLocalCodesignIdentity({
       console.log(JSON.stringify(res));
     } else {
       console.log(
-        `[codesign] ✅ Created & trusted persistent code-signing identity "${safeCn}" (SHA-1: ${finalSha1}).\n` +
+        `[codesign] ✅ Created & verified persistent code-signing identity "${safeCn}" (SHA-1: ${finalSha1}).\n` +
           `           Future builds will automatically use this certificate and preserve macOS TCC permissions!`,
       );
     }
     return res;
   } finally {
-    // Cryptographically zeroize private key & PKCS#12 before removing temporary 0o700 directory
+    // Best-effort overwrite before unlink and remove temporary 0o700 directory
+    // (on APFS/SSD, physical storage blocks may still persist outside user-space control)
     zeroizeAndUnlinkFile(keyPath);
     zeroizeAndUnlinkFile(p12Path);
     zeroizeAndUnlinkFile(cnfPath);

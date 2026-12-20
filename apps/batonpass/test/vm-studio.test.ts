@@ -43,6 +43,7 @@ import {
   computeVmAutoPlan,
   DEFAULT_VM_STORAGE_ROOT,
   TrajectoryStore,
+  WorkspaceCoordinator,
 } from '@batonpass/core';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -835,7 +836,7 @@ test('VM Studio opens strictly above Glass/Mini-HUD (modal-panel) and exposes ad
   assert.match(vmMgrSrc, /case 'vm\.folder_handoff_brief':/);
   assert.match(vmMgrSrc, /case 'vm\.folder_handoff_copy':/);
   assert.match(vmMgrSrc, /clipboard\.writeText\(brief\.promptText\)/);
-  assert.match(vmMgrSrc, /createSnapshot\(g,\s*'交接基线'/);
+  assert.match(vmMgrSrc, /workspaceCoordinator\.createSnapshot\(g\.id,\s*'交接基线'/);
   assert.match(vmMgrSrc, /private folderHandoffBusy = false;/);
 
   const studioPreload = fs.readFileSync(
@@ -1073,7 +1074,7 @@ test('macOS tab Takeover / Handoff state machine, vm.set_human_control RPC, APFS
   assert.match(vmMgrSrc, /sendVmRpc\('vm\.set_human_control',\s*\{\s*active\s*\}/);
   assert.match(vmMgrSrc, /async takeoverVm\(\)/);
   assert.match(vmMgrSrc, /async handoffVm\(\)/);
-  assert.match(vmMgrSrc, /createSnapshot\(g,\s*'接管基线'/);
+  assert.match(vmMgrSrc, /workspaceCoordinator\.createSnapshot\(g\.id,\s*'接管基线'/);
   assert.match(vmMgrSrc, /this\.folderRadar\.refreshNow\(\)/);
   assert.match(vmMgrSrc, /this\.onRequestRestoreHostFocus\?\.\(\)/);
   assert.match(vmMgrSrc, /case 'takeover':/);
@@ -1697,4 +1698,274 @@ test('Content-dirty file-change-driven auto-checkpointing filters OS/editor nois
   assert.match(vmMgrSrc, /suppressAutoFileCheckpointUntil/);
   assert.doesNotMatch(vmMgrSrc, /captureTimelineCheckpoint\('agent_milestone'/);
   assert.match(timelineJs, /file_change:\s*'📁 文件变化'/);
+});
+
+test('P0-2 / P0-3 / P0-5 / §1.4: WorkspaceCoordinator multi-folder compensation, persistent recovery_required lock across restart, skipped_only honesty, 4-state recording menu, and VmManager/Timeline/Glass invariants (#286)', async () => {
+  // 1. Real-disk WorkspaceCoordinator integration: multi-folder A succeeds + B fails -> reverse rollback A -> compensation failure locks recovery_required across restart
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-p0-workspace-coord-'));
+  fs.chmodSync(tmpRoot, 0o700);
+  try {
+    const fakeHome = path.join(tmpRoot, 'home');
+    const dirA = path.join(fakeHome, 'Work', 'repo-a');
+    const dirB = path.join(fakeHome, 'Work', 'repo-b');
+    const snapsDir = path.join(tmpRoot, 'snaps');
+    const journalPath = path.join(tmpRoot, 'state', 'restore-journal.json');
+    fs.mkdirSync(dirA, { recursive: true });
+    fs.mkdirSync(dirB, { recursive: true });
+    fs.writeFileSync(path.join(dirA, 'a.txt'), 'a-v1', 'utf8');
+    fs.writeFileSync(path.join(dirB, 'b.txt'), 'b-v1', 'utf8');
+
+    const grants = new Map([
+      [
+        'grant-a',
+        {
+          id: 'grant-a',
+          hostPath: dirA,
+          mountName: 'repo-a',
+          mode: 'rw' as 'ro' | 'rw',
+          enabled: true,
+          addedAt: Date.now(),
+        },
+      ],
+      [
+        'grant-b',
+        {
+          id: 'grant-b',
+          hostPath: dirB,
+          mountName: 'repo-b',
+          mode: 'rw' as 'ro' | 'rw',
+          enabled: true,
+          addedAt: Date.now(),
+        },
+      ],
+    ]);
+
+    const tm = new ApfsFolderTimeMachine({
+      snapshotsDir: snapsDir,
+      maxSnapshotsPerGrant: 5,
+      homeDir: fakeHome,
+    });
+
+    let failCompensateA = false;
+    const recoveryChanges: boolean[] = [];
+    const coord = new WorkspaceCoordinator({
+      timeMachine: tm,
+      resolveGrant: (id) => grants.get(id),
+      journalPath,
+      onRecoveryStateChanged: (req) => recoveryChanges.push(req),
+      onBeforeCompensateTarget: (grantId) => {
+        if (failCompensateA && grantId === 'grant-a') {
+          throw new Error('Injected compensation I/O failure on repo-a');
+        }
+      },
+    });
+
+    const snapA1 = await coord.createSnapshot('grant-a', 'v1-a');
+    const snapB1 = await coord.createSnapshot('grant-b', 'v1-b');
+
+    // Mutate both A and B to v2
+    fs.writeFileSync(path.join(dirA, 'a.txt'), 'a-v2-current', 'utf8');
+    fs.writeFileSync(path.join(dirB, 'b.txt'), 'b-v2-current', 'utf8');
+
+    // 1a. Multi-folder partial failure: A restores to v1, B fails -> reverse compensation rolls A back to v2!
+    const rolledBack = await coord.executeRestore({
+      kind: 'timeline_rewind',
+      checkpointId: 'cp_v1',
+      targets: [
+        { grantId: 'grant-a', snapshotId: snapA1.snapshotId, mountName: 'repo-a' },
+        { grantId: 'grant-b', snapshotId: snapB1.snapshotId, mountName: 'repo-b' },
+      ],
+      ineligiblePolicy: 'skip_ineligible',
+      beforeMutateTargetHook: (grantId) => {
+        if (grantId === 'grant-b') {
+          throw new Error('Injected failure on repo-b');
+        }
+      },
+    });
+    assert.equal(rolledBack.ok, false);
+    assert.equal(rolledBack.status, 'rolled_back');
+    assert.equal(rolledBack.recoveryRequired, false);
+    assert.ok(rolledBack.compensatedGrantIds.includes('grant-a'));
+    assert.equal(
+      rolledBack.compensatedGrantIds.at(-1),
+      'grant-a',
+      'Reverse compensation must finish with grant-a in reverse order',
+    );
+    assert.equal(
+      fs.readFileSync(path.join(dirA, 'a.txt'), 'utf8'),
+      'a-v2-current',
+      'Folder A MUST be rolled back cleanly to v2 when Folder B fails',
+    );
+    assert.equal(fs.readFileSync(path.join(dirB, 'b.txt'), 'utf8'), 'b-v2-current');
+
+    // 1b. All targets skipped (disabled + RO) -> status === 'skipped_only', ok === false (NEVER false success!)
+    grants.get('grant-a')!.enabled = false;
+    grants.get('grant-b')!.mode = 'ro';
+    const skippedOnly = await coord.executeRestore({
+      kind: 'timeline_rewind',
+      checkpointId: 'cp_v1',
+      targets: [
+        { grantId: 'grant-a', snapshotId: snapA1.snapshotId, mountName: 'repo-a' },
+        { grantId: 'grant-b', snapshotId: snapB1.snapshotId, mountName: 'repo-b' },
+      ],
+      ineligiblePolicy: 'skip_ineligible',
+    });
+    assert.equal(skippedOnly.ok, false);
+    assert.equal(skippedOnly.status, 'skipped_only');
+    assert.equal(skippedOnly.restoredTargets.length, 0);
+    assert.equal(skippedOnly.skippedTargets.length, 2);
+
+    // Re-enable grants for compensation-failure test
+    grants.get('grant-a')!.enabled = true;
+    grants.get('grant-b')!.mode = 'rw';
+
+    // 1c. Compensation failure -> enters persistent recovery_required in 0o600 journal, survives restart until explicit acknowledgeRecovery()
+    failCompensateA = true;
+    const compFailed = await coord.executeRestore({
+      kind: 'timeline_rewind',
+      checkpointId: 'cp_v1',
+      targets: [
+        { grantId: 'grant-a', snapshotId: snapA1.snapshotId, mountName: 'repo-a' },
+        { grantId: 'grant-b', snapshotId: snapB1.snapshotId, mountName: 'repo-b' },
+      ],
+      ineligiblePolicy: 'skip_ineligible',
+      beforeMutateTargetHook: (grantId) => {
+        if (grantId === 'grant-b') {
+          throw new Error('Injected failure on repo-b (triggering broken compensation)');
+        }
+      },
+    });
+    assert.equal(compFailed.ok, false);
+    assert.equal(compFailed.status, 'recovery_required');
+    assert.equal(compFailed.recoveryRequired, true);
+    assert.equal(coord.isRecoveryRequired(), true);
+    assert.equal(recoveryChanges.at(-1), true);
+    assert.equal(fs.lstatSync(journalPath).mode & 0o777, 0o600);
+
+    // Simulate process restart: new WorkspaceCoordinator reading the same journalPath MUST immediately lock recovery_required!
+    const coordAfterRestart = new WorkspaceCoordinator({
+      timeMachine: tm,
+      resolveGrant: (id) => grants.get(id),
+      journalPath,
+    });
+    assert.equal(
+      coordAfterRestart.isRecoveryRequired(),
+      true,
+      'Startup with persisted recovery_required journal MUST stay locked',
+    );
+    await assert.rejects(
+      () => coordAfterRestart.createSnapshot('grant-a', 'blocked-while-locked'),
+      /recovery_required/i,
+    );
+    const blockedRestore = await coordAfterRestart.executeRestore({
+      kind: 'single_folder',
+      targets: [{ grantId: 'grant-a', snapshotId: snapA1.snapshotId }],
+    });
+    assert.equal(blockedRestore.ok, false);
+    assert.equal(blockedRestore.status, 'recovery_required');
+
+    // Explicit human recovery acknowledgment unlocks cleanly
+    await coordAfterRestart.acknowledgeRecovery({ acknowledgedBy: 'human', reason: 'Verified files' });
+    assert.equal(coordAfterRestart.isRecoveryRequired(), false);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+
+  // 2. P0-5 ⋯ menu defaults to recording OFF and honestly displays pending_stop, unknown, and recoveryRequired
+  const baseMenuCtx = {
+    state: 'running' as const,
+    docked: true,
+    guestConnected: true,
+    guestPermsReady: true,
+    spatialTool: 'none' as const,
+    spatialFenceCount: 0,
+    spatialDirectiveCount: 0,
+    membraneDropCount: 0,
+    activeFolderCount: 1,
+    folderChangedCount: 0,
+  };
+  const findItem = (items: ReturnType<typeof buildVmMoreMenuItems>, action: string) =>
+    items.find((i) => (i.type === 'normal' || i.type === 'checkbox') && i.action === action);
+
+  const defaultMenu = buildVmMoreMenuItems(baseMenuCtx);
+  const defaultRec = findItem(defaultMenu, 'toggle_trajectory_recording');
+  assert.ok(defaultRec && defaultRec.type === 'checkbox' && defaultRec.checked === false);
+  assert.match(defaultRec.label, /录制操作轨迹/);
+
+  const pendingStopMenu = buildVmMoreMenuItems({
+    ...baseMenuCtx,
+    trajectoryRecordingEnabled: false,
+    trajectoryRecordingStatus: 'pending_stop',
+  });
+  const pendingStopRec = findItem(pendingStopMenu, 'toggle_trajectory_recording');
+  assert.ok(
+    pendingStopRec &&
+      pendingStopRec.type === 'checkbox' &&
+      pendingStopRec.checked === false &&
+      pendingStopRec.enabled === false,
+  );
+  assert.match(pendingStopRec.label, /正在确认停止轨迹录制/);
+
+  const unknownMenu = buildVmMoreMenuItems({
+    ...baseMenuCtx,
+    trajectoryRecordingEnabled: false,
+    trajectoryRecordingStatus: 'unknown',
+  });
+  const unknownRec = findItem(unknownMenu, 'toggle_trajectory_recording');
+  assert.ok(unknownRec && unknownRec.type === 'checkbox' && unknownRec.checked === false);
+  assert.match(unknownRec.label, /宿主机已停收，Guest 未确认停录/);
+
+  const recoveryMenu = buildVmMoreMenuItems({
+    ...baseMenuCtx,
+    recoveryRequired: true,
+  });
+  const recTimeline = findItem(recoveryMenu, 'open_timeline');
+  const recCheckpoint = findItem(recoveryMenu, 'create_checkpoint');
+  assert.ok(recTimeline && recTimeline.type === 'normal' && recTimeline.label.includes('需人工恢复核对'));
+  assert.equal(recCheckpoint?.enabled, false, 'create_checkpoint must be disabled while recoveryRequired');
+
+  // 3. Structural invariants across VmManager, Timeline UI, Glass UI, and SeatManager (0 MCP write exposure)
+  const vmMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'vm-manager.ts'), 'utf8');
+  const tlHtml = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'timeline.html'), 'utf8');
+  const tlJs = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'timeline.js'), 'utf8');
+  const tlPreload = fs.readFileSync(
+    path.join(appRoot, 'src', 'main', 'preload', 'timeline-preload.cts'),
+    'utf8',
+  );
+  const glassJs = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.js'), 'utf8');
+  const seatMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'seat-manager.ts'), 'utf8');
+
+  assert.match(vmMgrSrc, /new WorkspaceCoordinator\(/);
+  assert.match(vmMgrSrc, /this\.workspaceCoordinator\.executeRestore\(/);
+  assert.match(vmMgrSrc, /this\.workspaceCoordinator\.acknowledgeRecovery\(/);
+  assert.doesNotMatch(
+    vmMgrSrc,
+    /this\.timeMachine\.restoreSnapshot\(/,
+    'VmManager must route ALL folder restores strictly through WorkspaceCoordinator.executeRestore',
+  );
+  assert.match(vmMgrSrc, /if \(!grant\.enabled\)/);
+  assert.match(vmMgrSrc, /waitForInFlightGuestOps/);
+  assert.match(vmMgrSrc, /AUTO_FILE_CHECKPOINT_MAX_WAIT_MS\s*=\s*15_000/);
+  assert.match(vmMgrSrc, /schedulePostSuppressionRescan\(\)/);
+  assert.match(vmMgrSrc, /timelineBefore\.recordingEnabled === true/);
+  assert.match(vmMgrSrc, /floorAfter\.epoch === floorBefore\.epoch/);
+  assert.match(vmMgrSrc, /floorAfter\.seatInstanceId === floorBefore\.seatInstanceId/);
+  assert.match(vmMgrSrc, /timelineAfter\.workspaceRevision === timelineBefore\.workspaceRevision/);
+  assert.match(vmMgrSrc, /setTrajectoryRecordingStatus\('pending_stop'\)/);
+  assert.match(vmMgrSrc, /case 'acknowledge_recovery':/);
+
+  assert.match(tlHtml, /id="tl-recovery-banner"/);
+  assert.match(tlHtml, /id="btn-ack-recovery"/);
+  assert.match(tlHtml, /aria-pressed="false"[^>]*>⏸ 录制已关/);
+  assert.match(tlJs, /宿主机已停收，Guest 未确认停录/);
+  assert.match(tlJs, /acknowledgeRecovery/);
+  assert.match(tlPreload, /action:\s*'acknowledge_recovery'/);
+  assert.ok(!/innerHTML|outerHTML|insertAdjacentHTML|window\.blur/i.test(tlJs));
+  assert.match(glassJs, /vm\.recoveryRequired/);
+  assert.ok(
+    !/WorkspaceCoordinator|acknowledgeWorkspaceRecovery|acknowledge_recovery|setRecoveryRequired/.test(
+      seatMgrSrc,
+    ),
+    'SeatManager / MCP backend must have ZERO WorkspaceCoordinator or recovery-unlock exposure',
+  );
 });

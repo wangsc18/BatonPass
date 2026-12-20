@@ -96,11 +96,13 @@ SRC_BIN="\${SCRIPT_DIR}/batonpass-guest-agent"
 CERT_SRC="\${SCRIPT_DIR}/${GUEST_CERT_FILENAME}"
 INSTALL_DIR="\${HOME}/Library/Application Support/BatonPassGuest"
 INSTALL_BIN="\${INSTALL_DIR}/batonpass-guest-agent"
+STAGING_BIN="\${INSTALL_BIN}.staging"
 AGENTS_DIR="\${HOME}/Library/LaunchAgents"
 LOGS_DIR="\${HOME}/Library/Logs"
 PLIST_PATH="\${AGENTS_DIR}/dev.batonpass.guest-agent.plist"
 LABEL="dev.batonpass.guest-agent"
 UID_NUM="$(id -u)"
+CERT_SHA1=""
 
 echo ""
 echo "======================================================================"
@@ -113,12 +115,12 @@ if [ ! -f "\${SRC_BIN}" ] || [ -L "\${SRC_BIN}" ]; then
   exit 1
 fi
 
-if [ -L "\${INSTALL_DIR}" ] || [ -L "\${INSTALL_BIN}" ] || [ -L "\${INSTALL_BIN}.tmp" ] || [ -L "\${PLIST_PATH}" ]; then
-  echo "❌ 检测到不安全的符号链接（安装目录/二进制/LaunchAgent plist），已拒绝安装"
+if [ -L "\${INSTALL_DIR}" ] || [ -L "\${INSTALL_BIN}" ] || [ -L "\${STAGING_BIN}" ] || [ -L "\${INSTALL_BIN}.tmp" ] || [ -L "\${PLIST_PATH}" ]; then
+  echo "❌ 检测到不安全的符号链接（安装目录/二进制/暂存文件/LaunchAgent plist），已拒绝安装"
   exit 1
 fi
 
-# 1. If host exported a public persistent codesign certificate, validate (public-only!) and trust for codeSign
+# 1. Validate optional public persistent codesign certificate BEFORE importing or staging
 LOGIN_KC="\${HOME}/Library/Keychains/login.keychain-db"
 if [ ! -f "\${LOGIN_KC}" ]; then
   LOGIN_KC="\${HOME}/Library/Keychains/login.keychain"
@@ -145,23 +147,13 @@ if [ -e "\${CERT_SRC}" ] || [ -L "\${CERT_SRC}" ]; then
     exit 1
   fi
   CERT_SHA1="$(/usr/bin/openssl x509 -in "\${CERT_SRC}" -noout -fingerprint -sha1 2>/dev/null | /usr/bin/sed 's/^.*=//; s/://g' | /usr/bin/tr '[:lower:]' '[:upper:]' || true)"
-  KC_CERTS="$(/usr/bin/security find-certificate -a -Z "\${LOGIN_KC}" 2>/dev/null || true)"
-  CERT_ALREADY_TRUSTED=0
-  if [ "\${#CERT_SHA1}" -eq 40 ] && printf '%s\\n' "\${KC_CERTS}" | /usr/bin/grep -Fi "SHA-1 hash: \${CERT_SHA1}" >/dev/null 2>&1; then
-    if /usr/bin/security verify-cert -L -q -p codeSign -c "\${CERT_SRC}" >/dev/null 2>&1; then
-      CERT_ALREADY_TRUSTED=1
-    fi
-  fi
-  if [ "\${CERT_ALREADY_TRUSTED}" -eq 1 ]; then
-    echo "🔐 持久代码签名公钥证书已在钥匙串中受信任（SHA-1: \${CERT_SHA1}），跳过重复导入。"
-  else
-    echo "🔐 正在导入并信任本地代码签名公钥证书（仅公钥，首次可能需要输入虚拟 macOS 登录密码）..."
-    /usr/bin/security add-trusted-cert -p codeSign -r trustRoot -k "\${LOGIN_KC}" "\${CERT_SRC}"
-    echo "✅ 公钥证书已受信任（SHA-1: \${CERT_SHA1}）。"
+  if [ "\${#CERT_SHA1}" -ne 40 ]; then
+    echo "❌ 无法提取有效的 40 位公钥证书 SHA-1：\${CERT_SRC}"
+    exit 1
   fi
 fi
 
-# 2. Inspect existing vs incoming Designated Requirement BEFORE replacing the binary
+# 2. Stage incoming binary to .staging FIRST and inspect DR/Identifier BEFORE replacing anything
 extract_designated_req() {
   local target="$1"
   if [ ! -f "\${target}" ] || [ -L "\${target}" ]; then
@@ -175,8 +167,126 @@ extract_designated_req() {
   printf '%s\\n' "\${raw}" | /usr/bin/awk '/^(#[[:space:]]*)?designated => /{if (!found) { sub(/^(#[[:space:]]*)?designated => /,""); print; found=1 }}' || true
 }
 
+preverify_staged_guest_binary_before_trust() {
+  local bin_path="$1"
+  local expected_label="$2"
+  local is_persistent="$3"
+  local expected_cert_sha1="$4"
+  local designated_req="$5"
+
+  if [ ! -f "\${bin_path}" ] || [ -L "\${bin_path}" ]; then
+    echo "❌ 预检失败：目标不是常规文件：\${bin_path}"
+    return 1
+  fi
+
+  local id_out
+  id_out="$(/usr/bin/codesign -dv -- "\${bin_path}" 2>&1 | /usr/bin/awk '/^Identifier=/{sub(/^Identifier=/,""); print}' || true)"
+  if [ "\${id_out}" != "\${expected_label}" ]; then
+    echo "❌ 预检失败：Identifier 不匹配（期望 \${expected_label}，实际 \${id_out:-<empty>}），未改动钥匙串或旧版程序"
+    return 1
+  fi
+
+  if [ "\${#expected_cert_sha1}" -eq 40 ] && [ "\${is_persistent}" -ne 1 ]; then
+    echo "❌ 预检失败：目录包含持久公钥证书但暂存二进制非持久签名，已拒绝降级安装（未改动钥匙串或旧版程序）"
+    return 1
+  fi
+  if [ "\${is_persistent}" -eq 1 ] && [ "\${#expected_cert_sha1}" -ne 40 ]; then
+    echo "❌ 预检失败：持久签名二进制缺少配套公钥证书 SHA-1，已中止安装（未改动钥匙串或旧版程序）"
+    return 1
+  fi
+
+  if [ "\${is_persistent}" -eq 1 ]; then
+    local matched_binding=0
+    local dr_leaf_sha1=""
+    dr_leaf_sha1="$(printf '%s\\n' "\${designated_req}" | /usr/bin/sed -nE 's/.*certificate leaf[[:space:]]*=[[:space:]]*H"([0-9A-Fa-f]{40})".*/\\1/p' | /usr/bin/tr '[:lower:]' '[:upper:]' || true)"
+    if [ -n "\${dr_leaf_sha1}" ]; then
+      if [ "\${dr_leaf_sha1}" != "\${expected_cert_sha1}" ]; then
+        echo "❌ 预检失败：暂存二进制指定要求中的叶证书 SHA-1（\${dr_leaf_sha1}）与公钥证书（\${expected_cert_sha1}）不一致，未改动钥匙串或旧版程序！"
+        return 1
+      fi
+      matched_binding=1
+    fi
+
+    local ext_dir
+    ext_dir="$(/usr/bin/mktemp -d "\${TMPDIR:-/tmp}/batonpass-cert-precheck.XXXXXX")"
+    /usr/bin/codesign -d --extract-certificates="\${ext_dir}/c" -- "\${bin_path}" >/dev/null 2>&1 || true
+    if [ -f "\${ext_dir}/c0" ]; then
+      local embedded_sha1=""
+      embedded_sha1="$(/usr/bin/openssl x509 -inform DER -in "\${ext_dir}/c0" -noout -fingerprint -sha1 2>/dev/null | /usr/bin/sed 's/^.*=//; s/://g' | /usr/bin/tr '[:lower:]' '[:upper:]' || true)"
+      rm -rf "\${ext_dir}"
+      if [ "\${embedded_sha1}" != "\${expected_cert_sha1}" ]; then
+        echo "❌ 预检失败：暂存二进制内嵌签名叶证书 SHA-1（\${embedded_sha1:-<empty>}）与公钥证书（\${expected_cert_sha1}）不一致，未改动钥匙串或旧版程序！"
+        return 1
+      fi
+      matched_binding=1
+    else
+      rm -rf "\${ext_dir}"
+    fi
+
+    if [ "\${matched_binding}" -ne 1 ]; then
+      echo "❌ 预检失败：无法在信任证书前证实暂存二进制绑定到目标公钥证书（\${expected_cert_sha1}），已中止安装并保留旧版！"
+      return 1
+    fi
+  fi
+  return 0
+}
+
+verify_staged_guest_binary() {
+  local bin_path="$1"
+  local expected_label="$2"
+  local is_persistent="$3"
+  local expected_cert_sha1="$4"
+
+  if [ ! -f "\${bin_path}" ] || [ -L "\${bin_path}" ]; then
+    echo "❌ 暂存校验失败：目标不是常规文件：\${bin_path}"
+    return 1
+  fi
+
+  local id_out
+  id_out="$(/usr/bin/codesign -dv -- "\${bin_path}" 2>&1 | /usr/bin/awk '/^Identifier=/{sub(/^Identifier=/,""); print}' || true)"
+  if [ "\${id_out}" != "\${expected_label}" ]; then
+    echo "❌ 暂存校验失败：Identifier 不匹配（期望 \${expected_label}，实际 \${id_out:-<empty>}）"
+    return 1
+  fi
+
+  # Prevent silent downgrade from persistent cert to ad-hoc when BatonPassLocalDev.cer is present
+  if [ "\${#expected_cert_sha1}" -eq 40 ] && [ "\${is_persistent}" -ne 1 ]; then
+    echo "❌ 暂存校验失败：存在持久公钥证书但安装包为非持久签名，已拒绝降级安装"
+    return 1
+  fi
+
+  if [ "\${is_persistent}" -eq 1 ]; then
+    if [ "\${#expected_cert_sha1}" -ne 40 ]; then
+      echo "❌ 暂存校验失败：持久签名二进制缺少配套公钥证书 SHA-1，已拒绝安装"
+      return 1
+    fi
+    if ! /usr/bin/codesign --verify --strict -R "=identifier \\"\${expected_label}\\" and certificate leaf = H\\"\${expected_cert_sha1}\\"" -- "\${bin_path}" >/dev/null 2>&1; then
+      echo "❌ 暂存校验失败：持久代码签名严格验签、Identifier 或签名证书 SHA-1（\${expected_cert_sha1}）不匹配，已保留原安装版本未作改动！"
+      return 1
+    fi
+  else
+    if ! /usr/bin/codesign --verify --strict -R "=identifier \\"\${expected_label}\\"" -- "\${bin_path}" >/dev/null 2>&1; then
+      echo "❌ 暂存校验失败：签名完整性或 Identifier 校验未通过，已保留原安装版本未作改动！"
+      return 1
+    fi
+  fi
+  return 0
+}
+
+mkdir -p "\${INSTALL_DIR}" "\${AGENTS_DIR}" "\${LOGS_DIR}"
+chmod 700 "\${INSTALL_DIR}"
+
+cleanup_staging() {
+  rm -f "\${STAGING_BIN}" 2>/dev/null || true
+}
+trap cleanup_staging EXIT
+
+rm -f "\${STAGING_BIN}"
+cp -f "\${SRC_BIN}" "\${STAGING_BIN}"
+chmod 755 "\${STAGING_BIN}"
+
 OLD_REQ="$(extract_designated_req "\${INSTALL_BIN}")"
-NEW_REQ="$(extract_designated_req "\${SRC_BIN}")"
+NEW_REQ="$(extract_designated_req "\${STAGING_BIN}")"
 
 OLD_IS_PERSISTENT=0
 OLD_IS_ADHOC=0
@@ -191,21 +301,45 @@ case "\${NEW_REQ}" in
   *"certificate leaf"*|*"certificate root"*) NEW_IS_PERSISTENT=1 ;;
 esac
 
-mkdir -p "\${INSTALL_DIR}" "\${AGENTS_DIR}" "\${LOGS_DIR}"
-chmod 700 "\${INSTALL_DIR}"
-
-cp -f "\${SRC_BIN}" "\${INSTALL_BIN}.tmp"
-chmod 755 "\${INSTALL_BIN}.tmp"
-mv -f "\${INSTALL_BIN}.tmp" "\${INSTALL_BIN}"
-
-# Preserve persistent certificate signature intact; only apply local ad-hoc re-sign when binary is ad-hoc/unsigned
-if [ "\${NEW_IS_PERSISTENT}" -eq 1 ]; then
-  if ! /usr/bin/codesign --verify --strict -- "\${INSTALL_BIN}" >/dev/null 2>&1; then
-    echo "⚠️ 警告：持久代码签名校验未通过（可能尚未信任 \${CERT_SRC}），TCC 权限可能无法跨更新保留。"
-  fi
-elif command -v codesign >/dev/null 2>&1; then
-  /usr/bin/codesign --force --sign - --identifier "\${LABEL}" -- "\${INSTALL_BIN}" >/dev/null 2>&1 || true
+# Fail-closed pre-verification BEFORE touching login Keychain trust settings!
+if ! preverify_staged_guest_binary_before_trust "\${STAGING_BIN}" "\${LABEL}" "\${NEW_IS_PERSISTENT}" "\${CERT_SHA1}" "\${NEW_REQ}"; then
+  rm -f "\${STAGING_BIN}"
+  exit 1
 fi
+
+# 3. Trust public persistent certificate (if present & not yet trusted) ONLY after pre-check passed
+CERT_TRUSTED_THIS_RUN=0
+if [ "\${#CERT_SHA1}" -eq 40 ]; then
+  KC_CERTS="$(/usr/bin/security find-certificate -a -Z "\${LOGIN_KC}" 2>/dev/null || true)"
+  CERT_ALREADY_TRUSTED=0
+  if printf '%s\\n' "\${KC_CERTS}" | /usr/bin/grep -Fi "SHA-1 hash: \${CERT_SHA1}" >/dev/null 2>&1; then
+    if /usr/bin/security verify-cert -L -q -p codeSign -c "\${CERT_SRC}" >/dev/null 2>&1; then
+      CERT_ALREADY_TRUSTED=1
+    fi
+  fi
+  if [ "\${CERT_ALREADY_TRUSTED}" -eq 1 ]; then
+    echo "🔐 持久代码签名公钥证书已在钥匙串中受信任（SHA-1: \${CERT_SHA1}），跳过重复导入。"
+  else
+    echo "🔐 正在导入并信任本地代码签名公钥证书（仅公钥，首次可能需要输入虚拟 macOS 登录密码）..."
+    /usr/bin/security add-trusted-cert -p codeSign -r trustRoot -k "\${LOGIN_KC}" "\${CERT_SRC}"
+    CERT_TRUSTED_THIS_RUN=1
+    echo "✅ 公钥证书已受信任（SHA-1: \${CERT_SHA1}）。"
+  fi
+fi
+
+# 4. Strictly verify staged binary (full Mach-O integrity + Identifier + cert leaf SHA-1) BEFORE swap!
+if ! verify_staged_guest_binary "\${STAGING_BIN}" "\${LABEL}" "\${NEW_IS_PERSISTENT}" "\${CERT_SHA1}"; then
+  if [ "\${CERT_TRUSTED_THIS_RUN}" -eq 1 ] && [ "\${#CERT_SHA1}" -eq 40 ]; then
+    echo "↩️ 正在回滚本次新增的证书信任设置（SHA-1: \${CERT_SHA1}）..."
+    /usr/bin/security remove-trusted-cert "\${CERT_SRC}" >/dev/null 2>&1 || true
+    /usr/bin/security delete-certificate -Z "\${CERT_SHA1}" "\${LOGIN_KC}" >/dev/null 2>&1 || true
+  fi
+  rm -f "\${STAGING_BIN}"
+  exit 1
+fi
+
+# 5. All signature, identifier, and certificate SHA-1 checks passed -> atomic swap!
+mv -f "\${STAGING_BIN}" "\${INSTALL_BIN}"
 
 cat > "\${PLIST_PATH}" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

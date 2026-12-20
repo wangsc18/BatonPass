@@ -15,13 +15,13 @@ BatonPass 为外部 AI Agent（通过标准 MCP 协议）提供一组轻量级�
   - **Open-Web（默认）**：任意公网 HTTP(S) 站点开箱即用；独立 `utilityProcess` L4 代理（强制公网 DNS 443/80，拦截所有 IP 字面量、私网/回环、云元数据、`198.18/15`、本地代理端口与 `deniedHosts`）+ L7 跨站写/WebSocket/高熵 GET 外泄拦截 + **Stage A 通用点击前审批**（覆盖 `click`/`click_selector`/`drag`/`press_key` 与反 TOCTOU 复探针）+ 站点包精细 HOLD（GitHub / Notion / Figma）。
   - **Strict Airlock（严格白名单）**：仅放行白名单站点及经人类在顶部可信栏显式授权的会话域名，可通过菜单栏一键切换并安全重启。
 - **底部 Dock + 顶部菜单栏双入口 & 零配置 MCP 自动发现**：打包为热联版 `/Applications/BatonPass.app`（底部 Dock 图标与顶部菜单栏并存，点 Dock 图标即可唤回玻璃窗，待审批时菜单栏显示 `⛨` 角标）；暴露标准 **15 工具** MCP stdio 桥接（10 个 Web 座席工具 + 5 个隔离 macOS 座席 `vm.*` 工具），自动发现 `~/.batonpass/live.json`（`0600` + 非 symlink/属主/UDS 校验），重启 App 后外部 Agent 无需重连。
-- **隔离虚拟 macOS 座席 + 可视化 GUI Agent / CUA 协作 + 悬停软刹车 & 聚光灯微审批**：基于 Apple 原生 `Virtualization.framework`（零第三方虚拟机软件、本机自动编译签名），提供**面向任意 Apple Silicon Mac 的一键自动检测与部署**（自动适配本机芯片/macOS 版本/CPU/内存/本机或外置 APFS 盘，自动断点续传官方匹配 IPSW 并在安装后删除临时镜像）；内置原生 **`AF_VSOCK`（端口 `52910`，零 SSH/零网卡暴露）+ 独立 Swift Guest Agent**（通过只读 VirtioFS `BatonPass Tools` 一键双击安装），让外部 MCP Agent 与 CUA / GUI Agent（OpenAI CUA / Anthropic Computer Use / UI-TARS / Qwen-VL 等）安全截屏、读脱敏 `AX` 树、平滑操控键鼠、打开应用与执行命令：
+- **隔离虚拟 macOS 座席 + 可视化 GUI Agent / CUA 协作 + 悬停软刹车 & 聚光灯微审批**：基于 Apple 原生 `Virtualization.framework`（零第三方虚拟机软件、本机自动编译签名），提供**面向任意 Apple Silicon Mac 的一键自动检测与部署**（自动适配本机芯片/macOS 版本/CPU/内存/本机或外置 APFS 盘，自动断点续传官方匹配 IPSW 并在安装后删除临时镜像）；控制通道使用原生 **`AF_VSOCK`（端口 `52910`，不依赖 SSH/TCP 控制端口）+ 独立 Swift Guest Agent**（通过只读 VirtioFS `BatonPass Tools` 一键双击安装），让外部 MCP Agent 与 CUA / GUI Agent（OpenAI CUA / Anthropic Computer Use / UI-TARS / Qwen-VL 等）安全截屏、读脱敏 `AX` 树、平滑操控键鼠、打开应用与执行命令：
   - **60fps 透明视觉叠加层 + 悬停软刹车 + 穿玻璃直点接管**：在宿主机透明层绘制青色 Agent 光标、拖尾、点击波纹、拖拽虚线与 200ms 点击前虚线幽灵预告（不进入 Guest `ScreenCaptureKit` 截屏，零视觉模型污染）；**鼠标滑入虚拟画面自动触发靛蓝悬停软刹车**（移开 0.5s 自动继续），**直接点击或滚动画面首击零丢失同步抢权接管**；
   - **原生 macOS Stage A 点击门控 + 聚光灯微审批 + 语义级交还增量**：点击前 `<5ms` 通过 `guest.probe_point` 探测原生 `AX` 控件，命中「发送 / 付款 / 删除 / 授权 / 密码域 / 系统安全弹窗」自动用聚光灯挖空照亮目标按钮并弹出带 **`✋ 我来操作`** 的可信审批卡；交还时自动生成脱敏语义 `textChanges` 与 `pinnedHumanEdits` 防覆盖提示；
   - **玻璃层空间圈画指挥（Sketch-to-Steer）& 可视化电子围栏（Visual Geofence）**：无需抢焦点，在虚拟 macOS 画面上点击顶栏 **`🎯 指引`** 或直接**按住 `Option (⌥)` + 拖拽/点击**即可画框并就地输入短批注，将精确坐标 + 框内脱敏原生 `AX` 控件列表 + 人类指示作为高优先级 Steering 信号注入运行中的 CUA / MCP Agent；一键绘制 **`🚧 绿区`（仅限此区操作）** 或 **`⛔ 红区`（禁触区）** 持久渲染在宿主机玻璃层（0 污染截屏），由宿主机主进程在 `AF_VSOCK` 前确定性硬拦截越界点击与横穿红区拖拽（瞬闪红色盾牌波纹 `⛔ 电子围栏拦截`），100% 仅人类可画可清、零 MCP 写暴露；
-  - **可渗透半透膜（双向穿玻璃文件流 + 活文件防撞协编）**：直接将宿主机桌面/访达里的文件或文件夹拖到虚拟 macOS 玻璃窗上（或经顶栏原生 **`⋯`** 二级菜单点 **`📥 投喂`**）→ 边缘亮起翡翠绿虚线投放缝，松手以原生 `clonefile(2)` 写时复制（**宿主机原件 0 风险、`<2ms` 零额外空间**）投入隔离的 `BatonPass Inbox` 并随开机挂载至 `/Volumes/My Shared Files/BatonPass Inbox`（严格拦截 `~/.ssh`/`.env`/密钥/symlink，0 宿主机路径泄漏）；**反向穿玻璃拖出**：在虚拟 macOS 访达/桌面按住拖着文件一越过玻璃窗边缘，宿主机即经 `AF_VSOCK` + 原生 `NSFilePromiseProvider` 无缝接力成宿主机原生拖拽流，一路直拖至宿主机桌面、访达、微信或 Chrome 松手落盘（100% 人类手势触发、0 MCP 暴露、`O_NOFOLLOW` + 128 MiB 上限）；你在宿主机原生 VS Code / Word / Excel 编辑共享目录文件时，系统实时识别编辑器锁文件（`~$*`/`.~lock.*`/`.swp`）与保存窗口并亮出 **`✏️ 协编避让`**，在 `AF_VSOCK` 前确定性拦截 Agent 覆盖（`COEDIT_CONFLICT`），保存后自动推送脱敏行级 Diff 给 Agent 接力处理；
-  - **统一语义操作轨迹引擎（Show-Don't-Tell 单次示范 + 黑盒 CUA 捕获）与文件变化驱动时间轴 / 同步记忆倒带**：Guest 端独立线程挂 `.listenOnly` 被动事件观察器 + `<3ms` `AX` 控件语义归因（**铁壁零密码长度致盲**：普通打字零明文仅聚合 `charCount`，敏感 App / 密码框连 `charCount` 也清零且零快捷键/零 `kAXValue`；有界环形缓冲 `200` 步 / `16` 个检查点），既能在人类接管示范并点击【交还】后自动把脱敏步骤（`demonstration`）注入 `VmHumanDelta` 实现「手把手教一次、AI 照着做」，也能被动捕获虚拟机内黑盒 CUA（如 ChatGPT Skydive）的操作轨迹并一键导出脱敏 JSONL；**自动检查点由共享目录真实文件增删改驱动**（自动过滤 `.DS_Store`/编辑器锁文件，只读命令零冗余打点，黑盒 Skydive 经 GUI 改文件也会自动留点），经顶栏 **`⋯`** 打开独立浮动 **`🕒 操作时间轴与倒带`** 窗口，拖动检查点滑块即可回看缩略图与步进语义，点 **「↺ 回到此处并让 AI 换思路」** 瞬间用原生 APFS `clonefile(2)` 还原全部可写共享目录（自动保留 `.git/` 与撤销快照），同时在 `AF_VSOCK` 前以 `REWIND_DIRECTIVE_PENDING` 硬锁定 Agent 直到其通过 `ackRewindId` 确认回退后的新工作区与你的新思路（彻底杜绝「文件回去了但 AI 记忆脑裂」）；
-  - **轻量迷你全览浮窗与运行时运维**：支持一键收起为 `380×240` 迷你全览浮窗监控进展，支持运行中**零重启热增删共享文件夹**、无损扩容与 UEFI GPT 恢复分区尾迁、以及原生 POSIX `clonefile(2)` 毫秒级快照。
+  - **可渗透半透膜（双向穿玻璃文件流 + 活文件防撞协编）**：直接将宿主机桌面/访达里的文件或文件夹拖到虚拟 macOS 玻璃窗上（或经顶栏原生 **`⋯`** 二级菜单点 **`📥 投喂`**）→ 边缘亮起翡翠绿虚线投放缝，松手在同卷未挂载的私有暂存区完成 APFS `clonefile(2)` 写时复制 + fail-closed 敏感项清洗与复核（严拒 `~/.ssh`/`.env`/密钥/symlink，宿主机原件 0 风险），全检通过后才原子发布至 `BatonPass Inbox`（`/Volumes/My Shared Files/BatonPass Inbox`，0 宿主机路径泄漏）；**反向穿玻璃拖出**：在虚拟 macOS 访达/桌面按住拖着文件一越过玻璃窗边缘，宿主机即经 `AF_VSOCK` + 原生 `NSFilePromiseProvider` 无缝接力成宿主机原生拖拽流，一路直拖至宿主机桌面、访达、微信或 Chrome 松手落盘（100% 人类手势触发、0 MCP 暴露、`O_NOFOLLOW` + 128 MiB 上限）；你在宿主机原生 VS Code / Word / Excel 编辑共享目录文件时，系统实时识别编辑器锁文件（`~$*`/`.~lock.*`/`.swp`）与保存窗口并亮出 **`✏️ 协编避让`**，在 `AF_VSOCK` 前拦截受管 Agent 覆盖（`COEDIT_CONFLICT`），保存后推送脱敏行级 Diff；
+  - **统一语义操作轨迹引擎（默认关闭、显式开启）与文件变化驱动时间轴 / 同步恢复指令**：Guest 端独立线程挂 `.listenOnly` 被动事件观察器 + AX 控件语义归因（**默认关闭**，显式开启后采用 `allowed / sensitive / unknown` 三态 fail-closed 致盲——普通打字零明文，敏感 App / 密码框 / 未知 AX 焦点一律归零 `charCount` 且零快捷键/零 `kAXValue`；停录校验 Guest 回执并诚实报告状态；有界环形缓冲 `200` 步 / `16` 检查点），支持人类交还 1-Shot 脱敏示范注入 `VmHumanDelta` 与 JSONL 导出；**自动检查点由共享目录真实文件内容增删改驱动**（自动过滤 `.DS_Store`/编辑器锁文件，只读命令 0 冗余打点，覆盖黑盒 GUI 改文件），经顶栏 **`⋯`** 打开独立浮动 **`🕒 操作时间轴与倒带`** 窗口，通过统一 `WorkspaceCoordinator` 事务日志调用 APFS `clonefile(2)` 写时复制快照还原授权共享目录文件内容（实测 256 个小文件完整建点中位数 ~24 ms、内容比对 ~36 ms；自动保留 `.git/`、遇并发漂移 fail-closed、多目录失败自动逆序补偿），并向受管外部 Agent 发出 `REWIND_DIRECTIVE_PENDING` 锁定写入直至其重新观察并通过 `ackRewindId` 确认新工作区代次与人类新思路；
+  - **轻量迷你全览浮窗与运行时运维**：支持一键收起为 `380×240` 迷你全览浮窗监控进展，支持运行中**零重启热增删共享文件夹**、无损扩容与 UEFI GPT 恢复分区尾迁、以及原生 APFS CoW 目录快照。
 
 ---
 
@@ -159,16 +159,17 @@ npm run test:sockets
 
 在部署或共享给团队使用时，请明确以下安全边界：
 
-1. **Web 座席 ≠ 完整 VM 隔离**：BatonPass 的浏览器座席基于 Chromium 沙箱 + 独立内存分区 + L4/L7 代理气闸，适合隔离网页交互与人工审批；它不能替代 OS 级虚拟机或容器隔离。
-2. **外部 Agent 自身宿主机工具不受座席气闸限制**：若你为同一个 LLM 同时挂载了宿主机 Shell / 文件系统 / 网络请求工具，这些工具绕过 BatonPass 座席策略；请按最小权限配置外部 Agent 工具集。
-3. **零 `approve` MCP 工具**：MCP 协议仅暴露 15 个观测/操控/移交工具（10 个 Web + 5 个虚拟 macOS），审批确认（`batonpass:commit:decision`）只能由人类点击受信任的完整 Commit Card 完成（Mini-HUD 同样不提供审批按钮）；文件夹授权、宿主机剪贴板发送与 VM 生命周期管理均 100% 不向 MCP 暴露。
-4. **Stage A 已知残留边界**：跨域 `<iframe>` 内部控件受浏览器同源策略限制无法由顶层 Stage A 探针穿透，但其向第三方域发起的写请求仍由 Open-Web L7 跨站写拦截阻断；若配置了远程 HTTP/SOCKS5H 上游代理，实际 DNS 解析发生在远端代理侧（L4 在建连前已完成主机名/端口/IP/`deniedHosts` 红线拦截）。
+1. **Web 座席 ≠ 完整 VM 隔离**：BatonPass 的浏览器座席基于 Chromium 沙箱 + 独立内存分区 + L4/L7 代理气闸，适合隔离网页交互与人工审批；它不能替代 OS 级虚拟机隔离。
+2. **VM 网络与黑盒边界**：虚拟 macOS 控制通道走 `AF_VSOCK`（不依赖 SSH/TCP），但 VM 默认挂载 Apple `VZNATNetworkDeviceAttachment` 以供访客联网，**Web L4/L7 气闸不拦截 VM 内部出站流量**；虚拟机内未走 BatonPass MCP 的黑盒应用也不受宿主机 `vm.act` 指针围栏硬拦截。
+3. **倒带与录制范围**：APFS 时间轴倒带仅恢复已授权的可写共享目录文件内容并向受管客户端发出新工作区代次指令，**不回滚**虚拟机系统盘、App 内存、已发远端请求或黑盒模型私有上下文；被动轨迹录制默认关闭，开启后对敏感或未知 AX 焦点执行 fail-closed 致盲。
+4. **外部 Agent 自身宿主机工具不受座席气闸限制**：若你为同一个 LLM 同时挂载了宿主机 Shell / 文件系统 / 网络请求工具，这些工具绕过 BatonPass 座席策略；请按最小权限配置外部 Agent 工具集。
+5. **零 `approve` MCP 工具**：MCP 协议仅暴露 15 个观测/操控/移交工具（10 个 Web + 5 个虚拟 macOS），审批确认（`batonpass:commit:decision`）只能由人类点击受信任的完整 Commit Card 完成；文件夹授权、宿主机剪贴板、围栏写、文件投喂/拖出、时间轴倒带与 VM 生命周期均 100% 不向 MCP 暴露。详见 [SECURITY.md](SECURITY.md)。
 
 ---
 
 ## 文档导航
 
-- **工程与架构**：[工程实施计划](docs/engineering/ENGINEERING_PLAN.md) · [Phase 1 架构评审](docs/engineering/PHASE_1_REVIEW.md) · [Phase 1 验收核查清单](docs/engineering/m0/phase-1-review-checks.md)
-- **M0 实测报告**：[宿主壳 M0 实测](docs/engineering/m0/shell-m0-report.md) · [气闸与 Cookie 隔离报告](docs/engineering/m0/airlock-cookies-report.md)
+- **安全与评审**：[安全模型与政策 (SECURITY.md)](SECURITY.md) · [Phase 2 深度评审](docs/engineering/PHASE_2_REVIEW.md) · [Phase 1 架构评审](docs/engineering/PHASE_1_REVIEW.md) · [系统现状审阅包](BATONPASS_REVIEW_PACK.md)
+- **工程与基准**：[工程实施计划](docs/engineering/ENGINEERING_PLAN.md) · [宿主壳 M0 实测](docs/engineering/m0/shell-m0-report.md) · [气闸与 Cookie 隔离报告](docs/engineering/m0/airlock-cookies-report.md)
 - **专题调研**：[宿主机壳与 Web 座席](docs/engineering/research/shell-arch.md) · [安全边界与状态同步](docs/engineering/research/safety-state.md) · [Linux 虚拟座席调研](docs/engineering/research/linux-seat.md) · [macOS 座席安全分析](docs/engineering/research/mac-seat-safety.md) · [跨平台可移植性](docs/engineering/research/portability.md)
 - **贡献与许可**：[贡献指南](CONTRIBUTING.md) · [MIT License](LICENSE)

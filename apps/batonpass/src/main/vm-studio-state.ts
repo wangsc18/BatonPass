@@ -1655,7 +1655,9 @@ export interface VmMoreMenuBuildContext {
   timelineStepCount?: number;
   timelineCheckpointCount?: number;
   trajectoryRecordingEnabled?: boolean;
+  trajectoryRecordingStatus?: 'off' | 'on' | 'pending_stop' | 'unknown';
   hasPendingRewind?: boolean;
+  recoveryRequired?: boolean;
 }
 
 /**
@@ -1672,14 +1674,28 @@ export function buildVmMoreMenuItems(ctx: VmMoreMenuBuildContext): VmMoreMenuIte
   const dropCount = Math.max(0, Math.floor(ctx.membraneDropCount));
   const stepCount = Math.max(0, Math.floor(ctx.timelineStepCount ?? 0));
   const checkpointCount = Math.max(0, Math.floor(ctx.timelineCheckpointCount ?? 0));
-  const recordingEnabled = ctx.trajectoryRecordingEnabled !== false;
+  const recordingEnabled = Boolean(ctx.trajectoryRecordingEnabled);
+  const recordingStatus =
+    ctx.trajectoryRecordingStatus ?? (recordingEnabled ? 'on' : 'off');
   const hasPendingRewind = Boolean(ctx.hasPendingRewind);
+  const recoveryRequired = Boolean(ctx.recoveryRequired);
 
   const timelineStats =
     stepCount > 0 || checkpointCount > 0 ? ` (${stepCount} 步 · ${checkpointCount} 检查点)` : '';
-  const timelineOpenLabel = hasPendingRewind
-    ? `🕒 打开操作时间轴与倒带…（待确认）`
-    : `🕒 打开操作时间轴与倒带…${timelineStats}`;
+  const timelineOpenLabel = recoveryRequired
+    ? '⛔ 打开操作时间轴与倒带…（需人工恢复核对）'
+    : hasPendingRewind
+      ? '🕒 打开操作时间轴与倒带…（待确认）'
+      : `🕒 打开操作时间轴与倒带…${timelineStats}`;
+
+  const recordingLabel =
+    recordingStatus === 'pending_stop'
+      ? '⏳ 正在确认停止轨迹录制…'
+      : recordingStatus === 'unknown'
+        ? recordingEnabled
+          ? '⚠️ 录制操作轨迹（Guest 未确认）'
+          : '⚠️ 宿主机已停收，Guest 未确认停录'
+        : '⏺ 录制操作轨迹（人类示范 / CUA）';
 
   const guestGuideLabel = !ctx.guestConnected
     ? '⚪ 安装 Guest Agent 指引…'
@@ -1700,13 +1716,13 @@ export function buildVmMoreMenuItems(ctx: VmMoreMenuBuildContext): VmMoreMenuIte
       type: 'normal',
       label: '📸 立即记录检查点',
       action: 'create_checkpoint',
-      enabled: isRunningOrPaused,
+      enabled: isRunningOrPaused && !recoveryRequired,
     },
     {
       type: 'checkbox',
-      label: '⏺ 录制操作轨迹（人类示范 / CUA）',
+      label: recordingLabel,
       action: 'toggle_trajectory_recording',
-      enabled: true,
+      enabled: recordingStatus !== 'pending_stop',
       checked: recordingEnabled,
     },
     {

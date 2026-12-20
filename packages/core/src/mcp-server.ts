@@ -302,6 +302,7 @@ const VmActParamsSchema = z
   .object({
     seatInstanceId: z.string().min(1).max(128).optional(),
     epoch: z.number().int().min(1),
+    workspaceRevision: z.number().int().min(0).optional(),
     idempotencyKey: z.string().min(1).max(128),
     action: VmActActionSchema,
     ackDirectiveIds: VmAckIdsSchema.optional(),
@@ -313,6 +314,7 @@ const VmExecParamsSchema = z
   .object({
     seatInstanceId: z.string().min(1).max(128).optional(),
     epoch: z.number().int().min(1),
+    workspaceRevision: z.number().int().min(0).optional(),
     idempotencyKey: z.string().min(1).max(128),
     command: NoNulString(1, 8192),
     cwd: NoNulString(1, 1024).optional(),
@@ -1055,6 +1057,7 @@ export function createBatonPassMcpServer(client: BatonPassIpcClient): McpServer 
     {
       seatInstanceId: z.string().min(1).max(128).optional(),
       epoch: z.number().int().min(1),
+      workspaceRevision: z.number().int().min(0).optional(),
       idempotencyKey: z.string().min(1).max(128),
       action: VmActActionSchema,
       ackDirectiveIds: VmAckIdsSchema.optional(),
@@ -1072,6 +1075,7 @@ export function createBatonPassMcpServer(client: BatonPassIpcClient): McpServer 
     {
       seatInstanceId: z.string().min(1).max(128).optional(),
       epoch: z.number().int().min(1),
+      workspaceRevision: z.number().int().min(0).optional(),
       idempotencyKey: z.string().min(1).max(128),
       command: NoNulString(1, 8192),
       cwd: NoNulString(1, 1024).optional(),

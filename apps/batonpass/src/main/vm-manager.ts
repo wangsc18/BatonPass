@@ -31,6 +31,7 @@ import type {
   VmStatusSnapshot,
   VmTimelineCheckpoint,
   VmTimelineCheckpointTrigger,
+  VmTrajectoryRecordingStatus,
   VmWindowMode,
 } from '@batonpass/protocol';
 import {
@@ -47,8 +48,10 @@ import {
   resolveMembraneInboxDir,
   SharedFolderChangeRadar,
   VmDiskSnapshotManager,
+  WorkspaceCoordinator,
   type FolderHandoffBuildInput,
   type RawGuestTrajectoryEvent,
+  type WorkspaceRestoreResult,
 } from '@batonpass/core';
 import { BATONPASS_UI_ORIGIN } from './protocol-scheme.js';
 import type {
@@ -110,8 +113,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_VM_ID = 'default-macos';
 const DEFAULT_VM_NAME = 'BatonPass Isolated macOS';
 const AUTO_FILE_CHECKPOINT_DEBOUNCE_MS = 3_000;
+const AUTO_FILE_CHECKPOINT_MAX_WAIT_MS = 15_000;
 const AGENT_EXEC_DIRTY_CHECK_DELAY_MS = 450;
 const REWIND_FSEVENT_SUPPRESS_MS = 2_500;
+const GUEST_WRITER_QUIESCE_TIMEOUT_MS = 3_000;
 
 export interface VmLastDiskExpandInfo {
   previousGb: number;
@@ -218,6 +223,7 @@ export class VmManager {
   private readonly binaries: VmBinaryPaths;
   private readonly folderStore: FolderGrantStore;
   private readonly timeMachine: ApfsFolderTimeMachine;
+  private readonly workspaceCoordinator: WorkspaceCoordinator;
   private readonly vmDiskSnapshots: VmDiskSnapshotManager;
   private readonly folderRadar: SharedFolderChangeRadar;
   private readonly coEditTracker: CoEditMembraneTracker;
@@ -282,10 +288,12 @@ export class VmManager {
   private folderHandoffBusy = false;
   private baselineCheckpointRecordedForBoot = false;
   private autoFileCheckpointTimer: ReturnType<typeof setTimeout> | null = null;
+  private autoFileCheckpointFirstDirtyAt = 0;
+  private suppressRescanTimer: ReturnType<typeof setTimeout> | null = null;
   private suppressAutoFileCheckpointUntil = 0;
   private readonly lastCheckpointSnapshotByGrant = new Map<string, string>();
-  private checkpointQueue: Promise<unknown> = Promise.resolve();
   private rewindBusy = false;
+  private desiredRecordingEnabled = false;
   private trajectoryPollTimer: ReturnType<typeof setInterval> | null = null;
   private trajectoryPollInFlight = false;
   private guestTrajectoryRpcUnsupported = false;
@@ -344,10 +352,13 @@ export class VmManager {
           !isNoisyAutoCheckpointPath(ev.relativePath) &&
           this.state === 'running' &&
           !this.vmHumanTakeover &&
-          !this.rewindBusy &&
-          Date.now() >= this.suppressAutoFileCheckpointUntil
+          !this.rewindBusy
         ) {
-          this.scheduleAutoFileCheckpoint(AUTO_FILE_CHECKPOINT_DEBOUNCE_MS);
+          if (Date.now() < this.suppressAutoFileCheckpointUntil) {
+            this.schedulePostSuppressionRescan();
+          } else {
+            this.scheduleAutoFileCheckpoint(AUTO_FILE_CHECKPOINT_DEBOUNCE_MS);
+          }
         }
       },
     });
@@ -405,6 +416,23 @@ export class VmManager {
         void this.takeoverVm();
       },
     });
+    this.workspaceCoordinator = new WorkspaceCoordinator({
+      timeMachine: this.timeMachine,
+      resolveGrant: (id) => this.folderStore.get(id),
+      getProtectedSnapshotIds: (id, extra) => this.getProtectedSnapshotIdsForGrant(id, extra),
+      onRecoveryStateChanged: (required, journal) => {
+        this.agentController.setRecoveryRequired(required, journal?.recoveryReason);
+        if (!this.shuttingDown) {
+          this.emitStateUpdate();
+        }
+      },
+    });
+    if (this.workspaceCoordinator.isRecoveryRequired()) {
+      this.agentController.setRecoveryRequired(
+        true,
+        this.workspaceCoordinator.getLastJournal()?.recoveryReason,
+      );
+    }
     this.refreshInstalledDiskState();
     this.syncFolderRadar();
   }
@@ -537,6 +565,8 @@ export class VmManager {
       timelineStepCount: timelineCounts.stepCount,
       timelineCheckpointCount: timelineCounts.checkpointCount,
       trajectoryRecordingEnabled: timelineCounts.recordingEnabled,
+      trajectoryRecordingStatus: timelineCounts.recordingStatus,
+      recoveryRequired: timelineCounts.recoveryRequired,
       pendingRewind: timelineCounts.pendingRewind
         ? {
             rewindId: timelineCounts.pendingRewind.rewindId,
@@ -1299,11 +1329,14 @@ export class VmManager {
           this.errorMessage = null;
           this.baselineCheckpointRecordedForBoot = false;
           this.clearAutoFileCheckpointTimer();
+          this.clearSuppressRescanTimer();
           this.suppressAutoFileCheckpointUntil = 0;
           this.lastCheckpointSnapshotByGrant.clear();
           this.guestTrajectoryRpcUnsupported = false;
           this.coEditTracker.clear();
           this.agentController.onVmStartedFresh();
+          this.desiredRecordingEnabled = false;
+          this.agentController.setTrajectoryRecordingStatus('off');
           this.startTrajectoryPollLoop();
           this.emitStateUpdate();
           // Immediately hot-sync all authorized shared folders, HUD badges, and docked viewport frame (#154)
@@ -1326,9 +1359,7 @@ export class VmManager {
           this.agentController.handleGuestAgentEvent(ev);
           if (ev.connected && !wasConnected) {
             this.guestTrajectoryRpcUnsupported = false;
-            if (!this.agentController.getTimelineCounts().recordingEnabled) {
-              void this.syncRecordingStateToGuest(false);
-            }
+            void this.syncGuestRecordingOnConnect();
             if (!this.baselineCheckpointRecordedForBoot && !this.shuttingDown) {
               this.baselineCheckpointRecordedForBoot = true;
               void this.captureTimelineCheckpoint('baseline', 'VM 启动基线').catch((err) => {
@@ -1447,6 +1478,7 @@ export class VmManager {
             this.vmSpatialTool = 'none';
             this.membraneInboxMounted = false;
             this.clearAutoFileCheckpointTimer();
+            this.clearSuppressRescanTimer();
             this.lastCheckpointSnapshotByGrant.clear();
             this.stopTrajectoryPollLoop();
             this.coEditTracker.clear();
@@ -1460,6 +1492,7 @@ export class VmManager {
           this.vmSpatialTool = 'none';
           this.membraneInboxMounted = false;
           this.clearAutoFileCheckpointTimer();
+          this.clearSuppressRescanTimer();
           this.lastCheckpointSnapshotByGrant.clear();
           this.stopTrajectoryPollLoop();
           this.coEditTracker.clear();
@@ -1482,6 +1515,7 @@ export class VmManager {
       this.vmSpatialTool = 'none';
       this.membraneInboxMounted = false;
       this.clearAutoFileCheckpointTimer();
+      this.clearSuppressRescanTimer();
       this.lastCheckpointSnapshotByGrant.clear();
       this.setVmHandoffNotice(null);
       this.lastSentDockKey = null;
@@ -2236,9 +2270,7 @@ export class VmManager {
       let createdBaseline = false;
       for (const g of rwGrantsMissingBaseline) {
         try {
-          const snap = await this.timeMachine.createSnapshot(g, '接管基线', {
-            protectedSnapshotIds: this.getProtectedSnapshotIdsForGrant(g.id),
-          });
+          const snap = await this.workspaceCoordinator.createSnapshot(g.id, '接管基线');
           this.folderStore.recordSnapshot(g.id, snap.snapshotId, snap.createdAt);
           createdBaseline = true;
         } catch (err) {
@@ -2386,6 +2418,8 @@ export class VmManager {
       timelineStepCount: timelineCounts.stepCount,
       timelineCheckpointCount: timelineCounts.checkpointCount,
       trajectoryRecordingEnabled: timelineCounts.recordingEnabled,
+      trajectoryRecordingStatus: timelineCounts.recordingStatus,
+      recoveryRequired: timelineCounts.recoveryRequired,
       hasPendingRewind: Boolean(timelineCounts.pendingRewind),
     });
 
@@ -2501,10 +2535,16 @@ export class VmManager {
         }
         case 'toggle_trajectory_recording': {
           const next = !this.agentController.getTimelineCounts().recordingEnabled;
-          await this.setTrajectoryRecording(next);
-          this.setVmHandoffNotice(
-            next ? '⏺ 已开启操作轨迹录制（人类示范 / CUA）' : '⏸ 已暂停操作轨迹录制',
-          );
+          const status = await this.setTrajectoryRecording(next);
+          if (status === 'on') {
+            this.setVmHandoffNotice('⏺ 已开启操作轨迹录制（Guest 已确认开始录制）');
+          } else if (status === 'off') {
+            this.setVmHandoffNotice('⏸ 已停止操作轨迹录制（Guest 已确认停录并清空缓冲）');
+          } else if (status === 'pending_stop') {
+            this.setVmHandoffNotice('⏳ 宿主机已停收，正在等待 Guest 确认停录…');
+          } else {
+            this.setVmHandoffNotice('⚠️ 宿主机已停收，Guest 未确认停录（请检查 Guest 连接或升级 Guest Agent）');
+          }
           this.emitStateUpdate();
           this.forceRaiseDockedVmIfVisible();
           break;
@@ -2937,9 +2977,7 @@ export class VmManager {
         }
         const grant = this.requireRwGrant(req.id);
         const label = typeof req?.label === 'string' ? req.label.slice(0, 64) : undefined;
-        const snapshot = await this.timeMachine.createSnapshot(grant, label, {
-          protectedSnapshotIds: this.getProtectedSnapshotIdsForGrant(grant.id),
-        });
+        const snapshot = await this.workspaceCoordinator.createSnapshot(grant.id, label);
         this.folderStore.recordSnapshot(grant.id, snapshot.snapshotId, snapshot.createdAt);
         this.syncFolderRadar();
         this.folderRadar.refreshNow(grant.id);
@@ -2969,35 +3007,22 @@ export class VmManager {
         if (typeof req?.id !== 'string' || typeof req?.snapshotId !== 'string') {
           return { ok: false, error: 'Missing grant id or snapshotId' };
         }
-        const grant = this.requireRwGrant(req.id);
-        this.clearAutoFileCheckpointTimer();
-        this.suppressAutoFileCheckpointUntil = Date.now() + REWIND_FSEVENT_SUPPRESS_MS;
-        const res = await this.timeMachine.restoreSnapshot(grant, req.snapshotId, {
-          protectedSnapshotIds: this.getProtectedSnapshotIdsForGrant(grant.id, [req.snapshotId]),
-        });
-        // Point baseline lastSnapshotId to the restored snapshot so SharedFolderChangeRadar clears to 0 immediately
-        // (while res.undoSnapshot remains safely persisted in ApfsFolderTimeMachine for optional undo).
-        const restoredSnap = this.timeMachine
-          .listSnapshots(grant.id)
-          .find((s) => s.snapshotId === req.snapshotId);
-        const restoredSnapId = restoredSnap?.snapshotId ?? req.snapshotId;
-        this.folderStore.recordSnapshot(
-          grant.id,
-          restoredSnapId,
-          restoredSnap?.createdAt ?? Date.now(),
-        );
-        this.lastCheckpointSnapshotByGrant.set(grant.id, restoredSnapId);
-        this.suppressAutoFileCheckpointUntil = Date.now() + REWIND_FSEVENT_SUPPRESS_MS;
-        this.syncFolderRadar();
-        this.folderRadar.refreshNow(grant.id);
-        await this.syncHudInfoToRunningVm();
-        this.emitStateUpdate();
+        const restored = await this.executeSingleFolderRestore(req.id, req.snapshotId);
         return {
           ok: true,
-          diff: res.diff,
-          undoSnapshotId: res.undoSnapshot.snapshotId,
+          diff: restored.diff,
+          undoSnapshotId: restored.undoSnapshotId,
+          verified: restored.verified,
+          workspaceRevision: restored.workspaceRevision,
           payload: this.buildStudioPayload(),
         };
+      }
+
+      case 'acknowledge_recovery': {
+        await this.acknowledgeWorkspaceRecovery(
+          typeof req?.reason === 'string' ? req.reason.slice(0, 200) : undefined,
+        );
+        return { ok: true, payload: this.buildStudioPayload() };
       }
 
       case 'vm.folder_handoff_brief': {
@@ -3023,9 +3048,7 @@ export class VmManager {
           this.folderHandoffBusy = true;
           try {
             for (const g of grantsToBaseline) {
-              const snap = await this.timeMachine.createSnapshot(g, '交接基线', {
-                protectedSnapshotIds: this.getProtectedSnapshotIdsForGrant(g.id),
-              });
+              const snap = await this.workspaceCoordinator.createSnapshot(g.id, '交接基线');
               this.folderStore.recordSnapshot(g.id, snap.snapshotId, snap.createdAt);
               baselinedCount += 1;
             }
@@ -3100,18 +3123,27 @@ export class VmManager {
     humanTakeover: boolean;
     guestConnected: boolean;
     recordingEnabled: boolean;
+    recordingStatus: VmTrajectoryRecordingStatus;
+    workspaceRevision: number;
+    recoveryRequired: boolean;
+    recoveryReason: string | null;
     totalSteps: number;
     steps: ReturnType<VmAgentController['getTimelineState']>['recentSteps'];
     checkpoints: VmTimelineCheckpoint[];
     pendingRewind: VmRewindDirective | null;
   } {
     const timeline = this.agentController.getTimelineState();
+    const counts = this.agentController.getTimelineCounts();
     const guest = this.agentController.getGuestState();
     return {
       vmState: this.state,
       humanTakeover: this.vmHumanTakeover,
       guestConnected: guest.connected,
       recordingEnabled: timeline.recordingEnabled,
+      recordingStatus: timeline.recordingStatus ?? counts.recordingStatus,
+      workspaceRevision: timeline.workspaceRevision ?? counts.workspaceRevision,
+      recoveryRequired: Boolean(timeline.recoveryRequired ?? counts.recoveryRequired),
+      recoveryReason: counts.recoveryReason,
       totalSteps: timeline.totalSteps,
       steps: timeline.recentSteps,
       checkpoints: timeline.checkpoints,
@@ -3217,8 +3249,8 @@ export class VmManager {
       }
 
       case 'set_recording': {
-        await this.setTrajectoryRecording(Boolean(req?.enabled));
-        return { ok: true, payload: this.buildTimelineWindowPayload() };
+        const status = await this.setTrajectoryRecording(Boolean(req?.enabled));
+        return { ok: true, recordingStatus: status, payload: this.buildTimelineWindowPayload() };
       }
 
       case 'rewind': {
@@ -3236,6 +3268,13 @@ export class VmManager {
           restoredMountNames: res.restoredMountNames,
           payload: this.buildTimelineWindowPayload(),
         };
+      }
+
+      case 'acknowledge_recovery': {
+        await this.acknowledgeWorkspaceRecovery(
+          typeof req?.reason === 'string' ? req.reason.slice(0, 200) : undefined,
+        );
+        return { ok: true, payload: this.buildTimelineWindowPayload() };
       }
 
       case 'export_jsonl': {
@@ -3266,6 +3305,37 @@ export class VmManager {
       clearTimeout(this.autoFileCheckpointTimer);
       this.autoFileCheckpointTimer = null;
     }
+    this.autoFileCheckpointFirstDirtyAt = 0;
+  }
+
+  private clearSuppressRescanTimer(): void {
+    if (this.suppressRescanTimer) {
+      clearTimeout(this.suppressRescanTimer);
+      this.suppressRescanTimer = null;
+    }
+  }
+
+  /**
+   * Codex §1.4: guarantees a forced post-suppression content-dirty rescan right after
+   * `REWIND_FSEVENT_SUPPRESS_MS` expires so a genuine save during suppression is never missed.
+   */
+  private schedulePostSuppressionRescan(): void {
+    if (this.shuttingDown) return;
+    this.clearSuppressRescanTimer();
+    const waitMs = Math.max(50, this.suppressAutoFileCheckpointUntil - Date.now() + 50);
+    this.suppressRescanTimer = setTimeout(() => {
+      this.suppressRescanTimer = null;
+      if (this.shuttingDown || this.state !== 'running' || this.vmHumanTakeover || this.rewindBusy) {
+        return;
+      }
+      void this.captureContentDirtyCheckpointIfNeeded('file_change').catch((err) => {
+        console.error(
+          '[batonpass:vm] post-suppression rescan checkpoint failed:',
+          err instanceof Error ? err.message : err,
+        );
+      });
+    }, waitMs);
+    this.suppressRescanTimer.unref?.();
   }
 
   private scheduleAutoFileCheckpoint(delayMs: number): void {
@@ -3273,22 +3343,40 @@ export class VmManager {
       this.shuttingDown ||
       this.state !== 'running' ||
       this.vmHumanTakeover ||
-      this.rewindBusy ||
-      Date.now() < this.suppressAutoFileCheckpointUntil
+      this.rewindBusy
     ) {
       return;
     }
-    this.clearAutoFileCheckpointTimer();
-    const safeDelay = Math.max(100, Math.min(10_000, Math.floor(delayMs)));
+    const now = Date.now();
+    if (now < this.suppressAutoFileCheckpointUntil) {
+      this.schedulePostSuppressionRescan();
+      return;
+    }
+    if (this.autoFileCheckpointTimer) {
+      clearTimeout(this.autoFileCheckpointTimer);
+      this.autoFileCheckpointTimer = null;
+    }
+    if (this.autoFileCheckpointFirstDirtyAt === 0) {
+      this.autoFileCheckpointFirstDirtyAt = now;
+    }
+    const requestedDelay = Math.max(100, Math.min(10_000, Math.floor(delayMs)));
+    // Codex §1.4 max-wait cap: continuous writes cannot defer checkpoint capture past AUTO_FILE_CHECKPOINT_MAX_WAIT_MS
+    const remainingMaxWait = Math.max(
+      0,
+      this.autoFileCheckpointFirstDirtyAt + AUTO_FILE_CHECKPOINT_MAX_WAIT_MS - now,
+    );
+    const effectiveDelay = Math.min(requestedDelay, remainingMaxWait);
     this.autoFileCheckpointTimer = setTimeout(() => {
       this.autoFileCheckpointTimer = null;
+      this.autoFileCheckpointFirstDirtyAt = 0;
       void this.captureContentDirtyCheckpointIfNeeded('file_change').catch((err) => {
         console.error(
           '[batonpass:vm] auto file_change checkpoint failed:',
           err instanceof Error ? err.message : err,
         );
       });
-    }, safeDelay);
+    }, effectiveDelay);
+    this.autoFileCheckpointTimer.unref?.();
   }
 
   /**
@@ -3341,6 +3429,9 @@ export class VmManager {
     label: string,
     opts?: { changedFileCount?: number },
   ): Promise<VmTimelineCheckpoint> {
+    if (this.workspaceCoordinator.isRecoveryRequired()) {
+      throw new Error('工作区处于待恢复核对锁定状态，请先核对工作区并解除写锁后再创建检查点');
+    }
     const safeLabel = sanitizeOverlayText(label || '时间轴检查点', 80) || '时间轴检查点';
     const rwGrants = this.folderStore.list().filter((g) => g.enabled && g.mode === 'rw');
     const folderSnaps: VmCheckpointFolderSnapshotRef[] = [];
@@ -3376,11 +3467,14 @@ export class VmManager {
       this.syncFolderRadar();
     }
 
+    // P0-5: capture checkpoint thumbnail ONLY when recordingEnabled === true AND pre/post epoch + seatInstanceId + workspaceRevision match identically!
     let thumbnailBase64: string | undefined;
     let privacyRedacted = false;
+    const timelineBefore = this.agentController.getTimelineCounts();
     const floorBefore = this.agentController.getFloorSnapshot();
     const guest = this.agentController.getGuestState();
     if (
+      timelineBefore.recordingEnabled === true &&
       !this.shuttingDown &&
       this.vmProc &&
       this.state === 'running' &&
@@ -3400,11 +3494,19 @@ export class VmManager {
           5_000,
         );
         const floorAfter = this.agentController.getFloorSnapshot();
+        const timelineAfter = this.agentController.getTimelineCounts();
         const redactedByObs = shouldRedactCheckpointThumbnail(
           obs,
           this.agentController.getGuestState().activeApp,
         );
-        if (redactedByObs || this.vmHumanTakeover || !floorAfter.canAgentObserve) {
+        const sameGeneration =
+          !this.vmHumanTakeover &&
+          floorAfter.canAgentObserve &&
+          floorAfter.epoch === floorBefore.epoch &&
+          floorAfter.seatInstanceId === floorBefore.seatInstanceId &&
+          timelineAfter.workspaceRevision === timelineBefore.workspaceRevision &&
+          timelineAfter.recordingEnabled === true;
+        if (redactedByObs || !sameGeneration) {
           privacyRedacted = redactedByObs;
         } else if (obs.screenshot && typeof obs.screenshot === 'object') {
           const shot = obs.screenshot as Record<string, unknown>;
@@ -3437,14 +3539,15 @@ export class VmManager {
   }
 
   /**
-   * Serialized content-dirty checkpoint capture: checks exact APFS diff against the last checkpoint
-   * baseline and ONLY creates a snapshot when at least one non-noisy file actually changed.
+   * Serialized content-dirty checkpoint capture via unified `WorkspaceCoordinator.runExclusive`:
+   * checks exact APFS diff against the last checkpoint baseline and ONLY creates a snapshot when
+   * at least one non-noisy file actually changed.
    */
   captureContentDirtyCheckpointIfNeeded(
     trigger: 'file_change' | 'handoff',
   ): Promise<VmTimelineCheckpoint | null> {
-    const run = this.checkpointQueue.then(async () => {
-      if (this.shuttingDown || this.rewindBusy) {
+    return this.workspaceCoordinator.runExclusive(async () => {
+      if (this.shuttingDown || this.rewindBusy || this.workspaceCoordinator.isRecoveryRequired()) {
         return null;
       }
       if (trigger === 'file_change') {
@@ -3468,32 +3571,139 @@ export class VmManager {
         changedFileCount: totalChanged,
       });
     });
-    this.checkpointQueue = run.catch(() => {});
-    return run;
   }
 
   /**
-   * Captures a serialized APFS `<2ms` timeline checkpoint across all enabled RW shared folders,
-   * protecting all active timeline snapshot IDs from `N=5` pruning, plus an optional `<=320px` JPEG
-   * thumbnail when `canAgentObserve` is true and the foreground is not privacy-redacted (Wave 4 #271).
+   * Captures a serialized APFS timeline checkpoint across all enabled RW shared folders via
+   * `WorkspaceCoordinator.runExclusive`, protecting all active timeline snapshot IDs from `N=5` pruning.
    */
   captureTimelineCheckpoint(
     trigger: VmTimelineCheckpointTrigger,
     label: string,
   ): Promise<VmTimelineCheckpoint> {
-    const run = this.checkpointQueue.then(async () => {
+    return this.workspaceCoordinator.runExclusive(async () => {
       return await this.executeCaptureTimelineCheckpoint(trigger, label);
     });
-    this.checkpointQueue = run.catch(() => {});
-    return run;
   }
 
   /**
-   * Executes a synchronized timeline rewind:
-   * 1. Validates target checkpoint and protects all active timeline APFS snapshots from `N=5` pruning.
-   * 2. Captures a `pre_rewind` checkpoint only when uncheckpointed dirty file changes exist.
-   * 3. Restores each linked RW shared folder via `ApfsFolderTimeMachine.restoreSnapshot` (preserving `.git/` + auto undo backup).
-   * 4. Refreshes folder radar & content-dirty baselines and commits a pending `VmRewindDirective` that hard-gates Agent writes until `ackRewindId`.
+   * P0-2/P0-3/P0-4 writer quiescence check before any host folder restore touches disk:
+   * waits up to `GUEST_WRITER_QUIESCE_TIMEOUT_MS` for active in-flight Guest RPC ops to complete;
+   * if Guest writers remain active past timeout, locks `recoveryRequired` fail-closed and aborts restore!
+   */
+  private async assertGuestWritersQuiescentForRestore(): Promise<void> {
+    const drained = await this.agentController.waitForInFlightGuestOps(
+      GUEST_WRITER_QUIESCE_TIMEOUT_MS,
+    );
+    if (!drained) {
+      const msg =
+        '仍有在途 Guest 写操作未在超时内结束，已中止工作区恢复并锁定 Agent 写入，请人工核对工作区后再解除';
+      this.agentController.setRecoveryRequired(true, msg);
+      if (!this.shuttingDown) {
+        this.emitStateUpdate();
+      }
+      throw Object.assign(new Error(msg), { code: 'WRITERS_NOT_QUIESCENT' });
+    }
+  }
+
+  /**
+   * Unified Studio single-folder restore routed strictly through `WorkspaceCoordinator.executeRestore`
+   * (P0-2/P0-3): holds `setRewindInProgress(true)`, verifies writer quiescence, persists `0o600` journal,
+   * verifies post-restore diff, commits synchronized rewind directive / bumps `workspaceRevision`, and
+   * schedules post-suppression FSEvents rescan.
+   */
+  private async executeSingleFolderRestore(
+    grantId: string,
+    snapshotId: string,
+  ): Promise<{
+    diff: WorkspaceRestoreResult['restoredTargets'][number]['diff'];
+    undoSnapshotId: string;
+    verified: boolean;
+    workspaceRevision: number;
+  }> {
+    if (this.rewindBusy) {
+      throw new Error('正在执行工作区恢复或时间轴倒带，请稍候');
+    }
+    if (this.workspaceCoordinator.isRecoveryRequired()) {
+      throw new Error('工作区处于待恢复核对锁定状态，请先在时间轴核对工作区并手动解除写锁');
+    }
+    const grant = this.requireRwGrant(grantId);
+    this.clearAutoFileCheckpointTimer();
+    this.rewindBusy = true;
+    this.suppressAutoFileCheckpointUntil = Date.now() + REWIND_FSEVENT_SUPPRESS_MS;
+    this.agentController.setRewindInProgress(true);
+    try {
+      const res = await this.workspaceCoordinator.executeRestore({
+        kind: 'single_folder',
+        targets: [{ grantId: grant.id, snapshotId, mountName: grant.mountName }],
+        ineligiblePolicy: 'fail_closed',
+        assertWritersQuiescent: () => this.assertGuestWritersQuiescentForRestore(),
+      });
+
+      if (res.recoveryRequired || res.status === 'recovery_required') {
+        const reason =
+          res.journal.recoveryReason ??
+          res.errorMessage ??
+          '单目录快照恢复补偿失败，已锁定 Agent 写入，请人工核对工作区后解除锁定';
+        this.agentController.setRecoveryRequired(true, reason);
+        this.emitStateUpdate();
+        throw new Error(reason);
+      }
+
+      if (!res.ok || res.status !== 'committed' || res.restoredTargets.length === 0) {
+        this.syncFolderRadar();
+        this.folderRadar.refreshNow(grant.id);
+        await this.syncHudInfoToRunningVm();
+        this.emitStateUpdate();
+        throw new Error(res.errorMessage || '单目录快照恢复未完成，已保持原工作区或已自动回滚');
+      }
+
+      const restored = res.restoredTargets[0]!;
+      const restoredSnap = this.timeMachine
+        .listSnapshots(grant.id)
+        .find((s) => s.snapshotId === restored.snapshotId);
+      this.folderStore.recordSnapshot(
+        grant.id,
+        restored.snapshotId,
+        restoredSnap?.createdAt ?? Date.now(),
+      );
+      this.lastCheckpointSnapshotByGrant.set(grant.id, restored.snapshotId);
+      this.suppressAutoFileCheckpointUntil = Date.now() + REWIND_FSEVENT_SUPPRESS_MS;
+      this.schedulePostSuppressionRescan();
+
+      this.syncFolderRadar();
+      this.folderRadar.refreshNow(grant.id);
+      await this.syncHudInfoToRunningVm();
+
+      this.agentController.commitRewind({
+        targetCheckpointId: restored.snapshotId,
+        targetSeq: this.agentController.getTimelineState().totalSteps,
+        targetLabel: `快照还原 · ${grant.mountName}`,
+        restoredMountNames: [grant.mountName],
+      });
+      this.setVmHandoffNotice(
+        `↺ 已还原目录「${grant.mountName}」并同步递增工作区代次 — 等待 Agent 重新观察并确认`,
+      );
+      this.emitStateUpdate();
+      return {
+        diff: restored.diff,
+        undoSnapshotId: restored.undoSnapshotId,
+        verified: restored.verified,
+        workspaceRevision: this.agentController.getWorkspaceRevision(),
+      };
+    } finally {
+      this.agentController.setRewindInProgress(false);
+      this.rewindBusy = false;
+    }
+  }
+
+  /**
+   * Executes a synchronized timeline rewind via unified `WorkspaceCoordinator.executeRestore` (P0-2/P0-3):
+   * 1. Holds `setRewindInProgress(true)` and enforces Guest writer quiescence before mutating disk.
+   * 2. Optionally captures a `pre_rewind` checkpoint when uncheckpointed dirty edits exist.
+   * 3. Runs serialized multi-folder transactional restore with `0o600` journal, pre-pinned undo snapshots,
+   *    reverse-order compensation on partial failure, and persistent `recovery_required` if compensation fails.
+   * 4. Refuses to falsely report rewind success when all target folders are skipped (`skipped_only`).
    */
   async rewindToCheckpoint(
     checkpointId: string,
@@ -3501,6 +3711,9 @@ export class VmManager {
   ): Promise<{ directive: VmRewindDirective; restoredMountNames: string[] }> {
     if (this.rewindBusy) {
       throw new Error('正在执行时间轴倒带，请稍候');
+    }
+    if (this.workspaceCoordinator.isRecoveryRequired()) {
+      throw new Error('工作区处于待恢复核对锁定状态，请先核对工作区并点击解除写锁后再操作');
     }
     const target = this.agentController.getCheckpoint(checkpointId);
     if (!target) {
@@ -3518,25 +3731,78 @@ export class VmManager {
           await this.captureTimelineCheckpoint(
             'pre_rewind',
             formatFileChangeCheckpointLabel(preDirty.changes, '倒带前未存改动'),
-          ).catch(() => {});
+          ).catch((err) => {
+            if (this.workspaceCoordinator.isRecoveryRequired()) throw err;
+          });
         }
       }
 
       const restoredMountNames: string[] = [];
-      for (const snapRef of target.sharedFolderSnapshots) {
-        const grant = this.folderStore.get(snapRef.grantId);
-        if (!grant || grant.mode !== 'rw') continue;
-        await this.timeMachine.restoreSnapshot(grant, snapRef.snapshotId, {
-          protectedSnapshotIds: this.getProtectedSnapshotIdsForGrant(grant.id, [
-            snapRef.snapshotId,
-          ]),
+      let skippedNotice = '';
+
+      if (target.sharedFolderSnapshots.length === 0) {
+        // Pure marker checkpoint (no attached folders): still enforce writer quiescence and honestly note zero file restore
+        await this.assertGuestWritersQuiescentForRestore();
+      } else {
+        const res = await this.workspaceCoordinator.executeRestore({
+          kind: 'timeline_rewind',
+          checkpointId: target.checkpointId,
+          targets: target.sharedFolderSnapshots.map((s) => ({
+            grantId: s.grantId,
+            snapshotId: s.snapshotId,
+            mountName: s.mountName,
+          })),
+          ineligiblePolicy: 'skip_ineligible',
+          assertWritersQuiescent: () => this.assertGuestWritersQuiescentForRestore(),
         });
-        this.folderStore.recordSnapshot(grant.id, snapRef.snapshotId, target.timestamp);
-        this.lastCheckpointSnapshotByGrant.set(grant.id, snapRef.snapshotId);
-        restoredMountNames.push(grant.mountName);
+
+        if (res.recoveryRequired || res.status === 'recovery_required') {
+          const reason =
+            res.journal.recoveryReason ??
+            res.errorMessage ??
+            '多目录倒带补偿失败，已锁定 Agent 写入，请人工核对工作区后解除锁定';
+          this.agentController.setRecoveryRequired(true, reason);
+          this.emitStateUpdate();
+          throw new Error(reason);
+        }
+
+        if (res.status === 'skipped_only') {
+          const skippedDesc = res.skippedTargets
+            .map((s) => `${s.mountName}(${s.reason})`)
+            .join('、');
+          const msg =
+            res.errorMessage ||
+            `目标检查点绑定的所有目录均已跳过（${skippedDesc}），未执行任何文件恢复`;
+          this.setVmHandoffNotice(`⚠️ ${msg}`);
+          this.emitStateUpdate();
+          throw new Error(msg);
+        }
+
+        if (!res.ok || res.status !== 'committed') {
+          this.syncFolderRadar();
+          this.folderRadar.refreshNow();
+          await this.syncHudInfoToRunningVm();
+          this.emitStateUpdate();
+          const compSuffix =
+            res.compensatedGrantIds.length > 0
+              ? `（已自动逆序回滚 ${res.compensatedGrantIds.length} 个已改动目录）`
+              : '';
+          throw new Error(`${res.errorMessage || '多目录时间轴倒带失败'}${compSuffix}`);
+        }
+
+        for (const restored of res.restoredTargets) {
+          this.folderStore.recordSnapshot(restored.grantId, restored.snapshotId, target.timestamp);
+          this.lastCheckpointSnapshotByGrant.set(restored.grantId, restored.snapshotId);
+          restoredMountNames.push(restored.mountName);
+        }
+
+        if (res.skippedTargets.length > 0) {
+          skippedNotice = `；已跳过：${res.skippedTargets.map((s) => s.mountName).join('、')}`;
+        }
       }
 
       this.suppressAutoFileCheckpointUntil = Date.now() + REWIND_FSEVENT_SUPPRESS_MS;
+      this.schedulePostSuppressionRescan();
 
       if (restoredMountNames.length > 0) {
         this.syncFolderRadar();
@@ -3553,9 +3819,11 @@ export class VmManager {
       });
 
       const mountSummary =
-        restoredMountNames.length > 0 ? `（已还原目录：${restoredMountNames.join('、')}）` : '';
+        restoredMountNames.length > 0
+          ? `（已还原目录：${restoredMountNames.join('、')}${skippedNotice}）`
+          : '（该检查点未绑定共享目录，仅同步 Agent 纠偏指令，未执行文件恢复）';
       this.setVmHandoffNotice(
-        `↺ 已倒带至「${target.label}」${mountSummary} — 已锁定 Agent 等待确认新思路`,
+        `↺ 已倒带至「${target.label}」${mountSummary} — 已锁定 Agent 等待观察并确认新代次`,
       );
       this.emitStateUpdate();
       return { directive, restoredMountNames };
@@ -3565,24 +3833,95 @@ export class VmManager {
     }
   }
 
-  async setTrajectoryRecording(enabled: boolean): Promise<boolean> {
-    const next = this.agentController.setTrajectoryRecording(enabled);
-    await this.syncRecordingStateToGuest(next);
+  /**
+   * Host-only explicit human recovery acknowledgment (P0-2/P0-3; ZERO MCP exposure):
+   * clears persistent `recovery_required` in `WorkspaceCoordinator`'s `0o600` journal and unlocks
+   * `VmAgentController` write gating once the user confirms the workspace state.
+   */
+  async acknowledgeWorkspaceRecovery(reason?: string): Promise<void> {
+    await this.workspaceCoordinator.acknowledgeRecovery({
+      acknowledgedBy: 'human',
+      ...(reason ? { reason } : {}),
+    });
+    this.agentController.setRecoveryRequired(false);
+    this.syncFolderRadar();
+    this.folderRadar.refreshNow();
+    await this.syncHudInfoToRunningVm();
+    this.setVmHandoffNotice('🔓 已完成人工工作区核对，已解除 Agent 恢复写锁');
     this.emitStateUpdate();
-    return next;
   }
 
-  private async syncRecordingStateToGuest(enabled: boolean): Promise<void> {
+  /**
+   * P0-5 Honest 4-state trajectory recording control (`'off' | 'on' | 'pending_stop' | 'unknown'`):
+   * - Turning OFF immediately stops local ingestion with `'pending_stop'`, then transitions to `'off'`
+   *   ONLY after Guest confirms `recordingEnabled === false` (else `'unknown'` — NEVER lies that Guest stopped!).
+   * - Turning ON transitions to `'on'` ONLY after Guest confirms `recordingEnabled === true` (else `'unknown'`).
+   */
+  async setTrajectoryRecording(enabled: boolean): Promise<VmTrajectoryRecordingStatus> {
+    const target = Boolean(enabled);
+    this.desiredRecordingEnabled = target;
+
+    if (!target) {
+      // Immediately stop local ingestion & display pending_stop while awaiting Guest confirmation
+      this.agentController.setTrajectoryRecordingStatus('pending_stop');
+      this.emitStateUpdate();
+
+      // If VM is not running/paused, Guest process is not active so nothing can be recording
+      if (!this.vmProc || (this.state !== 'running' && this.state !== 'paused')) {
+        this.agentController.setTrajectoryRecordingStatus('off');
+        this.emitStateUpdate();
+        return 'off';
+      }
+
+      const confirmed = await this.syncRecordingStateToGuest(false);
+      const nextStatus: VmTrajectoryRecordingStatus = confirmed === 'off' ? 'off' : 'unknown';
+      this.agentController.setTrajectoryRecordingStatus(nextStatus);
+      this.emitStateUpdate();
+      return nextStatus;
+    }
+
+    if (
+      !this.vmProc ||
+      (this.state !== 'running' && this.state !== 'paused') ||
+      !this.agentController.getGuestState().connected
+    ) {
+      this.agentController.setTrajectoryRecordingStatus('unknown');
+      this.emitStateUpdate();
+      return 'unknown';
+    }
+
+    const confirmed = await this.syncRecordingStateToGuest(true);
+    const nextStatus: VmTrajectoryRecordingStatus = confirmed === 'on' ? 'on' : 'unknown';
+    this.agentController.setTrajectoryRecordingStatus(nextStatus);
+    this.emitStateUpdate();
+    return nextStatus;
+  }
+
+  private async syncGuestRecordingOnConnect(): Promise<void> {
+    const confirmed = await this.syncRecordingStateToGuest(this.desiredRecordingEnabled);
+    if (this.shuttingDown) return;
+    if (confirmed === 'on' && this.desiredRecordingEnabled) {
+      this.agentController.setTrajectoryRecordingStatus('on');
+    } else if (confirmed === 'off' && !this.desiredRecordingEnabled) {
+      this.agentController.setTrajectoryRecordingStatus('off');
+    } else {
+      // Disconnected, legacy Guest lacking RPC, or mismatched confirmation -> honest 'unknown'
+      this.agentController.setTrajectoryRecordingStatus('unknown');
+    }
+    this.emitStateUpdate();
+  }
+
+  private async syncRecordingStateToGuest(enabled: boolean): Promise<'on' | 'off' | 'unknown'> {
     if (
       this.shuttingDown ||
       !this.vmProc ||
       (this.state !== 'running' && this.state !== 'paused') ||
       !this.agentController.getGuestState().connected
     ) {
-      return;
+      return 'unknown';
     }
     try {
-      await this.sendVmRpc(
+      const res = await this.sendVmRpc(
         'vm.guest_rpc',
         {
           method: 'guest.set_trajectory_recording',
@@ -3591,8 +3930,18 @@ export class VmManager {
         },
         4_000,
       );
+      if (
+        res &&
+        res.ok !== false &&
+        typeof res.recordingEnabled === 'boolean' &&
+        res.recordingEnabled === enabled
+      ) {
+        return enabled ? 'on' : 'off';
+      }
+      return 'unknown';
     } catch {
-      // Gracefully degrade on older Guest Agent binaries
+      // Disconnected, timed out, or legacy Guest Agent lacking guest.set_trajectory_recording -> honest 'unknown'
+      return 'unknown';
     }
   }
 
@@ -3742,6 +4091,9 @@ export class VmManager {
     if (!grant) {
       throw new Error(`未找到文件夹授权记录 (${id})`);
     }
+    if (!grant.enabled) {
+      throw new Error(`目录「${grant.mountName}」当前已暂停共享（disabled），请先启用后再执行快照或恢复`);
+    }
     if (grant.mode !== 'rw') {
       throw new Error(`目录「${grant.mountName}」当前为只读（RO），仅可读写（RW）目录支持快照与还原`);
     }
@@ -3758,6 +4110,7 @@ export class VmManager {
     this.pendingSpatialPayload = null;
     this.pendingMembraneHudPayload = null;
     this.clearAutoFileCheckpointTimer();
+    this.clearSuppressRescanTimer();
     this.lastCheckpointSnapshotByGrant.clear();
     this.stopTrajectoryPollLoop();
     this.setVmHandoffNotice(null);

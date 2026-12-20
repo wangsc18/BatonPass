@@ -47,6 +47,7 @@ import type {
   VmTextSnapshotItem,
   VmTimelineCheckpoint,
   VmTimelineSummary,
+  VmTrajectoryRecordingStatus,
   VmWindowInfo,
 } from '@batonpass/protocol';
 import {
@@ -815,12 +816,15 @@ export class VmAgentController {
 
   private readonly actIdem = new VmIdempotencyStore<VmActResult>();
   private readonly execIdem = new VmIdempotencyStore<VmExecResult>();
-  private readonly trajectoryStore = new TrajectoryStore();
+  private readonly trajectoryStore = new TrajectoryStore({ recordingEnabled: false });
   private recentAgentActions: RecentAgentActionWindowEntry[] = [];
   private takeoverStartedAt = 0;
   private lastHandoffCompletedAt = 0;
   private preTakeoverDrainPromise: Promise<void> | null = null;
   private rewindInProgress = false;
+  private recoveryReason: string | null = null;
+  private inFlightGuestOps = 0;
+  private readonly inFlightGuestWaiters = new Set<() => void>();
 
   private guestConnected = false;
   private guestPermissions: VmGuestPermissions = { accessibility: false, screenRecording: false };
@@ -1222,12 +1226,12 @@ export class VmAgentController {
       .filter((l) => l.expiresAt > nowTs)
       .map((l) => ({ ...l }));
     if (!canObserve) {
-      // Privacy blinding during Human takeover: hide recentDiffs & unacknowledged drops (#237)
+      // Total privacy blinding during Human/TakingOver/Paused states: hide drops, activeLocks, and recentDiffs (P0-4)
       return {
         inboxMountName: MEMBRANE_INBOX_MOUNT_NAME,
         inboxGuestRoot: MEMBRANE_INBOX_GUEST_ROOT,
         drops: [],
-        activeLocks: liveLocks,
+        activeLocks: [],
         recentDiffs: [],
       };
     }
@@ -1250,12 +1254,20 @@ export class VmAgentController {
     stepCount: number;
     checkpointCount: number;
     recordingEnabled: boolean;
+    recordingStatus: VmTrajectoryRecordingStatus;
+    workspaceRevision: number;
+    recoveryRequired: boolean;
+    recoveryReason: string | null;
     pendingRewind: VmRewindDirective | null;
   } {
     return {
       stepCount: this.trajectoryStore.getTotalSteps(),
       checkpointCount: this.trajectoryStore.listCheckpoints({ includeThumbnails: false }).length,
       recordingEnabled: this.trajectoryStore.isRecordingEnabled(),
+      recordingStatus: this.trajectoryStore.getRecordingStatus(),
+      workspaceRevision: this.trajectoryStore.getWorkspaceRevision(),
+      recoveryRequired: this.trajectoryStore.isRecoveryRequired(),
+      recoveryReason: this.recoveryReason,
       pendingRewind: this.trajectoryStore.getPendingRewind(),
     };
   }
@@ -1283,6 +1295,105 @@ export class VmAgentController {
     const next = this.trajectoryStore.setRecordingEnabled(enabled);
     this.notifyStateChange();
     return next;
+  }
+
+  setTrajectoryRecordingStatus(status: VmTrajectoryRecordingStatus): VmTrajectoryRecordingStatus {
+    const next = this.trajectoryStore.setRecordingStatus(status);
+    this.notifyStateChange();
+    return next;
+  }
+
+  getWorkspaceRevision(): number {
+    return this.trajectoryStore.getWorkspaceRevision();
+  }
+
+  bumpWorkspaceRevision(): number {
+    const rev = this.trajectoryStore.bumpWorkspaceRevision();
+    this.actIdem.clear();
+    this.execIdem.clear();
+    this.notifyStateChange();
+    return rev;
+  }
+
+  isRecoveryRequired(): boolean {
+    return this.trajectoryStore.isRecoveryRequired();
+  }
+
+  getRecoveryReason(): string | null {
+    return this.recoveryReason;
+  }
+
+  /**
+   * Host-only persistent recovery lock (P0-2/P0-3; ZERO MCP write exposure):
+   * locks all Agent write calls (`vm.act` / `vm.exec`) with `RECOVERY_REQUIRED` until the human
+   * explicitly verifies the workspace and acknowledges recovery in the host UI.
+   */
+  setRecoveryRequired(active: boolean, reason?: string): void {
+    const next = Boolean(active);
+    const nextReason = next
+      ? reason && reason.trim()
+        ? sanitizeOverlayText(reason.trim(), 200)
+        : (this.recoveryReason ?? '工作区恢复状态未确认，已锁定 Agent 写入，请在时间轴核对后解除')
+      : null;
+    const changed =
+      next !== this.trajectoryStore.isRecoveryRequired() || nextReason !== this.recoveryReason;
+    this.trajectoryStore.setRecoveryRequired(next);
+    this.recoveryReason = nextReason;
+    if (next) {
+      this.actIdem.clear();
+      this.execIdem.clear();
+      this.approvalManager.cancelForSeat(VM_MACOS_SEAT_ID, 'policy_revoked');
+      this.emitVisibleOverlay({
+        kind: 'hold',
+        badge: '⛔ 工作区需恢复核对 · 已锁定 Agent 写入',
+      });
+    }
+    if (changed) {
+      this.notifyStateChange();
+    }
+  }
+
+  getInFlightGuestOpsCount(): number {
+    return this.inFlightGuestOps;
+  }
+
+  /**
+   * Waits up to `timeoutMs` for all in-flight `guest.act` / `guest.exec` VSOCK calls to finish
+   * before a host workspace restore touches shared folders (P0-2/P0-3 writer quiescence gate).
+   */
+  async waitForInFlightGuestOps(timeoutMs = 3_000): Promise<boolean> {
+    if (this.inFlightGuestOps <= 0) return true;
+    const waitMs = Math.max(0, Math.floor(timeoutMs));
+    if (waitMs === 0) return false;
+    return await new Promise<boolean>((resolve) => {
+      const onDrained = () => {
+        clearTimeout(timer);
+        this.inFlightGuestWaiters.delete(onDrained);
+        resolve(this.inFlightGuestOps <= 0);
+      };
+      const timer = setTimeout(() => {
+        this.inFlightGuestWaiters.delete(onDrained);
+        resolve(this.inFlightGuestOps <= 0);
+      }, waitMs);
+      timer.unref?.();
+      this.inFlightGuestWaiters.add(onDrained);
+    });
+  }
+
+  private enterInFlightGuestOp(): () => void {
+    this.inFlightGuestOps += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.inFlightGuestOps = Math.max(0, this.inFlightGuestOps - 1);
+      if (this.inFlightGuestOps === 0 && this.inFlightGuestWaiters.size > 0) {
+        for (const wake of [...this.inFlightGuestWaiters]) {
+          this.inFlightGuestWaiters.delete(wake);
+          wake();
+        }
+      }
+    };
   }
 
   recordCheckpoint(input: RecordCheckpointInput): VmTimelineCheckpoint {
@@ -1359,6 +1470,10 @@ export class VmAgentController {
       this.displaySize = undefined;
     }
     if (!this.guestConnected) {
+      const recStatus = this.trajectoryStore.getRecordingStatus();
+      if (recStatus === 'on' || recStatus === 'pending_stop') {
+        this.trajectoryStore.setRecordingStatus('unknown');
+      }
       this.activeApp = null;
       this.hoverBrakeActive = false;
       this.wakeHoverBrakeWaiters('stopped');
@@ -1479,6 +1594,7 @@ export class VmAgentController {
     this.coEditLocks = [];
     this.coEditDiffs = [];
     this.rewindInProgress = false;
+    this.trajectoryStore.setRecordingStatus('off');
     this.arbiter.pauseSeat(VM_MACOS_SEAT_ID, reason, 'seat_closed');
     this.clearOverlay(true);
     this.emitSpatialState();
@@ -1781,10 +1897,14 @@ export class VmAgentController {
       sharedFolders: toSanitizedSharedFolderViews(this.getEnabledFolders()),
       floor,
       pendingDelta: canObserve ? this.pendingVmDelta : null,
-      spatialFences: this.getSpatialFences(),
-      activeDirectives: canObserve ? this.getSpatialDirectives() : [],
-      membrane: this.getMembraneState(canObserve),
-      ...(canObserve ? { timeline: this.trajectoryStore.getPublicSummary() } : {}),
+      ...(canObserve
+        ? {
+            spatialFences: this.getSpatialFences(),
+            activeDirectives: this.getSpatialDirectives(),
+            membrane: this.getMembraneState(true),
+            timeline: this.trajectoryStore.getPublicSummary(),
+          }
+        : {}),
     };
   }
 
@@ -1816,21 +1936,34 @@ export class VmAgentController {
       );
     }
 
-    if (Array.isArray(params.ackDirectiveIds) && params.ackDirectiveIds.length > 0) {
-      this.ackDirectivesById(params.ackDirectiveIds);
-    }
-    if (Array.isArray(params.ackDropIds) && params.ackDropIds.length > 0) {
-      this.ackMembraneDropsById(params.ackDropIds);
-    }
-    if (Array.isArray(params.ackCoEditIds) && params.ackCoEditIds.length > 0) {
-      this.ackCoEditDiffsById(params.ackCoEditIds);
-    }
-    if (typeof params.ackRewindId === 'string' && params.ackRewindId.trim().length > 0) {
-      this.ackRewindById(params.ackRewindId);
-    }
+    const requestedAckRewindId =
+      typeof params.ackRewindId === 'string' && params.ackRewindId.trim().length > 0
+        ? params.ackRewindId.trim()
+        : null;
 
-    // Support ack-only observe (`want: []`) without forcing a redundant screenshot round-trip (#225/#237/#271)
+    // P1-4 / Codex Appendix B: NEVER allow empty `want: []` observe to blindly clear a pending timeline rewind!
+    // Agent must observe at least one live Guest channel (e.g. `want: ['focused']` or `['screenshot','focused']`).
     if (Array.isArray(params.want) && params.want.length === 0) {
+      if (requestedAckRewindId) {
+        throw new BatonPassIpcErrorResponse(
+          'Cannot acknowledge a timeline rewind with empty want=[]; observe at least one live channel (e.g. want=["focused"]) before acknowledging ackRewindId',
+          -32010,
+          'REWIND_DIRECTIVE_PENDING',
+          {
+            snapshot: lease.snapshot,
+            pendingRewind: this.trajectoryStore.getPendingRewind(),
+          },
+        );
+      }
+      if (Array.isArray(params.ackDirectiveIds) && params.ackDirectiveIds.length > 0) {
+        this.ackDirectivesById(params.ackDirectiveIds);
+      }
+      if (Array.isArray(params.ackDropIds) && params.ackDropIds.length > 0) {
+        this.ackMembraneDropsById(params.ackDropIds);
+      }
+      if (Array.isArray(params.ackCoEditIds) && params.ackCoEditIds.length > 0) {
+        this.ackCoEditDiffsById(params.ackCoEditIds);
+      }
       return {
         seatId: VM_MACOS_SEAT_ID,
         seatInstanceId: lease.snapshot.seatInstanceId,
@@ -1857,6 +1990,7 @@ export class VmAgentController {
 
     const startEpoch = lease.snapshot.epoch;
     const startInstanceId = lease.snapshot.seatInstanceId;
+    const startWorkspaceRevision = this.trajectoryStore.getWorkspaceRevision();
     const obsActId = this.pushActivity('active', '观察虚拟桌面');
     this.emitVisibleOverlay({
       kind: 'observe',
@@ -1878,20 +2012,40 @@ export class VmAgentController {
       });
     }
 
-    // Post-RPC privacy double-check: discard screenshot/AX/windows if Human took over while observe was in flight!
+    // Post-RPC privacy & generation double-check: discard screenshot/AX/windows if Human took over or workspace rewound mid-capture!
     const postLease = this.arbiter.checkObserveLease(VM_MACOS_SEAT_ID, principalId);
+    const postWorkspaceRevision = this.trajectoryStore.getWorkspaceRevision();
     if (
       !postLease.allowed ||
       !postLease.snapshot ||
       postLease.snapshot.epoch !== startEpoch ||
-      postLease.snapshot.seatInstanceId !== startInstanceId
+      postLease.snapshot.seatInstanceId !== startInstanceId ||
+      postWorkspaceRevision !== startWorkspaceRevision
     ) {
+      const abortCode: VmAgentErrorCode = !postLease.allowed
+        ? (postLease.code ?? 'OBSERVATION_BLOCKED')
+        : postWorkspaceRevision !== startWorkspaceRevision
+          ? 'REWIND_DIRECTIVE_PENDING'
+          : 'OBSERVATION_BLOCKED';
       throw new BatonPassIpcErrorResponse(
-        'VM observation aborted: floor state or epoch changed during capture',
+        'VM observation aborted: floor state, epoch, or workspace revision changed during capture',
         -32010,
-        postLease.code ?? 'OBSERVATION_BLOCKED',
+        abortCode,
         { snapshot: postLease.snapshot ?? this.getFloorSnapshot(), pendingDelta: null },
       );
+    }
+
+    if (Array.isArray(params.ackDirectiveIds) && params.ackDirectiveIds.length > 0) {
+      this.ackDirectivesById(params.ackDirectiveIds);
+    }
+    if (Array.isArray(params.ackDropIds) && params.ackDropIds.length > 0) {
+      this.ackMembraneDropsById(params.ackDropIds);
+    }
+    if (Array.isArray(params.ackCoEditIds) && params.ackCoEditIds.length > 0) {
+      this.ackCoEditDiffsById(params.ackCoEditIds);
+    }
+    if (requestedAckRewindId && !this.rewindInProgress && !this.isRecoveryRequired()) {
+      this.ackRewindById(requestedAckRewindId);
     }
 
     if (raw.displaySize && typeof raw.displaySize === 'object') {
@@ -2031,6 +2185,24 @@ export class VmAgentController {
       };
     }
 
+    // P0-2/P0-3 Persistent recovery lock hard gate BEFORE reserveInFlight / hover / preview / AF_VSOCK
+    if (this.isRecoveryRequired()) {
+      const snap = this.getFloorSnapshot();
+      return {
+        ok: false,
+        seatId: VM_MACOS_SEAT_ID,
+        seatInstanceId: snap.seatInstanceId,
+        epoch: snap.epoch,
+        idempotencyKey: params.idempotencyKey,
+        code: 'RECOVERY_REQUIRED',
+        message:
+          this.recoveryReason ??
+          'Workspace restore requires human recovery acknowledgment before Agent writes can resume',
+        snapshot: snap,
+        pendingDelta: snap.canAgentObserve ? this.pendingVmDelta : null,
+      };
+    }
+
     // Wave 4 Synchronized Memory Rewind hard gate BEFORE reserveInFlight / hover / preview / AF_VSOCK (#271/#280)
     if (this.rewindInProgress) {
       const snap = this.getFloorSnapshot();
@@ -2046,6 +2218,29 @@ export class VmAgentController {
         snapshot: snap,
         pendingDelta: snap.canAgentObserve ? this.pendingVmDelta : null,
       };
+    }
+    if (params.workspaceRevision !== undefined) {
+      const currentRev = this.trajectoryStore.getWorkspaceRevision();
+      if (
+        typeof params.workspaceRevision !== 'number' ||
+        !Number.isFinite(params.workspaceRevision) ||
+        Math.floor(params.workspaceRevision) !== currentRev
+      ) {
+        const snap = this.getFloorSnapshot();
+        const pending = this.trajectoryStore.getPendingRewind();
+        return {
+          ok: false,
+          seatId: VM_MACOS_SEAT_ID,
+          seatInstanceId: snap.seatInstanceId,
+          epoch: snap.epoch,
+          idempotencyKey: params.idempotencyKey,
+          code: pending ? 'REWIND_DIRECTIVE_PENDING' : 'FLOOR_PREEMPTED',
+          message: `Stale workspaceRevision (${String(params.workspaceRevision)} !== current ${currentRev}); re-observe workspace before acting`,
+          ...(pending ? { pendingRewind: pending } : {}),
+          snapshot: snap,
+          pendingDelta: snap.canAgentObserve ? this.pendingVmDelta : null,
+        };
+      }
     }
     if (typeof params.ackRewindId === 'string' && params.ackRewindId.trim().length > 0) {
       this.ackRewindById(params.ackRewindId);
@@ -2563,7 +2758,36 @@ export class VmAgentController {
         };
       }
 
-      // 4b. Anti-TOCTOU pre-dispatch re-check: catch any Rewind, Steer directive, or Red/Green fence added during preview/brake/HOLD (#225/#271/#280)
+      // 4b. Anti-TOCTOU pre-dispatch re-check: catch any Recovery lock, Rewind, workspaceRevision bump, Steer directive, or Red/Green fence added during preview/brake/HOLD (#225/#271/#280/P0-4)
+      if (this.isRecoveryRequired()) {
+        if (approvalTxId) {
+          this.approvalManager.markDeliveryOutcome(approvalTxId, 'failed');
+        }
+        clearGhostPreviewIfShown('⛔ 工作区需恢复核对');
+        this.actIdem.abortInFlight(
+          principalId,
+          VM_MACOS_SEAT_ID,
+          seatInstanceId,
+          params.idempotencyKey,
+          payloadHash,
+        );
+        return {
+          ok: false,
+          seatId: VM_MACOS_SEAT_ID,
+          seatInstanceId: pre.snapshot.seatInstanceId,
+          epoch: pre.snapshot.epoch,
+          idempotencyKey: params.idempotencyKey,
+          ...(guiDecision ? { decision: guiDecision } : {}),
+          ...(guiRisk ? { risk: guiRisk } : {}),
+          ...(approvalTxId ? { approvalTxId } : {}),
+          code: 'RECOVERY_REQUIRED',
+          message:
+            this.recoveryReason ??
+            'Workspace restore requires human recovery acknowledgment before Agent writes can resume',
+          snapshot: pre.snapshot,
+          pendingDelta: pre.snapshot.canAgentObserve ? this.pendingVmDelta : null,
+        };
+      }
       const preDispatchRewind = this.trajectoryStore.getPendingRewind();
       if (this.rewindInProgress || preDispatchRewind) {
         if (approvalTxId) {
@@ -2593,6 +2817,37 @@ export class VmAgentController {
               : `Timeline rewound to "${preDispatchRewind.targetLabel}" (acknowledge via ackRewindId="${preDispatchRewind.rewindId}")`
             : 'Timeline rewind is currently in progress; wait until rewind completes and acknowledge pendingRewind.rewindId',
           pendingRewind: preDispatchRewind,
+          snapshot: pre.snapshot,
+          pendingDelta: pre.snapshot.canAgentObserve ? this.pendingVmDelta : null,
+        };
+      }
+      const reqWorkspaceRevision = this.trajectoryStore.getWorkspaceRevision();
+      if (
+        params.workspaceRevision !== undefined &&
+        Math.floor(params.workspaceRevision) !== reqWorkspaceRevision
+      ) {
+        if (approvalTxId) {
+          this.approvalManager.markDeliveryOutcome(approvalTxId, 'failed');
+        }
+        clearGhostPreviewIfShown('↺ 工作区版本已变化');
+        this.actIdem.abortInFlight(
+          principalId,
+          VM_MACOS_SEAT_ID,
+          seatInstanceId,
+          params.idempotencyKey,
+          payloadHash,
+        );
+        return {
+          ok: false,
+          seatId: VM_MACOS_SEAT_ID,
+          seatInstanceId: pre.snapshot.seatInstanceId,
+          epoch: pre.snapshot.epoch,
+          idempotencyKey: params.idempotencyKey,
+          ...(guiDecision ? { decision: guiDecision } : {}),
+          ...(guiRisk ? { risk: guiRisk } : {}),
+          ...(approvalTxId ? { approvalTxId } : {}),
+          code: 'FLOOR_PREEMPTED',
+          message: `Stale workspaceRevision (${String(params.workspaceRevision)} !== current ${reqWorkspaceRevision}) before dispatch`,
           snapshot: pre.snapshot,
           pendingDelta: pre.snapshot.canAgentObserve ? this.pendingVmDelta : null,
         };
@@ -2684,8 +2939,72 @@ export class VmAgentController {
             ? Math.min(5_000, params.action.durationMs ?? 500) + 10_000
             : 15_000;
 
+      const reqEpoch = pre.snapshot.epoch;
+      const reqSeatInstanceId = pre.snapshot.seatInstanceId;
       this.recordRecentAgentAction(params.action);
-      await this.callGuest('guest.act', { action: params.action }, rpcTimeout);
+      const releaseGuestOp = this.enterInFlightGuestOp();
+      try {
+        await this.callGuest('guest.act', { action: params.action }, rpcTimeout);
+      } finally {
+        releaseGuestOp();
+      }
+
+      // P0-4 / Codex Appendix B post-RPC generation & lease verification BEFORE caching, trajectory, or returning success!
+      const postSnap = this.getFloorSnapshot();
+      const postWorkspaceRevision = this.trajectoryStore.getWorkspaceRevision();
+      const postPendingRewind = this.trajectoryStore.getPendingRewind();
+      const postRecoveryRequired = this.isRecoveryRequired();
+      if (
+        postSnap.epoch !== reqEpoch ||
+        postSnap.seatInstanceId !== reqSeatInstanceId ||
+        postWorkspaceRevision !== reqWorkspaceRevision ||
+        !postSnap.canAgentAct ||
+        this.rewindInProgress ||
+        postRecoveryRequired ||
+        Boolean(postPendingRewind)
+      ) {
+        if (approvalTxId) {
+          this.approvalManager.markDeliveryOutcome(approvalTxId, 'unknown');
+        }
+        this.actIdem.abortInFlight(
+          principalId,
+          VM_MACOS_SEAT_ID,
+          seatInstanceId,
+          params.idempotencyKey,
+          payloadHash,
+        );
+        const discardCode: VmAgentErrorCode = postRecoveryRequired
+          ? 'RECOVERY_REQUIRED'
+          : this.rewindInProgress ||
+              postPendingRewind ||
+              postWorkspaceRevision !== reqWorkspaceRevision
+            ? 'REWIND_DIRECTIVE_PENDING'
+            : 'DISCARDED_POST_TAKEOVER';
+        const discardMessage =
+          discardCode === 'RECOVERY_REQUIRED'
+            ? (this.recoveryReason ?? 'Guest action completion discarded: workspace recovery required')
+            : discardCode === 'REWIND_DIRECTIVE_PENDING'
+              ? 'Guest action completion discarded: timeline rewind or workspace revision changed while action was in flight'
+              : 'Guest action completion discarded: floor lease, epoch, or human takeover changed while action was in flight';
+        return {
+          ok: false,
+          seatId: VM_MACOS_SEAT_ID,
+          seatInstanceId: postSnap.seatInstanceId,
+          epoch: postSnap.epoch,
+          idempotencyKey: params.idempotencyKey,
+          ...(guiDecision ? { decision: guiDecision } : {}),
+          ...(guiRisk ? { risk: guiRisk } : {}),
+          ...(approvalTxId ? { approvalTxId } : {}),
+          code: discardCode,
+          message: discardMessage,
+          ...(postPendingRewind && postSnap.canAgentObserve
+            ? { pendingRewind: postPendingRewind }
+            : {}),
+          snapshot: postSnap,
+          pendingDelta: postSnap.canAgentObserve ? this.pendingVmDelta : null,
+        };
+      }
+
       this.recordRecentAgentAction(params.action);
       this.recordAgentActStep(params.action, probedClickMeta);
       if (approvalTxId) {
@@ -2703,7 +3022,6 @@ export class VmAgentController {
           badge: `Agent · ${subtitle}`,
         });
       }
-      const postSnap = this.getFloorSnapshot();
       const result: VmActResult = {
         ok: true,
         seatId: VM_MACOS_SEAT_ID,
@@ -2834,6 +3152,24 @@ export class VmAgentController {
         ? Math.max(MIN_EXEC_TIMEOUT_MS, Math.min(MAX_EXEC_TIMEOUT_MS, Math.round(params.timeoutMs)))
         : DEFAULT_EXEC_TIMEOUT_MS;
 
+    // P0-2/P0-3 Persistent recovery lock hard gate BEFORE reserveInFlight / HOLD / AF_VSOCK
+    if (this.isRecoveryRequired()) {
+      const snap = this.getFloorSnapshot();
+      return {
+        ok: false,
+        seatId: VM_MACOS_SEAT_ID,
+        seatInstanceId: snap.seatInstanceId,
+        epoch: snap.epoch,
+        idempotencyKey: params.idempotencyKey,
+        code: 'RECOVERY_REQUIRED',
+        message:
+          this.recoveryReason ??
+          'Workspace restore requires human recovery acknowledgment before Agent writes can resume',
+        snapshot: snap,
+        pendingDelta: snap.canAgentObserve ? this.pendingVmDelta : null,
+      };
+    }
+
     // Wave 4 Synchronized Memory Rewind hard gate BEFORE reserveInFlight / HOLD / AF_VSOCK (#271/#280)
     if (this.rewindInProgress) {
       const snap = this.getFloorSnapshot();
@@ -2849,6 +3185,29 @@ export class VmAgentController {
         snapshot: snap,
         pendingDelta: snap.canAgentObserve ? this.pendingVmDelta : null,
       };
+    }
+    if (params.workspaceRevision !== undefined) {
+      const currentRev = this.trajectoryStore.getWorkspaceRevision();
+      if (
+        typeof params.workspaceRevision !== 'number' ||
+        !Number.isFinite(params.workspaceRevision) ||
+        Math.floor(params.workspaceRevision) !== currentRev
+      ) {
+        const snap = this.getFloorSnapshot();
+        const pending = this.trajectoryStore.getPendingRewind();
+        return {
+          ok: false,
+          seatId: VM_MACOS_SEAT_ID,
+          seatInstanceId: snap.seatInstanceId,
+          epoch: snap.epoch,
+          idempotencyKey: params.idempotencyKey,
+          code: pending ? 'REWIND_DIRECTIVE_PENDING' : 'FLOOR_PREEMPTED',
+          message: `Stale workspaceRevision (${String(params.workspaceRevision)} !== current ${currentRev}); re-observe workspace before executing commands`,
+          ...(pending ? { pendingRewind: pending } : {}),
+          snapshot: snap,
+          pendingDelta: snap.canAgentObserve ? this.pendingVmDelta : null,
+        };
+      }
     }
     if (typeof params.ackRewindId === 'string' && params.ackRewindId.trim().length > 0) {
       this.ackRewindById(params.ackRewindId);
@@ -3153,7 +3512,67 @@ export class VmAgentController {
       }
     }
 
-    // 2c. Anti-TOCTOU pre-VSOCK Rewind check (catches rewind started or committed while waiting in HOLD approval or pre-exec, #271/#280)
+    // 2c. Anti-TOCTOU pre-VSOCK Lease / Recovery / Rewind / workspaceRevision check (#271/#280/P0-4)
+    const preExecLease = this.arbiter.checkActLease(
+      VM_MACOS_SEAT_ID,
+      principalId,
+      params.epoch,
+      params.seatInstanceId,
+    );
+    if (!preExecLease.allowed || !preExecLease.snapshot) {
+      if (approvalTxId) {
+        this.approvalManager.markDeliveryOutcome(approvalTxId, 'failed');
+      }
+      this.execIdem.abortInFlight(
+        principalId,
+        VM_MACOS_SEAT_ID,
+        seatInstanceId,
+        params.idempotencyKey,
+        payloadHash,
+      );
+      return {
+        ok: false,
+        seatId: VM_MACOS_SEAT_ID,
+        seatInstanceId: preExecLease.snapshot?.seatInstanceId,
+        epoch: preExecLease.snapshot?.epoch ?? params.epoch,
+        idempotencyKey: params.idempotencyKey,
+        decision: risk.decision,
+        risk,
+        ...(approvalTxId ? { approvalTxId } : {}),
+        code: preExecLease.code ?? 'FLOOR_PREEMPTED',
+        message: preExecLease.message ?? 'Floor lease changed before command dispatch',
+        snapshot: preExecLease.snapshot,
+        pendingDelta: preExecLease.snapshot?.canAgentObserve ? this.pendingVmDelta : null,
+      };
+    }
+    if (this.isRecoveryRequired()) {
+      if (approvalTxId) {
+        this.approvalManager.markDeliveryOutcome(approvalTxId, 'failed');
+      }
+      this.execIdem.abortInFlight(
+        principalId,
+        VM_MACOS_SEAT_ID,
+        seatInstanceId,
+        params.idempotencyKey,
+        payloadHash,
+      );
+      return {
+        ok: false,
+        seatId: VM_MACOS_SEAT_ID,
+        seatInstanceId: preExecLease.snapshot.seatInstanceId,
+        epoch: preExecLease.snapshot.epoch,
+        idempotencyKey: params.idempotencyKey,
+        decision: risk.decision,
+        risk,
+        ...(approvalTxId ? { approvalTxId } : {}),
+        code: 'RECOVERY_REQUIRED',
+        message:
+          this.recoveryReason ??
+          'Workspace restore requires human recovery acknowledgment before Agent writes can resume',
+        snapshot: preExecLease.snapshot,
+        pendingDelta: preExecLease.snapshot.canAgentObserve ? this.pendingVmDelta : null,
+      };
+    }
     const preExecRewind = this.trajectoryStore.getPendingRewind();
     if (this.rewindInProgress || preExecRewind) {
       if (approvalTxId) {
@@ -3166,12 +3585,11 @@ export class VmAgentController {
         params.idempotencyKey,
         payloadHash,
       );
-      const snap = this.getFloorSnapshot();
       return {
         ok: false,
         seatId: VM_MACOS_SEAT_ID,
-        seatInstanceId: snap.seatInstanceId,
-        epoch: snap.epoch,
+        seatInstanceId: preExecLease.snapshot.seatInstanceId,
+        epoch: preExecLease.snapshot.epoch,
         idempotencyKey: params.idempotencyKey,
         decision: risk.decision,
         risk,
@@ -3183,8 +3601,40 @@ export class VmAgentController {
             : `Timeline rewound to "${preExecRewind.targetLabel}" (acknowledge via ackRewindId="${preExecRewind.rewindId}")`
           : 'Timeline rewind is currently in progress; wait until rewind completes and acknowledge pendingRewind.rewindId',
         pendingRewind: preExecRewind,
-        snapshot: snap,
-        pendingDelta: snap.canAgentObserve ? this.pendingVmDelta : null,
+        snapshot: preExecLease.snapshot,
+        pendingDelta: preExecLease.snapshot.canAgentObserve ? this.pendingVmDelta : null,
+      };
+    }
+    const reqEpoch = preExecLease.snapshot.epoch;
+    const reqSeatInstanceId = preExecLease.snapshot.seatInstanceId;
+    const reqWorkspaceRevision = this.trajectoryStore.getWorkspaceRevision();
+    if (
+      params.workspaceRevision !== undefined &&
+      Math.floor(params.workspaceRevision) !== reqWorkspaceRevision
+    ) {
+      if (approvalTxId) {
+        this.approvalManager.markDeliveryOutcome(approvalTxId, 'failed');
+      }
+      this.execIdem.abortInFlight(
+        principalId,
+        VM_MACOS_SEAT_ID,
+        seatInstanceId,
+        params.idempotencyKey,
+        payloadHash,
+      );
+      return {
+        ok: false,
+        seatId: VM_MACOS_SEAT_ID,
+        seatInstanceId: preExecLease.snapshot.seatInstanceId,
+        epoch: preExecLease.snapshot.epoch,
+        idempotencyKey: params.idempotencyKey,
+        decision: risk.decision,
+        risk,
+        ...(approvalTxId ? { approvalTxId } : {}),
+        code: 'FLOOR_PREEMPTED',
+        message: `Stale workspaceRevision (${String(params.workspaceRevision)} !== current ${reqWorkspaceRevision}) before dispatch`,
+        snapshot: preExecLease.snapshot,
+        pendingDelta: preExecLease.snapshot.canAgentObserve ? this.pendingVmDelta : null,
       };
     }
 
@@ -3202,15 +3652,77 @@ export class VmAgentController {
     const t0 = Date.now();
     this.onAgentExecStateChange?.(true);
     try {
-      const raw = await this.callGuest(
-        'guest.exec',
-        {
-          command: params.command,
-          ...(params.cwd ? { cwd: params.cwd } : {}),
-          timeoutMs,
-        },
-        timeoutMs + 5_000,
-      );
+      const releaseGuestOp = this.enterInFlightGuestOp();
+      let raw: Record<string, unknown>;
+      try {
+        raw = await this.callGuest(
+          'guest.exec',
+          {
+            command: params.command,
+            ...(params.cwd ? { cwd: params.cwd } : {}),
+            timeoutMs,
+          },
+          timeoutMs + 5_000,
+        );
+      } finally {
+        releaseGuestOp();
+      }
+
+      // P0-4 / Codex Appendix B post-RPC generation & lease verification BEFORE reading stdout/stderr, recording trajectory, or caching idempotency!
+      const postSnap = this.getFloorSnapshot();
+      const postWorkspaceRevision = this.trajectoryStore.getWorkspaceRevision();
+      const postPendingRewind = this.trajectoryStore.getPendingRewind();
+      const postRecoveryRequired = this.isRecoveryRequired();
+      if (
+        postSnap.epoch !== reqEpoch ||
+        postSnap.seatInstanceId !== reqSeatInstanceId ||
+        postWorkspaceRevision !== reqWorkspaceRevision ||
+        !postSnap.canAgentAct ||
+        this.rewindInProgress ||
+        postRecoveryRequired ||
+        Boolean(postPendingRewind)
+      ) {
+        if (approvalTxId) {
+          this.approvalManager.markDeliveryOutcome(approvalTxId, 'unknown');
+        }
+        this.execIdem.abortInFlight(
+          principalId,
+          VM_MACOS_SEAT_ID,
+          seatInstanceId,
+          params.idempotencyKey,
+          payloadHash,
+        );
+        const discardCode: VmAgentErrorCode = postRecoveryRequired
+          ? 'RECOVERY_REQUIRED'
+          : this.rewindInProgress ||
+              postPendingRewind ||
+              postWorkspaceRevision !== reqWorkspaceRevision
+            ? 'REWIND_DIRECTIVE_PENDING'
+            : 'DISCARDED_POST_TAKEOVER';
+        const discardMessage =
+          discardCode === 'RECOVERY_REQUIRED'
+            ? (this.recoveryReason ?? 'Guest command output discarded: workspace recovery required')
+            : discardCode === 'REWIND_DIRECTIVE_PENDING'
+              ? 'Guest command output discarded: timeline rewind or workspace revision changed while command was in flight'
+              : 'Guest command output discarded: floor lease, epoch, or human takeover changed while command was in flight';
+        return {
+          ok: false,
+          seatId: VM_MACOS_SEAT_ID,
+          seatInstanceId: postSnap.seatInstanceId,
+          epoch: postSnap.epoch,
+          idempotencyKey: params.idempotencyKey,
+          decision: risk.decision,
+          risk,
+          ...(approvalTxId ? { approvalTxId } : {}),
+          code: discardCode,
+          message: discardMessage,
+          ...(postPendingRewind && postSnap.canAgentObserve
+            ? { pendingRewind: postPendingRewind }
+            : {}),
+          snapshot: postSnap,
+          pendingDelta: postSnap.canAgentObserve ? this.pendingVmDelta : null,
+        };
+      }
 
       if (approvalTxId) {
         this.approvalManager.markDeliveryOutcome(approvalTxId, 'delivered');
@@ -3247,7 +3759,6 @@ export class VmAgentController {
         });
       }
 
-      const postSnap = this.getFloorSnapshot();
       if (this.trajectoryStore.isRecordingEnabled()) {
         this.trajectoryStore.recordStep({
           source: 'agent',

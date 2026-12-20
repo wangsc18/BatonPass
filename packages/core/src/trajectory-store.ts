@@ -20,6 +20,7 @@ import type {
   VmTimelineCheckpoint,
   VmTimelineCheckpointTrigger,
   VmTimelineSummary,
+  VmTrajectoryRecordingStatus,
   VmTrajectorySource,
   VmTrajectoryStepKind,
 } from '@batonpass/protocol';
@@ -326,13 +327,21 @@ export interface SetPendingRewindInput {
   targetLabel: string;
   restoredMountNames?: readonly string[];
   instruction?: string;
+  workspaceRevision?: number;
   createdAt?: number;
 }
 
 export interface TrajectoryStoreOptions {
   maxSteps?: number;
   maxCheckpoints?: number;
+  /** Passive trajectory recording opt-in flag (P0-5: defaults to `false`). */
   recordingEnabled?: boolean;
+  /** Optional explicit initial recording status (defaults to `'on'` if `recordingEnabled: true`, else `'off'`). */
+  recordingStatus?: VmTrajectoryRecordingStatus;
+  /** Initial workspace revision counter (defaults to `0`). */
+  initialWorkspaceRevision?: number;
+  /** Initial persistent recovery-required lock state (defaults to `false`). */
+  recoveryRequired?: boolean;
 }
 
 export function sanitizeFolderSnapshotRef(
@@ -741,6 +750,9 @@ export class TrajectoryStore {
   private readonly maxSteps: number;
   private readonly maxCheckpoints: number;
   private recordingEnabled: boolean;
+  private recordingStatus: VmTrajectoryRecordingStatus;
+  private workspaceRevision: number;
+  private recoveryRequired: boolean;
   private nextSeq = 1;
   private totalStepsRecorded = 0;
   private steps: VmRecordedStep[] = [];
@@ -753,7 +765,20 @@ export class TrajectoryStore {
       1,
       Math.min(64, Math.floor(opts.maxCheckpoints ?? MAX_CHECKPOINTS)),
     );
-    this.recordingEnabled = opts.recordingEnabled !== false;
+    // P0-5: passive recording defaults to OFF (strictly opt-in).
+    this.recordingEnabled = opts.recordingEnabled === true;
+    this.recordingStatus =
+      opts.recordingStatus ?? (this.recordingEnabled ? 'on' : 'off');
+    if (this.recordingStatus !== 'on') {
+      this.recordingEnabled = false;
+    }
+    this.workspaceRevision =
+      typeof opts.initialWorkspaceRevision === 'number' &&
+      Number.isFinite(opts.initialWorkspaceRevision) &&
+      opts.initialWorkspaceRevision >= 0
+        ? Math.floor(opts.initialWorkspaceRevision)
+        : 0;
+    this.recoveryRequired = opts.recoveryRequired === true;
   }
 
   isRecordingEnabled(): boolean {
@@ -762,7 +787,44 @@ export class TrajectoryStore {
 
   setRecordingEnabled(enabled: boolean): boolean {
     this.recordingEnabled = Boolean(enabled);
+    this.recordingStatus = this.recordingEnabled ? 'on' : 'off';
     return this.recordingEnabled;
+  }
+
+  getRecordingStatus(): VmTrajectoryRecordingStatus {
+    return this.recordingStatus;
+  }
+
+  setRecordingStatus(status: VmTrajectoryRecordingStatus): VmTrajectoryRecordingStatus {
+    this.recordingStatus = status;
+    // Only `'on'` permits passive host ingestion; `'off' | 'pending_stop' | 'unknown'` stop ingestion immediately.
+    this.recordingEnabled = status === 'on';
+    return this.recordingStatus;
+  }
+
+  getWorkspaceRevision(): number {
+    return this.workspaceRevision;
+  }
+
+  bumpWorkspaceRevision(): number {
+    this.workspaceRevision += 1;
+    return this.workspaceRevision;
+  }
+
+  setWorkspaceRevision(revision: number): number {
+    if (typeof revision === 'number' && Number.isFinite(revision) && revision >= 0) {
+      this.workspaceRevision = Math.max(this.workspaceRevision, Math.floor(revision));
+    }
+    return this.workspaceRevision;
+  }
+
+  isRecoveryRequired(): boolean {
+    return this.recoveryRequired;
+  }
+
+  setRecoveryRequired(required: boolean): boolean {
+    this.recoveryRequired = Boolean(required);
+    return this.recoveryRequired;
   }
 
   getCurrentSeq(): number {
@@ -1012,6 +1074,14 @@ export class TrajectoryStore {
         ? sanitizeTrajectoryText(input.instruction, 280)
         : undefined;
 
+    const nextRevision =
+      typeof input.workspaceRevision === 'number' &&
+      Number.isFinite(input.workspaceRevision) &&
+      Math.floor(input.workspaceRevision) > this.workspaceRevision
+        ? Math.floor(input.workspaceRevision)
+        : this.workspaceRevision + 1;
+    this.workspaceRevision = nextRevision;
+
     const directive: VmRewindDirective = {
       rewindId,
       targetCheckpointId,
@@ -1019,6 +1089,7 @@ export class TrajectoryStore {
       targetLabel,
       restoredMountNames,
       ...(instruction ? { instruction } : {}),
+      workspaceRevision: nextRevision,
       status: 'pending',
       createdAt,
     };
@@ -1089,6 +1160,9 @@ export class TrajectoryStore {
     const recent = this.steps.length > limit ? this.steps.slice(-limit) : this.steps;
     return {
       recordingEnabled: this.recordingEnabled,
+      recordingStatus: this.recordingStatus,
+      workspaceRevision: this.workspaceRevision,
+      recoveryRequired: this.recoveryRequired,
       totalSteps: this.totalStepsRecorded,
       recentSteps: recent.map(cloneStep),
       checkpoints: this.checkpoints.map((c) => cloneCheckpoint(c, includeThumbnails)),
@@ -1103,6 +1177,9 @@ export class TrajectoryStore {
   getHostTimelineState(): VmTimelineSummary {
     return {
       recordingEnabled: this.recordingEnabled,
+      recordingStatus: this.recordingStatus,
+      workspaceRevision: this.workspaceRevision,
+      recoveryRequired: this.recoveryRequired,
       totalSteps: this.totalStepsRecorded,
       recentSteps: this.steps.map(cloneStep),
       checkpoints: this.checkpoints.map((c) => cloneCheckpoint(c, true)),

@@ -122,6 +122,8 @@ export interface GlassVmDisplaySnapshot {
   timelineStepCount?: number;
   timelineCheckpointCount?: number;
   trajectoryRecordingEnabled?: boolean;
+  trajectoryRecordingStatus?: 'off' | 'on' | 'pending_stop' | 'unknown';
+  recoveryRequired?: boolean;
   pendingRewind?: {
     rewindId: string;
     targetLabel: string;

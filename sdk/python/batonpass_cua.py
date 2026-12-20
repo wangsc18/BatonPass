@@ -43,6 +43,7 @@ __all__ = [
     "LiveStateSecurityError",
     "MembraneDrop",
     "RecordedStep",
+    "RecoveryRequiredError",
     "RewindDirective",
     "RewindDirectiveError",
     "Screenshot",
@@ -74,6 +75,7 @@ _HUMAN_TAKEOVER_CODES = frozenset(
         "TAKING_OVER",
         "HUMAN_TAKEOVER_ACTIVE",
         "APPROVAL_CANCELLED_TAKEOVER",
+        "DISCARDED_POST_TAKEOVER",
     }
 )
 
@@ -186,6 +188,10 @@ class ApprovalDeniedError(BatonPassError):
 
 class GuestPermissionError(BatonPassError):
     """Raised when macOS Guest Agent lacks Accessibility or Screen Recording TCC permission."""
+
+
+class RecoveryRequiredError(BatonPassError):
+    """Raised when workspace restore entered persistent `recovery_required` lock awaiting human confirmation."""
 
 
 @dataclass(frozen=True)
@@ -603,6 +609,7 @@ class RewindDirective:
     target_label: str
     restored_mount_names: tuple[str, ...] = ()
     instruction: str | None = None
+    workspace_revision: int | None = None
     status: str = "pending"
     created_at: int = 0
     acknowledged_at: int | None = None
@@ -613,6 +620,8 @@ class RewindDirective:
         raw_mounts = raw.get("restoredMountNames")
         raw_ack = raw.get("acknowledgedAt")
         ack_at = int(raw_ack) if isinstance(raw_ack, int) and not isinstance(raw_ack, bool) else None
+        raw_rev = raw.get("workspaceRevision")
+        workspace_rev = int(raw_rev) if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) else None
         raw_instr = raw.get("instruction")
         return cls(
             rewind_id=str(raw.get("rewindId") or ""),
@@ -621,6 +630,7 @@ class RewindDirective:
             target_label=str(raw.get("targetLabel") or ""),
             restored_mount_names=tuple(str(m) for m in (raw_mounts or ()) if isinstance(m, str)),
             instruction=str(raw_instr) if isinstance(raw_instr, str) and raw_instr else None,
+            workspace_revision=workspace_rev,
             status=str(raw.get("status") or "pending"),
             created_at=int(raw.get("createdAt") or 0),
             acknowledged_at=ack_at,
@@ -634,6 +644,9 @@ class TimelineSummary:
 
     recording_enabled: bool
     total_steps: int
+    recording_status: str = "off"
+    workspace_revision: int = 0
+    recovery_required: bool = False
     recent_steps: tuple[RecordedStep, ...] = ()
     checkpoints: tuple[TimelineCheckpoint, ...] = ()
     pending_rewind: RewindDirective | None = None
@@ -644,9 +657,21 @@ class TimelineSummary:
         raw_steps = raw.get("recentSteps")
         raw_cps = raw.get("checkpoints")
         raw_rewind = raw.get("pendingRewind")
+        rec_enabled = bool(raw.get("recordingEnabled", False))
+        raw_status = raw.get("recordingStatus")
+        rec_status = (
+            str(raw_status)
+            if isinstance(raw_status, str) and raw_status in ("off", "on", "pending_stop", "unknown")
+            else ("on" if rec_enabled else "off")
+        )
+        raw_rev = raw.get("workspaceRevision")
+        workspace_rev = int(raw_rev) if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) and raw_rev >= 0 else 0
         return cls(
-            recording_enabled=bool(raw.get("recordingEnabled", True)),
+            recording_enabled=rec_enabled,
             total_steps=int(raw.get("totalSteps") or 0),
+            recording_status=rec_status,
+            workspace_revision=workspace_rev,
+            recovery_required=bool(raw.get("recoveryRequired", False)),
             recent_steps=tuple(RecordedStep.from_dict(s) for s in (raw_steps or ()) if isinstance(s, dict)),
             checkpoints=tuple(TimelineCheckpoint.from_dict(c) for c in (raw_cps or ()) if isinstance(c, dict)),
             pending_rewind=RewindDirective.from_dict(raw_rewind) if isinstance(raw_rewind, dict) else None,
@@ -1326,6 +1351,15 @@ class BatonPassCuaClient:
         if isinstance(snapshot, dict):
             self._update_vm_floor_cache(snapshot)
 
+        if code == "RECOVERY_REQUIRED":
+            raise RecoveryRequiredError(
+                message,
+                code=code,
+                rpc_code=rpc_code,
+                data=data,
+                snapshot=snapshot,
+                pending_delta=pending_delta,
+            )
         if code == "REWIND_DIRECTIVE_PENDING":
             raise RewindDirectiveError(
                 message,
@@ -1481,11 +1515,14 @@ class BatonPassCuaClient:
         self._last_timeline = parsed
         return parsed
 
-    def ack_rewind(self, rewind_id: str) -> dict[str, Any]:
-        """Acknowledges a pending human timeline rewind directive without re-capturing screenshot."""
+    def ack_rewind(self, rewind_id: str, *, want: Sequence[str] = ("focused",)) -> dict[str, Any]:
+        """Acknowledges a pending human timeline rewind directive while re-observing at least one real channel (P1-4)."""
         if not isinstance(rewind_id, str) or not rewind_id.strip() or "\0" in rewind_id:
             raise ValueError("rewind_id must be a non-empty string without NUL bytes")
-        return self.observe(want=(), ack_rewind_id=rewind_id.strip())
+        clean_want = tuple(str(ch).strip() for ch in want if isinstance(ch, str) and ch.strip())
+        if not clean_want:
+            raise ValueError("ack_rewind requires at least one real observation channel in want (e.g. ('focused',))")
+        return self.observe(want=clean_want, ack_rewind_id=rewind_id.strip())
 
     def spatial_fences(self) -> list[SpatialFence]:
         """Returns read-only list of active host-drawn Visual Geofences (`allow` / `deny`)."""

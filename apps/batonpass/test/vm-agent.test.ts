@@ -2214,7 +2214,8 @@ test('Wave 2 Sketch-to-Steer directives probe region safely, blind Human state, 
   assert.equal(probeRegionCalls, probeCountBeforeHuman, 'MUST NEVER call guest.probe_region in Human state');
   assert.deepEqual(humanDir.controlsInBox, []);
   const stHuman = await h.controller.vmStatus('agent-main');
-  assert.deepEqual(stHuman.activeDirectives, [], 'activeDirectives must be privacy-blinded during Human state');
+  assert.equal(stHuman.activeDirectives, undefined, 'activeDirectives must be completely omitted during Human state (P0-4)');
+  assert.equal(stHuman.spatialFences, undefined, 'spatialFences must be completely omitted during Human state (P0-4)');
 
   // 5. End-to-end MCP IPC wiring: ackDirectiveIds allowed & ZERO spatial write MCP methods exposed!
   h.controller.onVmStartedFresh();
@@ -2530,8 +2531,8 @@ test('Wave 3 Permeable File Membrane enforces COEDIT_CONFLICT pre-VSOCK + post-H
   ]);
   h.controller.beginHumanTakeover();
   const stHuman = await h.controller.vmStatus('agent-main');
-  assert.deepEqual(stHuman.membrane?.drops, [], 'Membrane drops must be blinded in Human state');
-  assert.deepEqual(stHuman.membrane?.recentDiffs, [], 'Co-edit recentDiffs must be blinded in Human state');
+  assert.equal(stHuman.membrane, undefined, 'Membrane state (drops, activeLocks, recentDiffs) must be completely omitted in Human state (P0-4)');
+  assert.deepEqual(h.controller.getMembraneState(false).activeLocks, [], 'getMembraneState(false) must hide activeLocks (P0-4)');
 
   // 6. End-to-end MCP IPC schema allows ackDropIds/ackCoEditIds & strictly rejects any membrane write RPC
   h.controller.onVmStartedFresh();
@@ -2723,6 +2724,10 @@ test('Wave 4 Unified Semantic Trajectory, 1-shot Human demonstration, black-box 
     permissions: { accessibility: true, screenRecording: true },
     displaySize: { width: 1440, height: 900, scale: 2 },
   });
+  // P0-5: trajectory recording defaults to OFF; explicitly opt-in to exercise recording capture
+  assert.equal(h.controller.getTimelineCounts().recordingEnabled, false);
+  assert.equal(h.controller.getTimelineCounts().recordingStatus, 'off');
+  h.controller.setTrajectoryRecording(true);
   let ep = h.controller.getFloorSnapshot().epoch;
 
   // 1. Agent actions record semantic steps without raw plaintext; mutating exec fires onAgentMilestone
@@ -2862,13 +2867,30 @@ test('Wave 4 Unified Semantic Trajectory, 1-shot Human demonstration, black-box 
   assert.equal(wrongAckExec.code, 'REWIND_DIRECTIVE_PENDING');
   assert.equal(execCalls, execCallsBeforeRewindGate, 'Wrong ackRewindId must stay blocked with 0 guest.exec');
 
-  // Matching ackRewindId via ack-only vmObserve unlocks immediately and clears idempotency cache
+  // P1-4 / Codex Appendix B: empty want: [] observe MUST refuse to blindly clear pendingRewind!
   const obsBeforeAck = observeCalls;
+  await assert.rejects(
+    () =>
+      h.controller.vmObserve('agent-main', {
+        want: [],
+        ackRewindId: rewindDir.rewindId,
+      }),
+    (err: unknown) => (err as { errorCode?: string }).errorCode === 'REWIND_DIRECTIVE_PENDING',
+    'want: [] observe MUST NOT blindly acknowledge a timeline rewind',
+  );
+  assert.equal(observeCalls, obsBeforeAck, 'Refused want: [] rewind ACK must not call guest.observe');
+  assert.equal(
+    h.controller.getTimelineCounts().pendingRewind?.rewindId,
+    rewindDir.rewindId,
+    'pendingRewind MUST remain pending after refused empty observe',
+  );
+
+  // Live observe (want: ['focused']) with matching ackRewindId unlocks ONLY after guest.observe succeeds
   const ackObs = await h.controller.vmObserve('agent-main', {
-    want: [],
+    want: ['focused'],
     ackRewindId: rewindDir.rewindId,
   });
-  assert.equal(observeCalls, obsBeforeAck, 'want: [] observe must not call guest.observe');
+  assert.equal(observeCalls, obsBeforeAck + 1, 'Rewind ACK requires a real live guest.observe round-trip');
   assert.equal(ackObs.timeline?.pendingRewind, null);
 
   // Reusing a pre-rewind idempotencyKey now executes fresh (idempotency cache was cleared on rewind/ack!)
@@ -3032,6 +3054,8 @@ test('Wave 4 Unified Semantic Trajectory, 1-shot Human demonstration, black-box 
     'vm.checkpoint.create',
     'vm.trajectory.export',
     'vm.trajectory.set_recording',
+    'vm.acknowledge_recovery',
+    'workspace.acknowledge_recovery',
     'guest.drain_trajectory',
     'guest.set_trajectory_recording',
   ]) {
@@ -3040,4 +3064,309 @@ test('Wave 4 Unified Semantic Trajectory, 1-shot Human demonstration, black-box 
       (err: unknown) => (err as { errorCode?: string }).errorCode === 'METHOD_NOT_ALLOWED',
     );
   }
+});
+
+test('Codex Appendix B & P0-4/P1-4/P0-5: post-takeover output discard, total Human/Paused blinding, empty-observe rewind refusal, workspaceRevision binding, recoveryRequired lock & writer quiescence (#286)', async () => {
+  let execCalls = 0;
+  let actCalls = 0;
+  let observeCalls = 0;
+  let execStarted: (() => void) | null = null;
+  let resolveExec: ((v: Record<string, unknown>) => void) | null = null;
+  let actStarted: (() => void) | null = null;
+  let resolveAct: ((v: Record<string, unknown>) => void) | null = null;
+  const milestones: string[] = [];
+
+  const h = makeTestHarness({
+    initialVmState: 'running',
+    holdTimeoutMs: 5_000,
+    ghostPreviewMs: 0,
+    onAgentMilestone: (label) => milestones.push(label),
+    callGuest: async (method, params) => {
+      if (method === 'guest.observe') {
+        observeCalls += 1;
+        return {
+          displaySize: { width: 1440, height: 900, scale: 2 },
+          apps: [{ name: 'Terminal', pid: 700, active: true, hidden: false }],
+          focusedElement: { appName: 'Terminal', role: 'AXTextArea', label: 'Shell' },
+        };
+      }
+      if (method === 'guest.probe_point') {
+        return { found: false };
+      }
+      if (method === 'guest.exec') {
+        execCalls += 1;
+        if (resolveExec) {
+          throw new Error('Unexpected overlapping mocked guest.exec');
+        }
+        return await new Promise<Record<string, unknown>>((resolve) => {
+          resolveExec = resolve;
+          execStarted?.();
+        });
+      }
+      if (method === 'guest.act') {
+        actCalls += 1;
+        if (resolveAct) {
+          throw new Error('Unexpected overlapping mocked guest.act');
+        }
+        return await new Promise<Record<string, unknown>>((resolve) => {
+          resolveAct = resolve;
+          actStarted?.();
+        });
+      }
+      if (method === 'guest.drain_trajectory') {
+        return { events: [] };
+      }
+      return { ok: true, params };
+    },
+  });
+
+  // 1. P0-5 Default OFF & honest disconnect -> 'unknown'
+  assert.equal(h.controller.getTimelineCounts().recordingEnabled, false);
+  assert.equal(h.controller.getTimelineCounts().recordingStatus, 'off');
+  assert.equal(h.controller.getTimelineCounts().workspaceRevision, 0);
+  assert.equal(h.controller.getTimelineCounts().recoveryRequired, false);
+
+  h.controller.onVmStartedFresh();
+  h.controller.handleGuestAgentEvent({
+    connected: true,
+    permissions: { accessibility: true, screenRecording: true },
+    displaySize: { width: 1440, height: 900, scale: 2 },
+  });
+
+  h.controller.setTrajectoryRecordingStatus('pending_stop');
+  assert.equal(h.controller.getTimelineCounts().recordingEnabled, false);
+  assert.equal(h.controller.getTimelineCounts().recordingStatus, 'pending_stop');
+  h.controller.handleGuestAgentEvent({
+    connected: false,
+    permissions: { accessibility: false, screenRecording: false },
+  });
+  assert.equal(
+    h.controller.getTimelineCounts().recordingStatus,
+    'unknown',
+    'Guest disconnect during pending_stop MUST transition recordingStatus to honest unknown',
+  );
+  h.controller.handleGuestAgentEvent({
+    connected: true,
+    permissions: { accessibility: true, screenRecording: true },
+    displaySize: { width: 1440, height: 900, scale: 2 },
+  });
+  h.controller.setTrajectoryRecording(true);
+  assert.equal(h.controller.getTimelineCounts().recordingStatus, 'on');
+
+  // 2. Codex Appendix B exact sequence: rewind -> empty-observe ACK refused -> live-observe ACK succeeds
+  const revBeforeRewind = h.controller.getWorkspaceRevision();
+  const dir = h.controller.commitRewind({
+    targetCheckpointId: 'cp_appendix_b',
+    targetSeq: 0,
+    targetLabel: 'Draft',
+    restoredMountNames: ['work'],
+  });
+  assert.equal(h.controller.getWorkspaceRevision(), revBeforeRewind + 1);
+  assert.equal(dir.workspaceRevision, revBeforeRewind + 1);
+
+  await assert.rejects(
+    () => h.controller.vmObserve('agent-main', { want: [], ackRewindId: dir.rewindId }),
+    (err: unknown) => (err as { errorCode?: string }).errorCode === 'REWIND_DIRECTIVE_PENDING',
+  );
+  assert.equal(observeCalls, 0);
+  assert.equal(h.controller.getTimelineCounts().pendingRewind?.rewindId, dir.rewindId);
+
+  const liveAck = await h.controller.vmObserve('agent-main', {
+    want: ['focused'],
+    ackRewindId: dir.rewindId,
+  });
+  assert.equal(observeCalls, 1);
+  assert.equal(liveAck.timeline?.pendingRewind, null);
+  assert.equal(liveAck.timeline?.workspaceRevision, revBeforeRewind + 1);
+
+  // 3. Codex Appendix B in-flight guest.exec across Human takeover -> output DISCARDED, 0 cache, 0 trajectory, 0 Human leaks
+  const epochBefore = h.controller.getFloorSnapshot().epoch;
+  const revCurrent = h.controller.getWorkspaceRevision();
+  const stepsBeforeExec = h.controller.getTimelineCounts().stepCount;
+
+  const execInFlight = new Promise<void>((r) => {
+    execStarted = r;
+  });
+  const execP = h.controller.vmExec('agent-main', {
+    epoch: epochBefore,
+    workspaceRevision: revCurrent,
+    idempotencyKey: 'appendix-b-read1',
+    command: 'ls -la',
+  });
+  await execInFlight;
+  assert.equal(h.controller.getInFlightGuestOpsCount(), 1);
+  assert.equal(
+    await h.controller.waitForInFlightGuestOps(30),
+    false,
+    'Writer quiescence check must report false while guest.exec is still in flight',
+  );
+
+  // Human takes over while guest.exec is in flight; host records active co-edit lock, spatial fence & directive
+  const humanFloor = h.controller.beginHumanTakeover();
+  assert.equal(humanFloor.state, 'Human');
+  h.controller.addSpatialFence('deny', { nx: 0.1, ny: 0.1, nw: 0.2, nh: 0.2 }, 'Secret Bank Form');
+  await h.controller.addSpatialDirective({ nx: 0.2, ny: 0.2, nw: 0.2, nh: 0.2 }, 'Private Note');
+  h.controller.updateCoEditState({
+    activeLocks: [
+      {
+        id: 'lock_appendix_b',
+        relativePath: 'secret-salary.xlsx',
+        guestPath: '/Volumes/My Shared Files/work/secret-salary.xlsx',
+        mountName: 'work',
+        reason: 'editor_lock',
+        lockedAt: Date.now(),
+        expiresAt: Date.now() + 30_000,
+      },
+    ],
+    recentDiffs: [],
+  });
+
+  // Human state MUST completely blind status metadata (0 activeLocks, 0 fences, 0 directives, 0 timeline, null activeApp)
+  const stHuman = await h.controller.vmStatus('agent-main');
+  assert.equal(stHuman.floor.canAgentObserve, false);
+  assert.equal(stHuman.activeApp, null);
+  assert.equal(stHuman.pendingDelta, null);
+  assert.equal(stHuman.membrane, undefined);
+  assert.equal(stHuman.spatialFences, undefined);
+  assert.equal(stHuman.activeDirectives, undefined);
+  assert.equal(stHuman.timeline, undefined);
+  assert.deepEqual(h.controller.getMembraneState(false).activeLocks, []);
+
+  // Resolve the stale in-flight guest.exec while in Human state -> MUST discard stdout/stderr/exitCode & abort idempotency!
+  const finishExec = resolveExec!;
+  resolveExec = null;
+  finishExec({ exitCode: 0, stdout: 'SECRET_FIXTURE_STDOUT', stderr: 'SECRET_STDERR', durationMs: 9 });
+  const discardedExec = await execP;
+  assert.equal(discardedExec.ok, false);
+  assert.equal(discardedExec.code, 'DISCARDED_POST_TAKEOVER');
+  assert.equal(discardedExec.stdout, undefined);
+  assert.equal(discardedExec.stderr, undefined);
+  assert.equal(discardedExec.exitCode, undefined);
+  assert.equal(discardedExec.epoch, humanFloor.epoch);
+  assert.equal(h.controller.getInFlightGuestOpsCount(), 0);
+  assert.equal(await h.controller.waitForInFlightGuestOps(50), true);
+  assert.equal(
+    h.controller.getTimelineCounts().stepCount,
+    stepsBeforeExec,
+    'Discarded post-takeover guest.exec must NOT record a trajectory step',
+  );
+  assert.equal(milestones.length, 0);
+
+  // Also verify Paused state completely blinds status metadata
+  h.controller.onVmPaused('test_pause');
+  const stPaused = await h.controller.vmStatus('agent-main');
+  assert.equal(stPaused.floor.canAgentObserve, false);
+  assert.equal(stPaused.activeApp, null);
+  assert.equal(stPaused.membrane, undefined);
+  assert.equal(stPaused.spatialFences, undefined);
+  assert.equal(stPaused.activeDirectives, undefined);
+  assert.equal(stPaused.timeline, undefined);
+
+  // Hand back & ack_delta -> retrying the SAME idempotencyKey ('appendix-b-read1') MUST NOT replay cached output!
+  const { delta } = await h.controller.completeHumanHandoff();
+  await h.controller.vmFloorAckDelta('agent-main', { deltaVersion: delta.deltaVersion });
+  h.controller.clearSpatialState();
+  const epochAfterHandoff = h.controller.getFloorSnapshot().epoch;
+
+  const execCallsBeforeRetry = execCalls;
+  const retryStarted = new Promise<void>((r) => {
+    execStarted = r;
+  });
+  const retryP = h.controller.vmExec('agent-main', {
+    epoch: epochAfterHandoff,
+    workspaceRevision: h.controller.getWorkspaceRevision(),
+    idempotencyKey: 'appendix-b-read1',
+    command: 'ls -la',
+  });
+  await retryStarted;
+  const finishRetry = resolveExec!;
+  resolveExec = null;
+  finishRetry({ exitCode: 0, stdout: 'FRESH_POST_HANDOFF_STDOUT', stderr: '', durationMs: 3 });
+  const freshRes = await retryP;
+  assert.equal(freshRes.ok, true);
+  assert.equal(freshRes.stdout, 'FRESH_POST_HANDOFF_STDOUT');
+  assert.notEqual(freshRes.replayedFromCache, true);
+  assert.equal(execCalls, execCallsBeforeRetry + 1);
+
+  // 4. Stale workspaceRevision rejected fail-closed BEFORE AF_VSOCK (0 guest RPCs)
+  const actCallsBeforeStale = actCalls;
+  const staleRevAct = await h.controller.vmAct('agent-main', {
+    epoch: epochAfterHandoff,
+    workspaceRevision: h.controller.getWorkspaceRevision() - 1,
+    idempotencyKey: 'stale-rev-act',
+    action: { kind: 'click', x: 50, y: 50 },
+  });
+  assert.equal(staleRevAct.ok, false);
+  assert.equal(staleRevAct.code, 'FLOOR_PREEMPTED');
+  assert.equal(actCalls, actCallsBeforeStale);
+
+  // 5. Mid-flight vm.act discarded when timeline rewind bumps workspaceRevision while guest.act is running
+  const actInFlight = new Promise<void>((r) => {
+    actStarted = r;
+  });
+  const actP = h.controller.vmAct('agent-main', {
+    epoch: epochAfterHandoff,
+    workspaceRevision: h.controller.getWorkspaceRevision(),
+    idempotencyKey: 'midflight-rewind-act',
+    action: { kind: 'click', x: 120, y: 120 },
+  });
+  await actInFlight;
+  const midRewind = h.controller.commitRewind({
+    targetCheckpointId: 'cp_midflight',
+    targetSeq: 1,
+    targetLabel: 'Midflight Rewind',
+    restoredMountNames: ['work'],
+  });
+  const finishAct = resolveAct!;
+  resolveAct = null;
+  finishAct({ ok: true });
+  const discardedAct = await actP;
+  assert.equal(discardedAct.ok, false);
+  assert.equal(discardedAct.code, 'REWIND_DIRECTIVE_PENDING');
+  assert.equal(discardedAct.pendingRewind?.rewindId, midRewind.rewindId);
+
+  // Acknowledge mid-flight rewind via live observe
+  await h.controller.vmObserve('agent-main', {
+    want: ['focused'],
+    ackRewindId: midRewind.rewindId,
+  });
+
+  // 6. Persistent recoveryRequired lock blocks ALL writes (vm.act & vm.exec) with RECOVERY_REQUIRED + cancels pending HOLDs
+  const actBeforeRec = actCalls;
+  const execBeforeRec = execCalls;
+  const holdP = h.controller.vmExec('agent-main', {
+    epoch: epochAfterHandoff,
+    workspaceRevision: h.controller.getWorkspaceRevision(),
+    idempotencyKey: 'hold-cancelled-by-recovery',
+    command: 'sudo ls /tmp',
+  });
+  await new Promise((r) => setImmediate(r));
+  h.controller.setRecoveryRequired(true, '多目录倒带补偿失败，需人工核对');
+  const cancelledHold = await holdP;
+  assert.equal(cancelledHold.ok, false);
+  assert.equal(execCalls, execBeforeRec);
+
+  const recBlockedAct = await h.controller.vmAct('agent-main', {
+    epoch: epochAfterHandoff,
+    workspaceRevision: h.controller.getWorkspaceRevision(),
+    idempotencyKey: 'rec-blocked-act',
+    action: { kind: 'click', x: 80, y: 80 },
+  });
+  assert.equal(recBlockedAct.ok, false);
+  assert.equal(recBlockedAct.code, 'RECOVERY_REQUIRED');
+  assert.equal(actCalls, actBeforeRec);
+
+  const recBlockedExec = await h.controller.vmExec('agent-main', {
+    epoch: epochAfterHandoff,
+    workspaceRevision: h.controller.getWorkspaceRevision(),
+    idempotencyKey: 'rec-blocked-exec',
+    command: 'pwd',
+  });
+  assert.equal(recBlockedExec.ok, false);
+  assert.equal(recBlockedExec.code, 'RECOVERY_REQUIRED');
+  assert.equal(execCalls, execBeforeRec);
+
+  // Clearing recovery lock (host-only UI action) restores normal execution
+  h.controller.setRecoveryRequired(false);
+  assert.equal(h.controller.isRecoveryRequired(), false);
 });

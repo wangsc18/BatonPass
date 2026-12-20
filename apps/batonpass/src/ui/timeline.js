@@ -5,6 +5,9 @@
   const btnToggleRec = document.getElementById('btn-toggle-recording');
   const btnCreateCp = document.getElementById('btn-create-checkpoint');
   const btnExport = document.getElementById('btn-export-jsonl');
+  const recoveryBannerEl = document.getElementById('tl-recovery-banner');
+  const recoveryTextEl = document.getElementById('tl-recovery-text');
+  const btnAckRecovery = document.getElementById('btn-ack-recovery');
   const rewindBannerEl = document.getElementById('tl-rewind-banner');
   const rewindTextEl = document.getElementById('tl-rewind-text');
   const rewindHintEl = document.getElementById('tl-rewind-hint');
@@ -213,7 +216,7 @@
     }
 
     if (btnRewind) {
-      btnRewind.disabled = actionBusy || !cp.checkpointId;
+      btnRewind.disabled = actionBusy || !cp.checkpointId || Boolean(latestState?.recoveryRequired);
     }
   }
 
@@ -327,15 +330,51 @@
             : `⏹ ${vmState}`;
     }
 
-    const recOn = latestState.recordingEnabled !== false;
+    const recOn = latestState.recordingEnabled === true;
+    const recStatus =
+      typeof latestState.recordingStatus === 'string'
+        ? latestState.recordingStatus
+        : recOn
+          ? 'on'
+          : 'off';
     if (btnToggleRec) {
-      btnToggleRec.classList.toggle('recording-on', recOn);
+      btnToggleRec.classList.toggle('recording-on', recStatus === 'on');
+      btnToggleRec.classList.toggle(
+        'recording-warn',
+        recStatus === 'pending_stop' || recStatus === 'unknown',
+      );
       btnToggleRec.setAttribute('aria-pressed', recOn ? 'true' : 'false');
-      btnToggleRec.textContent = recOn ? '⏺ 录制中' : '⏸ 录制已停';
-      btnToggleRec.disabled = actionBusy;
+      if (recStatus === 'on') {
+        btnToggleRec.textContent = '⏺ 录制中';
+        btnToggleRec.title = '已由 Guest 确认录制中（敏感焦点与未知焦点物理零采集）— 点击停止';
+      } else if (recStatus === 'pending_stop') {
+        btnToggleRec.textContent = '⏳ 停录确认中…';
+        btnToggleRec.title = '宿主机已立即停收轨迹，正在等待 Guest 清空缓冲并确认停录';
+      } else if (recStatus === 'unknown') {
+        btnToggleRec.textContent = recOn ? '⚠️ 录制未确认' : '⚠️ 未确认停录';
+        btnToggleRec.title = recOn
+          ? '宿主机已请求开启录制，但 Guest 未确认（断联或旧版 Guest）'
+          : '宿主机已停收，Guest 未确认停录（断联或旧版 Guest，请升级/重连后复核）';
+      } else {
+        btnToggleRec.textContent = '⏸ 录制已停';
+        btnToggleRec.title = '轨迹录制已关闭（默认关闭）— 点击显式开启';
+      }
+      btnToggleRec.disabled = actionBusy || recStatus === 'pending_stop';
+    }
+    if (recoveryBannerEl) {
+      const needRecovery = Boolean(latestState.recoveryRequired);
+      recoveryBannerEl.classList.toggle('hidden', !needRecovery);
+      if (needRecovery && recoveryTextEl) {
+        recoveryTextEl.textContent =
+          latestState.recoveryReason ||
+          '检测到未完成或补偿失败的工作区恢复事务，已锁定 Agent 写入。请人工检查目录后再解除写锁。';
+      }
+      if (btnAckRecovery) {
+        btnAckRecovery.disabled = actionBusy;
+      }
     }
     if (btnCreateCp) {
-      btnCreateCp.disabled = actionBusy || !isRunningOrPaused;
+      btnCreateCp.disabled = actionBusy || !isRunningOrPaused || Boolean(latestState.recoveryRequired);
     }
 
     const checkpoints = getCheckpoints();
@@ -395,13 +434,47 @@
     actionBusy = true;
     renderAll();
     try {
-      const next = latestState.recordingEnabled === false;
+      const next = latestState.recordingEnabled !== true;
       const res = await window.__batonpassTimeline?.setRecording(next);
       if (res && res.ok && res.payload) {
         latestState = res.payload;
-        setToast(next ? '⏺ 已开启轨迹录制（人类示范 + 黑盒 CUA 捕获）' : '⏸ 已暂停轨迹录制', 'ok');
+        const status = res.payload.recordingStatus || (next ? 'on' : 'off');
+        if (status === 'on') {
+          setToast('⏺ Guest 已确认开启轨迹录制（敏感与未知焦点物理零采集）', 'ok');
+        } else if (status === 'off') {
+          setToast('⏸ Guest 已确认清空缓冲并停止轨迹录制', 'ok');
+        } else if (status === 'pending_stop') {
+          setToast('⏳ 宿主机已停收轨迹，等待 Guest 确认停录…', '');
+        } else {
+          setToast(
+            next
+              ? '⚠️ 宿主机已请求开启录制，但 Guest 未确认（断联或旧版 Guest）'
+              : '⚠️ 宿主机已停收，Guest 未确认停录（断联或旧版 Guest）',
+            'error',
+          );
+        }
       } else {
         setToast(res?.error || '切换录制状态失败', 'error');
+      }
+    } catch (err) {
+      setToast(String(err), 'error');
+    } finally {
+      actionBusy = false;
+      renderAll();
+    }
+  });
+
+  btnAckRecovery?.addEventListener('click', async () => {
+    if (actionBusy) return;
+    actionBusy = true;
+    renderAll();
+    try {
+      const res = await window.__batonpassTimeline?.acknowledgeRecovery();
+      if (res && res.ok && res.payload) {
+        latestState = res.payload;
+        setToast('🔓 已确认人工核对工作区并解除安全写锁', 'ok');
+      } else {
+        setToast(res?.error || '解除恢复写锁失败', 'error');
       }
     } catch (err) {
       setToast(String(err), 'error');

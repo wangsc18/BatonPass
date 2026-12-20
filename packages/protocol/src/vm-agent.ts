@@ -222,6 +222,9 @@ export interface VmTextChangeItem {
 /** Authoritative source of a recorded semantic step inside the isolated macOS VM. */
 export type VmTrajectorySource = 'human' | 'agent' | 'external_cua' | 'system';
 
+/** Honest four-state recording status reflecting host ingestion + Guest confirmation (P0-5). */
+export type VmTrajectoryRecordingStatus = 'off' | 'on' | 'pending_stop' | 'unknown';
+
 /** Semantic action kinds captured by the unified trajectory engine (NEVER raw typing plaintext). */
 export type VmTrajectoryStepKind =
   | 'click'
@@ -298,6 +301,7 @@ export interface VmRewindDirective {
   targetLabel: string;
   restoredMountNames: string[];
   instruction?: string;
+  workspaceRevision?: number;
   status: 'pending' | 'acknowledged';
   createdAt: number;
   acknowledgedAt?: number;
@@ -306,6 +310,9 @@ export interface VmRewindDirective {
 /** Read-only timeline summary exposed in `vm.status` / `vm.observe` (strictly omitted in Human/TakingOver states). */
 export interface VmTimelineSummary {
   recordingEnabled: boolean;
+  recordingStatus?: VmTrajectoryRecordingStatus;
+  workspaceRevision?: number;
+  recoveryRequired?: boolean;
   totalSteps: number;
   recentSteps: VmRecordedStep[];
   checkpoints: VmTimelineCheckpoint[];
@@ -410,6 +417,7 @@ export type VmActAction =
 export interface VmActParams {
   seatInstanceId?: string;
   epoch: number;
+  workspaceRevision?: number;
   idempotencyKey: string;
   action: VmActAction;
   /** Optional IDs of pending human spatial directives to acknowledge before acting. */
@@ -456,6 +464,8 @@ export type VmAgentErrorCode =
   | 'HUMAN_DIRECTIVE_PENDING'
   | 'REWIND_DIRECTIVE_PENDING'
   | 'HUMAN_TAKEOVER_ACTIVE'
+  | 'DISCARDED_POST_TAKEOVER'
+  | 'RECOVERY_REQUIRED'
   | 'VM_UNAVAILABLE'
   | 'GUEST_DISCONNECTED'
   | 'PERMISSION_DENIED'
@@ -503,6 +513,7 @@ export interface VmCommandRiskAssessment {
 export interface VmExecParams {
   seatInstanceId?: string;
   epoch: number;
+  workspaceRevision?: number;
   idempotencyKey: string;
   command: string;
   cwd?: string;

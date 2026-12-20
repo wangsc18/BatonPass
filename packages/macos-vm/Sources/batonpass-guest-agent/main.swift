@@ -196,7 +196,8 @@ sigtermSrc.setEventHandler {
 }
 sigtermSrc.resume()
 
-TrajectoryRecorder.shared.startIfPermitted()
+// P0-5: TrajectoryRecorder stays strictly OFF by default until host explicitly enables recording
+// via `guest.set_trajectory_recording({ enabled: true })`.
 
 let vsockThread = Thread {
   client.runForever()

@@ -3,23 +3,29 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 
-/// Wave 4: Passive semantic trajectory recorder for Show-Don't-Tell human demonstrations
+/// Wave 4 + Phase 2 P0-5: Passive semantic trajectory recorder for Show-Don't-Tell human demonstrations
 /// and black-box CUA observation inside the isolated macOS Guest.
 ///
 /// Hard security & performance invariants:
-/// - `CGEventTap` uses `.listenOnly` on a dedicated background `CFRunLoop` thread and NEVER blocks,
-///   NEVER calls `AXUIElement` IPC or `DispatchQueue.main.sync` inside the tap callback, and
-///   automatically re-enables on `.tapDisabledByTimeout` / `.tapDisabledByUserInput`.
-/// - Ordinary typing keystrokes NEVER read or store characters or keycodes; bursts coalesce after
-///   700ms idle (or on click / hotkey / app switch / drain) into `{ kind: "type_summary", charCount }`.
-/// - Inside any sensitive app (`ScreenAndAx.isSensitiveApp`) or password field (`AXSecureTextField`
-///   / sensitive keywords / sensitive parent): ZERO keystroke counting, ZERO hotkey capture,
-///   ZERO `kAXValueAttribute` access; emits at most one coalesced redacted placeholder
-///   `{ kind: "type_summary", privacyRedacted: true, charCount: 0, summary: "隐私输入已致盲" }`.
+/// - **Default OFF**: `recordingEnabled` starts `false`; ZERO `CGEventTap` or workspace observer
+///   activity occurs until the host explicitly enables recording via `guest.set_trajectory_recording`.
+/// - **Non-blocking `.listenOnly` `CGEventTap`**: runs on a dedicated background `CFRunLoop` thread,
+///   NEVER calls `AXUIElement` IPC or `DispatchQueue.main.sync` inside the tap callback, enforces
+///   bounded `enrichQueue` backpressure (`maxPendingEnrich = 64`, dropping & counting overflow), and
+///   auto-recovers on `.tapDisabledByTimeout` / `.tapDisabledByUserInput` only while recording is enabled.
+/// - **Three-state fail-closed focus classification (`allowed | sensitive | unknown`)**:
+///   ANY AX failure, timeout, missing focused element, `AXUnknown` role, missing app context, or
+///   app-switch transition classifies as `.unknown` (fail-closed). Both `.sensitive` and `.unknown`
+///   STRICTLY forbid counting characters, recording hotkeys, target labels, window titles, or pointer
+///   coordinates, coalescing into at most one minimal placeholder `{ kind: "type_summary",
+///   privacyRedacted: true, charCount: 0, summary: "隐私或未知焦点（已致盲）" }` (zero length side-channel).
+/// - Ordinary typing NEVER reads or stores Unicode characters or keycodes; zero `kAXValueAttribute`,
+///   zero `keyboardGetUnicodeString`, zero unchecked `as!`.
 final class TrajectoryRecorder {
   static let shared = TrajectoryRecorder()
 
   static let maxBufferedEvents: Int = 160
+  static let maxPendingEnrich: Int = 64
   static let maxTimestampMs: Int = 4_102_444_800_000 // Year 2100 UTC in ms (exact in IEEE 754 Double)
   static let typingIdleFlushMs: Int64 = 700
   static let scrollAggregateWindowMs: Int64 = 500
@@ -28,8 +34,15 @@ final class TrajectoryRecorder {
   static let doubleClickCoalesceDistancePt: Double = 6.0
   static let maxAxParentClimb: Int = 3
   static let axMessagingTimeoutSec: Float = 0.05
+  static let redactedPlaceholderSummary: String = "隐私或未知焦点（已致盲）"
 
-  // MARK: - Event Context & State Machine (Shared by Live Tap & `--check-trajectory-sanitize`)
+  // MARK: - Three-State Fail-Closed Focus Classification
+
+  enum FocusSensitivityState: String {
+    case allowed
+    case sensitive
+    case unknown
+  }
 
   struct InteractionContext {
     let appName: String?
@@ -37,7 +50,22 @@ final class TrajectoryRecorder {
     let windowTitle: String?
     let targetRole: String?
     let targetLabel: String?
-    let isSensitive: Bool
+    let sensitivity: FocusSensitivityState
+
+    /// Fail-closed: BOTH `.sensitive` and `.unknown` are strictly redacted.
+    var isRedacted: Bool { sensitivity != .allowed }
+
+    static func redacted(_ state: FocusSensitivityState) -> InteractionContext {
+      let effective: FocusSensitivityState = (state == .sensitive) ? .sensitive : .unknown
+      return InteractionContext(
+        appName: nil,
+        bundleId: nil,
+        windowTitle: nil,
+        targetRole: nil,
+        targetLabel: nil,
+        sensitivity: effective
+      )
+    }
   }
 
   /// Deterministic pure state machine shared between the live `CGEventTap` pipeline and
@@ -89,8 +117,9 @@ final class TrajectoryRecorder {
     func handlePrintableKey(timestampMs: Int64, ctx: InteractionContext) {
       flushScrollIfExpired(nowMs: timestampMs)
 
-      if ctx.isSensitive {
-        // Ironclad zero-length password blinding: discard any unflushed burst and NEVER count chars.
+      if ctx.isRedacted {
+        // Fail-closed zero-length blinding for BOTH `.sensitive` and `.unknown`:
+        // discard any unflushed typing burst and NEVER accumulate charCount.
         pendingTyping = nil
         pendingScroll = nil
         emitRedactedPlaceholderOnce(timestampMs: timestampMs)
@@ -100,7 +129,7 @@ final class TrajectoryRecorder {
       inRedactedBurst = false
       if var burst = pendingTyping {
         if timestampMs - burst.lastMs >= TrajectoryRecorder.typingIdleFlushMs {
-          flushTyping(currentlySensitive: false)
+          flushTyping(currentlyRedacted: false)
           pendingTyping = PendingTypingBurst(
             startMs: timestampMs,
             lastMs: timestampMs,
@@ -129,15 +158,15 @@ final class TrajectoryRecorder {
     }
 
     func handleHotkey(_ hotkey: String, timestampMs: Int64, ctx: InteractionContext) {
-      if ctx.isSensitive {
-        // Never record hotkeys (e.g. Cmd+V / Return) inside password boxes or sensitive apps.
+      if ctx.isRedacted {
+        // Fail-closed: NEVER record hotkeys in `.sensitive` or `.unknown` focus states.
         pendingTyping = nil
         pendingScroll = nil
         emitRedactedPlaceholderOnce(timestampMs: timestampMs)
         return
       }
 
-      flushTyping(currentlySensitive: false)
+      flushTyping(currentlyRedacted: false)
       flushScroll()
       inRedactedBurst = false
 
@@ -152,8 +181,8 @@ final class TrajectoryRecorder {
       appendEvent(ev)
     }
 
-    func handleLeftMouseDown(x: Double, y: Double, clickState: Int, timestampMs: Int64, currentlySensitive: Bool) {
-      flushTyping(currentlySensitive: currentlySensitive)
+    func handleLeftMouseDown(x: Double, y: Double, clickState: Int, timestampMs: Int64, currentlyRedacted: Bool) {
+      flushTyping(currentlyRedacted: currentlyRedacted)
       flushScroll()
       pendingDown = PendingMouseDown(x: x, y: y, clickState: max(1, clickState), timestampMs: timestampMs)
     }
@@ -162,10 +191,10 @@ final class TrajectoryRecorder {
       let down = pendingDown ?? PendingMouseDown(x: x, y: y, clickState: max(1, clickState), timestampMs: timestampMs)
       pendingDown = nil
 
-      flushTyping(currentlySensitive: ctx.isSensitive)
+      flushTyping(currentlyRedacted: ctx.isRedacted)
       flushScroll()
 
-      if ctx.isSensitive {
+      if ctx.isRedacted {
         emitRedactedPlaceholderOnce(timestampMs: timestampMs)
         return
       }
@@ -225,10 +254,10 @@ final class TrajectoryRecorder {
     }
 
     func handleRightMouseDown(x: Double, y: Double, timestampMs: Int64, ctx: InteractionContext) {
-      flushTyping(currentlySensitive: ctx.isSensitive)
+      flushTyping(currentlyRedacted: ctx.isRedacted)
       flushScroll()
 
-      if ctx.isSensitive {
+      if ctx.isRedacted {
         emitRedactedPlaceholderOnce(timestampMs: timestampMs)
         return
       }
@@ -247,9 +276,9 @@ final class TrajectoryRecorder {
     }
 
     func handleScroll(x: Double, y: Double, deltaY: Double, timestampMs: Int64, ctx: InteractionContext) {
-      flushTyping(currentlySensitive: ctx.isSensitive)
+      flushTyping(currentlyRedacted: ctx.isRedacted)
 
-      if ctx.isSensitive {
+      if ctx.isRedacted {
         pendingScroll = nil
         emitRedactedPlaceholderOnce(timestampMs: timestampMs)
         return
@@ -286,36 +315,36 @@ final class TrajectoryRecorder {
       }
     }
 
-    func handleAppSwitch(appName: String?, bundleId: String?, timestampMs: Int64, prevSensitive: Bool = false) {
+    func handleAppSwitch(appName: String?, bundleId: String?, timestampMs: Int64, prevRedacted: Bool = false) {
+      let cleanApp = Self.cleanShortText(appName, limit: 80)
       let sensitive = ScreenAndAx.isSensitiveApp(name: appName, bundleId: bundleId, windowTitle: nil)
-      flushTyping(currentlySensitive: sensitive || prevSensitive)
+      let redactedTarget = sensitive || (cleanApp == nil)
+      flushTyping(currentlyRedacted: redactedTarget || prevRedacted)
       flushScroll()
       pendingDown = nil
 
-      if sensitive {
+      if redactedTarget {
         emitRedactedPlaceholderOnce(timestampMs: timestampMs)
         return
       }
       inRedactedBurst = false
 
-      guard let cleanApp = Self.cleanShortText(appName, limit: 80) else {
-        return
-      }
+      guard let validApp = cleanApp else { return }
       appendEvent([
         "kind": "app_switch",
         "timestamp": Int(timestampMs),
-        "appName": cleanApp,
-        "summary": "切换应用：\(cleanApp)",
+        "appName": validApp,
+        "summary": "切换应用：\(validApp)",
         "privacyRedacted": false,
       ])
     }
 
-    func flushTyping(currentlySensitive: Bool) {
+    func flushTyping(currentlyRedacted: Bool) {
       guard let burst = pendingTyping else { return }
       pendingTyping = nil
 
-      if currentlySensitive {
-        // Focus shifted into a password field mid-burst -> drop count completely to avoid length leak
+      if currentlyRedacted {
+        // Focus shifted into a sensitive or unknown state mid-burst -> drop count completely
         emitRedactedPlaceholderOnce(timestampMs: burst.lastMs)
         return
       }
@@ -359,8 +388,8 @@ final class TrajectoryRecorder {
       appendEvent(ev)
     }
 
-    func flushAll(currentlySensitive: Bool) {
-      flushTyping(currentlySensitive: currentlySensitive)
+    func flushAll(currentlyRedacted: Bool) {
+      flushTyping(currentlyRedacted: currentlyRedacted)
       flushScroll()
     }
 
@@ -377,8 +406,8 @@ final class TrajectoryRecorder {
       inRedactedBurst = false
     }
 
-    func drain(sinceMs: Int64?, limit: Int, clear: Bool, currentlySensitive: Bool) -> (events: [[String: Any]], droppedCount: Int) {
-      flushAll(currentlySensitive: currentlySensitive)
+    func drain(sinceMs: Int64?, limit: Int, clear: Bool, currentlyRedacted: Bool) -> (events: [[String: Any]], droppedCount: Int) {
+      flushAll(currentlyRedacted: currentlyRedacted)
       let clampedLimit = max(1, min(maxEvents, limit))
       let filtered: [[String: Any]]
       if let since = sinceMs {
@@ -412,13 +441,13 @@ final class TrajectoryRecorder {
         "kind": "type_summary",
         "timestamp": Int(timestampMs),
         "charCount": 0,
-        "summary": "隐私输入已致盲",
+        "summary": TrajectoryRecorder.redactedPlaceholderSummary,
         "privacyRedacted": true,
       ])
     }
 
     private func attachSafeContext(to ev: inout [String: Any], ctx: InteractionContext) {
-      guard !ctx.isSensitive else { return }
+      guard !ctx.isRedacted else { return }
       if let app = ctx.appName, !app.isEmpty { ev["appName"] = app }
       if let win = ctx.windowTitle, !win.isEmpty { ev["windowTitle"] = win }
       if let role = ctx.targetRole, !role.isEmpty { ev["targetRole"] = role }
@@ -543,6 +572,42 @@ final class TrajectoryRecorder {
     return .printableKey
   }
 
+  /// Pure three-state focus classifier used by `--check-trajectory-sanitize` and aligned 1:1 with live AX probes:
+  /// - `.sensitive`: sensitive app, sensitive window title, `AXSecureTextField`, or sensitive AX metadata
+  /// - `.unknown`: AX probe failed/timed out, missing appName, or missing/`AXUnknown` element role (fail-closed!)
+  /// - `.allowed`: ONLY when frontmost app is confirmed non-sensitive AND a valid non-sensitive AX role is resolved
+  static func classifySyntheticFocusState(
+    appName: String?,
+    bundleId: String?,
+    windowTitle: String?,
+    role: String?,
+    subrole: String?,
+    label: String?,
+    identifier: String?,
+    axFailed: Bool
+  ) -> FocusSensitivityState {
+    if ScreenAndAx.isSensitiveApp(name: appName, bundleId: bundleId, windowTitle: windowTitle) {
+      return .sensitive
+    }
+    let trimmedRole = role?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if ScreenAndAx.isSensitiveAxElement(
+      role: trimmedRole,
+      subrole: subrole,
+      title: label,
+      label: label,
+      helpText: nil,
+      linkedLabel: nil,
+      identifier: identifier
+    ) {
+      return .sensitive
+    }
+    let cleanApp = sanitizeInlineText(appName, limit: 80)
+    if axFailed || cleanApp == nil || trimmedRole.isEmpty || trimmedRole == "AXUnknown" {
+      return .unknown
+    }
+    return .allowed
+  }
+
   // MARK: - Pure CLI Self-Test Entrypoint (`--check-trajectory-sanitize`)
 
   static func evaluateSanitizeCheck(params: [String: Any]) -> Result<[String: Any], GuestAgentError> {
@@ -550,7 +615,7 @@ final class TrajectoryRecorder {
       return .failure(.invalidArguments("--check-trajectory-sanitize requires array params.inputs"))
     }
     let machine = StateMachine(maxEvents: maxBufferedEvents)
-    var lastSensitive = false
+    var lastRedacted = true
 
     for item in inputs {
       guard let kind = item["type"] as? String else { continue }
@@ -561,31 +626,36 @@ final class TrajectoryRecorder {
       let role = (item["focusedRole"] as? String) ?? (item["targetRole"] as? String)
       let subrole = (item["focusedSubrole"] as? String) ?? (item["targetSubrole"] as? String)
       let label = (item["focusedLabel"] as? String) ?? (item["targetLabel"] as? String)
+      let axFailed = GuestJson.parseBool(item["axFailed"]) ?? false
 
-      let sensitiveApp = ScreenAndAx.isSensitiveApp(name: appName, bundleId: bundleId, windowTitle: windowTitle)
-      let sensitiveElem = ScreenAndAx.isSensitiveAxElement(
-        role: role ?? "",
+      let state = classifySyntheticFocusState(
+        appName: appName,
+        bundleId: bundleId,
+        windowTitle: windowTitle,
+        role: role,
         subrole: subrole,
-        title: label,
         label: label,
-        helpText: nil,
-        linkedLabel: nil,
-        identifier: item["identifier"] as? String
+        identifier: item["identifier"] as? String,
+        axFailed: axFailed
       )
-      let isSensitive = sensitiveApp || sensitiveElem
-      lastSensitive = isSensitive
 
-      let ctx = InteractionContext(
-        appName: isSensitive ? nil : sanitizeInlineText(appName, limit: 80),
-        bundleId: isSensitive ? nil : bundleId,
-        windowTitle: isSensitive ? nil : sanitizeInlineText(windowTitle, limit: 100),
-        targetRole: isSensitive ? nil : role,
-        targetLabel: isSensitive ? nil : sanitizeInlineText(label, limit: 80),
-        isSensitive: isSensitive
-      )
+      let ctx: InteractionContext
+      if state == .allowed {
+        ctx = InteractionContext(
+          appName: sanitizeInlineText(appName, limit: 80),
+          bundleId: bundleId,
+          windowTitle: sanitizeInlineText(windowTitle, limit: 100),
+          targetRole: role?.trimmingCharacters(in: .whitespacesAndNewlines),
+          targetLabel: sanitizeInlineText(label, limit: 80),
+          sensitivity: .allowed
+        )
+      } else {
+        ctx = InteractionContext.redacted(state)
+      }
 
       switch kind {
       case "key":
+        lastRedacted = ctx.isRedacted
         let keyCode = Int64(GuestJson.parseNonNegativeInt(item["keyCode"], maxValue: 255) ?? 0)
         let hasCmd = GuestJson.parseBool(item["hasCmd"]) ?? false
         let hasCtrl = GuestJson.parseBool(item["hasCtrl"]) ?? false
@@ -613,32 +683,42 @@ final class TrajectoryRecorder {
         let clickState = GuestJson.parseNonNegativeInt(item["clickState"], maxValue: 10) ?? 1
         let button = (item["button"] as? String) ?? "left"
         if button == "right" {
+          lastRedacted = ctx.isRedacted
           machine.handleRightMouseDown(x: x, y: y, timestampMs: ts, ctx: ctx)
         } else {
-          machine.handleLeftMouseDown(x: x, y: y, clickState: clickState, timestampMs: ts, currentlySensitive: isSensitive)
+          // For leftMouseDown, if caller explicitly passed focused/target role or axFailed, check it;
+          // otherwise preserve prior focus redaction state for flushing any pending typing burst.
+          let hasExplicitDownFocus = (role != nil) || axFailed || ScreenAndAx.isSensitiveApp(name: appName, bundleId: bundleId, windowTitle: windowTitle)
+          let downRedacted = hasExplicitDownFocus ? ctx.isRedacted : lastRedacted
+          machine.handleLeftMouseDown(x: x, y: y, clickState: clickState, timestampMs: ts, currentlyRedacted: downRedacted)
         }
 
       case "mouse_up":
+        lastRedacted = ctx.isRedacted
         let x = GuestJson.parseFiniteDouble(item["x"]) ?? 0
         let y = GuestJson.parseFiniteDouble(item["y"]) ?? 0
         let clickState = GuestJson.parseNonNegativeInt(item["clickState"], maxValue: 10) ?? 1
         machine.handleLeftMouseUp(x: x, y: y, clickState: clickState, timestampMs: ts, ctx: ctx)
 
       case "scroll":
+        lastRedacted = ctx.isRedacted
         let x = GuestJson.parseFiniteDouble(item["x"]) ?? 0
         let y = GuestJson.parseFiniteDouble(item["y"]) ?? 0
         let deltaY = GuestJson.parseFiniteDouble(item["deltaY"]) ?? -3
         machine.handleScroll(x: x, y: y, deltaY: deltaY, timestampMs: ts, ctx: ctx)
 
       case "app_switch":
-        machine.handleAppSwitch(appName: appName, bundleId: bundleId, timestampMs: ts, prevSensitive: lastSensitive)
+        let switchSens = ScreenAndAx.isSensitiveApp(name: appName, bundleId: bundleId, windowTitle: nil)
+        machine.handleAppSwitch(appName: appName, bundleId: bundleId, timestampMs: ts, prevRedacted: lastRedacted)
+        // App switch transitions focus into `.unknown` until next confirmed non-sensitive AX element
+        lastRedacted = switchSens || true
 
       default:
         break
       }
     }
 
-    let drained = machine.drain(sinceMs: nil, limit: maxBufferedEvents, clear: true, currentlySensitive: lastSensitive)
+    let drained = machine.drain(sinceMs: nil, limit: maxBufferedEvents, clear: true, currentlyRedacted: lastRedacted)
     return .success([
       "ok": true,
       "events": drained.events,
@@ -653,6 +733,7 @@ final class TrajectoryRecorder {
     var appName: String?
     var bundleId: String?
     var isSensitiveApp: Bool = false
+    var transitioning: Bool = true
   }
 
   private struct FocusCache {
@@ -675,19 +756,23 @@ final class TrajectoryRecorder {
   private let frontAppLock = NSLock()
   private let enrichQueue = DispatchQueue(label: "dev.batonpass.guest.trajectory.enrich", qos: .utility)
 
-  private var recordingEnabled: Bool = true
+  /// Default OFF (P0-5): zero passive capture until host explicitly sends `guest.set_trajectory_recording({ enabled: true })`.
+  private var recordingEnabled: Bool = false
   private var stopped: Bool = false
   private var tapActive: Bool = false
   private var tapStarting: Bool = false
   private var tapPort: CFMachPort?
   private var tapRunLoop: CFRunLoop?
   private var workspaceObserver: NSObjectProtocol?
+  private var pendingEnrichCount: Int = 0
+  private var droppedBackpressureCount: Int = 0
 
   private var frontApp = FrontAppSnapshot()
   private let stateMachine = StateMachine(maxEvents: TrajectoryRecorder.maxBufferedEvents)
   private var focusCache: FocusCache?
+  private var lastKnownFocusRedacted: Bool = true
   private var lastLeftDownPoint: (x: Double, y: Double)?
-  private var lastLeftDownSensitive: Bool = false
+  private var lastLeftDownRedacted: Bool = true
   private var typingFlushTimer: DispatchWorkItem?
   private var scrollFlushTimer: DispatchWorkItem?
 
@@ -695,16 +780,19 @@ final class TrajectoryRecorder {
 
   // MARK: - Lifecycle
 
+  /// Starts passive capture ONLY when `recordingEnabled == true` AND Accessibility is granted.
   func startIfPermitted() {
-    installWorkspaceObserverOnce()
-    refreshFrontAppSnapshotAsync()
-
     controlLock.lock()
     let shouldStart = recordingEnabled && !stopped && !tapActive && !tapStarting
     if shouldStart {
       tapStarting = true
     }
+    let recOn = recordingEnabled && !stopped
     controlLock.unlock()
+
+    guard recOn else { return }
+    installWorkspaceObserverOnce()
+    refreshFrontAppSnapshotAsync()
 
     guard shouldStart else { return }
     guard AXIsProcessTrusted() else {
@@ -784,24 +872,31 @@ final class TrajectoryRecorder {
     }
 
     let accTrusted = AXIsProcessTrusted()
-    if accTrusted {
+    controlLock.lock()
+    let shouldLazyStart = recordingEnabled && !stopped && !tapActive
+    controlLock.unlock()
+    if accTrusted && shouldLazyStart {
       startIfPermitted()
     }
 
     let drained = enrichQueue.sync { () -> (events: [[String: Any]], droppedCount: Int) in
       self.cancelFlushTimersOnEnrichQueue()
-      let sensitiveNow = self.probeCurrentFocusContext(forceRefresh: true).isSensitive
+      let redactedNow = self.probeCurrentFocusContext(forceRefresh: true).isRedacted
       return self.stateMachine.drain(
         sinceMs: sinceMs,
         limit: limit,
         clear: clear,
-        currentlySensitive: sensitiveNow
+        currentlyRedacted: redactedNow
       )
     }
 
     controlLock.lock()
     let isRec = recordingEnabled
     let isTap = tapActive
+    let backpressureDrops = droppedBackpressureCount
+    if clear {
+      droppedBackpressureCount = 0
+    }
     controlLock.unlock()
 
     return .success([
@@ -809,7 +904,7 @@ final class TrajectoryRecorder {
       "tapActive": isTap,
       "accessibility": accTrusted,
       "events": drained.events,
-      "droppedCount": drained.droppedCount,
+      "droppedCount": drained.droppedCount + backpressureDrops,
     ])
   }
 
@@ -827,18 +922,34 @@ final class TrajectoryRecorder {
 
     controlLock.lock()
     recordingEnabled = enabled
-    let port = tapPort
+    if clearBuffer {
+      droppedBackpressureCount = 0
+    }
+    var teardownPort: CFMachPort?
+    var teardownRunLoop: CFRunLoop?
+    if !enabled {
+      teardownPort = tapPort
+      teardownRunLoop = tapRunLoop
+      tapPort = nil
+      tapRunLoop = nil
+      tapActive = false
+      tapStarting = false
+    }
     controlLock.unlock()
 
-    if let p = port {
-      CGEvent.tapEnable(tap: p, enable: enabled)
+    if let p = teardownPort {
+      CGEvent.tapEnable(tap: p, enable: false)
+    }
+    if let r = teardownRunLoop {
+      CFRunLoopStop(r)
     }
 
     enrichQueue.sync {
       self.cancelFlushTimersOnEnrichQueue()
       self.focusCache = nil
       if !enabled {
-        // Immediately discard any unflushed typing/scroll burst when pausing recording
+        // Immediately discard any unflushed typing/scroll burst and reset focus to fail-closed
+        self.lastKnownFocusRedacted = true
         self.stateMachine.discardPending()
       }
       if clearBuffer {
@@ -859,6 +970,7 @@ final class TrajectoryRecorder {
     return .success([
       "ok": true,
       "recordingEnabled": isRec,
+      "bufferCleared": clearBuffer,
       "tapActive": isTap,
       "accessibility": accTrusted,
     ])
@@ -912,7 +1024,7 @@ final class TrajectoryRecorder {
     CFRunLoopAddSource(rl, runLoopSource, .commonModes)
 
     controlLock.lock()
-    if stopped {
+    if stopped || !recordingEnabled {
       tapActive = false
       tapStarting = false
       controlLock.unlock()
@@ -928,7 +1040,7 @@ final class TrajectoryRecorder {
     controlLock.unlock()
 
     CGEvent.tapEnable(tap: port, enable: enabled)
-    guestLog("TrajectoryRecorder: passive listenOnly CGEventTap active")
+    guestLog("TrajectoryRecorder: passive listenOnly CGEventTap active (recordingEnabled=\(enabled))")
 
     CFRunLoopRun()
 
@@ -940,16 +1052,23 @@ final class TrajectoryRecorder {
     if tapPort === port {
       tapPort = nil
       tapRunLoop = nil
+      tapActive = false
+      tapStarting = false
     }
-    tapActive = false
-    tapStarting = false
+    controlLock.unlock()
+  }
+
+  private func decrementPendingEnrich() {
+    controlLock.lock()
+    pendingEnrichCount = max(0, pendingEnrichCount - 1)
     controlLock.unlock()
   }
 
   /// Runs synchronously on the dedicated `CGEventTap` thread.
-  /// STRICTLY NON-BLOCKING: zero `AXUIElement` IPC, zero `DispatchQueue.main.sync`, zero typed text access!
+  /// STRICTLY NON-BLOCKING: zero `AXUIElement` IPC, zero `DispatchQueue.main.sync`, zero typed text access,
+  /// and bounded backpressure (`pendingEnrichCount < maxPendingEnrich`).
   private func handleTapCallback(type: CGEventType, event: CGEvent) {
-    if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+    if type == .tapDisabledByTimeout {
       controlLock.lock()
       let shouldReenable = recordingEnabled && !stopped
       let port = tapPort
@@ -957,6 +1076,13 @@ final class TrajectoryRecorder {
       if shouldReenable, let p = port {
         CGEvent.tapEnable(tap: p, enable: true)
       }
+      return
+    }
+    if type == .tapDisabledByUserInput {
+      // Do NOT force-reenable when disabled by user/system input; report degraded tap status honestly.
+      controlLock.lock()
+      tapActive = false
+      controlLock.unlock()
       return
     }
 
@@ -1011,7 +1137,20 @@ final class TrajectoryRecorder {
       return
     }
 
+    // Bounded enrichQueue backpressure: drop overflow immediately instead of growing memory unboundedly
+    controlLock.lock()
+    let canEnqueue = recordingEnabled && !stopped && (pendingEnrichCount < Self.maxPendingEnrich)
+    if canEnqueue {
+      pendingEnrichCount += 1
+    } else if recordingEnabled && !stopped {
+      droppedBackpressureCount += 1
+    }
+    controlLock.unlock()
+
+    guard canEnqueue else { return }
+
     enrichQueue.async { [weak self] in
+      defer { self?.decrementPendingEnrich() }
       self?.processRawTapEventOnEnrichQueue(rawEvent)
     }
   }
@@ -1026,36 +1165,32 @@ final class TrajectoryRecorder {
 
     switch raw {
     case .leftMouseDown(let x, let y, let clickState, let ts):
-      let sensitiveNow = probeCurrentFocusContext(forceRefresh: true).isSensitive
-      let downPointSensitive = sensitiveNow || probePointContext(x: x, y: y).isSensitive
+      let redactedNow = probeCurrentFocusContext(forceRefresh: true).isRedacted
+      let downPointRedacted = redactedNow || probePointContext(x: x, y: y).isRedacted
       lastLeftDownPoint = (x, y)
-      lastLeftDownSensitive = downPointSensitive
+      lastLeftDownRedacted = downPointRedacted
       focusCache = nil
       cancelTypingTimerOnEnrichQueue()
       cancelScrollTimerOnEnrichQueue()
-      stateMachine.handleLeftMouseDown(x: x, y: y, clickState: clickState, timestampMs: ts, currentlySensitive: sensitiveNow)
+      stateMachine.handleLeftMouseDown(x: x, y: y, clickState: clickState, timestampMs: ts, currentlyRedacted: redactedNow)
 
     case .leftMouseUp(let x, let y, let clickState, let ts):
       let downPt = lastLeftDownPoint
-      let downSensitive = lastLeftDownSensitive
+      let downRedacted = lastLeftDownRedacted
       lastLeftDownPoint = nil
-      lastLeftDownSensitive = false
+      lastLeftDownRedacted = true
       focusCache = nil
       cancelTypingTimerOnEnrichQueue()
       cancelScrollTimerOnEnrichQueue()
       let isDrag = downPt.map { hypot(x - $0.x, y - $0.y) >= Self.dragThresholdPt } ?? false
       let upCtx = probePointContext(x: x, y: y)
       let ctx: InteractionContext
-      if downSensitive || upCtx.isSensitive {
-        ctx = InteractionContext(
-          appName: nil, bundleId: nil, windowTitle: nil,
-          targetRole: nil, targetLabel: nil, isSensitive: true
-        )
+      if downRedacted || upCtx.isRedacted {
+        let state: FocusSensitivityState = (upCtx.sensitivity == .sensitive) ? .sensitive : .unknown
+        ctx = InteractionContext.redacted(state)
       } else if isDrag, let dp = downPt {
         let downCtx = probePointContext(x: dp.x, y: dp.y)
-        ctx = downCtx.isSensitive
-          ? InteractionContext(appName: nil, bundleId: nil, windowTitle: nil, targetRole: nil, targetLabel: nil, isSensitive: true)
-          : downCtx
+        ctx = downCtx.isRedacted ? InteractionContext.redacted(downCtx.sensitivity) : downCtx
       } else {
         ctx = upCtx
       }
@@ -1072,7 +1207,7 @@ final class TrajectoryRecorder {
       cancelTypingTimerOnEnrichQueue()
       let ctx = probeCurrentFocusContext(forceRefresh: stateMachine.hasPendingTyping)
       stateMachine.handleScroll(x: x, y: y, deltaY: deltaY, timestampMs: ts, ctx: ctx)
-      if !ctx.isSensitive {
+      if !ctx.isRedacted {
         scheduleScrollFlushOnEnrichQueue()
       } else {
         cancelScrollTimerOnEnrichQueue()
@@ -1081,7 +1216,7 @@ final class TrajectoryRecorder {
     case .printableKey(let ts):
       let ctx = probeCurrentFocusContext(forceRefresh: false)
       stateMachine.handlePrintableKey(timestampMs: ts, ctx: ctx)
-      if !ctx.isSensitive {
+      if !ctx.isRedacted {
         scheduleTypingFlushOnEnrichQueue()
       } else {
         cancelTypingTimerOnEnrichQueue()
@@ -1101,8 +1236,8 @@ final class TrajectoryRecorder {
     let work = DispatchWorkItem { [weak self] in
       guard let self = self else { return }
       self.typingFlushTimer = nil
-      let sensitiveNow = self.probeCurrentFocusContext(forceRefresh: true).isSensitive
-      self.stateMachine.flushTyping(currentlySensitive: sensitiveNow)
+      let redactedNow = self.probeCurrentFocusContext(forceRefresh: true).isRedacted
+      self.stateMachine.flushTyping(currentlyRedacted: redactedNow)
     }
     typingFlushTimer = work
     enrichQueue.asyncAfter(deadline: .now() + .milliseconds(Int(Self.typingIdleFlushMs)), execute: work)
@@ -1162,7 +1297,13 @@ final class TrajectoryRecorder {
         let isSens = ScreenAndAx.isSensitiveApp(name: name, bundleId: bundleId, windowTitle: nil)
 
         self.frontAppLock.lock()
-        self.frontApp = FrontAppSnapshot(pid: pid, appName: name, bundleId: bundleId, isSensitiveApp: isSens)
+        self.frontApp = FrontAppSnapshot(
+          pid: pid,
+          appName: name,
+          bundleId: bundleId,
+          isSensitiveApp: isSens,
+          transitioning: pid <= 0 || name == nil
+        )
         self.frontAppLock.unlock()
 
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
@@ -1172,10 +1313,11 @@ final class TrajectoryRecorder {
           let active = self.recordingEnabled && !self.stopped
           self.controlLock.unlock()
           guard active else { return }
-          let prevSensitive = self.focusCache?.ctx.isSensitive ?? false
+          let prevRedacted = self.lastKnownFocusRedacted
+          self.lastKnownFocusRedacted = true
           self.focusCache = nil
           self.cancelFlushTimersOnEnrichQueue()
-          self.stateMachine.handleAppSwitch(appName: name, bundleId: bundleId, timestampMs: nowMs, prevSensitive: prevSensitive)
+          self.stateMachine.handleAppSwitch(appName: name, bundleId: bundleId, timestampMs: nowMs, prevRedacted: prevRedacted)
         }
       }
       self.workspaceObserver = token
@@ -1192,7 +1334,13 @@ final class TrajectoryRecorder {
       let bundleId = app?.bundleIdentifier
       let isSens = ScreenAndAx.isSensitiveApp(name: name, bundleId: bundleId, windowTitle: nil)
       self.frontAppLock.lock()
-      self.frontApp = FrontAppSnapshot(pid: pid, appName: name, bundleId: bundleId, isSensitiveApp: isSens)
+      self.frontApp = FrontAppSnapshot(
+        pid: pid,
+        appName: name,
+        bundleId: bundleId,
+        isSensitiveApp: isSens,
+        transitioning: pid <= 0 || name == nil
+      )
       self.frontAppLock.unlock()
     }
   }
@@ -1203,25 +1351,7 @@ final class TrajectoryRecorder {
     return frontApp
   }
 
-  private func currentFrontAppOnlyContext() -> InteractionContext {
-    let front = snapshotFrontApp()
-    if front.isSensitiveApp {
-      return InteractionContext(
-        appName: nil, bundleId: nil, windowTitle: nil,
-        targetRole: nil, targetLabel: nil, isSensitive: true
-      )
-    }
-    return InteractionContext(
-      appName: Self.sanitizeInlineText(front.appName, limit: 80),
-      bundleId: front.bundleId,
-      windowTitle: nil,
-      targetRole: nil,
-      targetLabel: nil,
-      isSensitive: false
-    )
-  }
-
-  // MARK: - Bounded 50ms AX Probes (Zero `kAXValueAttribute` Access, Zero `as!`)
+  // MARK: - Bounded 50ms AX Probes (Zero `kAXValueAttribute`, Zero `as!`, Fail-Closed `.unknown`)
 
   private static func checkedAxElement(_ ref: CFTypeRef) -> AXUIElement? {
     guard CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
@@ -1299,30 +1429,41 @@ final class TrajectoryRecorder {
     return nil
   }
 
+  /// Resolves live focus into `.allowed | .sensitive | .unknown`.
+  /// FAIL-CLOSED: any missing permission, missing PID, transitioning app, AX timeout/error,
+  /// missing focused element, or `AXUnknown` role returns `.unknown` (NEVER falls back to `.allowed`).
   private func probeCurrentFocusContext(forceRefresh: Bool) -> InteractionContext {
     let front = snapshotFrontApp()
     if front.isSensitiveApp {
-      return InteractionContext(
-        appName: nil, bundleId: nil, windowTitle: nil,
-        targetRole: nil, targetLabel: nil, isSensitive: true
-      )
+      lastKnownFocusRedacted = true
+      return InteractionContext.redacted(.sensitive)
+    }
+    guard !front.transitioning,
+          front.pid > 0,
+          let safeAppName = Self.sanitizeInlineText(front.appName, limit: 80)
+    else {
+      lastKnownFocusRedacted = true
+      return InteractionContext.redacted(.unknown)
     }
 
     let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+    // Fail-closed cache: ONLY short-cache redacted states (150ms); NEVER cache `.allowed`
+    // so mid-PID focus shifts into password fields never inherit a stale `.allowed` verdict.
     if !forceRefresh,
        let cached = focusCache,
-       cached.pid == front.pid
+       cached.pid == front.pid,
+       cached.ctx.isRedacted,
+       (nowMs - cached.checkedAtMs) < 150
     {
-      let ttlMs: Int64 = cached.ctx.isSensitive ? 150 : 60
-      if (nowMs - cached.checkedAtMs) < ttlMs {
-        return cached.ctx
-      }
+      lastKnownFocusRedacted = true
+      return cached.ctx
     }
 
-    guard AXIsProcessTrusted(), front.pid > 0 else {
-      let fallback = currentFrontAppOnlyContext()
-      focusCache = FocusCache(checkedAtMs: nowMs, pid: front.pid, ctx: fallback)
-      return fallback
+    guard AXIsProcessTrusted() else {
+      let unk = InteractionContext.redacted(.unknown)
+      lastKnownFocusRedacted = true
+      focusCache = FocusCache(checkedAtMs: nowMs, pid: front.pid, ctx: unk)
+      return unk
     }
 
     let appElem = AXUIElementCreateApplication(front.pid)
@@ -1333,58 +1474,57 @@ final class TrajectoryRecorder {
       windowTitle = Self.sanitizeInlineText(Self.axString(focusedWin, kAXTitleAttribute as CFString), limit: 100)
     }
     if ScreenAndAx.isSensitiveApp(name: front.appName, bundleId: front.bundleId, windowTitle: windowTitle) {
-      let sens = InteractionContext(
-        appName: nil, bundleId: nil, windowTitle: nil,
-        targetRole: nil, targetLabel: nil, isSensitive: true
-      )
+      let sens = InteractionContext.redacted(.sensitive)
+      lastKnownFocusRedacted = true
       focusCache = FocusCache(checkedAtMs: nowMs, pid: front.pid, ctx: sens)
       return sens
     }
 
-    if let focused = Self.axElement(appElem, kAXFocusedUIElementAttribute as CFString) {
-      let meta = Self.readLightAxMeta(focused)
-      var isSensitive = meta.isSensitive
-      if !isSensitive {
-        var cursor = focused
-        for _ in 0..<2 {
-          guard let parent = Self.axElement(cursor, kAXParentAttribute as CFString) else { break }
-          if Self.readLightAxMeta(parent).isSensitive {
-            isSensitive = true
-            break
-          }
-          cursor = parent
-        }
-      }
-      if isSensitive {
-        let sens = InteractionContext(
-          appName: nil, bundleId: nil, windowTitle: nil,
-          targetRole: nil, targetLabel: nil, isSensitive: true
-        )
+    // Fail-closed: require a positively resolved focused AX element with a known non-sensitive role
+    guard let focused = Self.axElement(appElem, kAXFocusedUIElementAttribute as CFString) else {
+      let unk = InteractionContext.redacted(.unknown)
+      lastKnownFocusRedacted = true
+      focusCache = FocusCache(checkedAtMs: nowMs, pid: front.pid, ctx: unk)
+      return unk
+    }
+
+    let meta = Self.readLightAxMeta(focused)
+    if meta.isSensitive {
+      let sens = InteractionContext.redacted(.sensitive)
+      lastKnownFocusRedacted = true
+      focusCache = FocusCache(checkedAtMs: nowMs, pid: front.pid, ctx: sens)
+      return sens
+    }
+    var cursor = focused
+    for _ in 0..<2 {
+      guard let parent = Self.axElement(cursor, kAXParentAttribute as CFString) else { break }
+      if Self.readLightAxMeta(parent).isSensitive {
+        let sens = InteractionContext.redacted(.sensitive)
+        lastKnownFocusRedacted = true
         focusCache = FocusCache(checkedAtMs: nowMs, pid: front.pid, ctx: sens)
         return sens
       }
-      let ctx = InteractionContext(
-        appName: Self.sanitizeInlineText(front.appName, limit: 80),
-        bundleId: front.bundleId,
-        windowTitle: windowTitle,
-        targetRole: meta.role,
-        targetLabel: meta.label,
-        isSensitive: false
-      )
-      focusCache = FocusCache(checkedAtMs: nowMs, pid: front.pid, ctx: ctx)
-      return ctx
+      cursor = parent
     }
 
-    let fallback = InteractionContext(
-      appName: Self.sanitizeInlineText(front.appName, limit: 80),
+    if meta.role.isEmpty || meta.role == "AXUnknown" {
+      let unk = InteractionContext.redacted(.unknown)
+      lastKnownFocusRedacted = true
+      focusCache = FocusCache(checkedAtMs: nowMs, pid: front.pid, ctx: unk)
+      return unk
+    }
+
+    let ctx = InteractionContext(
+      appName: safeAppName,
       bundleId: front.bundleId,
       windowTitle: windowTitle,
-      targetRole: nil,
-      targetLabel: nil,
-      isSensitive: false
+      targetRole: meta.role,
+      targetLabel: meta.label,
+      sensitivity: .allowed
     )
-    focusCache = FocusCache(checkedAtMs: nowMs, pid: front.pid, ctx: fallback)
-    return fallback
+    lastKnownFocusRedacted = false
+    focusCache = nil
+    return ctx
   }
 
   private static let interactiveRoles: Set<String> = [
@@ -1394,17 +1534,15 @@ final class TrajectoryRecorder {
     "AXTextField", "AXTextArea", "AXComboBox", "AXCell",
   ]
 
+  /// Resolves pointer hit into `.allowed | .sensitive | .unknown` (fail-closed on AX failure or unknown role).
   private func probePointContext(x: Double, y: Double) -> InteractionContext {
     let front = snapshotFrontApp()
     if front.isSensitiveApp {
-      return InteractionContext(
-        appName: nil, bundleId: nil, windowTitle: nil,
-        targetRole: nil, targetLabel: nil, isSensitive: true
-      )
+      return InteractionContext.redacted(.sensitive)
     }
 
     guard AXIsProcessTrusted(), x.isFinite, y.isFinite else {
-      return currentFrontAppOnlyContext()
+      return InteractionContext.redacted(.unknown)
     }
 
     let systemWide = AXUIElementCreateSystemWide()
@@ -1413,7 +1551,7 @@ final class TrajectoryRecorder {
     guard AXUIElementCopyElementAtPosition(systemWide, Float(x), Float(y), &hitRef) == .success,
           let rawHit = hitRef
     else {
-      return currentFrontAppOnlyContext()
+      return InteractionContext.redacted(.unknown)
     }
     AXUIElementSetMessagingTimeout(rawHit, Self.axMessagingTimeoutSec)
 
@@ -1448,19 +1586,22 @@ final class TrajectoryRecorder {
     let winTitle = Self.resolveWindowTitle(for: chosenEl)
 
     if isSensitive || ScreenAndAx.isSensitiveApp(name: ownerName, bundleId: ownerBundle, windowTitle: winTitle) {
-      return InteractionContext(
-        appName: nil, bundleId: nil, windowTitle: nil,
-        targetRole: nil, targetLabel: nil, isSensitive: true
-      )
+      return InteractionContext.redacted(.sensitive)
+    }
+    guard let safeOwnerName = Self.sanitizeInlineText(ownerName, limit: 80),
+          !chosenMeta.role.isEmpty,
+          chosenMeta.role != "AXUnknown"
+    else {
+      return InteractionContext.redacted(.unknown)
     }
 
     return InteractionContext(
-      appName: Self.sanitizeInlineText(ownerName, limit: 80),
+      appName: safeOwnerName,
       bundleId: ownerBundle,
       windowTitle: winTitle,
       targetRole: chosenMeta.role,
       targetLabel: chosenMeta.label,
-      isSensitive: false
+      sensitivity: .allowed
     )
   }
 

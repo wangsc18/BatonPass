@@ -41,6 +41,7 @@ from batonpass_cua import (  # noqa: E402
     MAX_LIVE_STATE_BYTES,
     MembraneDrop,
     RecordedStep,
+    RecoveryRequiredError,
     RewindDirective,
     RewindDirectiveError,
     Screenshot,
@@ -1339,9 +1340,11 @@ class TestWave4TimelineAndDemonstration(unittest.TestCase):
             "targetLabel": "交还检查点",
             "restoredMountNames": ["Workspace"],
             "instruction": "改用 CSV 导出而不是覆盖原表",
+            "workspaceRevision": 3,
             "status": "pending",
             "createdAt": 1750000200000,
         }
+        observed_ack_wants: list[list[str]] = []
 
         def transport(_ep: LiveHostEndpoint, payload: dict, _timeout: float) -> dict:
             method = payload["method"]
@@ -1366,6 +1369,9 @@ class TestWave4TimelineAndDemonstration(unittest.TestCase):
                 if not human_blinded["active"]:
                     res["timeline"] = {
                         "recordingEnabled": True,
+                        "recordingStatus": "on",
+                        "workspaceRevision": 3,
+                        "recoveryRequired": False,
                         "totalSteps": 12,
                         "recentSteps": [demo_step, redacted_step],
                         "checkpoints": [checkpoint_obj],
@@ -1375,9 +1381,13 @@ class TestWave4TimelineAndDemonstration(unittest.TestCase):
 
             if method == "vm.observe":
                 rwd_id = params.get("ackRewindId")
+                want_list = list(params.get("want") or [])
                 if rwd_id == rewind_obj["rewindId"]:
-                    acked_rewinds.append(rwd_id)
-                    rewind_active["pending"] = False
+                    observed_ack_wants.append(want_list)
+                    # P1-4: reject blind empty-want rewind ACK
+                    if len(want_list) > 0:
+                        acked_rewinds.append(rwd_id)
+                        rewind_active["pending"] = False
                 return {
                     "jsonrpc": "2.0",
                     "id": payload["id"],
@@ -1388,6 +1398,9 @@ class TestWave4TimelineAndDemonstration(unittest.TestCase):
                         "state": "Agent",
                         "timeline": {
                             "recordingEnabled": True,
+                            "recordingStatus": "on",
+                            "workspaceRevision": 3,
+                            "recoveryRequired": False,
                             "totalSteps": 12,
                             "recentSteps": [demo_step, redacted_step],
                             "checkpoints": [checkpoint_obj],
@@ -1478,6 +1491,9 @@ class TestWave4TimelineAndDemonstration(unittest.TestCase):
         self.assertIsInstance(tl, TimelineSummary)
         assert tl is not None
         self.assertTrue(tl.recording_enabled)
+        self.assertEqual(tl.recording_status, "on")
+        self.assertEqual(tl.workspace_revision, 3)
+        self.assertFalse(tl.recovery_required)
         self.assertEqual(tl.total_steps, 12)
         self.assertEqual(len(tl.recent_steps), 2)
         self.assertIsInstance(tl.checkpoints[0], TimelineCheckpoint)
@@ -1485,8 +1501,22 @@ class TestWave4TimelineAndDemonstration(unittest.TestCase):
         self.assertIsInstance(tl.pending_rewind, RewindDirective)
         assert tl.pending_rewind is not None
         self.assertEqual(tl.pending_rewind.rewind_id, "rwd_1750000200_ff11")
+        self.assertEqual(tl.pending_rewind.workspace_revision, 3)
         self.assertEqual(tl.pending_rewind.restored_mount_names, ("Workspace",))
         self.assertEqual(client.last_timeline, tl)
+
+        # Verify P0-5 default OFF + 4-state recordingStatus + recoveryRequired parsing
+        default_tl = TimelineSummary.from_dict({"totalSteps": 0})
+        self.assertFalse(default_tl.recording_enabled)
+        self.assertEqual(default_tl.recording_status, "off")
+        self.assertEqual(default_tl.workspace_revision, 0)
+        self.assertFalse(default_tl.recovery_required)
+        unknown_tl = TimelineSummary.from_dict(
+            {"recordingEnabled": False, "recordingStatus": "unknown", "workspaceRevision": 9, "recoveryRequired": True, "totalSteps": 4}
+        )
+        self.assertEqual(unknown_tl.recording_status, "unknown")
+        self.assertEqual(unknown_tl.workspace_revision, 9)
+        self.assertTrue(unknown_tl.recovery_required)
 
         # 3. Privacy-blinded Human state omits timeline -> client.timeline() returns None & clears last_timeline
         human_blinded["active"] = True
@@ -1507,13 +1537,16 @@ class TestWave4TimelineAndDemonstration(unittest.TestCase):
             client.exec_command("echo test")
         self.assertEqual(e_exec.exception.rewind_id, "rwd_1750000200_ff11")
 
-        # 5. ack_rewind validates input and clears pending rewind
+        # 5. ack_rewind validates input, sends non-empty want=['focused'] (P1-4), and clears pending rewind
         with self.assertRaises(ValueError):
             client.ack_rewind("")
         with self.assertRaises(ValueError):
             client.ack_rewind("rwd\x00bad")
+        with self.assertRaises(ValueError):
+            client.ack_rewind("rwd_1750000200_ff11", want=())
 
         client.ack_rewind("rwd_1750000200_ff11")
+        self.assertEqual(observed_ack_wants[-1], ["focused"])
         self.assertEqual(acked_rewinds, ["rwd_1750000200_ff11"])
         self.assertIsNone(client.last_timeline.pending_rewind if client.last_timeline else None)
         res = client.exec_command("echo after-ack")
@@ -1545,6 +1578,60 @@ class TestWave4TimelineAndDemonstration(unittest.TestCase):
         out = buf.getvalue()
         self.assertIn("倒带指令", out)
         self.assertIn("改用 CSV 导出", out)
+
+        # 8. P0-4 / P0-2 error code mapping: DISCARDED_POST_TAKEOVER -> HumanTakeoverError, RECOVERY_REQUIRED -> RecoveryRequiredError
+        def err_transport(_ep: LiveHostEndpoint, payload: dict, _timeout: float) -> dict:
+            if payload["method"] == "vm.status":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "state": "running",
+                        "guestConnected": True,
+                        "guestPermissions": {"accessibility": True, "screenRecording": True},
+                        "sharedFolders": [],
+                        "floor": {"seatId": "vm_macos", "seatInstanceId": "vm-p0", "epoch": 6, "state": "Agent"},
+                    },
+                }
+            cmd = (payload.get("params") or {}).get("command", "")
+            if "post-takeover" in cmd:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "ok": False,
+                        "seatId": "vm_macos",
+                        "seatInstanceId": "vm-p0",
+                        "epoch": 7,
+                        "idempotencyKey": "k-discard",
+                        "code": "DISCARDED_POST_TAKEOVER",
+                        "message": "Late guest output discarded after human takeover",
+                        "snapshot": {"state": "Human", "epoch": 7, "seatInstanceId": "vm-p0"},
+                    },
+                }
+            return {
+                "jsonrpc": "2.0",
+                "id": payload["id"],
+                "result": {
+                    "ok": False,
+                    "seatId": "vm_macos",
+                    "seatInstanceId": "vm-p0",
+                    "epoch": 7,
+                    "idempotencyKey": "k-rec",
+                    "code": "RECOVERY_REQUIRED",
+                    "message": "Workspace locked in recovery_required state",
+                },
+            }
+
+        err_client = BatonPassCuaClient(socket_path="/tmp/mock-p0.sock", token="tok-p0", transport=err_transport)
+        with self.assertRaises(HumanTakeoverError) as disc_ctx:
+            err_client.exec_command("echo post-takeover")
+        self.assertEqual(disc_ctx.exception.code, "DISCARDED_POST_TAKEOVER")
+        self.assertEqual(disc_ctx.exception.floor_state, "Human")
+
+        with self.assertRaises(RecoveryRequiredError) as rec_ctx:
+            err_client.exec_command("echo blocked-recovery")
+        self.assertEqual(rec_ctx.exception.code, "RECOVERY_REQUIRED")
 
 
 if __name__ == "__main__":

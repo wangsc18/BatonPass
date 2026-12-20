@@ -1,0 +1,467 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+import type { SharedFolderGrant } from '@batonpass/protocol';
+import {
+  ApfsFolderTimeMachine,
+  RestoreError,
+  WorkspaceCoordinator,
+  type WorkspaceRestoreJournal,
+} from '../src/index.js';
+
+function withTempWorkspace(
+  fn: (ctx: {
+    tmpRoot: string;
+    homeDir: string;
+    snapsDir: string;
+    journalPath: string;
+  }) => Promise<void>,
+): Promise<void> {
+  // Create temp root under process.cwd() so ApfsFolderTimeMachine's `/private` redline is respected cleanly
+  const tmpRoot = fs.mkdtempSync(path.join(process.cwd(), '.bp-p0-wc-'));
+  const homeDir = path.join(tmpRoot, 'home');
+  const snapsDir = path.join(tmpRoot, 'snapshots');
+  const journalPath = path.join(tmpRoot, 'state', 'restore-journal.json');
+  fs.mkdirSync(homeDir, { recursive: true });
+  return Promise.resolve()
+    .then(() => fn({ tmpRoot, homeDir, snapsDir, journalPath }))
+    .finally(() => {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    });
+}
+
+function makeGrant(id: string, hostPath: string, mountName: string, overrides?: Partial<SharedFolderGrant>): SharedFolderGrant {
+  return {
+    id,
+    hostPath,
+    mountName,
+    mode: 'rw',
+    enabled: true,
+    addedAt: Date.now(),
+    ...overrides,
+  };
+}
+
+describe('P0-3: ApfsFolderTimeMachine consistency, drift detection, .git subtree protection & terminal verification', () => {
+  it('detects concurrent live edit drift (RESTORE_DRIFT_CONFLICT) and preserves the new edit without overwriting', async () => {
+    await withTempWorkspace(async ({ homeDir, snapsDir }) => {
+      const dir = path.join(homeDir, 'Projects', 'drift-repo');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'doc.txt'), 'v1-baseline\n', 'utf8');
+      fs.writeFileSync(path.join(dir, 'other.txt'), 'other-v1\n', 'utf8');
+
+      const tm = new ApfsFolderTimeMachine({
+        snapshotsDir: snapsDir,
+        cloneBinaryPath: '/nonexistent/force-copy',
+        homeDir,
+      });
+      const grant = makeGrant('g-drift', dir, 'DriftRepo');
+      const snap1 = await tm.createSnapshot(grant, 'v1');
+
+      // Agent modifies both files
+      fs.writeFileSync(path.join(dir, 'doc.txt'), 'v2-agent-edit\n', 'utf8');
+      fs.writeFileSync(path.join(dir, 'other.txt'), 'other-v2\n', 'utf8');
+
+      // Simulate concurrent human save right between restore planning and disk mutation!
+      await assert.rejects(
+        () =>
+          tm.restoreSnapshot(grant, snap1.snapshotId, {
+            beforeMutateHook: () => {
+              fs.writeFileSync(path.join(dir, 'doc.txt'), 'v3-CONCURRENT-HUMAN-SAVE\n', 'utf8');
+            },
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof RestoreError);
+          assert.equal(err.code, 'RESTORE_DRIFT_CONFLICT');
+          assert.equal(err.hasMutatedDisk, false);
+          return true;
+        },
+      );
+
+      // Human's concurrent save MUST be preserved untouched, and other.txt also untouched (pre-mutation preflight caught it!)
+      assert.equal(fs.readFileSync(path.join(dir, 'doc.txt'), 'utf8'), 'v3-CONCURRENT-HUMAN-SAVE\n');
+      assert.equal(fs.readFileSync(path.join(dir, 'other.txt'), 'utf8'), 'other-v2\n');
+
+      // Once no concurrent drift occurs, restore succeeds and returns terminal verified: true!
+      const okRes = await tm.restoreSnapshot(grant, snap1.snapshotId);
+      assert.equal(okRes.verified, true);
+      assert.deepEqual(okRes.verifiedDiff, { added: [], modified: [], deleted: [], skippedGit: true });
+      assert.equal(fs.readFileSync(path.join(dir, 'doc.txt'), 'utf8'), 'v1-baseline\n');
+      assert.equal(fs.readFileSync(path.join(dir, 'other.txt'), 'utf8'), 'other-v1\n');
+    });
+  });
+
+  it('rejects file↔dir ancestor type conflicts covering nested .git and case-insensitive .GIT subtrees without mutating disk', async () => {
+    await withTempWorkspace(async ({ homeDir, snapsDir }) => {
+      const dir = path.join(homeDir, 'Projects', 'nested-git');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'subrepo'), 'was-a-regular-file\n', 'utf8');
+      fs.writeFileSync(path.join(dir, 'README.md'), 'v1\n', 'utf8');
+
+      const tm = new ApfsFolderTimeMachine({
+        snapshotsDir: snapsDir,
+        cloneBinaryPath: '/nonexistent/force-copy',
+        homeDir,
+      });
+      const grant = makeGrant('g-nested', dir, 'NestedGit');
+      const snap1 = await tm.createSnapshot(grant, 'v1');
+
+      // Replace file `subrepo` with a directory containing a nested `.git` repo!
+      fs.unlinkSync(path.join(dir, 'subrepo'));
+      fs.mkdirSync(path.join(dir, 'subrepo', '.git'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'subrepo', '.git', 'HEAD'), 'ref: refs/heads/nested-main\n', 'utf8');
+      fs.writeFileSync(path.join(dir, 'subrepo', 'code.ts'), 'export const x = 1;\n', 'utf8');
+      fs.writeFileSync(path.join(dir, 'README.md'), 'v2\n', 'utf8');
+
+      await assert.rejects(
+        () => tm.restoreSnapshot(grant, snap1.snapshotId),
+        (err: unknown) => {
+          assert.ok(err instanceof RestoreError);
+          assert.equal(err.code, 'PROTECTED_SUBTREE_CONFLICT');
+          assert.equal(err.hasMutatedDisk, false);
+          return true;
+        },
+      );
+
+      // Nested .git AND README.md v2 MUST remain completely untouched!
+      assert.equal(
+        fs.readFileSync(path.join(dir, 'subrepo', '.git', 'HEAD'), 'utf8'),
+        'ref: refs/heads/nested-main\n',
+      );
+      assert.equal(fs.readFileSync(path.join(dir, 'README.md'), 'utf8'), 'v2\n');
+
+      // Also verify uppercase `.GIT` variant is protected (case-insensitive / Unicode semantics)
+      fs.rmSync(path.join(dir, 'subrepo', '.git'), { recursive: true, force: true });
+      fs.mkdirSync(path.join(dir, 'subrepo', '.GIT'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'subrepo', '.GIT', 'HEAD'), 'ref: refs/heads/upper\n', 'utf8');
+
+      await assert.rejects(
+        () => tm.restoreSnapshot(grant, snap1.snapshotId),
+        (err: unknown) => {
+          assert.ok(err instanceof RestoreError);
+          assert.equal(err.code, 'PROTECTED_SUBTREE_CONFLICT');
+          return true;
+        },
+      );
+      assert.equal(
+        fs.readFileSync(path.join(dir, 'subrepo', '.GIT', 'HEAD'), 'utf8'),
+        'ref: refs/heads/upper\n',
+      );
+    });
+  });
+});
+
+describe('P0-2: WorkspaceCoordinator unified transactions, 0o600 journal, reverse compensation & recovery_required', () => {
+  it('commits multi-folder timeline_rewind atomically with 0o600 journal and rejects all-skipped restores (never false success)', async () => {
+    await withTempWorkspace(async ({ homeDir, snapsDir, journalPath }) => {
+      const dirA = path.join(homeDir, 'Work', 'folderA');
+      const dirB = path.join(homeDir, 'Work', 'folderB');
+      fs.mkdirSync(dirA, { recursive: true });
+      fs.mkdirSync(dirB, { recursive: true });
+      fs.writeFileSync(path.join(dirA, 'a.txt'), 'A-v1\n', 'utf8');
+      fs.writeFileSync(path.join(dirB, 'b.txt'), 'B-v1\n', 'utf8');
+
+      const grants = new Map<string, SharedFolderGrant>([
+        ['gA', makeGrant('gA', dirA, 'FolderA')],
+        ['gB', makeGrant('gB', dirB, 'FolderB')],
+      ]);
+      const tm = new ApfsFolderTimeMachine({
+        snapshotsDir: snapsDir,
+        cloneBinaryPath: '/nonexistent/force-copy',
+        homeDir,
+      });
+      const coord = new WorkspaceCoordinator({
+        timeMachine: tm,
+        resolveGrant: (id) => grants.get(id),
+        journalPath,
+      });
+
+      const cap = await coord.captureMultiFolderSnapshots(['gA', 'gB'], 'cp-v1');
+      assert.equal(cap.snapshots.length, 2);
+      const snapA = cap.snapshots.find((s) => s.grant.id === 'gA')!.snapshot;
+      const snapB = cap.snapshots.find((s) => s.grant.id === 'gB')!.snapshot;
+
+      // Mutate both folders
+      fs.writeFileSync(path.join(dirA, 'a.txt'), 'A-v2\n', 'utf8');
+      fs.writeFileSync(path.join(dirB, 'b.txt'), 'B-v2\n', 'utf8');
+
+      // 1. Disable gA and switch gB to RO -> timeline_rewind skips all targets and MUST NOT report success!
+      grants.set('gA', { ...grants.get('gA')!, enabled: false });
+      grants.set('gB', { ...grants.get('gB')!, mode: 'ro' });
+
+      const skippedRes = await coord.executeRestore({
+        kind: 'timeline_rewind',
+        checkpointId: 'cp-1',
+        targets: [
+          { grantId: 'gA', snapshotId: snapA.snapshotId, mountName: 'FolderA' },
+          { grantId: 'gB', snapshotId: snapB.snapshotId, mountName: 'FolderB' },
+        ],
+      });
+      assert.equal(skippedRes.ok, false);
+      assert.equal(skippedRes.status, 'skipped_only');
+      assert.equal(skippedRes.errorCode, 'NO_TARGETS_RESTORED');
+      assert.equal(skippedRes.restoredTargets.length, 0);
+      assert.equal(skippedRes.skippedTargets.length, 2);
+      assert.equal(skippedRes.skippedTargets[0]!.reason, 'grant_disabled');
+      assert.equal(skippedRes.skippedTargets[1]!.reason, 'grant_read_only');
+
+      // single_folder on disabled grant fails closed immediately
+      const singleDisabled = await coord.executeRestore({
+        kind: 'single_folder',
+        targets: [{ grantId: 'gA', snapshotId: snapA.snapshotId, mountName: 'FolderA' }],
+      });
+      assert.equal(singleDisabled.ok, false);
+      assert.equal(singleDisabled.errorCode, 'GRANT_DISABLED');
+
+      // 2. Re-enable both RW -> timeline_rewind succeeds, restores both, persists 0o600 journal!
+      grants.set('gA', { ...grants.get('gA')!, enabled: true, mode: 'rw' });
+      grants.set('gB', { ...grants.get('gB')!, enabled: true, mode: 'rw' });
+
+      const okRes = await coord.executeRestore({
+        kind: 'timeline_rewind',
+        checkpointId: 'cp-1',
+        targets: [
+          { grantId: 'gA', snapshotId: snapA.snapshotId, mountName: 'FolderA' },
+          { grantId: 'gB', snapshotId: snapB.snapshotId, mountName: 'FolderB' },
+        ],
+      });
+      assert.equal(okRes.ok, true);
+      assert.equal(okRes.status, 'committed');
+      assert.equal(okRes.recoveryRequired, false);
+      assert.equal(okRes.restoredTargets.length, 2);
+      assert.ok(okRes.restoredTargets.every((t) => t.verified === true));
+      assert.equal(fs.readFileSync(path.join(dirA, 'a.txt'), 'utf8'), 'A-v1\n');
+      assert.equal(fs.readFileSync(path.join(dirB, 'b.txt'), 'utf8'), 'B-v1\n');
+      assert.equal(fs.lstatSync(journalPath).mode & 0o777, 0o600);
+    });
+  });
+
+  it('reverses Folder A via pre-pinned undoSnapshotId when Folder B fails mid-transaction (A succeeds, B fails)', async () => {
+    await withTempWorkspace(async ({ homeDir, snapsDir, journalPath }) => {
+      const dirA = path.join(homeDir, 'Work', 'folderA');
+      const dirB = path.join(homeDir, 'Work', 'folderB');
+      fs.mkdirSync(dirA, { recursive: true });
+      fs.mkdirSync(dirB, { recursive: true });
+      fs.writeFileSync(path.join(dirA, 'a.txt'), 'A-v1\n', 'utf8');
+      fs.writeFileSync(path.join(dirB, 'b.txt'), 'B-v1\n', 'utf8');
+
+      const grants = new Map<string, SharedFolderGrant>([
+        ['gA', makeGrant('gA', dirA, 'FolderA')],
+        ['gB', makeGrant('gB', dirB, 'FolderB')],
+      ]);
+      const tm = new ApfsFolderTimeMachine({
+        snapshotsDir: snapsDir,
+        cloneBinaryPath: '/nonexistent/force-copy',
+        homeDir,
+      });
+      const coord = new WorkspaceCoordinator({
+        timeMachine: tm,
+        resolveGrant: (id) => grants.get(id),
+        journalPath,
+      });
+
+      const snapA = await coord.createSnapshot('gA', 'v1');
+      const snapB = await coord.createSnapshot('gB', 'v1');
+
+      // Mutate both to v2
+      fs.writeFileSync(path.join(dirA, 'a.txt'), 'A-v2-keep-on-rollback\n', 'utf8');
+      fs.writeFileSync(path.join(dirB, 'b.txt'), 'B-v2\n', 'utf8');
+
+      // Folder A restores cleanly, then Folder B suffers concurrent edit drift!
+      const res = await coord.executeRestore({
+        kind: 'timeline_rewind',
+        checkpointId: 'cp-partial',
+        targets: [
+          { grantId: 'gA', snapshotId: snapA.snapshotId, mountName: 'FolderA' },
+          { grantId: 'gB', snapshotId: snapB.snapshotId, mountName: 'FolderB' },
+        ],
+        beforeMutateTargetHook: (grantId) => {
+          if (grantId === 'gB') {
+            fs.writeFileSync(path.join(dirB, 'b.txt'), 'B-v3-CONCURRENT-EDIT\n', 'utf8');
+          }
+        },
+      });
+
+      assert.equal(res.ok, false);
+      assert.equal(res.status, 'rolled_back');
+      assert.equal(res.recoveryRequired, false);
+      assert.equal(res.errorCode, 'RESTORE_DRIFT_CONFLICT');
+      assert.deepEqual(res.compensatedGrantIds, ['gA']);
+
+      // Folder A MUST be rolled back to its exact pre-transaction v2 contents!
+      assert.equal(fs.readFileSync(path.join(dirA, 'a.txt'), 'utf8'), 'A-v2-keep-on-rollback\n');
+      // Folder B's concurrent human edit MUST remain preserved!
+      assert.equal(fs.readFileSync(path.join(dirB, 'b.txt'), 'utf8'), 'B-v3-CONCURRENT-EDIT\n');
+
+      // Persisted journal records exact compensated/failed statuses
+      const persisted = JSON.parse(fs.readFileSync(journalPath, 'utf8')) as WorkspaceRestoreJournal;
+      assert.equal(persisted.status, 'rolled_back');
+      assert.equal(persisted.targets.find((t) => t.grantId === 'gA')?.status, 'compensated');
+      assert.equal(persisted.targets.find((t) => t.grantId === 'gB')?.status, 'failed');
+    });
+  });
+
+  it('enters persistent recovery_required when reverse compensation fails, refuses writes until explicit acknowledgeRecovery, and survives restart', async () => {
+    await withTempWorkspace(async ({ homeDir, snapsDir, journalPath }) => {
+      const dirA = path.join(homeDir, 'Work', 'folderA');
+      const dirB = path.join(homeDir, 'Work', 'folderB');
+      fs.mkdirSync(dirA, { recursive: true });
+      fs.mkdirSync(dirB, { recursive: true });
+      fs.writeFileSync(path.join(dirA, 'a.txt'), 'A-v1\n', 'utf8');
+      fs.writeFileSync(path.join(dirB, 'b.txt'), 'B-v1\n', 'utf8');
+
+      const grants = new Map<string, SharedFolderGrant>([
+        ['gA', makeGrant('gA', dirA, 'FolderA')],
+        ['gB', makeGrant('gB', dirB, 'FolderB')],
+      ]);
+      const tm = new ApfsFolderTimeMachine({
+        snapshotsDir: snapsDir,
+        cloneBinaryPath: '/nonexistent/force-copy',
+        homeDir,
+      });
+
+      const recoveryEvents: boolean[] = [];
+      const coord = new WorkspaceCoordinator({
+        timeMachine: tm,
+        resolveGrant: (id) => grants.get(id),
+        journalPath,
+        onRecoveryStateChanged: (req) => recoveryEvents.push(req),
+        onBeforeCompensateTarget: (grantId) => {
+          if (grantId === 'gA') {
+            throw new Error('Simulated disk I/O failure during compensation of FolderA');
+          }
+        },
+      });
+
+      const snapA = await coord.createSnapshot('gA', 'v1');
+      const snapB = await coord.createSnapshot('gB', 'v1');
+      fs.writeFileSync(path.join(dirA, 'a.txt'), 'A-v2\n', 'utf8');
+      fs.writeFileSync(path.join(dirB, 'b.txt'), 'B-v2\n', 'utf8');
+
+      // Trigger failure on B -> compensation of A throws -> persistent recovery_required!
+      const failedRes = await coord.executeRestore({
+        kind: 'timeline_rewind',
+        targets: [
+          { grantId: 'gA', snapshotId: snapA.snapshotId },
+          { grantId: 'gB', snapshotId: snapB.snapshotId },
+        ],
+        beforeMutateTargetHook: (grantId) => {
+          if (grantId === 'gB') {
+            fs.writeFileSync(path.join(dirB, 'b.txt'), 'B-drift\n', 'utf8');
+          }
+        },
+      });
+
+      assert.equal(failedRes.ok, false);
+      assert.equal(failedRes.status, 'recovery_required');
+      assert.equal(failedRes.recoveryRequired, true);
+      assert.equal(failedRes.errorCode, 'RECOVERY_REQUIRED');
+      assert.equal(coord.isRecoveryRequired(), true);
+      assert.deepEqual(recoveryEvents, [true]);
+
+      // Subsequent restores and snapshots MUST be refused while recovery_required!
+      const blockedRestore = await coord.executeRestore({
+        kind: 'single_folder',
+        targets: [{ grantId: 'gA', snapshotId: snapA.snapshotId }],
+      });
+      assert.equal(blockedRestore.ok, false);
+      assert.equal(blockedRestore.status, 'recovery_required');
+      assert.equal(blockedRestore.errorCode, 'RECOVERY_REQUIRED');
+
+      await assert.rejects(() => coord.createSnapshot('gA', 'blocked'), /recovery_required/i);
+
+      // Simulate process restart: new WorkspaceCoordinator loads journal -> MUST STAY recovery_required!
+      const restartedEvents: boolean[] = [];
+      const coord2 = new WorkspaceCoordinator({
+        timeMachine: tm,
+        resolveGrant: (id) => grants.get(id),
+        journalPath,
+        onRecoveryStateChanged: (req) => restartedEvents.push(req),
+      });
+      assert.equal(coord2.isRecoveryRequired(), true);
+      assert.deepEqual(restartedEvents, [true]);
+
+      // Explicit human acknowledgeRecovery clears the lock cleanly!
+      const cleared = await coord2.acknowledgeRecovery({
+        acknowledgedBy: 'human-operator',
+        reason: 'Verified both folders manually',
+      });
+      assert.equal(coord2.isRecoveryRequired(), false);
+      assert.equal(cleared?.status, 'rolled_back');
+      assert.equal(cleared?.recoveryAcknowledgedBy, 'human-operator');
+      assert.deepEqual(restartedEvents, [true, false]);
+
+      // After human acknowledgment, restores work normally again
+      const resumed = await coord2.executeRestore({
+        kind: 'single_folder',
+        targets: [{ grantId: 'gB', snapshotId: snapB.snapshotId }],
+      });
+      assert.equal(resumed.ok, true);
+      assert.equal(resumed.status, 'committed');
+      assert.equal(fs.readFileSync(path.join(dirB, 'b.txt'), 'utf8'), 'B-v1\n');
+    });
+  });
+
+  it('detects unfinished crash journal (in_progress) on startup and locks into persistent recovery_required', async () => {
+    await withTempWorkspace(async ({ homeDir, snapsDir, journalPath }) => {
+      const dirA = path.join(homeDir, 'Work', 'folderA');
+      fs.mkdirSync(dirA, { recursive: true });
+
+      const tm = new ApfsFolderTimeMachine({
+        snapshotsDir: snapsDir,
+        cloneBinaryPath: '/nonexistent/force-copy',
+        homeDir,
+      });
+
+      // Write simulated crash journal left in `in_progress` state
+      fs.mkdirSync(path.dirname(journalPath), { recursive: true, mode: 0o700 });
+      const crashedJournal: WorkspaceRestoreJournal = {
+        version: 1,
+        txId: 'rtx_crashed_mid_write',
+        kind: 'timeline_rewind',
+        checkpointId: 'cp-crash',
+        status: 'in_progress',
+        startedAt: 1_750_000_000_000,
+        updatedAt: 1_750_000_000_500,
+        targets: [
+          {
+            grantId: 'gA',
+            mountName: 'FolderA',
+            snapshotId: 'snap_1',
+            undoSnapshotId: 'snap_undo_1',
+            status: 'restored',
+            verified: true,
+            updatedAt: 1_750_000_000_400,
+          },
+          {
+            grantId: 'gB',
+            mountName: 'FolderB',
+            snapshotId: 'snap_2',
+            undoSnapshotId: 'snap_undo_2',
+            status: 'pending',
+            updatedAt: 1_750_000_000_400,
+          },
+        ],
+      };
+      fs.writeFileSync(journalPath, JSON.stringify(crashedJournal, null, 2), { mode: 0o600 });
+
+      const observedStates: boolean[] = [];
+      const coord = new WorkspaceCoordinator({
+        timeMachine: tm,
+        resolveGrant: () => null,
+        journalPath,
+        onRecoveryStateChanged: (req) => observedStates.push(req),
+      });
+
+      assert.equal(coord.isRecoveryRequired(), true);
+      assert.deepEqual(observedStates, [true]);
+      assert.equal(coord.getLastJournal()?.status, 'recovery_required');
+      assert.match(coord.getLastJournal()?.recoveryReason ?? '', /unfinished restore transaction/i);
+
+      // Persisted journal on disk must also have been escalated to `recovery_required`
+      const onDisk = JSON.parse(fs.readFileSync(journalPath, 'utf8')) as WorkspaceRestoreJournal;
+      assert.equal(onDisk.status, 'recovery_required');
+    });
+  });
+});

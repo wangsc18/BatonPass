@@ -32,6 +32,9 @@ contextBridge.exposeInMainWorld('__batonpassTimeline', {
   exportJsonl() {
     return ipcRenderer.invoke('batonpass:timeline:invoke', { action: 'export_jsonl' });
   },
+  acknowledgeRecovery() {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', { action: 'acknowledge_recovery' });
+  },
   onState(cb: (payload: unknown) => void) {
     ipcRenderer.on('batonpass:timeline:state', (_ev, payload) => cb(payload));
   },

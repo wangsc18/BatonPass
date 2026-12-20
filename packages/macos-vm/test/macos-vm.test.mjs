@@ -20,6 +20,7 @@ import {
   resolveSigningIdentity,
   validateCommonName,
   validatePublicCertPem,
+  verifyImportedIdentitySha1,
 } from '../scripts/setup-codesign.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1178,7 +1179,7 @@ test('Option B: Persistent local codesign setup, identity resolution, public-onl
     assert.equal(typeof checkJson.exists, 'boolean');
     assert.equal(checkJson.created, false);
 
-    // 7. Verify root package.json exposes `setup:codesign` & setup-codesign.mjs never leaks passphrase to argv
+    // 7. Verify root package.json exposes `setup:codesign` & setup-codesign.mjs P0-6 fail-closed exact SHA-1 verification
     const rootPkg = JSON.parse(fs.readFileSync(path.resolve(pkgRoot, '..', '..', 'package.json'), 'utf8'));
     assert.equal(rootPkg.scripts['setup:codesign'], 'node packages/macos-vm/scripts/setup-codesign.mjs');
     const setupSrc = fs.readFileSync(setupScript, 'utf8');
@@ -1186,8 +1187,18 @@ test('Option B: Persistent local codesign setup, identity resolution, public-onl
     assert.match(setupSrc, /env:BATONPASS_P12_PASS/);
     assert.match(setupSrc, /SECURITY_BIN,\s*\['-i'\]/);
     assert.match(setupSrc, /zeroizeAndUnlinkFile/);
+    assert.match(setupSrc, /const verified = verifyImportedIdentitySha1\(updated,\s*certInfo\.sha1\)/);
+    assert.match(setupSrc, /if \(!verified\)\s*\{[\s\S]*ok:\s*false[\s\S]*throw new Error/);
+    assert.doesNotMatch(setupSrc, /updated\.find\(\(id\) => id\.name === safeCn\)/, 'Must NOT fuzzily fall back to same Common Name after import');
 
-    // 8. Verify generated Install BatonPass Agent.command syntax (`zsh -n`) & persistent cert migration logic
+    // Exact SHA-1 post-import verification rejects same-name different-SHA1 cert (P0-6)
+    const targetSha1 = 'A1B2C3D4E5F60123456789ABCDEF0123456789AB';
+    const wrongSameName = [{ sha1: 'FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF', name: DEFAULT_CODESIGN_IDENTITY }];
+    assert.equal(verifyImportedIdentitySha1(wrongSameName, targetSha1), null);
+    assert.equal(verifyImportedIdentitySha1(parsedIds, targetSha1)?.sha1, targetSha1);
+    assert.equal(verifyImportedIdentitySha1(parsedIds, 'not-a-sha1'), null);
+
+    // 8. Verify generated Install BatonPass Agent.command syntax (`zsh -n`) & P0-6 staging-first fail-closed verification
     const installerSrc = buildInstallGuestAgentScript();
     assert.match(installerSrc, new RegExp(GUEST_CERT_FILENAME.replace('.', '\\.')));
     assert.match(installerSrc, /PRIVATE KEY\|BEGIN PKCS\|ENCRYPTED/);
@@ -1196,27 +1207,46 @@ test('Option B: Persistent local codesign setup, identity resolution, public-onl
     assert.doesNotMatch(installerSrc, /grep -Fiq/, 'Must avoid grep -q in pipefail pipeline to prevent SIGPIPE (141)');
     assert.match(installerSrc, /KC_CERTS="\$\(\/usr\/bin\/security find-certificate/);
     assert.match(installerSrc, /\^\(#\[\[:space:\]\]\*\)\?designated => /);
+    assert.match(installerSrc, /STAGING_BIN="\$\{INSTALL_BIN\}\.staging"/);
+    assert.match(installerSrc, /preverify_staged_guest_binary_before_trust/);
+    assert.match(installerSrc, /verify_staged_guest_binary/);
+    assert.match(installerSrc, /CERT_TRUSTED_THIS_RUN/);
+    assert.match(installerSrc, /remove-trusted-cert/);
+    assert.match(installerSrc, /codesign --verify --strict -R/);
+    assert.doesNotMatch(installerSrc, /codesign --force --sign -/, 'Installer MUST NOT blindly ad-hoc re-sign incoming binaries');
+    const preverifyPos = installerSrc.indexOf('if ! preverify_staged_guest_binary_before_trust');
+    const trustPos = installerSrc.indexOf('add-trusted-cert -p codeSign -r trustRoot');
+    const verifyPos = installerSrc.indexOf('if ! verify_staged_guest_binary');
+    const swapPos = installerSrc.indexOf('mv -f "${STAGING_BIN}" "${INSTALL_BIN}"');
+    const kickstartPos = installerSrc.indexOf('launchctl kickstart');
+    assert.ok(
+      preverifyPos > 0 && trustPos > preverifyPos && verifyPos > trustPos && swapPos > verifyPos && kickstartPos > swapPos,
+      'Pre-trust verification MUST precede add-trusted-cert, which MUST precede strict verification, atomic swap, and launchctl kickstart',
+    );
     assert.match(installerSrc, /持久证书匹配，辅助功能与录屏权限已自动保留，无需重勾/);
     assert.match(installerSrc, /\[ "\$\{OLD_IS_ADHOC\}" -eq 1 \] \|\| \[ "\$\{OLD_IS_PERSISTENT\}" -eq 1 \]/);
     assert.match(installerSrc, /tccutil reset Accessibility/);
     assert.match(installerSrc, /tccutil reset ScreenCapture/);
     assert.match(installerSrc, /已切换持久证书签名！这是最后一次勾选权限/);
-    assert.match(installerSrc, /警告：持久代码签名校验未通过/);
     assert.match(installerSrc, /\*"certificate leaf"\*\|\*"certificate root"\*/);
-    assert.match(installerSrc, /if \[ "\$\{NEW_IS_PERSISTENT\}" -eq 1 \]; then/);
 
     const installerFile = path.join(guestToolsDir, 'Install BatonPass Agent.command');
     assert.ok(fs.existsSync(installerFile));
     execFileSync('/bin/zsh', ['-n', installerFile], { stdio: 'pipe' });
 
-    // 8b. Regression test under `zsh -euo pipefail`: extract_designated_req MUST NOT crash on unsigned files
-    //     and MUST extract cdhash from signed binary with zero SIGPIPE (141)
+    // 8b. Regression test under `zsh -euo pipefail`: extract_designated_req + P0-6 pre-trust & staging failure injection
+    //     Proves unsigned / wrong-id / tampered / cert-mismatch / downgrade binaries fail-closed BEFORE trusting cert or overwriting INSTALL_BIN!
     const fnMatch = installerSrc.match(/extract_designated_req\(\)\s*\{[\s\S]*?\n\}/);
+    const preverifyFnMatch = installerSrc.match(/preverify_staged_guest_binary_before_trust\(\)\s*\{[\s\S]*?\n\}/);
+    const verifyFnMatch = installerSrc.match(/verify_staged_guest_binary\(\)\s*\{[\s\S]*?\n\}/);
     assert.ok(fnMatch, 'Expected extract_designated_req function in Install BatonPass Agent.command');
-    const zshTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-zsh-pipefail-'));
+    assert.ok(preverifyFnMatch, 'Expected preverify_staged_guest_binary_before_trust function in Install BatonPass Agent.command');
+    assert.ok(verifyFnMatch, 'Expected verify_staged_guest_binary function in Install BatonPass Agent.command');
+    const zshTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-zsh-p06-'));
     try {
       const unsignedFile = path.join(zshTmp, 'unsigned-bin');
       fs.writeFileSync(unsignedFile, 'not-a-macho-binary', 'utf8');
+
       const harness = [
         'set -euo pipefail',
         fnMatch[0],
@@ -1230,6 +1260,117 @@ test('Option B: Persistent local codesign setup, identity resolution, public-onl
       assert.equal(zshRes.status, 0, `zsh -euo pipefail regression failed: status=${zshRes.status} stderr=${zshRes.stderr}`);
       assert.match(zshRes.stdout, /UNSIGNED=\[\]/);
       assert.match(zshRes.stdout, /SIGNED=\[.*(?:cdhash|certificate leaf|certificate root).*\]/);
+
+      // Prepare tampered & wrong-identifier Mach-O binaries cloned from guestAgentBin
+      const wrongIdBin = path.join(zshTmp, 'wrong-id-bin');
+      fs.copyFileSync(guestAgentBin, wrongIdBin);
+      execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', '--identifier', 'com.evil.spoof', '--', wrongIdBin], { stdio: 'pipe' });
+
+      const tamperedBin = path.join(zshTmp, 'tampered-bin');
+      fs.copyFileSync(guestAgentBin, tamperedBin);
+      execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', '--identifier', 'dev.batonpass.guest-agent', '--', tamperedBin], { stdio: 'pipe' });
+      const tamperBuf = fs.readFileSync(tamperedBin);
+      tamperBuf[Math.floor(tamperBuf.length / 2)] ^= 0xff;
+      fs.writeFileSync(tamperedBin, tamperBuf, { mode: 0o755 });
+
+      const validAdHocBin = path.join(zshTmp, 'valid-adhoc-bin');
+      fs.copyFileSync(guestAgentBin, validAdHocBin);
+      execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', '--identifier', 'dev.batonpass.guest-agent', '--', validAdHocBin], { stdio: 'pipe' });
+
+      const installBin = path.join(zshTmp, 'installed-agent');
+      const stagingBin = `${installBin}.staging`;
+      const sentinelContent = 'ORIGINAL-GOOD-GUEST-AGENT-V1';
+      fs.writeFileSync(installBin, sentinelContent, 'utf8');
+
+      const runStageAndSwap = (srcPath, isPersistentFlag, certSha1) => {
+        const script = [
+          'set -euo pipefail',
+          verifyFnMatch[0],
+          `STAGING_BIN="${stagingBin}"`,
+          `INSTALL_BIN="${installBin}"`,
+          `cp -f "${srcPath}" "${stagingBin}"`,
+          `chmod 755 "${stagingBin}"`,
+          `if ! verify_staged_guest_binary "${stagingBin}" "dev.batonpass.guest-agent" "${isPersistentFlag}" "${certSha1}"; then`,
+          `  rm -f "${stagingBin}"`,
+          '  exit 1',
+          'fi',
+          `mv -f "${stagingBin}" "${installBin}"`,
+        ].join('\n');
+        return spawnSync('/bin/zsh', ['-c', script], { encoding: 'utf8' });
+      };
+
+      // Failure injection 1: unsigned binary
+      assert.notEqual(runStageAndSwap(unsignedFile, '0', '').status, 0);
+      assert.equal(fs.existsSync(stagingBin), false);
+      assert.equal(fs.readFileSync(installBin, 'utf8'), sentinelContent);
+
+      // Failure injection 2: wrong Identifier (`com.evil.spoof`)
+      assert.notEqual(runStageAndSwap(wrongIdBin, '0', '').status, 0);
+      assert.equal(fs.existsSync(stagingBin), false);
+      assert.equal(fs.readFileSync(installBin, 'utf8'), sentinelContent);
+
+      // Failure injection 3: tampered signed binary
+      assert.notEqual(runStageAndSwap(tamperedBin, '0', '').status, 0);
+      assert.equal(fs.existsSync(stagingBin), false);
+      assert.equal(fs.readFileSync(installBin, 'utf8'), sentinelContent);
+
+      // Failure injection 4: persistent mode with mismatched certificate SHA-1
+      assert.notEqual(runStageAndSwap(validAdHocBin, '1', '0'.repeat(40)).status, 0);
+      assert.equal(fs.existsSync(stagingBin), false);
+      assert.equal(fs.readFileSync(installBin, 'utf8'), sentinelContent);
+
+      // Failure injection 5: downgrade attack (CERT_SHA1 present, but binary is ad-hoc is_persistent=0)
+      assert.notEqual(runStageAndSwap(validAdHocBin, '0', 'A'.repeat(40)).status, 0);
+      assert.equal(fs.existsSync(stagingBin), false);
+      assert.equal(fs.readFileSync(installBin, 'utf8'), sentinelContent);
+
+      // Failure injection 6: persistent binary with missing CERT_SHA1
+      assert.notEqual(runStageAndSwap(validAdHocBin, '1', '').status, 0);
+      assert.equal(fs.existsSync(stagingBin), false);
+      assert.equal(fs.readFileSync(installBin, 'utf8'), sentinelContent);
+
+      // Failure injection 7 (pre-trust gate): mismatched DR leaf SHA-1 MUST abort BEFORE Keychain trust would be called
+      const runPreverify = (srcPath, isPersistentFlag, certSha1, fakeDr) => {
+        const script = [
+          'set -euo pipefail',
+          preverifyFnMatch[0],
+          `preverify_staged_guest_binary_before_trust "${srcPath}" "dev.batonpass.guest-agent" "${isPersistentFlag}" "${certSha1}" '${fakeDr}'`,
+        ].join('\n');
+        return spawnSync('/bin/zsh', ['-c', script], { encoding: 'utf8' });
+      };
+      const shaA = 'A'.repeat(40);
+      const shaB = 'B'.repeat(40);
+      assert.notEqual(
+        runPreverify(validAdHocBin, '1', shaA, `identifier "dev.batonpass.guest-agent" and certificate leaf = H"${shaB}"`).status,
+        0,
+        'Pre-trust gate MUST reject mismatched leaf cert SHA-1 before touching Keychain',
+      );
+      assert.notEqual(
+        runPreverify(validAdHocBin, '1', shaA, 'identifier "dev.batonpass.guest-agent" and certificate leaf[subject.CN] = "BatonPass Local CodeSign"').status,
+        0,
+        'Pre-trust gate MUST fail closed when neither DR hash nor extracted leaf cert proves exact SHA-1 match',
+      );
+      assert.notEqual(
+        runPreverify(wrongIdBin, '1', shaA, `identifier "dev.batonpass.guest-agent" and certificate leaf = H"${shaA}"`).status,
+        0,
+        'Pre-trust gate MUST reject wrong binary Identifier even if DR string were spoofed',
+      );
+      assert.equal(
+        runPreverify(validAdHocBin, '1', shaA, `identifier "dev.batonpass.guest-agent" and certificate leaf = H"${shaA.toLowerCase()}"`).status,
+        0,
+        'Pre-trust gate MUST accept case-insensitive exact leaf cert SHA-1 binding + matching Identifier',
+      );
+      assert.equal(
+        runPreverify(validAdHocBin, '0', '', 'cdhash H"1234"').status,
+        0,
+        'Pre-trust gate MUST accept valid ad-hoc binary when no persistent cert is present',
+      );
+
+      // Positive check: valid signed binary with matching Identifier swaps cleanly
+      const okSwap = runStageAndSwap(validAdHocBin, '0', '');
+      assert.equal(okSwap.status, 0, `Expected valid staged binary to swap: ${okSwap.stdout} ${okSwap.stderr}`);
+      assert.equal(fs.existsSync(stagingBin), false);
+      assert.deepEqual(fs.readFileSync(installBin), fs.readFileSync(validAdHocBin));
     } finally {
       fs.rmSync(zshTmp, { recursive: true, force: true });
     }
@@ -1254,7 +1395,15 @@ test('Wave 4: Passive TrajectoryRecorder (zero-length password blinding, listenO
   const vsockSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'VsockBridge.swift'), 'utf8');
   const buildScriptSrc = fs.readFileSync(path.join(pkgRoot, 'scripts', 'build-vmhost.mjs'), 'utf8');
 
-  // 1. Source invariants: listenOnly CGEventTap, auto-recovery, zero kAXValueAttribute, zero as!, 50ms AX timeout, 160 cap
+  // 1. Source invariants: default OFF, 3-state fail-closed focus, bounded backpressure (64), listenOnly CGEventTap, zero kAXValueAttribute/as!
+  assert.match(trajSrc, /private var recordingEnabled:\s*Bool\s*=\s*false/, 'P0-5: TrajectoryRecorder MUST default to recordingEnabled = false');
+  assert.match(trajSrc, /enum FocusSensitivityState/);
+  assert.match(trajSrc, /case allowed/);
+  assert.match(trajSrc, /case sensitive/);
+  assert.match(trajSrc, /case unknown/);
+  assert.match(trajSrc, /maxPendingEnrich:\s*Int\s*=\s*64/);
+  assert.match(trajSrc, /droppedBackpressureCount/);
+  assert.match(trajSrc, /"bufferCleared":\s*clearBuffer/);
   assert.match(trajSrc, /options:\s*\.listenOnly/);
   assert.match(trajSrc, /\.cgSessionEventTap/);
   assert.match(trajSrc, /\.tapDisabledByTimeout/);
@@ -1270,19 +1419,22 @@ test('Wave 4: Passive TrajectoryRecorder (zero-length password blinding, listenO
   assert.match(trajSrc, /ScreenAndAx\.isSensitiveApp/);
   assert.match(trajSrc, /ScreenAndAx\.isSensitiveAxElement/);
   assert.match(trajSrc, /probeCurrentFocusContext\(forceRefresh:\s*stateMachine\.hasPendingTyping\)/);
-  assert.match(trajSrc, /let ttlMs:\s*Int64\s*=\s*cached\.ctx\.isSensitive \? 150 : 60/);
-  assert.match(trajSrc, /flushTyping\(currentlySensitive:\s*sensitive \|\| prevSensitive\)/);
+  assert.match(trajSrc, /cached\.ctx\.isRedacted,\s*\n\s*\(nowMs - cached\.checkedAtMs\) < 150/);
+  assert.doesNotMatch(trajSrc, /cached\.ctx\.isRedacted \? 150 : 60/, 'P0-5: MUST NOT fail-open cache .allowed focus state');
+  assert.match(trajSrc, /CFRunLoopStop\(r\)/, 'P0-5: Disabling recording must tear down active CGEventTap run loop');
+  assert.match(trajSrc, /flushTyping\(currentlyRedacted:\s*redactedTarget \|\| prevRedacted\)/);
   const trajCodeOnly = trajSrc.replace(/\/\/[^\n]*/g, '');
   assert.doesNotMatch(trajCodeOnly, /kAXValueAttribute/, 'TrajectoryRecorder MUST NEVER read kAXValueAttribute');
   assert.doesNotMatch(trajCodeOnly, /keyboardGetUnicodeString/, 'TrajectoryRecorder MUST NEVER read typed Unicode chars');
   assert.doesNotMatch(trajCodeOnly, /\bas!\b/, 'TrajectoryRecorder MUST NOT use unchecked force casts');
   assert.match(screenSrc, /static func isSensitiveApp\(/);
 
-  // 2. Guest RPC & Host VsockBridge allowlist (allowed for trusted UDS vm.guest_rpc, NOT in hostInternalOnlyMethods)
+  // 2. Guest RPC & Host VsockBridge allowlist (P0-5: main.swift must NOT auto-start tap at boot)
   assert.match(guestMainSrc, /case\s+"guest\.drain_trajectory":/);
   assert.match(guestMainSrc, /case\s+"guest\.set_trajectory_recording":/);
   assert.match(guestMainSrc, /--check-trajectory-sanitize/);
-  assert.match(guestMainSrc, /TrajectoryRecorder\.shared\.startIfPermitted\(\)/);
+  const guestMainCodeOnly = guestMainSrc.replace(/\/\/[^\n]*/g, '');
+  assert.doesNotMatch(guestMainCodeOnly, /TrajectoryRecorder\.shared\.startIfPermitted\(\)/, 'P0-5: main.swift must NOT enable passive recording on startup');
   assert.match(vsockSrc, /"guest\.drain_trajectory"/);
   assert.match(vsockSrc, /"guest\.set_trajectory_recording"/);
   const hostInternalBlock = vsockSrc.match(/hostInternalOnlyMethods:\s*Set<String>\s*=\s*\[[\s\S]*?\]/)?.[0] ?? '';
@@ -1338,7 +1490,7 @@ test('Wave 4: Passive TrajectoryRecorder (zero-length password blinding, listenO
   assert.equal(pwJson.events[0].kind, 'type_summary');
   assert.equal(pwJson.events[0].privacyRedacted, true);
   assert.equal(pwJson.events[0].charCount, 0);
-  assert.equal(pwJson.events[0].summary, '隐私输入已致盲');
+  assert.equal(pwJson.events[0].summary, '隐私或未知焦点（已致盲）');
   assert.equal(pwJson.events[0].windowTitle, undefined);
   assert.equal(pwJson.events[0].targetLabel, undefined);
   assert.equal(pwJson.events[0].hotkey, undefined);
@@ -1346,10 +1498,10 @@ test('Wave 4: Passive TrajectoryRecorder (zero-length password blinding, listenO
   // 3b. Sensitive App (1Password / Keychain Access) blinding + SecurityAgent activation race:
   //     unflushed keystrokes typed right as SecurityAgent/1Password pops up MUST be discarded (charCount=0, never leaked!)
   const sensAppInputs = [
-    // 3 keystrokes arrive before didActivateApplicationNotification delivers SecurityAgent switch
-    { type: 'key', keyCode: 0, text: 'pw1', appName: 'Safari', timestampMs: 1_700_000_009_940 },
-    { type: 'key', keyCode: 1, text: 'pw2', appName: 'Safari', timestampMs: 1_700_000_009_960 },
-    { type: 'key', keyCode: 2, text: 'pw3', appName: 'Safari', timestampMs: 1_700_000_009_980 },
+    // 3 keystrokes arrive in allowed Safari field right before didActivateApplicationNotification delivers SecurityAgent switch
+    { type: 'key', keyCode: 0, text: 'pw1', appName: 'Safari', focusedRole: 'AXTextField', timestampMs: 1_700_000_009_940 },
+    { type: 'key', keyCode: 1, text: 'pw2', appName: 'Safari', focusedRole: 'AXTextField', timestampMs: 1_700_000_009_960 },
+    { type: 'key', keyCode: 2, text: 'pw3', appName: 'Safari', focusedRole: 'AXTextField', timestampMs: 1_700_000_009_980 },
     { type: 'app_switch', appName: 'SecurityAgent', bundleId: 'com.apple.SecurityAgent', timestampMs: 1_700_000_010_000 },
     { type: 'app_switch', appName: '1Password', bundleId: 'com.1password.1password', timestampMs: 1_700_000_010_050 },
     { type: 'key', keyCode: 8, hasCmd: true, appName: '1Password', bundleId: 'com.1password.1password', timestampMs: 1_700_000_010_100 },
@@ -1373,7 +1525,53 @@ test('Wave 4: Passive TrajectoryRecorder (zero-length password blinding, listenO
   assert.equal(sensJson.events[0].privacyRedacted, true);
   assert.equal(sensJson.events[0].charCount, 0);
 
-  // 3c. Normal workflow: typing aggregates charCount (zero plaintext), hotkeys whitelisted, click vs double_click vs right_click vs drag (>=14pt), scroll coalesced
+  // 3c. P0-5 `.unknown` focus fail-closed indistinguishability:
+  //     3 keystrokes vs 19 keystrokes + hotkeys when focusedRole is missing or AX fails MUST produce IDENTICAL output (zero length side-channel!)
+  const makeUnknownInputs = (keyCount, opts = {}) => [
+    ...Array.from({ length: keyCount }, (_, i) => ({
+      type: 'key',
+      keyCode: i % 10,
+      text: `secret-${i}`,
+      appName: 'Safari',
+      bundleId: 'com.apple.Safari',
+      windowTitle: 'Account Settings',
+      ...(opts.focusedRole !== undefined ? { focusedRole: opts.focusedRole } : {}),
+      ...(opts.axFailed ? { axFailed: true } : {}),
+      timestampMs: 1_700_000_015_000 + i * 35,
+    })),
+    {
+      type: 'key',
+      keyCode: 9,
+      hasCmd: true,
+      appName: 'Safari',
+      windowTitle: 'Account Settings',
+      ...(opts.focusedRole !== undefined ? { focusedRole: opts.focusedRole } : {}),
+      ...(opts.axFailed ? { axFailed: true } : {}),
+      timestampMs: 1_700_000_015_900,
+    },
+  ];
+  const runUnknown = (inputs) => {
+    const res = spawnSync(guestAgentBin, ['--check-trajectory-sanitize', JSON.stringify({ inputs })], { encoding: 'utf8' });
+    assert.equal(res.status, 0, `unknown focus sanitize failed: ${res.stdout} ${res.stderr}`);
+    assert.ok(!res.stdout.includes('Cmd+V'), 'Hotkey in .unknown focus MUST be blinded');
+    assert.ok(!res.stdout.includes('Account Settings'), 'windowTitle in .unknown focus MUST be blinded');
+    return JSON.parse(res.stdout.trim()).events;
+  };
+  const unk3Missing = runUnknown(makeUnknownInputs(3));
+  const unk19Missing = runUnknown(makeUnknownInputs(19));
+  const unk19AxFail = runUnknown(makeUnknownInputs(19, { focusedRole: 'AXTextField', axFailed: true }));
+  const unk19AxUnknown = runUnknown(makeUnknownInputs(19, { focusedRole: 'AXUnknown' }));
+  assert.deepEqual(unk3Missing, unk19Missing, '3-key and 19-key .unknown focus outputs MUST be indistinguishable');
+  assert.deepEqual(unk3Missing, unk19AxFail, 'AX-failed .unknown focus output MUST match missing-role blinded placeholder');
+  assert.deepEqual(unk3Missing, unk19AxUnknown, 'AXUnknown role output MUST match missing-role blinded placeholder');
+  assert.equal(unk3Missing.length, 1);
+  assert.equal(unk3Missing[0].kind, 'type_summary');
+  assert.equal(unk3Missing[0].privacyRedacted, true);
+  assert.equal(unk3Missing[0].charCount, 0);
+  assert.equal(unk3Missing[0].summary, '隐私或未知焦点（已致盲）');
+
+  // 3d. Normal confirmed `.allowed` workflow: typing aggregates charCount (zero plaintext), hotkeys whitelisted,
+  //     click vs double_click vs right_click vs drag (>=14pt), scroll coalesced
   const normalInputs = [
     { type: 'app_switch', appName: 'Notes', bundleId: 'com.apple.Notes', timestampMs: 1_700_000_020_000 },
     // 5 ordinary keystrokes -> 1 type_summary with charCount=5 and ZERO plaintext text
@@ -1386,28 +1584,28 @@ test('Wave 4: Passive TrajectoryRecorder (zero-length password blinding, listenO
       focusedRole: 'AXTextArea',
       timestampMs: 1_700_000_020_100 + i * 40,
     })),
-    // Cmd+S flushes typing burst first, then records hotkey
-    { type: 'key', keyCode: 1, hasCmd: true, appName: 'Notes', windowTitle: 'Meeting Notes', timestampMs: 1_700_000_020_400 },
+    // Cmd+S flushes typing burst first, then records hotkey (confirmed non-sensitive focusedRole)
+    { type: 'key', keyCode: 1, hasCmd: true, appName: 'Notes', windowTitle: 'Meeting Notes', focusedRole: 'AXTextArea', timestampMs: 1_700_000_020_400 },
     // Structural nav key Return -> hotkey
-    { type: 'key', keyCode: 36, appName: 'Notes', timestampMs: 1_700_000_020_500 },
+    { type: 'key', keyCode: 36, appName: 'Notes', focusedRole: 'AXTextArea', timestampMs: 1_700_000_020_500 },
     // Click (dist = 4pt < 14pt)
-    { type: 'mouse_down', x: 100, y: 100, clickState: 1, appName: 'Notes', timestampMs: 1_700_000_021_000 },
+    { type: 'mouse_down', x: 100, y: 100, clickState: 1, appName: 'Notes', targetRole: 'AXButton', timestampMs: 1_700_000_021_000 },
     { type: 'mouse_up', x: 104, y: 100, clickState: 1, appName: 'Notes', targetRole: 'AXButton', targetLabel: '保存', timestampMs: 1_700_000_021_050 },
     // Drag (dist = 20pt >= 14pt)
-    { type: 'mouse_down', x: 200, y: 200, clickState: 1, appName: 'Notes', timestampMs: 1_700_000_022_000 },
+    { type: 'mouse_down', x: 200, y: 200, clickState: 1, appName: 'Notes', targetRole: 'AXImage', timestampMs: 1_700_000_022_000 },
     { type: 'mouse_up', x: 220, y: 200, clickState: 1, appName: 'Notes', targetRole: 'AXImage', targetLabel: '图1', timestampMs: 1_700_000_022_200 },
     // Double-click (clickState=2)
-    { type: 'mouse_down', x: 300, y: 300, clickState: 1, appName: 'Notes', timestampMs: 1_700_000_023_000 },
+    { type: 'mouse_down', x: 300, y: 300, clickState: 1, appName: 'Notes', targetRole: 'AXCell', timestampMs: 1_700_000_023_000 },
     { type: 'mouse_up', x: 300, y: 300, clickState: 1, appName: 'Notes', targetRole: 'AXCell', targetLabel: '报告.pdf', timestampMs: 1_700_000_023_030 },
-    { type: 'mouse_down', x: 301, y: 300, clickState: 2, appName: 'Notes', timestampMs: 1_700_000_023_120 },
+    { type: 'mouse_down', x: 301, y: 300, clickState: 2, appName: 'Notes', targetRole: 'AXCell', timestampMs: 1_700_000_023_120 },
     { type: 'mouse_up', x: 301, y: 300, clickState: 2, appName: 'Notes', targetRole: 'AXCell', targetLabel: '报告.pdf', timestampMs: 1_700_000_023_150 },
     // Right-click
-    { type: 'mouse_down', button: 'right', x: 400, y: 400, appName: 'Notes', targetLabel: '文件夹', timestampMs: 1_700_000_024_000 },
+    { type: 'mouse_down', button: 'right', x: 400, y: 400, appName: 'Notes', targetRole: 'AXCell', targetLabel: '文件夹', timestampMs: 1_700_000_024_000 },
     // 4 scroll events within 200ms -> coalesce into 1 scroll
-    { type: 'scroll', x: 500, y: 500, deltaY: -4, appName: 'Notes', timestampMs: 1_700_000_025_000 },
-    { type: 'scroll', x: 500, y: 500, deltaY: -5, appName: 'Notes', timestampMs: 1_700_000_025_060 },
-    { type: 'scroll', x: 500, y: 500, deltaY: -6, appName: 'Notes', timestampMs: 1_700_000_025_120 },
-    { type: 'scroll', x: 500, y: 500, deltaY: -3, appName: 'Notes', timestampMs: 1_700_000_025_180 },
+    { type: 'scroll', x: 500, y: 500, deltaY: -4, appName: 'Notes', focusedRole: 'AXScrollArea', timestampMs: 1_700_000_025_000 },
+    { type: 'scroll', x: 500, y: 500, deltaY: -5, appName: 'Notes', focusedRole: 'AXScrollArea', timestampMs: 1_700_000_025_060 },
+    { type: 'scroll', x: 500, y: 500, deltaY: -6, appName: 'Notes', focusedRole: 'AXScrollArea', timestampMs: 1_700_000_025_120 },
+    { type: 'scroll', x: 500, y: 500, deltaY: -3, appName: 'Notes', focusedRole: 'AXScrollArea', timestampMs: 1_700_000_025_180 },
   ];
   const normRes = spawnSync(
     guestAgentBin,

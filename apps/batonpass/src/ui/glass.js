@@ -93,6 +93,9 @@
     if (vm.hasActiveHold) {
       return '⛔ 虚拟 macOS 高危操作已被聚光灯气闸拦截 — 请核对审批卡，点【批准】/【拒绝】或【✋ 我来操作】接管';
     }
+    if (vm.recoveryRequired) {
+      return '⛔ 检测到未完成或补偿失败的工作区恢复事务，已锁定 Agent 写入 — 点击【⛔ 需恢复核对】打开时间轴人工核对后解锁';
+    }
     if (vm.pendingRewind && vm.pendingRewind.targetLabel) {
       const instr = vm.pendingRewind.instruction ? `（新思路：${vm.pendingRewind.instruction}）` : '';
       return `🕒 已倒带至「${vm.pendingRewind.targetLabel}」${instr} — 已锁住 Agent 写入，等待 AI 确认 ackRewindId 后换思路继续`;
@@ -279,10 +282,15 @@
         macosFencePill.title = `当前活跃电子围栏 ${fenceCount} 个、空间指引 ${directiveCount} 条（点击右侧 ⋯ 绘制或清除）`;
       }
     }
+    const hasRecoveryRequired = Boolean(vm.recoveryRequired);
     const hasPendingRewind = Boolean(vm.pendingRewind && vm.pendingRewind.rewindId);
     if (btnMacosRewindPill) {
-      btnMacosRewindPill.classList.toggle('hidden', !hasPendingRewind);
-      if (hasPendingRewind) {
+      const showPill = hasRecoveryRequired || hasPendingRewind;
+      btnMacosRewindPill.classList.toggle('hidden', !showPill);
+      if (hasRecoveryRequired) {
+        btnMacosRewindPill.textContent = '⛔ 需恢复核对';
+        btnMacosRewindPill.title = '工作区恢复事务需要人工核对，Agent 写入已锁定 — 点击打开时间轴窗口';
+      } else if (hasPendingRewind) {
         btnMacosRewindPill.textContent = '🕒 倒带待确认';
         btnMacosRewindPill.title = `已倒带至「${vm.pendingRewind.targetLabel}」(#${vm.pendingRewind.targetSeq})，等待 AI 确认新思路 — 点击打开操作时间轴`;
       }
@@ -292,6 +300,7 @@
         changed > 0 ||
         membraneDropCount > 0 ||
         hasPendingRewind ||
+        hasRecoveryRequired ||
         spatialTool === 'allowFence' ||
         spatialTool === 'denyFence';
       btnMacosMore.classList.toggle('has-badge', hasAlertBadge);

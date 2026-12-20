@@ -260,8 +260,31 @@ describe('Wave 4: TrajectoryStore, privacy redaction, attribution, JSONL export 
       'external_cua',
     );
 
-    // Integration via store.recordGuestEvents
-    const store = new TrajectoryStore();
+    // P0-5: default TrajectoryStore starts with passive recording OFF (opt-in only)
+    const defaultStore = new TrajectoryStore();
+    assert.equal(defaultStore.isRecordingEnabled(), false);
+    assert.equal(defaultStore.getRecordingStatus(), 'off');
+    assert.equal(defaultStore.getWorkspaceRevision(), 0);
+    assert.equal(defaultStore.isRecoveryRequired(), false);
+    const ignoredWhenOff = defaultStore.recordGuestEvents(
+      [{ kind: 'click', timestamp: t + 150, point: { x: 900, y: 500 }, appName: 'Safari' }],
+      { floorState: 'Agent', recentAgentActions },
+    );
+    assert.equal(ignoredWhenOff.length, 0);
+
+    // Honest 4-state recordingStatus: only 'on' permits passive ingestion; 'pending_stop' & 'unknown' stop ingestion immediately
+    defaultStore.setRecordingStatus('on');
+    assert.equal(defaultStore.isRecordingEnabled(), true);
+    defaultStore.setRecordingStatus('pending_stop');
+    assert.equal(defaultStore.isRecordingEnabled(), false);
+    assert.equal(defaultStore.getPublicSummary().recordingStatus, 'pending_stop');
+    defaultStore.setRecordingStatus('unknown');
+    assert.equal(defaultStore.isRecordingEnabled(), false);
+    assert.equal(defaultStore.getHostTimelineState().recordingStatus, 'unknown');
+
+    // Integration via store.recordGuestEvents (explicit opt-in)
+    const store = new TrajectoryStore({ recordingEnabled: true });
+    assert.equal(store.getRecordingStatus(), 'on');
     const added = store.recordGuestEvents(
       [
         { kind: 'click', timestamp: t + 100, point: { x: 402, y: 259 }, appName: 'Safari' }, // dedup
@@ -322,6 +345,14 @@ describe('Wave 4: TrajectoryStore, privacy redaction, attribution, JSONL export 
       instruction: '改用 pandas 重写而不是修改 /Users/alice/script.py',
     });
     assert.equal(rewind.status, 'pending');
+    assert.equal(rewind.workspaceRevision, 1);
+    assert.equal(store.getWorkspaceRevision(), 1);
+    assert.equal(store.getPublicSummary().workspaceRevision, 1);
+    assert.equal(store.getPublicSummary().recoveryRequired, false);
+    store.setRecoveryRequired(true);
+    assert.equal(store.getPublicSummary().recoveryRequired, true);
+    assert.equal(store.getHostTimelineState().recoveryRequired, true);
+    store.setRecoveryRequired(false);
     assert.ok(!rewind.instruction?.includes('/Users/alice'));
     assert.equal(store.getPendingRewind()?.rewindId, rewind.rewindId);
 

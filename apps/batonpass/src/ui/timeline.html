@@ -18,11 +18,19 @@
       </div>
       <div class="tl-header-actions">
         <span class="tl-status-chip" id="tl-vm-chip" data-state="stopped">⏹ 未运行</span>
-        <button class="tl-btn" id="btn-toggle-recording" type="button" aria-pressed="true" title="开关操作轨迹录制（密码框与敏感应用物理零采集）">⏺ 录制中</button>
-        <button class="tl-btn primary" id="btn-create-checkpoint" type="button" title="立即为所有可写共享目录记录 APFS 检查点并保存画面缩略图">📸 立即打点</button>
+        <button class="tl-btn" id="btn-toggle-recording" type="button" aria-pressed="false" title="开关操作轨迹录制（默认关闭；密码框与未知焦点物理零采集）">⏸ 录制已关</button>
+        <button class="tl-btn primary" id="btn-create-checkpoint" type="button" title="立即为所有可写共享目录记录 APFS 检查点">📸 立即打点</button>
         <button class="tl-btn" id="btn-export-jsonl" type="button" title="导出已脱敏的操作轨迹 JSONL（零宿主机路径、零密码、零密钥）">📄 导出 JSONL</button>
       </div>
     </header>
+
+    <section class="tl-recovery-banner hidden" id="tl-recovery-banner" role="alert">
+      <div class="tl-rewind-banner-main">
+        <span class="tl-recovery-badge">⛔ 需要人工恢复核对</span>
+        <span class="tl-recovery-text" id="tl-recovery-text">检测到未完成或补偿失败的工作区恢复事务，已锁定 Agent 写入。</span>
+      </div>
+      <button class="tl-btn recovery-btn" id="btn-ack-recovery" type="button">🔓 我已核对工作区，解除写锁</button>
+    </section>
 
     <section class="tl-rewind-banner hidden" id="tl-rewind-banner" role="status">
       <div class="tl-rewind-banner-main">
@@ -108,7 +116,7 @@
     </main>
 
     <footer class="tl-footer">
-      <span class="tl-toast" id="tl-toast">隐私保护已开启：普通打字不落明文，密码框与敏感应用物理零采集（连密码长度都不记录）。</span>
+      <span class="tl-toast" id="tl-toast">轨迹录制默认关闭。开启后普通打字不落明文，敏感应用/密码框/未知焦点物理零采集（连密码长度都不记录）。</span>
     </footer>
   </div>
 
