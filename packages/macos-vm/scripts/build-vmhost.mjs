@@ -182,13 +182,13 @@ OLD_IS_PERSISTENT=0
 OLD_IS_ADHOC=0
 NEW_IS_PERSISTENT=0
 case "\${OLD_REQ}" in
-  *"certificate leaf"*) OLD_IS_PERSISTENT=1 ;;
+  *"certificate leaf"*|*"certificate root"*) OLD_IS_PERSISTENT=1 ;;
 esac
 case "\${OLD_REQ}" in
   *"cdhash"*) OLD_IS_ADHOC=1 ;;
 esac
 case "\${NEW_REQ}" in
-  *"certificate leaf"*) NEW_IS_PERSISTENT=1 ;;
+  *"certificate leaf"*|*"certificate root"*) NEW_IS_PERSISTENT=1 ;;
 esac
 
 mkdir -p "\${INSTALL_DIR}" "\${AGENTS_DIR}" "\${LOGS_DIR}"

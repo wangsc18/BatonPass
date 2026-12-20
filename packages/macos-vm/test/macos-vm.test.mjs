@@ -1205,6 +1205,7 @@ test('Option B: Persistent local codesign setup, identity resolution, public-onl
     assert.match(installerSrc, /tccutil reset ScreenCapture/);
     assert.match(installerSrc, /已切换持久证书签名！这是最后一次勾选权限/);
     assert.match(installerSrc, /警告：持久代码签名校验未通过/);
+    assert.match(installerSrc, /\*"certificate leaf"\*\|\*"certificate root"\*/);
     assert.match(installerSrc, /if \[ "\$\{NEW_IS_PERSISTENT\}" -eq 1 \]; then/);
 
     const installerFile = path.join(guestToolsDir, 'Install BatonPass Agent.command');
@@ -1231,7 +1232,7 @@ test('Option B: Persistent local codesign setup, identity resolution, public-onl
       const zshRes = spawnSync('/bin/zsh', ['-c', harness], { encoding: 'utf8' });
       assert.equal(zshRes.status, 0, `zsh -euo pipefail regression failed: status=${zshRes.status} stderr=${zshRes.stderr}`);
       assert.match(zshRes.stdout, /UNSIGNED=\[\]/);
-      assert.match(zshRes.stdout, /SIGNED=\[.*(?:cdhash|certificate leaf).*\]/);
+      assert.match(zshRes.stdout, /SIGNED=\[.*(?:cdhash|certificate leaf|certificate root).*\]/);
     } finally {
       fs.rmSync(zshTmp, { recursive: true, force: true });
     }
