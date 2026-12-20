@@ -9,6 +9,10 @@ import type {
   VmRestoreImageInfo,
   VmWindowMode,
 } from '@batonpass/protocol';
+import {
+  inspectGptRecoveryLayout,
+  relocateTrailingRecoveryPartitionInFd,
+} from './gpt-relocate.js';
 
 export interface VmBinaryPaths {
   workspaceRoot: string;
@@ -68,6 +72,7 @@ export interface VmActionAvailability {
   canSwitchWindowMode: boolean;
   canSnapshotVm: boolean;
   canExpandDisk: boolean;
+  canRelocateRecovery: boolean;
 }
 
 const VALID_VM_STATES = new Set<VmLifecycleState>([
@@ -303,6 +308,8 @@ export interface VmDiskStats {
   diskUsedBytes: number;
   diskProvisionedBytes: number;
   hasSavedState: boolean;
+  needsRecoveryRelocation: boolean;
+  trailingFreeBytes: number;
   macosVersion?: string;
   cpuCount?: number;
   memoryBytes?: number;
@@ -362,11 +369,17 @@ export function inspectVmBundleOnDisk(vmDir: string): VmDiskStats {
     }
   }
 
+  const gptLayout = installed
+    ? inspectGptRecoveryLayout(diskPath)
+    : { needsRecoveryRelocation: false, trailingFreeBytes: 0 };
+
   return {
     installed,
     diskUsedBytes,
     diskProvisionedBytes,
     hasSavedState: Boolean(saveSt),
+    needsRecoveryRelocation: gptLayout.needsRecoveryRelocation,
+    trailingFreeBytes: gptLayout.trailingFreeBytes,
     macosVersion,
     cpuCount,
     memoryBytes,
@@ -402,6 +415,7 @@ export function computeVmActionAvailability(ctx: {
   virtualizationSupported: boolean;
   hasInstalledImage: boolean;
   currentDiskGb?: number;
+  needsRecoveryRelocation?: boolean;
 }): VmActionAvailability {
   const st = ctx.state;
   const hostReady = ctx.vmHostBinaryReady && ctx.virtualizationSupported;
@@ -428,6 +442,11 @@ export function computeVmActionAvailability(ctx: {
       !ctx.hasSavedState &&
       st === 'stopped' &&
       (typeof ctx.currentDiskGb !== 'number' || ctx.currentDiskGb < MAX_DISK_GB),
+    canRelocateRecovery:
+      ctx.hasInstalledImage &&
+      !ctx.hasSavedState &&
+      st === 'stopped' &&
+      Boolean(ctx.needsRecoveryRelocation),
   };
 }
 
@@ -878,7 +897,7 @@ export function updateVmBundleConfigOnDisk(
 }
 
 export const GUEST_APFS_RESIZE_COMMAND =
-  'diskutil repairDisk disk0\nsudo diskutil apfs resizeContainer disk0s2 0';
+  "sudo diskutil apfs resizeContainer $(diskutil info / | awk '/APFS Physical Store/{print $NF}') 0\ndf -h /";
 
 const DISK_EXPAND_CANDIDATES_GB = [40, 48, 64, 80, 96, 128, 192, 256, 384, 512] as const;
 
@@ -897,21 +916,25 @@ export interface VmDiskExpandResult {
   newBytes: number;
   previousGb: number;
   newGb: number;
+  recoveryRelocated: boolean;
+  freedGapBytes: number;
 }
 
 /**
  * Losslessly expands an installed, cleanly stopped VM's sparse APFS `disk.img` (grow-only, zero extra
- * physical block allocation) and atomically updates `diskSizeBytes` in `vm-config.json` (#171).
+ * physical block allocation), automatically relocates any trailing `Apple_APFS_Recovery` partition to
+ * the 4 KiB-aligned tail of the disk (solving macOS guest `-69519`), and atomically updates `diskSizeBytes`
+ * in `vm-config.json` (#171 / #176).
  *
- * Security & crash-safety invariants:
- * - Strictly requires finite positive integer `targetDiskGb <= MAX_DISK_GB (512)`.
- * - Refuses symlinks, non-regular files, and foreign-owned `vmDir`, `disk.img`, `AuxiliaryStorage.img`, `vm-config.json`.
- * - Refuses if `state.vzsave` exists (even as a symlink) to prevent saved-state corruption.
- * - Reads & validates `vm-config.json` (`O_NOFOLLOW` + `<= 64 KiB`) BEFORE calling `ftruncateSync` on `disk.img`.
- * - Enforces strict grow-only (`newBytes > currentBytes`, 512-byte aligned) via `O_RDWR | O_NOFOLLOW` fd + `fsyncSync`.
- * - Atomically writes `vm-config.json` via `0o600` temp file (`O_EXCL | O_NOFOLLOW`) + `fsyncSync` + `preRename` check + `renameSync`.
+ * When `opts.allowRelocateOnly` is `true`, allows relocating a stuck `Apple_APFS_Recovery` partition on
+ * an already-expanded disk without increasing the disk size further.
  */
-export function expandVmSparseDiskOnDisk(vmDir: string, targetDiskGb: number): VmDiskExpandResult {
+export function expandVmSparseDiskOnDisk(
+  vmDir: string,
+  targetDiskGb: number,
+  opts?: { allowRelocateOnly?: boolean },
+): VmDiskExpandResult {
+  const allowRelocateOnly = Boolean(opts?.allowRelocateOnly);
   if (
     typeof targetDiskGb !== 'number' ||
     !Number.isFinite(targetDiskGb) ||
@@ -990,8 +1013,11 @@ export function expandVmSparseDiskOnDisk(vmDir: string, targetDiskGb: number): V
   }
 
   // Exact 512-byte aligned target byte size
-  const newBytes = Math.trunc(targetDiskGb) * GIB;
+  const requestedBytes = Math.trunc(targetDiskGb) * GIB;
   let previousBytes = 0;
+  let finalBytes = requestedBytes;
+  let recoveryRelocated = false;
+  let freedGapBytes = 0;
 
   let diskFd: number | null = null;
   try {
@@ -1004,23 +1030,38 @@ export function expandVmSparseDiskOnDisk(vmDir: string, targetDiskGb: number): V
       throw new Error(`disk.img is not owned by current user: ${diskPath}`);
     }
     previousBytes = st.size;
-    if (newBytes <= previousBytes) {
-      throw new Error(
-        `仅支持无损扩容：目标容量 (${targetDiskGb} GB) 必须严格大于当前磁盘容量 (${Math.round(previousBytes / GIB)} GB)`,
-      );
+
+    if (allowRelocateOnly) {
+      finalBytes = previousBytes;
+      const reloc = relocateTrailingRecoveryPartitionInFd(diskFd, previousBytes);
+      if (!reloc.relocated) {
+        throw new Error('当前虚拟磁盘的恢复分区已在盘尾或无需迁移');
+      }
+      recoveryRelocated = true;
+      freedGapBytes = reloc.freedGapBytes;
+    } else {
+      if (requestedBytes <= previousBytes) {
+        throw new Error(
+          `仅支持无损扩容：目标容量 (${targetDiskGb} GB) 必须严格大于当前磁盘容量 (${Math.round(previousBytes / GIB)} GB)`,
+        );
+      }
+      finalBytes = requestedBytes;
+      fs.ftruncateSync(diskFd, finalBytes);
+      fs.fsyncSync(diskFd);
+      const reloc = relocateTrailingRecoveryPartitionInFd(diskFd, finalBytes);
+      recoveryRelocated = reloc.relocated;
+      freedGapBytes = reloc.freedGapBytes;
     }
-    fs.ftruncateSync(diskFd, newBytes);
-    fs.fsyncSync(diskFd);
   } finally {
     if (diskFd !== null) {
       try { fs.closeSync(diskFd); } catch {}
     }
   }
 
-  // Atomically persist new diskSizeBytes into vm-config.json (0600, O_EXCL | O_NOFOLLOW)
+  // Atomically persist diskSizeBytes into vm-config.json (0600, O_EXCL | O_NOFOLLOW)
   const nextCfg: Record<string, unknown> = {
     ...existingCfg,
-    diskSizeBytes: newBytes,
+    diskSizeBytes: finalBytes,
   };
   const payload = JSON.stringify(nextCfg, null, 2) + '\n';
   const tmpName = `.vm-config.json.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
@@ -1056,9 +1097,11 @@ export function expandVmSparseDiskOnDisk(vmDir: string, targetDiskGb: number): V
 
   return {
     previousBytes,
-    newBytes,
+    newBytes: finalBytes,
     previousGb: Math.round(previousBytes / GIB),
-    newGb: targetDiskGb,
+    newGb: Math.round(finalBytes / GIB),
+    recoveryRelocated,
+    freedGapBytes,
   };
 }
 

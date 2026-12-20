@@ -1047,3 +1047,31 @@ h2 {
   user-select: text;
   color: #e0f2fe;
 }
+
+.relocate-recovery-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: rgba(120, 53, 15, 0.36);
+  border: 1px solid rgba(245, 158, 11, 0.58);
+  color: #fef3c7;
+}
+
+.relocate-recovery-text {
+  flex: 1;
+  min-width: 220px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.relocate-recovery-desc {
+  font-size: 11px;
+  color: #fde68a;
+  line-height: 1.5;
+}

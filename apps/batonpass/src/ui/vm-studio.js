@@ -54,6 +54,9 @@
 
   const expandDiskHint = document.getElementById('expand-disk-hint');
   const expandDiskCurrent = document.getElementById('expand-disk-current');
+  const relocateRecoveryBanner = document.getElementById('relocate-recovery-banner');
+  const relocateRecoveryDesc = document.getElementById('relocate-recovery-desc');
+  const btnRelocateRecovery = document.getElementById('btn-relocate-recovery');
   const expandDiskSelect = document.getElementById('expand-disk-select');
   const expandDiskInput = document.getElementById('expand-disk-input');
   const btnExpandDisk = document.getElementById('btn-expand-disk');
@@ -64,6 +67,7 @@
   const btnExpandConfirm = document.getElementById('btn-expand-confirm');
   const expandGuideBox = document.getElementById('expand-guide-box');
   const expandGuideTitle = document.getElementById('expand-guide-title');
+  const expandGuideDesc = document.getElementById('expand-guide-desc');
   const expandGuideCmd = document.getElementById('expand-guide-cmd');
   const btnExpandGuideClose = document.getElementById('btn-expand-guide-close');
   const btnCopyResizeCmd = document.getElementById('btn-copy-resize-cmd');
@@ -183,12 +187,21 @@
     expandConfirmDrawer?.classList.add('hidden');
   }
 
-  function renderDiskExpandPanel(vm, selectedConfig, diskExpandOptions, lastExpandInfo, avail) {
+  function renderDiskExpandPanel(
+    vm,
+    selectedConfig,
+    diskExpandOptions,
+    lastExpandInfo,
+    avail,
+    needsRecoveryRelocation,
+    trailingFreeBytes,
+  ) {
     const curGb =
       typeof selectedConfig?.diskGb === 'number' && selectedConfig.diskGb > 0
         ? selectedConfig.diskGb
         : Math.max(24, Math.round((vm.diskProvisionedBytes || 0) / (1024 ** 3)));
     const canExpand = Boolean(avail?.canExpandDisk);
+    const canRelocate = Boolean(avail?.canRelocateRecovery);
     const opts = Array.isArray(diskExpandOptions) ? diskExpandOptions : [];
 
     if (expandDiskCurrent) {
@@ -201,7 +214,27 @@
         expandDiskHint.textContent = '请先正常关机（非挂起）后再扩容虚拟磁盘。';
       } else {
         expandDiskHint.textContent =
-          '扩容前自动保存 APFS 回滚快照；稀疏盘按实际写入占用，扩容不立即占宿主机空间。';
+          '扩容前自动保存 APFS 回滚快照，并自动将恢复分区无损迁至盘尾（防 -69519）；稀疏盘按实际写入占用，扩容不立即占宿主机空间。';
+      }
+    }
+
+    if (relocateRecoveryBanner) {
+      if (Boolean(needsRecoveryRelocation)) {
+        const freeLabel =
+          typeof trailingFreeBytes === 'number' && trailingFreeBytes > 0
+            ? fmtBytes(trailingFreeBytes)
+            : '已扩充';
+        if (relocateRecoveryDesc) {
+          relocateRecoveryDesc.textContent = canRelocate
+            ? `盘尾存在 ${freeLabel} 未分配空间被 Apple_APFS_Recovery 阻挡，直接扩容会报 -69519。点击右侧按钮将自动留存 APFS 回滚快照，并在宿主机把恢复分区无损迁移至盘尾。`
+            : `盘尾存在 ${freeLabel} 未分配空间被 Apple_APFS_Recovery 阻挡，直接扩容会报 -69519。请先正常关机（非挂起态）后再点击右侧按钮迁移恢复分区。`;
+        }
+        if (btnRelocateRecovery) {
+          btnRelocateRecovery.disabled = !canRelocate;
+        }
+        relocateRecoveryBanner.classList.remove('hidden');
+      } else {
+        relocateRecoveryBanner.classList.add('hidden');
       }
     }
 
@@ -252,8 +285,20 @@
     if (expandGuideBox) {
       if (lastExpandInfo && typeof lastExpandInfo.newGb === 'number') {
         if (expandGuideTitle) {
-          expandGuideTitle.textContent =
-            `✅ 已无损扩容：${lastExpandInfo.previousGb} GB → ${lastExpandInfo.newGb} GB（已自动留好 APFS 回滚快照）`;
+          if (lastExpandInfo.previousGb === lastExpandInfo.newGb) {
+            expandGuideTitle.textContent =
+              '✅ 已将 Recovery 恢复分区无损迁移至盘尾并修复 GPT（已自动留好 APFS 回滚快照）';
+          } else if (lastExpandInfo.recoveryRelocated) {
+            expandGuideTitle.textContent =
+              `✅ 已无损扩容：${lastExpandInfo.previousGb} GB → ${lastExpandInfo.newGb} GB，并已将恢复分区迁至盘尾（已自动留好 APFS 回滚快照）`;
+          } else {
+            expandGuideTitle.textContent =
+              `✅ 已无损扩容：${lastExpandInfo.previousGb} GB → ${lastExpandInfo.newGb} GB（已自动留好 APFS 回滚快照）`;
+          }
+        }
+        if (expandGuideDesc) {
+          expandGuideDesc.textContent =
+            '开机进入虚拟 macOS 后，打开「终端」粘贴运行以下命令即可让 macOS 立即识别全部新增空间（无损，自动识别 APFS 容器且不再报 -69519）：';
         }
         if (expandGuideCmd) {
           expandGuideCmd.textContent = lastExpandInfo.guestCommand || '';
@@ -913,6 +958,8 @@
       payload.diskExpandOptions || [],
       payload.lastDiskExpandInfo || null,
       avail,
+      Boolean(payload.needsRecoveryRelocation),
+      typeof payload.trailingFreeBytes === 'number' ? payload.trailingFreeBytes : 0,
     );
     renderVmSnapshots(vmSnapshots, Boolean(avail.canSnapshotVm), busyVm);
     renderFolders(vm.folders || [], busyInstall, folderChanges);
@@ -1085,9 +1132,30 @@
     }
     if (expandConfirmSummary) {
       expandConfirmSummary.textContent =
-        `扩容前会自动创建一份 APFS 毫秒回滚快照（扩容前备份 ${curGb}G→${rawTarget}G）。稀疏盘按实际写入占用，扩容本身不会立即占用额外宿主机空间。`;
+        `扩容前会自动创建一份 APFS 毫秒回滚快照（扩容前备份 ${curGb}G→${rawTarget}G），并自动将末尾 Recovery 恢复分区无损迁移至盘尾以消除 -69519。稀疏盘按实际写入占用，扩容本身不会立即占用额外宿主机空间。`;
     }
     expandConfirmDrawer?.classList.remove('hidden');
+  });
+
+  btnRelocateRecovery?.addEventListener('click', async () => {
+    if (typeof api.relocateVmRecovery !== 'function') {
+      showBanner('当前运行实例暂未加载恢复分区迁移模块，请重启最新编译版本后使用', 'error');
+      return;
+    }
+    hideBanner();
+    btnRelocateRecovery.disabled = true;
+    showBanner('正在自动留存 APFS 回滚快照并将恢复分区无损迁移至盘尾…', 'info');
+    const res = await api.relocateVmRecovery();
+    btnRelocateRecovery.disabled = !lastPayload?.availability?.canRelocateRecovery;
+    if (!res?.ok) {
+      showBanner(res?.error || '迁移恢复分区失败', 'error');
+    } else {
+      const freed = res.expanded?.freedGapBytes ? fmtBytes(res.expanded.freedGapBytes) : '';
+      showBanner(
+        `✅ 已将 Recovery 恢复分区无损迁移至盘尾${freed ? `（已为 APFS 腾出 ${freed} 连续空间）` : ''}（已自动留存回滚快照 ${res.backupSnapshotId || ''}）`,
+        'success',
+      );
+    }
   });
 
   btnExpandCancel?.addEventListener('click', hideExpandConfirmDrawer);
@@ -1122,7 +1190,7 @@
     if (!res?.ok) {
       showBanner(res?.error || '复制终端命令失败', 'error');
     } else {
-      showBanner('已复制两行 diskutil APFS 扩容命令到剪贴板 — 启动虚拟 macOS 后粘贴到终端执行即可', 'success');
+      showBanner('已复制 diskutil APFS 扩容命令到剪贴板 — 启动虚拟 macOS 后粘贴到终端执行即可（自动识别 APFS 容器）', 'success');
     }
   });
 

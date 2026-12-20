@@ -95,6 +95,11 @@ contextBridge.exposeInMainWorld('__batonpassVmStudio', {
       targetDiskGb,
     });
   },
+  relocateVmRecovery() {
+    return ipcRenderer.invoke('batonpass:vm:invoke', {
+      action: 'vm.relocate_recovery',
+    });
+  },
   copyDiskResizeCommand() {
     return ipcRenderer.invoke('batonpass:vm:invoke', {
       action: 'vm.copy_disk_resize_cmd',

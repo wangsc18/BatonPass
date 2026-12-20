@@ -148,14 +148,25 @@
             虚拟 macOS 运行在非激活 NSPanel 中，绝不抢宿主机焦点；支持随时冻结、挂起到磁盘释放全部内存。
           </div>
 
-          <!-- 稀疏磁盘无损扩容面板（只增不减 + APFS 回滚快照兜底，#171） -->
+          <!-- 稀疏磁盘无损扩容面板（只增不减 + 自动迁移恢复分区防 -69519 + APFS 回滚快照兜底，#171/#176） -->
           <div class="vm-expand-box" id="vm-disk-expand-box">
             <div class="vm-expand-head">
               <div>
                 <h3>📈 稀疏磁盘扩容（无损 · 不预占空间）</h3>
-                <p class="vm-snap-hint" id="expand-disk-hint">扩容前自动保存 APFS 回滚快照；稀疏盘按实际写入占用，扩容不立即占宿主机空间。</p>
+                <p class="vm-snap-hint" id="expand-disk-hint">扩容前自动保存 APFS 回滚快照，并自动将恢复分区无损迁至盘尾（防 -69519）；稀疏盘按实际写入占用，扩容不立即占宿主机空间。</p>
               </div>
               <span class="disk-pill" id="expand-disk-current">当前 —</span>
+            </div>
+
+            <!-- 检测到盘尾有未分配空间被 Apple_APFS_Recovery 阻挡（-69519，#176） -->
+            <div class="relocate-recovery-banner hidden" id="relocate-recovery-banner" role="status">
+              <div class="relocate-recovery-text">
+                <strong id="relocate-recovery-title">⚠️ 检测到恢复分区挡住已扩容空间（会导致 macOS 报错 -69519）</strong>
+                <div class="relocate-recovery-desc" id="relocate-recovery-desc">
+                  当前虚拟磁盘末尾存在未分配空间，但 Apple_APFS_Recovery 恢复分区停在中间。点击右侧按钮将自动留存 APFS 回滚快照，并在宿主机直接把恢复分区无损迁移至盘尾。
+                </div>
+              </div>
+              <button class="btn amber small" id="btn-relocate-recovery" type="button">🔧 迁移恢复分区以释放已扩空间（解决 -69519）</button>
             </div>
 
             <div class="vm-expand-row">
@@ -195,8 +206,8 @@
                 <strong id="expand-guide-title">✅ 已无损扩容</strong>
                 <button class="banner-close" id="btn-expand-guide-close" type="button" aria-label="关闭扩容引导">×</button>
               </div>
-              <div class="diff-summary">
-                开机进入虚拟 macOS 后，打开「终端」粘贴运行以下两行命令即可让 macOS 识别新增空间（无损，不丢数据）：
+              <div class="diff-summary" id="expand-guide-desc">
+                开机进入虚拟 macOS 后，打开「终端」粘贴运行以下命令即可让 macOS 立即识别全部新增空间（无损，自动识别 APFS 容器且不再报 -69519）：
               </div>
               <pre class="diff-files expand-cmd-pre" id="expand-guide-cmd"></pre>
               <div class="diff-actions">

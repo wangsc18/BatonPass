@@ -343,7 +343,7 @@ test('VM Studio enforces protocol-scheme whitelist, strict CSP, env-only VM toke
   // 4. SeatManager (BatonPassBackend exposed to MCP) MUST NEVER expose VM or folder-grant methods!
   const seatMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'seat-manager.ts'), 'utf8');
   assert.ok(
-    !/FolderGrantStore|ApfsFolderTimeMachine|VmDiskSnapshotManager|SharedFolderChangeRadar|buildFolderHandoffBrief|expandVmSparseDiskOnDisk|VmManager|vm\.set_folders|vm\.snapshot_|vm\.folder_handoff_|vm\.expand_disk|vm\.copy_disk_resize_cmd|startInstall/.test(
+    !/FolderGrantStore|ApfsFolderTimeMachine|VmDiskSnapshotManager|SharedFolderChangeRadar|buildFolderHandoffBrief|expandVmSparseDiskOnDisk|gpt-relocate|relocateTrailingRecoveryPartitionInFd|inspectGptRecoveryLayout|VmManager|vm\.set_folders|vm\.snapshot_|vm\.folder_handoff_|vm\.expand_disk|vm\.relocate_recovery|vm\.copy_disk_resize_cmd|startInstall/.test(
       seatMgrSrc,
     ),
     'SeatManager / MCP backend must have ZERO VM or folder-grant exposure',
@@ -858,17 +858,28 @@ test('macOS tab Takeover / Handoff state machine, vm.set_human_control RPC, APFS
   assert.ok(!/innerHTML/i.test(glassJs));
 });
 
-test('Lossless sparse VM disk expansion enforces grow-only APFS ftruncate, 0600 atomic config, state.vzsave/symlink rejection, and UI/mutex guards (#171)', () => {
+test('Lossless sparse VM disk expansion enforces grow-only APFS ftruncate, recovery relocation, 0600 atomic config, state.vzsave/symlink rejection, and UI/mutex guards (#171/#176)', () => {
   const GIB = 1024 ** 3;
   assert.equal(
     GUEST_APFS_RESIZE_COMMAND,
-    'diskutil repairDisk disk0\nsudo diskutil apfs resizeContainer disk0s2 0',
+    "sudo diskutil apfs resizeContainer $(diskutil info / | awk '/APFS Physical Store/{print $NF}') 0\ndf -h /",
   );
   assert.deepEqual(computeDiskExpandOptions(40), [48, 64, 80, 96, 128, 192, 256, 384, 512]);
   assert.deepEqual(computeDiskExpandOptions(511), [512]);
   assert.deepEqual(computeDiskExpandOptions(512), []);
 
-  // Availability gating for canExpandDisk
+  // Availability gating for canExpandDisk & canRelocateRecovery
+  const availStoppedReloc = computeVmActionAvailability({
+    state: 'stopped',
+    hasSavedState: false,
+    vmHostBinaryReady: true,
+    virtualizationSupported: true,
+    hasInstalledImage: true,
+    currentDiskGb: 40,
+    needsRecoveryRelocation: true,
+  });
+  assert.equal(availStoppedReloc.canExpandDisk, true);
+  assert.equal(availStoppedReloc.canRelocateRecovery, true);
   assert.equal(
     computeVmActionAvailability({
       state: 'stopped',
@@ -877,8 +888,9 @@ test('Lossless sparse VM disk expansion enforces grow-only APFS ftruncate, 0600 
       virtualizationSupported: true,
       hasInstalledImage: true,
       currentDiskGb: 40,
-    }).canExpandDisk,
-    true,
+      needsRecoveryRelocation: false,
+    }).canRelocateRecovery,
+    false,
   );
   assert.equal(
     computeVmActionAvailability({
@@ -892,29 +904,28 @@ test('Lossless sparse VM disk expansion enforces grow-only APFS ftruncate, 0600 
     false,
     'Already at 512 GB max must disable expand',
   );
-  assert.equal(
-    computeVmActionAvailability({
-      state: 'stopped',
-      hasSavedState: true,
-      vmHostBinaryReady: true,
-      virtualizationSupported: true,
-      hasInstalledImage: true,
-      currentDiskGb: 40,
-    }).canExpandDisk,
-    false,
-    'Present state.vzsave must disable expand',
-  );
-  assert.equal(
-    computeVmActionAvailability({
-      state: 'running',
-      hasSavedState: false,
-      vmHostBinaryReady: true,
-      virtualizationSupported: true,
-      hasInstalledImage: true,
-      currentDiskGb: 40,
-    }).canExpandDisk,
-    false,
-  );
+  const availWithSave = computeVmActionAvailability({
+    state: 'stopped',
+    hasSavedState: true,
+    vmHostBinaryReady: true,
+    virtualizationSupported: true,
+    hasInstalledImage: true,
+    currentDiskGb: 40,
+    needsRecoveryRelocation: true,
+  });
+  assert.equal(availWithSave.canExpandDisk, false, 'Present state.vzsave must disable expand');
+  assert.equal(availWithSave.canRelocateRecovery, false, 'Present state.vzsave must disable recovery relocation');
+  const availRunning = computeVmActionAvailability({
+    state: 'running',
+    hasSavedState: false,
+    vmHostBinaryReady: true,
+    virtualizationSupported: true,
+    hasInstalledImage: true,
+    currentDiskGb: 40,
+    needsRecoveryRelocation: true,
+  });
+  assert.equal(availRunning.canExpandDisk, false);
+  assert.equal(availRunning.canRelocateRecovery, false);
 
   // Real sparse APFS disk expansion in isolated os.tmpdir()
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-vm-expand-test-'));
@@ -953,6 +964,8 @@ test('Lossless sparse VM disk expansion enforces grow-only APFS ftruncate, 0600 
       newBytes: 64 * GIB,
       previousGb: 40,
       newGb: 64,
+      recoveryRelocated: false,
+      freedGapBytes: 0,
     });
 
     const diskAfter = fs.lstatSync(diskPath);
@@ -998,13 +1011,16 @@ test('Lossless sparse VM disk expansion enforces grow-only APFS ftruncate, 0600 
   // Main-process IPC mutex, auto APFS backup snapshot, hardcoded clipboard copy & zero-innerHTML UI
   const vmMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'vm-manager.ts'), 'utf8');
   assert.match(vmMgrSrc, /case 'vm\.expand_disk':/);
+  assert.match(vmMgrSrc, /case 'vm\.relocate_recovery':/);
   assert.match(vmMgrSrc, /case 'vm\.copy_disk_resize_cmd':/);
   assert.match(vmMgrSrc, /扩容前备份/);
+  assert.match(vmMgrSrc, /恢复分区迁移前备份/);
   assert.match(vmMgrSrc, /expandVmSparseDiskOnDisk\(vmDir,\s*rawTarget\)/);
+  assert.match(vmMgrSrc, /allowRelocateOnly:\s*true/);
   assert.match(vmMgrSrc, /clipboard\.writeText\(GUEST_APFS_RESIZE_COMMAND\)/);
   assert.ok(
-    (vmMgrSrc.match(/if \(this\.vmSnapshotBusy\)/g) ?? []).length >= 8,
-    'vmSnapshotBusy must mutually exclude vm.expand_disk alongside all snapshot/lifecycle/config entries',
+    (vmMgrSrc.match(/if \(this\.vmSnapshotBusy\)/g) ?? []).length >= 9,
+    'vmSnapshotBusy must mutually exclude vm.expand_disk and vm.relocate_recovery alongside all snapshot/lifecycle/config entries',
   );
 
   const studioHtml = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'vm-studio.html'), 'utf8');
@@ -1014,11 +1030,15 @@ test('Lossless sparse VM disk expansion enforces grow-only APFS ftruncate, 0600 
     'utf8',
   );
   assert.match(studioHtml, /id="vm-disk-expand-box"/);
+  assert.match(studioHtml, /id="relocate-recovery-banner"/);
+  assert.match(studioHtml, /id="btn-relocate-recovery"/);
   assert.match(studioHtml, /id="btn-expand-disk"/);
   assert.match(studioHtml, /id="expand-guide-box"/);
   assert.match(studioHtml, /id="btn-copy-resize-cmd"/);
   assert.match(studioPreload, /action:\s*'vm\.expand_disk'/);
+  assert.match(studioPreload, /action:\s*'vm\.relocate_recovery'/);
   assert.match(studioPreload, /action:\s*'vm\.copy_disk_resize_cmd'/);
+  assert.match(studioJs, /relocateVmRecovery/);
   assert.match(studioJs, /expandGuideCmd\.textContent/);
   assert.ok(!/innerHTML/i.test(studioJs));
 });

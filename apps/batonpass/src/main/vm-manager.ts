@@ -75,6 +75,8 @@ const DEFAULT_VM_NAME = 'BatonPass Isolated macOS';
 export interface VmLastDiskExpandInfo {
   previousGb: number;
   newGb: number;
+  recoveryRelocated: boolean;
+  freedGapBytes: number;
   backupSnapshotId: string;
   expandedAt: number;
   guestCommand: string;
@@ -91,6 +93,8 @@ export interface VmStudioPayload {
   configEditMode: VmConfigEditMode;
   diskWarning: string | null;
   diskExpandOptions: number[];
+  needsRecoveryRelocation: boolean;
+  trailingFreeBytes: number;
   lastDiskExpandInfo: VmLastDiskExpandInfo | null;
   vmSnapshots: VmDiskSnapshotMeta[];
   folderChanges: FolderChangeWatchItem[];
@@ -480,6 +484,7 @@ export class VmManager {
       virtualizationSupported: Boolean(this.profile?.virtualizationSupported ?? false),
       hasInstalledImage: disk.installed,
       currentDiskGb: selectedConfig.diskGb,
+      needsRecoveryRelocation: disk.needsRecoveryRelocation,
     });
     const availability: VmActionAvailability = this.vmSnapshotBusy
       ? {
@@ -488,6 +493,7 @@ export class VmManager {
           canStart: false,
           canSnapshotVm: false,
           canExpandDisk: false,
+          canRelocateRecovery: false,
         }
       : rawAvailability;
 
@@ -514,6 +520,8 @@ export class VmManager {
       configEditMode,
       diskWarning: getVmDiskWarning(selectedConfig.diskGb),
       diskExpandOptions,
+      needsRecoveryRelocation: disk.needsRecoveryRelocation,
+      trailingFreeBytes: disk.trailingFreeBytes,
       lastDiskExpandInfo: this.lastDiskExpandInfo,
       vmSnapshots,
       folderChanges,
@@ -1732,7 +1740,7 @@ export class VmManager {
             isGolden: false,
             vmState: this.state,
           });
-          // 2. Grow-only sparse ftruncate + atomic vm-config.json update
+          // 2. Grow-only sparse ftruncate + automatic GPT recovery relocation + atomic vm-config.json update
           const expanded = expandVmSparseDiskOnDisk(vmDir, rawTarget);
           if (this.selectedConfig) {
             this.selectedConfig = {
@@ -1744,6 +1752,65 @@ export class VmManager {
           this.lastDiskExpandInfo = {
             previousGb: expanded.previousGb,
             newGb: expanded.newGb,
+            recoveryRelocated: expanded.recoveryRelocated,
+            freedGapBytes: expanded.freedGapBytes,
+            backupSnapshotId: backup.snapshotId,
+            expandedAt: Date.now(),
+            guestCommand: GUEST_APFS_RESIZE_COMMAND,
+          };
+          this.refreshInstalledDiskState();
+          this.vmSnapshotBusy = false;
+          return {
+            ok: true,
+            expanded,
+            backupSnapshotId: backup.snapshotId,
+            lastDiskExpandInfo: this.lastDiskExpandInfo,
+            payload: this.buildStudioPayload(),
+          };
+        } finally {
+          this.vmSnapshotBusy = false;
+          this.emitStateUpdate();
+        }
+      }
+
+      case 'vm.relocate_recovery': {
+        if (this.vmSnapshotBusy) {
+          return { ok: false, error: '正在执行整机快照或磁盘扩容操作，请稍候' };
+        }
+        if (this.installProc || this.vmProc) {
+          return { ok: false, error: '请先正常关机后再迁移恢复分区' };
+        }
+        this.refreshInstalledDiskState();
+        const vmDir = this.getVmDir();
+        const disk = inspectVmBundleOnDisk(vmDir);
+        if (!disk.installed) {
+          return { ok: false, error: '尚未部署隔离 macOS 虚拟机' };
+        }
+        if (disk.hasSavedState || this.state !== 'stopped') {
+          return { ok: false, error: '请先正常关机（非挂起）后再迁移恢复分区' };
+        }
+        if (!disk.needsRecoveryRelocation) {
+          return { ok: false, error: '当前虚拟磁盘的恢复分区已在盘尾，无需迁移' };
+        }
+        const GIB = 1024 ** 3;
+        const currentDiskGb = Math.max(MIN_DISK_GB, Math.round(disk.diskProvisionedBytes / GIB));
+
+        this.vmSnapshotBusy = true;
+        this.emitStateUpdate();
+        try {
+          const backup = await this.vmDiskSnapshots.createVmSnapshot(vmDir, {
+            label: `恢复分区迁移前备份 (${currentDiskGb}G)`,
+            isGolden: false,
+            vmState: this.state,
+          });
+          const expanded = expandVmSparseDiskOnDisk(vmDir, currentDiskGb, {
+            allowRelocateOnly: true,
+          });
+          this.lastDiskExpandInfo = {
+            previousGb: expanded.previousGb,
+            newGb: expanded.newGb,
+            recoveryRelocated: expanded.recoveryRelocated,
+            freedGapBytes: expanded.freedGapBytes,
             backupSnapshotId: backup.snapshotId,
             expandedAt: Date.now(),
             guestCommand: GUEST_APFS_RESIZE_COMMAND,
