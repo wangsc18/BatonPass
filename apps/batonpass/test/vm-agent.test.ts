@@ -1775,7 +1775,7 @@ test('Stage A native macOS click gate: probe -> ALLOW/HOLD spotlight -> approve/
   assert.equal(legacyRes.ok, true);
   assert.equal(actDispatches, 3);
 
-  // 3. Structural invariants for Wave 1 Commit Card takeover, hover soft-brake, miniLoupe & UI copy (zero innerHTML)
+  // 3. Structural invariants for Wave 1 Commit Card takeover, hover soft-brake & UI copy (zero innerHTML)
   const commitHtml = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'commit-card.html'), 'utf8');
   const commitJs = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'commit-card.js'), 'utf8');
   const commitPreload = fs.readFileSync(
@@ -1799,7 +1799,7 @@ test('Stage A native macOS click gate: probe -> ALLOW/HOLD spotlight -> approve/
   assert.match(commitHostSrc, /isTrustedSender/);
   assert.match(vmMgrSrc, /ev\.action === 'hover_brake'/);
   assert.match(vmMgrSrc, /handleHoverBrakeEvent/);
-  assert.match(vmMgrSrc, /vmMiniLoupe/);
+  assert.doesNotMatch(vmMgrSrc, /vmMiniLoupe/);
   assert.match(vmMgrSrc, /onTakeoverFromHold/);
   assert.match(vmMgrSrc, /ctx\.activeSurface !== 'macos' \|\| ctx\.displayMode !== 'full'/);
   assert.match(glassJs, /悬停软刹车已触发/);

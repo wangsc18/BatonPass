@@ -581,18 +581,15 @@ test('Wave 1: guest.probe_point, focused/textSnapshot, Hover-Brake, Spotlight, G
   assert.match(overlaySrc, /previewPulseDuration:\s*CFTimeInterval\s*=\s*0\.25/);
   assert.match(overlaySrc, /visibleViewportRect:\s*NSRect\?/);
 
-  // 3. Host Hover-Brake (tracking area + 500ms exit debounce) & 1:1 Dynamic Focus Loupe (380x156)
+  // 3. Host Hover-Brake (tracking area + 500ms exit debounce); 1:1 Focus Loupe cleanly removed
   assert.match(glassSrc, /options:\s*\[\.mouseEnteredAndExited,\s*\.activeAlways,\s*\.inVisibleRect\]/);
   assert.match(glassSrc, /hoverExitDebounceSeconds:\s*TimeInterval\s*=\s*0\.50/);
-  assert.match(glassSrc, /miniLoupeHeight:\s*CGFloat\s*=\s*156/);
-  assert.match(glassSrc, /loupePanDuration:\s*TimeInterval\s*=\s*0\.18/);
-  assert.match(glassSrc, /🔍 1:1 焦点/);
-  assert.match(glassSrc, /🖥 全览/);
+  assert.doesNotMatch(glassSrc, /🔍 1:1 焦点/);
+  assert.doesNotMatch(glassSrc, /loupeButton/);
   assert.match(glassSrc, /vmView\.automaticallyReconfiguresDisplay\s*=\s*false/);
   assert.match(glassSrc, /masksToBounds\s*=\s*true/);
   assert.match(runnerSrc, /"action":\s*"hover_brake"/);
-  assert.match(runnerSrc, /case\s+"vm\.set_mini_loupe":/);
-  assert.match(runnerSrc, /"miniLoupe":\s*isMiniLoupe/);
+  assert.doesNotMatch(runnerSrc, /case\s+"vm\.set_mini_loupe":/);
 
   // 4. Real compiled binary validation for Wave 1 overlay fields (preview, hoverBrake, spotlight, targetRect)
   const spotlightPayload = JSON.stringify({

@@ -112,7 +112,6 @@ export interface GlassVmDisplaySnapshot {
   docked: boolean;
   humanTakeover: boolean;
   hoverBrake?: boolean;
-  miniLoupe?: boolean;
   spatialTool?: 'none' | 'steer' | 'allowFence' | 'denyFence';
   spatialFenceCount?: number;
   spatialDirectiveCount?: number;

@@ -83,7 +83,6 @@ test('parseVmHostNdjsonLine parses all batonpass-vmhost NDJSON events safely and
       pid: 4242,
       state: 'running',
       windowMode: 'mini',
-      miniLoupe: true,
       socketPath: '/tmp/vm.sock',
       restoredFromSavedState: true,
     }),
@@ -91,21 +90,18 @@ test('parseVmHostNdjsonLine parses all batonpass-vmhost NDJSON events safely and
   assert.ok(ready && ready.event === 'vm_ready');
   assert.equal(ready.restoredFromSavedState, true);
   assert.equal(ready.windowMode, 'mini');
-  assert.equal(ready.miniLoupe, true);
 
   const st = parseVmHostNdjsonLine(
     JSON.stringify({
       event: 'state',
       state: 'paused',
       windowMode: 'mini',
-      miniLoupe: false,
       message: 'Paused by user',
     }),
   );
   assert.ok(st && st.event === 'state');
   assert.equal(st.state, 'paused');
   assert.equal(st.windowMode, 'mini');
-  assert.equal(st.miniLoupe, false);
 
   const errEv = parseVmHostNdjsonLine(JSON.stringify({ event: 'error', message: 'Disk full' }));
   assert.ok(errEv && errEv.event === 'error');

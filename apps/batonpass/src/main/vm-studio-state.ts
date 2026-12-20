@@ -66,7 +66,6 @@ export type VmHostNdjsonEvent =
       pid?: number;
       state: VmLifecycleState;
       windowMode?: VmWindowMode;
-      miniLoupe?: boolean;
       socketPath?: string;
       restoredFromSavedState?: boolean;
     }
@@ -74,7 +73,6 @@ export type VmHostNdjsonEvent =
       event: 'state';
       state: VmLifecycleState;
       windowMode?: VmWindowMode;
-      miniLoupe?: boolean;
       message?: string;
     }
   | {
@@ -308,7 +306,6 @@ export function parseVmHostNdjsonLine(rawLine: string): VmHostNdjsonEvent | null
       ...(typeof obj.pid === 'number' ? { pid: obj.pid } : {}),
       state,
       ...(windowMode ? { windowMode } : {}),
-      ...(typeof obj.miniLoupe === 'boolean' ? { miniLoupe: obj.miniLoupe } : {}),
       ...(typeof obj.socketPath === 'string' ? { socketPath: obj.socketPath } : {}),
       ...(typeof obj.restoredFromSavedState === 'boolean'
         ? { restoredFromSavedState: obj.restoredFromSavedState }
@@ -328,7 +325,6 @@ export function parseVmHostNdjsonLine(rawLine: string): VmHostNdjsonEvent | null
       event: 'state',
       state: obj.state as VmLifecycleState,
       ...(windowMode ? { windowMode } : {}),
-      ...(typeof obj.miniLoupe === 'boolean' ? { miniLoupe: obj.miniLoupe } : {}),
       ...(typeof obj.message === 'string' ? { message: obj.message } : {}),
     };
   }

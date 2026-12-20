@@ -238,7 +238,6 @@ export class VmManager {
   private vmDocked = true;
   private vmHumanTakeover = false;
   private vmHoverBrake = false;
-  private vmMiniLoupe = false;
   private vmSpatialTool: VmSpatialToolKind = 'none';
   private vmHandoffNotice: string | null = null;
   private vmHandoffNoticeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -513,7 +512,6 @@ export class VmManager {
       docked: this.vmDocked,
       humanTakeover: this.vmHumanTakeover,
       hoverBrake: this.agentController.isHoverBrakeActive(),
-      miniLoupe: this.vmMiniLoupe,
       spatialTool: this.vmSpatialTool,
       spatialFenceCount: spatial.fenceCount,
       spatialDirectiveCount: spatial.directiveCount,
@@ -1280,7 +1278,6 @@ export class VmManager {
         if (ev.event === 'vm_ready') {
           this.state = ev.state;
           if (ev.windowMode) this.windowMode = ev.windowMode;
-          if (typeof ev.miniLoupe === 'boolean') this.vmMiniLoupe = ev.miniLoupe;
           this.vmHoverBrake = false;
           this.vmSpatialTool = 'none';
           this.membraneInboxMounted = Boolean(safeInboxDir);
@@ -1415,7 +1412,6 @@ export class VmManager {
           const prevState = this.state;
           this.state = ev.state;
           if (ev.windowMode) this.windowMode = ev.windowMode;
-          if (typeof ev.miniLoupe === 'boolean') this.vmMiniLoupe = ev.miniLoupe;
           if (ev.state === 'paused') {
             this.vmHoverBrake = false;
             this.vmSpatialTool = 'none';
@@ -1431,7 +1427,6 @@ export class VmManager {
             }
           } else if (ev.state === 'stopped' || ev.state === 'suspended' || ev.state === 'error') {
             this.vmHoverBrake = false;
-            this.vmMiniLoupe = false;
             this.vmSpatialTool = 'none';
             this.membraneInboxMounted = false;
             this.stopTrajectoryPollLoop();
@@ -1443,7 +1438,6 @@ export class VmManager {
           this.errorMessage = ev.message;
           this.state = 'error';
           this.vmHoverBrake = false;
-          this.vmMiniLoupe = false;
           this.vmSpatialTool = 'none';
           this.membraneInboxMounted = false;
           this.stopTrajectoryPollLoop();
@@ -1464,7 +1458,6 @@ export class VmManager {
       }
       this.vmHumanTakeover = false;
       this.vmHoverBrake = false;
-      this.vmMiniLoupe = false;
       this.vmSpatialTool = 'none';
       this.membraneInboxMounted = false;
       this.setVmHandoffNotice(null);
@@ -3589,7 +3582,6 @@ export class VmManager {
     this.shuttingDown = true;
     this.vmHumanTakeover = false;
     this.vmHoverBrake = false;
-    this.vmMiniLoupe = false;
     this.vmSpatialTool = 'none';
     this.membraneInboxMounted = false;
     this.pendingSpatialPayload = null;
