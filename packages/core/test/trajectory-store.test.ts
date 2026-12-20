@@ -382,9 +382,9 @@ describe('Wave 4: TrajectoryStore, privacy redaction, attribution, JSONL export 
         const protectedIds = store.listActiveSnapshotIdsByGrant().get(grant.id) ?? [];
         const snap = await tm.createSnapshot(grant, `cp-${i}`, { protectedSnapshotIds: protectedIds });
         createdIds.push(snap.snapshotId);
-        store.recordCheckpoint({
+        const cp = store.recordCheckpoint({
           label: `Checkpoint ${i}`,
-          trigger: 'manual',
+          trigger: i === 0 ? 'baseline' : 'file_change',
           sharedFolderSnapshots: [
             {
               grantId: grant.id,
@@ -396,6 +396,7 @@ describe('Wave 4: TrajectoryStore, privacy redaction, attribution, JSONL export 
             },
           ],
         });
+        assert.equal(cp.trigger, i === 0 ? 'baseline' : 'file_change');
       }
 
       // All 7 active checkpoints MUST survive N=5 pruning

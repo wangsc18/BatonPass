@@ -16,13 +16,17 @@ import {
   computeVmConfigEditMode,
   computeVmDockScreenRect,
   computeVmTakeoverUiState,
+  countFolderDiffEntries,
   electronDipRectToCocoaRect,
   expandVmSparseDiskOnDisk,
   externalVolumeVmStorageDir,
+  filterMeaningfulFolderDiff,
+  formatFileChangeCheckpointLabel,
   formatVmLifecycleLabel,
   getVmDiskWarning,
   GUEST_APFS_RESIZE_COMMAND,
   inspectVmBundleOnDisk,
+  isNoisyAutoCheckpointPath,
   isTimelineSenderAllowed,
   isVmStudioSenderAllowed,
   MAX_DISK_GB,
@@ -1604,4 +1608,93 @@ test('Wave 4 Timeline modal-panel, protocol-scheme whitelist, ⋯ menu group, 4-
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test('Content-dirty file-change-driven auto-checkpointing filters OS/editor noise, formats labels, and prevents rewind FSEvent loops', () => {
+  // 1. OS/editor noise filter rejects .DS_Store, .git/*, Office/LibreOffice/Vim/Emacs locks, and atomic temp files
+  for (const noisy of [
+    '',
+    '.DS_Store',
+    'subdir/.DS_Store',
+    '.git/HEAD',
+    'repo/.git/index.lock',
+    '._report.docx',
+    '~$Budget.xlsx',
+    '.~lock.slides.odp#',
+    'main.ts.swp',
+    '.#notes.md',
+    '#autosave#',
+    'notes.md~',
+    'draft.tmp',
+    'download.crdownload',
+    'save.sb-12ab34cd',
+  ]) {
+    assert.equal(isNoisyAutoCheckpointPath(noisy), true, `Expected noisy path filtered: ${noisy}`);
+  }
+  for (const meaningful of [
+    'summary.md',
+    'src/app.ts',
+    'docs/Q4 预算.xlsx',
+    'nested/data/wrong_draft.json',
+  ]) {
+    assert.equal(
+      isNoisyAutoCheckpointPath(meaningful),
+      false,
+      `Expected meaningful path accepted: ${meaningful}`,
+    );
+  }
+
+  // 2. Meaningful diff filter & label formatter produce host-path-free summaries
+  const noisyOnly = filterMeaningfulFolderDiff({
+    added: ['.DS_Store', '~$draft.docx'],
+    modified: ['.git/index', 'notes.md.swp'],
+    deleted: ['tmp.part'],
+    skippedGit: true,
+  });
+  assert.equal(countFolderDiffEntries(noisyOnly), 0);
+
+  const singleAdd = filterMeaningfulFolderDiff({
+    added: ['docs/summary.md', '.DS_Store'],
+    modified: [],
+    deleted: [],
+    skippedGit: true,
+  });
+  assert.equal(
+    formatFileChangeCheckpointLabel([{ mountName: 'shared_files', diff: singleAdd }]),
+    '文件变化：summary.md (+1)',
+  );
+
+  const singleDel = filterMeaningfulFolderDiff({
+    added: [],
+    modified: [],
+    deleted: ['wrong_draft.json'],
+    skippedGit: true,
+  });
+  assert.equal(
+    formatFileChangeCheckpointLabel([{ mountName: 'shared_files', diff: singleDel }]),
+    '文件变化：删除 wrong_draft.json (-1)',
+  );
+
+  const multiEdit = filterMeaningfulFolderDiff({
+    added: ['new.py'],
+    modified: ['a.ts', 'b.ts'],
+    deleted: ['old.json', '.DS_Store'],
+    skippedGit: true,
+  });
+  assert.equal(
+    formatFileChangeCheckpointLabel([{ mountName: 'shared_files', diff: multiEdit }], '人类交还'),
+    '人类交还：new.py 等 4 处 (+1 ~2 -1)',
+  );
+
+  // 3. Structural invariants in VmManager & Timeline UI: content-dirty FSEvents + rewind loop suppression + file_change label
+  const vmMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'vm-manager.ts'), 'utf8');
+  const timelineJs = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'timeline.js'), 'utf8');
+  assert.match(vmMgrSrc, /AUTO_FILE_CHECKPOINT_DEBOUNCE_MS\s*=\s*3_000/);
+  assert.match(vmMgrSrc, /REWIND_FSEVENT_SUPPRESS_MS\s*=\s*2_500/);
+  assert.match(vmMgrSrc, /lastCheckpointSnapshotByGrant/);
+  assert.match(vmMgrSrc, /captureContentDirtyCheckpointIfNeeded\('file_change'\)/);
+  assert.match(vmMgrSrc, /captureContentDirtyCheckpointIfNeeded\('handoff'\)/);
+  assert.match(vmMgrSrc, /suppressAutoFileCheckpointUntil/);
+  assert.doesNotMatch(vmMgrSrc, /captureTimelineCheckpoint\('agent_milestone'/);
+  assert.match(timelineJs, /file_change:\s*'📁 文件变化'/);
 });

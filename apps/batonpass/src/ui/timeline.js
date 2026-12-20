@@ -32,6 +32,7 @@
   const TRIGGER_LABELS = {
     baseline: '🏁 基线',
     handoff: '🤝 人类交还',
+    file_change: '📁 文件变化',
     agent_milestone: '⚡ Agent 里程碑',
     manual: '📸 手动打点',
     pre_rewind: '↺ 倒带前备份',

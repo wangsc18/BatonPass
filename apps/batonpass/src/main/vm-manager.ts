@@ -76,12 +76,17 @@ import {
   computeDiskExpandOptions,
   computeVmActionAvailability,
   computeVmConfigEditMode,
+  countFolderDiffEntries,
   expandVmSparseDiskOnDisk,
+  filterMeaningfulFolderDiff,
+  formatFileChangeCheckpointLabel,
   getVmDiskWarning,
   GUEST_APFS_RESIZE_COMMAND,
   inspectVmBundleOnDisk,
+  isNoisyAutoCheckpointPath,
   isTimelineSenderAllowed,
   isVmStudioSenderAllowed,
+  type ContentDirtyFolderChange,
   matchVmConfigPreset,
   MAX_DISK_GB,
   MIN_DISK_GB,
@@ -104,6 +109,9 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_VM_ID = 'default-macos';
 const DEFAULT_VM_NAME = 'BatonPass Isolated macOS';
+const AUTO_FILE_CHECKPOINT_DEBOUNCE_MS = 3_000;
+const AGENT_EXEC_DIRTY_CHECK_DELAY_MS = 450;
+const REWIND_FSEVENT_SUPPRESS_MS = 2_500;
 
 export interface VmLastDiskExpandInfo {
   previousGb: number;
@@ -273,7 +281,9 @@ export class VmManager {
   private vmSnapshotBusy = false;
   private folderHandoffBusy = false;
   private baselineCheckpointRecordedForBoot = false;
-  private lastMilestoneCheckpointAt = 0;
+  private autoFileCheckpointTimer: ReturnType<typeof setTimeout> | null = null;
+  private suppressAutoFileCheckpointUntil = 0;
+  private readonly lastCheckpointSnapshotByGrant = new Map<string, string>();
   private checkpointQueue: Promise<unknown> = Promise.resolve();
   private rewindBusy = false;
   private trajectoryPollTimer: ReturnType<typeof setInterval> | null = null;
@@ -329,6 +339,16 @@ export class VmManager {
           eventType: ev.eventType,
           ...(ev.snapshotPath ? { snapshotPath: ev.snapshotPath } : {}),
         });
+        // Content-dirty file-change-driven timeline checkpoint (works for MCP, terminal, and black-box Skydive GUI edits)
+        if (
+          !isNoisyAutoCheckpointPath(ev.relativePath) &&
+          this.state === 'running' &&
+          !this.vmHumanTakeover &&
+          !this.rewindBusy &&
+          Date.now() >= this.suppressAutoFileCheckpointUntil
+        ) {
+          this.scheduleAutoFileCheckpoint(AUTO_FILE_CHECKPOINT_DEBOUNCE_MS);
+        }
       },
     });
     this.agentController = new VmAgentController({
@@ -363,17 +383,12 @@ export class VmManager {
       onAckCoEditDiffs: (ids) => {
         this.coEditTracker.ackDiffs(ids);
       },
-      onAgentMilestone: (label) => {
-        if (this.shuttingDown || this.state !== 'running' || this.vmHumanTakeover) return;
-        const now = Date.now();
-        if (now - this.lastMilestoneCheckpointAt < 5_000) return;
-        this.lastMilestoneCheckpointAt = now;
-        void this.captureTimelineCheckpoint('agent_milestone', `Agent: ${label}`).catch((err) => {
-          console.error(
-            '[batonpass:vm] auto agent_milestone checkpoint failed:',
-            err instanceof Error ? err.message : err,
-          );
-        });
+      onAgentMilestone: () => {
+        if (this.shuttingDown || this.state !== 'running' || this.vmHumanTakeover || this.rewindBusy) {
+          return;
+        }
+        // Only creates a timeline checkpoint if RW shared folders actually changed on disk (zero no-op read-only snapshots)
+        this.scheduleAutoFileCheckpoint(AGENT_EXEC_DIRTY_CHECK_DELAY_MS);
       },
       onStateChange: () => {
         if (!this.shuttingDown) {
@@ -1283,7 +1298,9 @@ export class VmManager {
           this.membraneInboxMounted = Boolean(safeInboxDir);
           this.errorMessage = null;
           this.baselineCheckpointRecordedForBoot = false;
-          this.lastMilestoneCheckpointAt = 0;
+          this.clearAutoFileCheckpointTimer();
+          this.suppressAutoFileCheckpointUntil = 0;
+          this.lastCheckpointSnapshotByGrant.clear();
           this.guestTrajectoryRpcUnsupported = false;
           this.coEditTracker.clear();
           this.agentController.onVmStartedFresh();
@@ -1429,6 +1446,8 @@ export class VmManager {
             this.vmHoverBrake = false;
             this.vmSpatialTool = 'none';
             this.membraneInboxMounted = false;
+            this.clearAutoFileCheckpointTimer();
+            this.lastCheckpointSnapshotByGrant.clear();
             this.stopTrajectoryPollLoop();
             this.coEditTracker.clear();
             this.agentController.onVmStopped(`vm_${ev.state}`);
@@ -1440,6 +1459,8 @@ export class VmManager {
           this.vmHoverBrake = false;
           this.vmSpatialTool = 'none';
           this.membraneInboxMounted = false;
+          this.clearAutoFileCheckpointTimer();
+          this.lastCheckpointSnapshotByGrant.clear();
           this.stopTrajectoryPollLoop();
           this.coEditTracker.clear();
           this.agentController.onVmStopped('vm_error');
@@ -1460,6 +1481,8 @@ export class VmManager {
       this.vmHoverBrake = false;
       this.vmSpatialTool = 'none';
       this.membraneInboxMounted = false;
+      this.clearAutoFileCheckpointTimer();
+      this.lastCheckpointSnapshotByGrant.clear();
       this.setVmHandoffNotice(null);
       this.lastSentDockKey = null;
       this.pendingDockPayload = null;
@@ -2192,6 +2215,7 @@ export class VmManager {
     this.vmHoverBrake = false;
     this.vmSpatialTool = 'none';
     this.vmHumanTakeover = true;
+    this.clearAutoFileCheckpointTimer();
     // Always bump epoch via beginHumanTakeover when transitioning from !wasHuman (e.g. interrupting in-flight handoffVm, #202 #1)
     if (!wasHuman || this.agentController.getFloorSnapshot().state !== 'Human') {
       this.agentController.beginHumanTakeover();
@@ -2248,6 +2272,7 @@ export class VmManager {
       this.vmHoverBrake = false;
       this.vmSpatialTool = 'none';
       this.vmHumanTakeover = true;
+      this.clearAutoFileCheckpointTimer();
       // Synchronously revoke Agent observe/act lease, cancel pending VM Commit Card HOLDs & clear overlay (#181/#199/#211)
       this.agentController.beginHumanTakeover();
       this.emitStateUpdate();
@@ -2313,8 +2338,8 @@ export class VmManager {
       }
       if (this.vmHumanTakeover || !handoffCommitted) return;
 
-      // Record post-handoff APFS <2ms timeline checkpoint so human demonstration state is rewindable (Wave 4 #271)
-      await this.captureTimelineCheckpoint('handoff', '人类示范交还').catch((err) => {
+      // Content-dirty handoff checkpoint: only snapshots if human actually modified RW shared files
+      await this.captureContentDirtyCheckpointIfNeeded('handoff').catch((err) => {
         console.error(
           '[batonpass:vm] handoff checkpoint failed:',
           err instanceof Error ? err.message : err,
@@ -2945,6 +2970,8 @@ export class VmManager {
           return { ok: false, error: 'Missing grant id or snapshotId' };
         }
         const grant = this.requireRwGrant(req.id);
+        this.clearAutoFileCheckpointTimer();
+        this.suppressAutoFileCheckpointUntil = Date.now() + REWIND_FSEVENT_SUPPRESS_MS;
         const res = await this.timeMachine.restoreSnapshot(grant, req.snapshotId, {
           protectedSnapshotIds: this.getProtectedSnapshotIdsForGrant(grant.id, [req.snapshotId]),
         });
@@ -2953,11 +2980,14 @@ export class VmManager {
         const restoredSnap = this.timeMachine
           .listSnapshots(grant.id)
           .find((s) => s.snapshotId === req.snapshotId);
+        const restoredSnapId = restoredSnap?.snapshotId ?? req.snapshotId;
         this.folderStore.recordSnapshot(
           grant.id,
-          restoredSnap?.snapshotId ?? req.snapshotId,
+          restoredSnapId,
           restoredSnap?.createdAt ?? Date.now(),
         );
+        this.lastCheckpointSnapshotByGrant.set(grant.id, restoredSnapId);
+        this.suppressAutoFileCheckpointUntil = Date.now() + REWIND_FSEVENT_SUPPRESS_MS;
         this.syncFolderRadar();
         this.folderRadar.refreshNow(grant.id);
         await this.syncHudInfoToRunningVm();
@@ -3231,6 +3261,217 @@ export class VmManager {
     return [...set];
   }
 
+  private clearAutoFileCheckpointTimer(): void {
+    if (this.autoFileCheckpointTimer) {
+      clearTimeout(this.autoFileCheckpointTimer);
+      this.autoFileCheckpointTimer = null;
+    }
+  }
+
+  private scheduleAutoFileCheckpoint(delayMs: number): void {
+    if (
+      this.shuttingDown ||
+      this.state !== 'running' ||
+      this.vmHumanTakeover ||
+      this.rewindBusy ||
+      Date.now() < this.suppressAutoFileCheckpointUntil
+    ) {
+      return;
+    }
+    this.clearAutoFileCheckpointTimer();
+    const safeDelay = Math.max(100, Math.min(10_000, Math.floor(delayMs)));
+    this.autoFileCheckpointTimer = setTimeout(() => {
+      this.autoFileCheckpointTimer = null;
+      void this.captureContentDirtyCheckpointIfNeeded('file_change').catch((err) => {
+        console.error(
+          '[batonpass:vm] auto file_change checkpoint failed:',
+          err instanceof Error ? err.message : err,
+        );
+      });
+    }, safeDelay);
+  }
+
+  /**
+   * Computes exact non-noisy file mutations across all enabled RW shared folders relative to each
+   * folder's last timeline checkpoint baseline (falls back to `grant.lastSnapshotId`).
+   */
+  private inspectDirtySharedFoldersSinceLastCheckpoint(): {
+    dirty: boolean;
+    totalChanged: number;
+    changes: ContentDirtyFolderChange[];
+  } {
+    const rwGrants = this.folderStore.list().filter((g) => g.enabled && g.mode === 'rw');
+    const changes: ContentDirtyFolderChange[] = [];
+    let totalChanged = 0;
+
+    for (const grant of rwGrants) {
+      const baselineSnapId =
+        this.lastCheckpointSnapshotByGrant.get(grant.id) ?? grant.lastSnapshotId ?? null;
+      if (!baselineSnapId) {
+        // Brand-new RW folder without any snapshot yet: mark dirty so a baseline snapshot gets recorded
+        changes.push({
+          mountName: grant.mountName,
+          diff: { added: [grant.mountName], modified: [], deleted: [], skippedGit: true },
+        });
+        totalChanged += 1;
+        continue;
+      }
+      try {
+        const snapMeta = this.timeMachine
+          .listSnapshots(grant.id)
+          .find((s) => s.snapshotId === baselineSnapId);
+        if (!snapMeta) continue;
+        const rawDiff = this.timeMachine.previewDiff(grant.hostPath, snapMeta.snapshotPath);
+        const filtered = filterMeaningfulFolderDiff(rawDiff);
+        const count = countFolderDiffEntries(filtered);
+        if (count > 0) {
+          changes.push({ mountName: grant.mountName, diff: filtered });
+          totalChanged += count;
+        }
+      } catch {
+        // Ignore transient races while a directory is mid-rename
+      }
+    }
+
+    return { dirty: changes.length > 0, totalChanged, changes };
+  }
+
+  private async executeCaptureTimelineCheckpoint(
+    trigger: VmTimelineCheckpointTrigger,
+    label: string,
+    opts?: { changedFileCount?: number },
+  ): Promise<VmTimelineCheckpoint> {
+    const safeLabel = sanitizeOverlayText(label || '时间轴检查点', 80) || '时间轴检查点';
+    const rwGrants = this.folderStore.list().filter((g) => g.enabled && g.mode === 'rw');
+    const folderSnaps: VmCheckpointFolderSnapshotRef[] = [];
+    let recordedNewFolderBaseline = false;
+
+    for (const grant of rwGrants) {
+      try {
+        const protectedSnapshotIds = this.getProtectedSnapshotIdsForGrant(grant.id);
+        const snap = await this.timeMachine.createSnapshot(grant, safeLabel, {
+          protectedSnapshotIds,
+        });
+        this.lastCheckpointSnapshotByGrant.set(grant.id, snap.snapshotId);
+        if (!grant.lastSnapshotId) {
+          this.folderStore.recordSnapshot(grant.id, snap.snapshotId, snap.createdAt);
+          recordedNewFolderBaseline = true;
+        }
+        folderSnaps.push({
+          grantId: grant.id,
+          mountName: grant.mountName,
+          guestPath: `${VM_GUEST_SHARED_ROOT}/${grant.mountName}`,
+          snapshotId: snap.snapshotId,
+          fileCount: snap.fileCount,
+          method: snap.method,
+        });
+      } catch (err) {
+        console.error(
+          `[batonpass:vm] timeline checkpoint APFS snapshot skipped for ${grant.mountName}:`,
+          err instanceof Error ? err.message : err,
+        );
+      }
+    }
+    if (recordedNewFolderBaseline && !this.shuttingDown) {
+      this.syncFolderRadar();
+    }
+
+    let thumbnailBase64: string | undefined;
+    let privacyRedacted = false;
+    const floorBefore = this.agentController.getFloorSnapshot();
+    const guest = this.agentController.getGuestState();
+    if (
+      !this.shuttingDown &&
+      this.vmProc &&
+      this.state === 'running' &&
+      !this.vmHumanTakeover &&
+      floorBefore.canAgentObserve &&
+      guest.connected &&
+      guest.permissions.screenRecording
+    ) {
+      try {
+        const obs = await this.sendVmRpc(
+          'vm.guest_rpc',
+          {
+            method: 'guest.observe',
+            params: { want: ['screenshot', 'focused'], maxWidth: 320 },
+            timeoutMs: 2_500,
+          },
+          5_000,
+        );
+        const floorAfter = this.agentController.getFloorSnapshot();
+        const redactedByObs = shouldRedactCheckpointThumbnail(
+          obs,
+          this.agentController.getGuestState().activeApp,
+        );
+        if (redactedByObs || this.vmHumanTakeover || !floorAfter.canAgentObserve) {
+          privacyRedacted = redactedByObs;
+        } else if (obs.screenshot && typeof obs.screenshot === 'object') {
+          const shot = obs.screenshot as Record<string, unknown>;
+          const rawB64 = typeof shot.base64 === 'string' ? shot.base64 : undefined;
+          if (rawB64 && rawB64.length <= 65_536) {
+            thumbnailBase64 = rawB64;
+          }
+        }
+      } catch {
+        // Best-effort thumbnail; never fail checkpoint creation if screenshot capture fails
+      }
+    }
+
+    const cp = this.agentController.recordCheckpoint({
+      label: safeLabel,
+      trigger,
+      sharedFolderSnapshots: folderSnaps,
+      changedFileCount:
+        typeof opts?.changedFileCount === 'number'
+          ? opts.changedFileCount
+          : this.folderRadar.getTotalChangedCount(),
+      ...(thumbnailBase64 ? { thumbnailBase64 } : {}),
+      ...(privacyRedacted ? { privacyRedacted: true } : {}),
+      recordAsStep: true,
+    });
+    if (!this.shuttingDown) {
+      this.emitStateUpdate();
+    }
+    return cp;
+  }
+
+  /**
+   * Serialized content-dirty checkpoint capture: checks exact APFS diff against the last checkpoint
+   * baseline and ONLY creates a snapshot when at least one non-noisy file actually changed.
+   */
+  captureContentDirtyCheckpointIfNeeded(
+    trigger: 'file_change' | 'handoff',
+  ): Promise<VmTimelineCheckpoint | null> {
+    const run = this.checkpointQueue.then(async () => {
+      if (this.shuttingDown || this.rewindBusy) {
+        return null;
+      }
+      if (trigger === 'file_change') {
+        if (
+          this.state !== 'running' ||
+          this.vmHumanTakeover ||
+          Date.now() < this.suppressAutoFileCheckpointUntil
+        ) {
+          return null;
+        }
+      } else if (this.state !== 'running' && this.state !== 'paused') {
+        return null;
+      }
+      const { dirty, totalChanged, changes } = this.inspectDirtySharedFoldersSinceLastCheckpoint();
+      if (!dirty) {
+        return null;
+      }
+      const prefix = trigger === 'handoff' ? '人类交还' : '文件变化';
+      const label = formatFileChangeCheckpointLabel(changes, prefix);
+      return await this.executeCaptureTimelineCheckpoint(trigger, label, {
+        changedFileCount: totalChanged,
+      });
+    });
+    this.checkpointQueue = run.catch(() => {});
+    return run;
+  }
+
   /**
    * Captures a serialized APFS `<2ms` timeline checkpoint across all enabled RW shared folders,
    * protecting all active timeline snapshot IDs from `N=5` pruning, plus an optional `<=320px` JPEG
@@ -3241,87 +3482,7 @@ export class VmManager {
     label: string,
   ): Promise<VmTimelineCheckpoint> {
     const run = this.checkpointQueue.then(async () => {
-      const safeLabel = sanitizeOverlayText(label || '时间轴检查点', 80) || '时间轴检查点';
-      const rwGrants = this.folderStore.list().filter((g) => g.enabled && g.mode === 'rw');
-      const folderSnaps: VmCheckpointFolderSnapshotRef[] = [];
-
-      for (const grant of rwGrants) {
-        try {
-          const protectedSnapshotIds = this.getProtectedSnapshotIdsForGrant(grant.id);
-          const snap = await this.timeMachine.createSnapshot(grant, safeLabel, {
-            protectedSnapshotIds,
-          });
-          folderSnaps.push({
-            grantId: grant.id,
-            mountName: grant.mountName,
-            guestPath: `${VM_GUEST_SHARED_ROOT}/${grant.mountName}`,
-            snapshotId: snap.snapshotId,
-            fileCount: snap.fileCount,
-            method: snap.method,
-          });
-        } catch (err) {
-          console.error(
-            `[batonpass:vm] timeline checkpoint APFS snapshot skipped for ${grant.mountName}:`,
-            err instanceof Error ? err.message : err,
-          );
-        }
-      }
-
-      let thumbnailBase64: string | undefined;
-      let privacyRedacted = false;
-      const floorBefore = this.agentController.getFloorSnapshot();
-      const guest = this.agentController.getGuestState();
-      if (
-        !this.shuttingDown &&
-        this.vmProc &&
-        this.state === 'running' &&
-        !this.vmHumanTakeover &&
-        floorBefore.canAgentObserve &&
-        guest.connected &&
-        guest.permissions.screenRecording
-      ) {
-        try {
-          const obs = await this.sendVmRpc(
-            'vm.guest_rpc',
-            {
-              method: 'guest.observe',
-              params: { want: ['screenshot', 'focused'], maxWidth: 320 },
-              timeoutMs: 2_500,
-            },
-            5_000,
-          );
-          const floorAfter = this.agentController.getFloorSnapshot();
-          const redactedByObs = shouldRedactCheckpointThumbnail(
-            obs,
-            this.agentController.getGuestState().activeApp,
-          );
-          if (redactedByObs || this.vmHumanTakeover || !floorAfter.canAgentObserve) {
-            privacyRedacted = redactedByObs;
-          } else if (obs.screenshot && typeof obs.screenshot === 'object') {
-            const shot = obs.screenshot as Record<string, unknown>;
-            const rawB64 = typeof shot.base64 === 'string' ? shot.base64 : undefined;
-            if (rawB64 && rawB64.length <= 65_536) {
-              thumbnailBase64 = rawB64;
-            }
-          }
-        } catch {
-          // Best-effort thumbnail; never fail checkpoint creation if screenshot capture fails
-        }
-      }
-
-      const cp = this.agentController.recordCheckpoint({
-        label: safeLabel,
-        trigger,
-        sharedFolderSnapshots: folderSnaps,
-        changedFileCount: this.folderRadar.getTotalChangedCount(),
-        ...(thumbnailBase64 ? { thumbnailBase64 } : {}),
-        ...(privacyRedacted ? { privacyRedacted: true } : {}),
-        recordAsStep: true,
-      });
-      if (!this.shuttingDown) {
-        this.emitStateUpdate();
-      }
-      return cp;
+      return await this.executeCaptureTimelineCheckpoint(trigger, label);
     });
     this.checkpointQueue = run.catch(() => {});
     return run;
@@ -3330,8 +3491,9 @@ export class VmManager {
   /**
    * Executes a synchronized timeline rewind:
    * 1. Validates target checkpoint and protects all active timeline APFS snapshots from `N=5` pruning.
-   * 2. Restores each linked RW shared folder via `ApfsFolderTimeMachine.restoreSnapshot` (preserving `.git/` + auto undo backup).
-   * 3. Refreshes folder radar baselines and commits a pending `VmRewindDirective` that hard-gates Agent writes until `ackRewindId`.
+   * 2. Captures a `pre_rewind` checkpoint only when uncheckpointed dirty file changes exist.
+   * 3. Restores each linked RW shared folder via `ApfsFolderTimeMachine.restoreSnapshot` (preserving `.git/` + auto undo backup).
+   * 4. Refreshes folder radar & content-dirty baselines and commits a pending `VmRewindDirective` that hard-gates Agent writes until `ackRewindId`.
    */
   async rewindToCheckpoint(
     checkpointId: string,
@@ -3344,14 +3506,20 @@ export class VmManager {
     if (!target) {
       throw new Error(`未找到目标检查点 (${checkpointId})`);
     }
+    this.clearAutoFileCheckpointTimer();
     this.rewindBusy = true;
+    this.suppressAutoFileCheckpointUntil = Date.now() + REWIND_FSEVENT_SUPPRESS_MS;
     this.agentController.setRewindInProgress(true);
     try {
-      // Capture a pre_rewind checkpoint before restoring RW folders so human can jump forward again
+      // Capture a pre_rewind checkpoint only when current RW folders contain uncheckpointed dirty changes
       if (target.sharedFolderSnapshots.length > 0 && target.trigger !== 'pre_rewind') {
-        await this.captureTimelineCheckpoint('pre_rewind', `倒带前状态 (→ ${target.label})`).catch(
-          () => {},
-        );
+        const preDirty = this.inspectDirtySharedFoldersSinceLastCheckpoint();
+        if (preDirty.dirty) {
+          await this.captureTimelineCheckpoint(
+            'pre_rewind',
+            formatFileChangeCheckpointLabel(preDirty.changes, '倒带前未存改动'),
+          ).catch(() => {});
+        }
       }
 
       const restoredMountNames: string[] = [];
@@ -3364,8 +3532,11 @@ export class VmManager {
           ]),
         });
         this.folderStore.recordSnapshot(grant.id, snapRef.snapshotId, target.timestamp);
+        this.lastCheckpointSnapshotByGrant.set(grant.id, snapRef.snapshotId);
         restoredMountNames.push(grant.mountName);
       }
+
+      this.suppressAutoFileCheckpointUntil = Date.now() + REWIND_FSEVENT_SUPPRESS_MS;
 
       if (restoredMountNames.length > 0) {
         this.syncFolderRadar();
@@ -3586,6 +3757,8 @@ export class VmManager {
     this.membraneInboxMounted = false;
     this.pendingSpatialPayload = null;
     this.pendingMembraneHudPayload = null;
+    this.clearAutoFileCheckpointTimer();
+    this.lastCheckpointSnapshotByGrant.clear();
     this.stopTrajectoryPollLoop();
     this.setVmHandoffNotice(null);
     this.agentController.onVmStopped('shutdown');

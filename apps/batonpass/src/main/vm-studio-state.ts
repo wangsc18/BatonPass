@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type {
   ActiveVmFolderShare,
+  FolderDiffSummary,
   VmAutoPlan,
   VmHostProfile,
   VmLifecycleState,
@@ -1823,4 +1824,94 @@ export function buildVmMoreMenuItems(ctx: VmMoreMenuBuildContext): VmMoreMenuIte
     },
   ];
   return items;
+}
+
+const NOISY_CHECKPOINT_BASENAME_RE =
+  /^(?:\.DS_Store|\.localized|Thumbs\.db|Desktop\.ini|\._.*|~\$.*|\.~lock\..*#|\.#.*|#.*#|4913|.*~|.*\.(?:swp|swo|swx|swn|tmp|temp|part|crdownload|download)|.*\.sb-[0-9a-f-]+)$/i;
+
+/**
+ * Returns true if a relative path inside a shared folder is OS/editor transient noise
+ * (e.g. `.DS_Store`, `.git/*`, Office `~$*`, LibreOffice `.~lock.*#`, Vim `*.swp`, atomic temp files)
+ * that should NEVER trigger an automatic content-dirty timeline checkpoint.
+ */
+export function isNoisyAutoCheckpointPath(relativePath: string | null | undefined): boolean {
+  if (typeof relativePath !== 'string') return true;
+  const normalized = relativePath.trim().replaceAll('\\', '/');
+  if (!normalized) return true;
+  const segments = normalized.split('/').filter((s) => s.length > 0);
+  if (segments.length === 0) return true;
+  if (segments.some((seg) => seg === '.git')) return true;
+  const base = segments[segments.length - 1]!;
+  return NOISY_CHECKPOINT_BASENAME_RE.test(base);
+}
+
+/** Strips OS/editor transient noise paths from a `FolderDiffSummary`. */
+export function filterMeaningfulFolderDiff(diff: FolderDiffSummary): FolderDiffSummary {
+  return {
+    added: diff.added.filter((p) => !isNoisyAutoCheckpointPath(p)),
+    modified: diff.modified.filter((p) => !isNoisyAutoCheckpointPath(p)),
+    deleted: diff.deleted.filter((p) => !isNoisyAutoCheckpointPath(p)),
+    skippedGit: diff.skippedGit,
+  };
+}
+
+export function countFolderDiffEntries(diff: FolderDiffSummary): number {
+  return diff.added.length + diff.modified.length + diff.deleted.length;
+}
+
+export interface ContentDirtyFolderChange {
+  mountName: string;
+  diff: FolderDiffSummary;
+}
+
+/**
+ * Formats a concise, host-path-free timeline checkpoint label describing actual file mutations
+ * (e.g. `文件变化：summary.md (+1)`, `文件变化：report.py 等 3 处 (+1 ~2)`).
+ */
+export function formatFileChangeCheckpointLabel(
+  changes: readonly ContentDirtyFolderChange[],
+  prefix = '文件变化',
+): string {
+  let added = 0;
+  let modified = 0;
+  let deleted = 0;
+  let firstFile: string | null = null;
+  let firstKind: 'added' | 'modified' | 'deleted' | null = null;
+
+  for (const ch of changes) {
+    const clean = filterMeaningfulFolderDiff(ch.diff);
+    added += clean.added.length;
+    modified += clean.modified.length;
+    deleted += clean.deleted.length;
+    if (!firstFile) {
+      if (clean.added.length > 0) {
+        firstFile = path.posix.basename(clean.added[0]!.replaceAll('\\', '/'));
+        firstKind = 'added';
+      } else if (clean.modified.length > 0) {
+        firstFile = path.posix.basename(clean.modified[0]!.replaceAll('\\', '/'));
+        firstKind = 'modified';
+      } else if (clean.deleted.length > 0) {
+        firstFile = path.posix.basename(clean.deleted[0]!.replaceAll('\\', '/'));
+        firstKind = 'deleted';
+      }
+    }
+  }
+
+  const total = added + modified + deleted;
+  if (total === 0 || !firstFile) {
+    return prefix;
+  }
+
+  const safeName = firstFile.length > 36 ? `${firstFile.slice(0, 35)}…` : firstFile;
+  const badges: string[] = [];
+  if (added > 0) badges.push(`+${added}`);
+  if (modified > 0) badges.push(`~${modified}`);
+  if (deleted > 0) badges.push(`-${deleted}`);
+  const badgeStr = badges.join(' ');
+
+  if (total === 1) {
+    const verb = firstKind === 'deleted' ? `删除 ${safeName}` : safeName;
+    return `${prefix}：${verb} (${badgeStr})`;
+  }
+  return `${prefix}：${safeName} 等 ${total} 处 (${badgeStr})`;
 }

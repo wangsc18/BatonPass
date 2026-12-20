@@ -55,6 +55,7 @@ const VALID_STEP_KINDS = new Set<VmTrajectoryStepKind>([
 const VALID_CHECKPOINT_TRIGGERS = new Set<VmTimelineCheckpointTrigger>([
   'baseline',
   'handoff',
+  'file_change',
   'agent_milestone',
   'manual',
   'pre_rewind',

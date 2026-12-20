@@ -271,6 +271,7 @@ export interface VmCheckpointFolderSnapshotRef {
 export type VmTimelineCheckpointTrigger =
   | 'baseline'
   | 'handoff'
+  | 'file_change'
   | 'agent_milestone'
   | 'manual'
   | 'pre_rewind';
