@@ -39,6 +39,10 @@ __all__ = [
     "LiveHostEndpoint",
     "LiveStateSecurityError",
     "Screenshot",
+    "SpatialDirective",
+    "SpatialDirectiveError",
+    "SpatialFence",
+    "SpatialFenceBlockedError",
     "read_verified_live_state",
 ]
 
@@ -57,6 +61,8 @@ _HUMAN_TAKEOVER_CODES = frozenset(
         "DELTA_UNACKED",
         "OBSERVATION_BLOCKED",
         "SEAT_PAUSED",
+        "HUMAN_ACTIVE",
+        "TAKING_OVER",
         "HUMAN_TAKEOVER_ACTIVE",
         "APPROVAL_CANCELLED_TAKEOVER",
     }
@@ -171,6 +177,196 @@ class ApprovalDeniedError(BatonPassError):
 
 class GuestPermissionError(BatonPassError):
     """Raised when macOS Guest Agent lacks Accessibility or Screen Recording TCC permission."""
+
+
+@dataclass(frozen=True)
+class SpatialFence:
+    """Read-only view of a human-drawn Visual Geofence (`allow` green zone or `deny` red zone)."""
+
+    id: str
+    kind: str
+    rect: dict[str, float]
+    pixel_bounds: dict[str, float] | None = None
+    label: str | None = None
+    created_at: int = 0
+    raw: dict[str, Any] = field(default_factory=dict, repr=False)
+
+    def center_pixels(self, display_width: int = 1440, display_height: int = 900) -> tuple[int, int]:
+        if isinstance(self.pixel_bounds, dict):
+            x = self.pixel_bounds.get("x")
+            y = self.pixel_bounds.get("y")
+            w = self.pixel_bounds.get("width")
+            h = self.pixel_bounds.get("height")
+            if all(isinstance(v, (int, float)) for v in (x, y, w, h)) and float(w) > 0 and float(h) > 0:
+                return (round(float(x) + float(w) / 2.0), round(float(y) + float(h) / 2.0))
+        nx = float(self.rect.get("nx", 0.0))
+        ny = float(self.rect.get("ny", 0.0))
+        nw = float(self.rect.get("nw", 0.0))
+        nh = float(self.rect.get("nh", 0.0))
+        return (round((nx + nw / 2.0) * display_width), round((ny + nh / 2.0) * display_height))
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> SpatialFence:
+        raw_rect = raw.get("rect") if isinstance(raw.get("rect"), dict) else {}
+        rect = {
+            "nx": float(raw_rect.get("nx", 0.0)),
+            "ny": float(raw_rect.get("ny", 0.0)),
+            "nw": float(raw_rect.get("nw", 0.0)),
+            "nh": float(raw_rect.get("nh", 0.0)),
+        }
+        raw_px = raw.get("pixelBounds")
+        pixel_bounds = (
+            {
+                "x": float(raw_px.get("x", 0.0)),
+                "y": float(raw_px.get("y", 0.0)),
+                "width": float(raw_px.get("width", 0.0)),
+                "height": float(raw_px.get("height", 0.0)),
+            }
+            if isinstance(raw_px, dict)
+            else None
+        )
+        return cls(
+            id=str(raw.get("id") or ""),
+            kind=str(raw.get("kind") or "deny"),
+            rect=rect,
+            pixel_bounds=pixel_bounds,
+            label=str(raw["label"]) if isinstance(raw.get("label"), str) and raw.get("label") else None,
+            created_at=int(raw.get("createdAt") or 0),
+            raw=dict(raw),
+        )
+
+
+@dataclass(frozen=True)
+class SpatialDirective:
+    """Read-only view of a human-drawn Sketch-to-Steer spatial directive with boxed AX controls."""
+
+    id: str
+    rect: dict[str, float]
+    instruction: str
+    controls_in_box: tuple[dict[str, Any], ...] = ()
+    status: str = "pending"
+    created_at: int = 0
+    pixel_bounds: dict[str, float] | None = None
+    privacy_redacted: bool = False
+    raw: dict[str, Any] = field(default_factory=dict, repr=False)
+
+    def center_pixels(self, display_width: int = 1440, display_height: int = 900) -> tuple[int, int]:
+        if isinstance(self.pixel_bounds, dict):
+            x = self.pixel_bounds.get("x")
+            y = self.pixel_bounds.get("y")
+            w = self.pixel_bounds.get("width")
+            h = self.pixel_bounds.get("height")
+            if all(isinstance(v, (int, float)) for v in (x, y, w, h)) and float(w) > 0 and float(h) > 0:
+                return (round(float(x) + float(w) / 2.0), round(float(y) + float(h) / 2.0))
+        nx = float(self.rect.get("nx", 0.0))
+        ny = float(self.rect.get("ny", 0.0))
+        nw = float(self.rect.get("nw", 0.0))
+        nh = float(self.rect.get("nh", 0.0))
+        return (round((nx + nw / 2.0) * display_width), round((ny + nh / 2.0) * display_height))
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> SpatialDirective:
+        raw_rect = raw.get("rect") if isinstance(raw.get("rect"), dict) else {}
+        rect = {
+            "nx": float(raw_rect.get("nx", 0.0)),
+            "ny": float(raw_rect.get("ny", 0.0)),
+            "nw": float(raw_rect.get("nw", 0.0)),
+            "nh": float(raw_rect.get("nh", 0.0)),
+        }
+        raw_px = raw.get("pixelBounds")
+        pixel_bounds = (
+            {
+                "x": float(raw_px.get("x", 0.0)),
+                "y": float(raw_px.get("y", 0.0)),
+                "width": float(raw_px.get("width", 0.0)),
+                "height": float(raw_px.get("height", 0.0)),
+            }
+            if isinstance(raw_px, dict)
+            else None
+        )
+        raw_controls = raw.get("controlsInBox")
+        controls = tuple(dict(c) for c in (raw_controls or ()) if isinstance(c, dict))
+        return cls(
+            id=str(raw.get("id") or ""),
+            rect=rect,
+            instruction=str(raw.get("instruction") or ""),
+            controls_in_box=controls,
+            status=str(raw.get("status") or "pending"),
+            created_at=int(raw.get("createdAt") or 0),
+            pixel_bounds=pixel_bounds,
+            privacy_redacted=bool(raw.get("privacyRedacted", False)),
+            raw=dict(raw),
+        )
+
+
+class SpatialFenceBlockedError(BatonPassError):
+    """Raised when a pointer action is deterministically blocked by a host Visual Geofence."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | None = "SPATIAL_FENCE_BLOCKED",
+        rpc_code: int | None = None,
+        data: dict[str, Any] | None = None,
+        snapshot: dict[str, Any] | None = None,
+        pending_delta: dict[str, Any] | None = None,
+        geofence: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            code=code,
+            rpc_code=rpc_code,
+            data=data,
+            snapshot=snapshot,
+            pending_delta=pending_delta,
+        )
+        geo = geofence if isinstance(geofence, dict) else (data.get("geofence") if isinstance(data, dict) and isinstance(data.get("geofence"), dict) else None)
+        self.geofence: dict[str, Any] | None = dict(geo) if isinstance(geo, dict) else None
+        src = geo if isinstance(geo, dict) else (data if isinstance(data, dict) else {})
+        self.blocked_by: str | None = str(src["blockedBy"]) if isinstance(src.get("blockedBy"), str) else None
+        self.fence_id: str | None = str(src["fenceId"]) if isinstance(src.get("fenceId"), str) else None
+        self.fence_kind: str | None = str(src["fenceKind"]) if isinstance(src.get("fenceKind"), str) else None
+        self.fence_label: str | None = str(src["fenceLabel"]) if isinstance(src.get("fenceLabel"), str) else None
+        raw_pt = src.get("attemptedPoint")
+        self.attempted_point: dict[str, float] | None = (
+            {"x": float(raw_pt["x"]), "y": float(raw_pt["y"])}
+            if isinstance(raw_pt, dict)
+            and isinstance(raw_pt.get("x"), (int, float))
+            and isinstance(raw_pt.get("y"), (int, float))
+            else None
+        )
+
+
+class SpatialDirectiveError(BatonPassError):
+    """Raised when one or more pending human Sketch-to-Steer directives require acknowledgment."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        directives: Sequence[SpatialDirective | dict[str, Any]] = (),
+        code: str | None = "HUMAN_DIRECTIVE_PENDING",
+        rpc_code: int | None = None,
+        data: dict[str, Any] | None = None,
+        snapshot: dict[str, Any] | None = None,
+        pending_delta: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            code=code,
+            rpc_code=rpc_code,
+            data=data,
+            snapshot=snapshot,
+            pending_delta=pending_delta,
+        )
+        parsed: list[SpatialDirective] = []
+        for item in directives:
+            if isinstance(item, SpatialDirective):
+                parsed.append(item)
+            elif isinstance(item, dict):
+                parsed.append(SpatialDirective.from_dict(item))
+        self.directives: tuple[SpatialDirective, ...] = tuple(parsed)
 
 
 @dataclass(frozen=True)
@@ -787,10 +983,37 @@ class BatonPassCuaClient:
         decision: str | None = None,
         risk: dict[str, Any] | None = None,
         approval_tx_id: str | None = None,
+        geofence: dict[str, Any] | None = None,
+        directives: Sequence[dict[str, Any]] | None = None,
     ) -> None:
         if isinstance(snapshot, dict):
             self._update_vm_floor_cache(snapshot)
 
+        if code == "SPATIAL_FENCE_BLOCKED":
+            raise SpatialFenceBlockedError(
+                message,
+                code=code,
+                rpc_code=rpc_code,
+                data=data,
+                snapshot=snapshot,
+                pending_delta=pending_delta,
+                geofence=geofence,
+            )
+        if code == "HUMAN_DIRECTIVE_PENDING":
+            raw_directives = (
+                directives
+                if directives is not None
+                else (data.get("directives") if isinstance(data, dict) and isinstance(data.get("directives"), list) else ())
+            )
+            raise SpatialDirectiveError(
+                message,
+                directives=raw_directives,
+                code=code,
+                rpc_code=rpc_code,
+                data=data,
+                snapshot=snapshot,
+                pending_delta=pending_delta,
+            )
         if code in _HUMAN_TAKEOVER_CODES:
             raise HumanTakeoverError(
                 message,
@@ -886,6 +1109,35 @@ class BatonPassCuaClient:
             self._update_vm_floor_cache(res.get("floor"))
         return res
 
+    def spatial_fences(self) -> list[SpatialFence]:
+        """Returns read-only list of active host-drawn Visual Geofences (`allow` / `deny`)."""
+        st = self.status()
+        raw_fences = st.get("spatialFences") if isinstance(st, dict) else None
+        if not isinstance(raw_fences, list):
+            return []
+        return [SpatialFence.from_dict(item) for item in raw_fences if isinstance(item, dict)]
+
+    def pending_directives(self) -> list[SpatialDirective]:
+        """Returns read-only list of pending human Sketch-to-Steer directives."""
+        st = self.status()
+        raw_dirs = st.get("activeDirectives") if isinstance(st, dict) else None
+        if not isinstance(raw_dirs, list):
+            return []
+        out: list[SpatialDirective] = []
+        for item in raw_dirs:
+            if isinstance(item, dict):
+                directive = SpatialDirective.from_dict(item)
+                if directive.status == "pending":
+                    out.append(directive)
+        return out
+
+    def ack_directives(self, directive_ids: Sequence[str]) -> dict[str, Any]:
+        """Acknowledges one or more pending human Sketch-to-Steer directives without re-capturing screenshot."""
+        clean_ids = [str(d).strip() for d in directive_ids if isinstance(d, str) and d.strip()]
+        if not clean_ids:
+            return {"ok": True, "acknowledged": []}
+        return self.observe(want=(), ack_directive_ids=clean_ids)
+
     def ack_delta(
         self,
         delta_version: int,
@@ -978,11 +1230,21 @@ class BatonPassCuaClient:
         *,
         want: Sequence[str] | None = None,
         max_width: int = 1280,
+        ack_directive_ids: Sequence[str] | None = None,
     ) -> dict[str, Any]:
-        """Captures screenshot, visible windows, running apps, and/or redacted Accessibility tree."""
-        params: dict[str, Any] = {"maxWidth": int(max_width)}
+        """Captures screenshot, visible windows, running apps, focused snapshot, and/or acknowledges directives."""
+        params: dict[str, Any] = {}
         if want is not None:
-            params["want"] = list(want)
+            want_list = list(want)
+            params["want"] = want_list
+            if want_list:
+                params["maxWidth"] = int(max_width)
+        else:
+            params["maxWidth"] = int(max_width)
+        if ack_directive_ids is not None:
+            clean_ids = [str(d).strip() for d in ack_directive_ids if isinstance(d, str) and d.strip()]
+            if clean_ids:
+                params["ackDirectiveIds"] = clean_ids
         res = self.call_rpc("vm.observe", params, timeout=45.0)
         if isinstance(res, dict):
             ep = res.get("epoch")
@@ -1016,6 +1278,7 @@ class BatonPassCuaClient:
         epoch: int | None = None,
         seat_instance_id: str | None = None,
         idempotency_key: str | None = None,
+        ack_directive_ids: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Executes one idempotent GUI action (`vm.act`) on the isolated macOS VM."""
         eff_epoch, eff_instance = self._ensure_vm_write_lease(epoch, seat_instance_id)
@@ -1026,6 +1289,10 @@ class BatonPassCuaClient:
         }
         if eff_instance:
             params["seatInstanceId"] = eff_instance
+        if ack_directive_ids is not None:
+            clean_ids = [str(d).strip() for d in ack_directive_ids if isinstance(d, str) and d.strip()]
+            if clean_ids:
+                params["ackDirectiveIds"] = clean_ids
 
         # Generous timeout for clicks/double_clicks so Stage A Spotlight Commit Card HOLD never times out early
         kind = action.get("kind")
@@ -1047,17 +1314,48 @@ class BatonPassCuaClient:
                     decision=res.get("decision"),
                     risk=res.get("risk") if isinstance(res.get("risk"), dict) else None,
                     approval_tx_id=res.get("approvalTxId"),
+                    geofence=res.get("geofence") if isinstance(res.get("geofence"), dict) else None,
+                    directives=res.get("directives") if isinstance(res.get("directives"), list) else None,
                 )
         return res
 
-    def click(self, x: float, y: float, *, button: str = "left") -> dict[str, Any]:
-        return self.act({"kind": "click", "x": float(x), "y": float(y), "button": button})
+    def click(
+        self,
+        x: float,
+        y: float,
+        *,
+        button: str = "left",
+        ack_directive_ids: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        return self.act(
+            {"kind": "click", "x": float(x), "y": float(y), "button": button},
+            ack_directive_ids=ack_directive_ids,
+        )
 
-    def double_click(self, x: float, y: float, *, button: str = "left") -> dict[str, Any]:
-        return self.act({"kind": "double_click", "x": float(x), "y": float(y), "button": button})
+    def double_click(
+        self,
+        x: float,
+        y: float,
+        *,
+        button: str = "left",
+        ack_directive_ids: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        return self.act(
+            {"kind": "double_click", "x": float(x), "y": float(y), "button": button},
+            ack_directive_ids=ack_directive_ids,
+        )
 
-    def move(self, x: float, y: float) -> dict[str, Any]:
-        return self.act({"kind": "move", "x": float(x), "y": float(y)})
+    def move(
+        self,
+        x: float,
+        y: float,
+        *,
+        ack_directive_ids: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        return self.act(
+            {"kind": "move", "x": float(x), "y": float(y)},
+            ack_directive_ids=ack_directive_ids,
+        )
 
     def drag(
         self,
@@ -1067,6 +1365,7 @@ class BatonPassCuaClient:
         to_y: float,
         *,
         duration_ms: int | None = None,
+        ack_directive_ids: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         action: dict[str, Any] = {
             "kind": "drag",
@@ -1077,7 +1376,7 @@ class BatonPassCuaClient:
         }
         if duration_ms is not None:
             action["durationMs"] = int(duration_ms)
-        return self.act(action)
+        return self.act(action, ack_directive_ids=ack_directive_ids)
 
     def scroll(
         self,
@@ -1086,6 +1385,7 @@ class BatonPassCuaClient:
         *,
         delta_x: float = 0.0,
         delta_y: float = 0.0,
+        ack_directive_ids: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         return self.act(
             {
@@ -1094,24 +1394,46 @@ class BatonPassCuaClient:
                 "y": float(y),
                 "deltaX": float(delta_x),
                 "deltaY": float(delta_y),
-            }
+            },
+            ack_directive_ids=ack_directive_ids,
         )
 
-    def type_text(self, text: str) -> dict[str, Any]:
-        return self.act({"kind": "type", "text": text})
+    def type_text(
+        self,
+        text: str,
+        *,
+        ack_directive_ids: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        return self.act({"kind": "type", "text": text}, ack_directive_ids=ack_directive_ids)
 
-    def hotkey(self, key: str, modifiers: Sequence[str] = ()) -> dict[str, Any]:
+    def hotkey(
+        self,
+        key: str,
+        modifiers: Sequence[str] = (),
+        *,
+        ack_directive_ids: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
         action: dict[str, Any] = {"kind": "hotkey", "key": key}
         mods = list(modifiers)
         if mods:
             action["modifiers"] = mods
-        return self.act(action)
+        return self.act(action, ack_directive_ids=ack_directive_ids)
 
-    def open_app(self, name: str) -> dict[str, Any]:
-        return self.act({"kind": "open_app", "app": name})
+    def open_app(
+        self,
+        name: str,
+        *,
+        ack_directive_ids: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        return self.act({"kind": "open_app", "app": name}, ack_directive_ids=ack_directive_ids)
 
-    def wait(self, ms: int) -> dict[str, Any]:
-        return self.act({"kind": "wait", "ms": int(ms)})
+    def wait(
+        self,
+        ms: int,
+        *,
+        ack_directive_ids: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        return self.act({"kind": "wait", "ms": int(ms)}, ack_directive_ids=ack_directive_ids)
 
     def exec_command(
         self,

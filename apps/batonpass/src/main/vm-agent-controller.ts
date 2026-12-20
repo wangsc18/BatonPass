@@ -25,11 +25,17 @@ import type {
   VmGuiRiskAssessment,
   VmHumanDelta,
   VmLifecycleState,
+  VmNormalizedRect,
   VmObserveChannel,
   VmObserveParams,
   VmObserveResult,
   VmScreenshotInfo,
   VmSharedFolderPublicView,
+  VmSpatialDirective,
+  VmSpatialFence,
+  VmSpatialFenceKind,
+  VmSpatialGeofenceDecision,
+  VmSpatialRegionControl,
   VmTextChangeItem,
   VmTextSnapshotItem,
   VmWindowInfo,
@@ -41,7 +47,11 @@ import {
   FloorArbiter,
   type HoldReleaseOutcome,
 } from '@batonpass/core';
-import { assessVmCommandRisk, assessVmGuiClickRisk } from '@batonpass/policy';
+import {
+  assessVmCommandRisk,
+  assessVmGuiClickRisk,
+  evaluateVmSpatialGeofence,
+} from '@batonpass/policy';
 
 export const VM_MACOS_SEAT_ID = 'vm_macos';
 export const VM_EXEC_POLICY_VERSION = 'vm-command-policy-v1';
@@ -66,6 +76,11 @@ const DEFAULT_MAX_WIDTH = 1280;
 const MAX_IDEMPOTENCY_ENTRIES = 1_000;
 const MAX_ACTIVITY_ITEMS = 4;
 const MAX_OVERLAY_TEXT_CHARS = 120;
+const MAX_SPATIAL_FENCES = 8;
+const MAX_SPATIAL_DIRECTIVES = 6;
+const MAX_SPATIAL_INSTRUCTION_CHARS = 200;
+const MAX_SPATIAL_LABEL_CHARS = 60;
+const MAX_REGION_CONTROLS = 24;
 
 const VALID_OBSERVE_CHANNELS = new Set<VmObserveChannel>([
   'screenshot',
@@ -121,6 +136,32 @@ export interface VmAgentOverlayPayload {
   activity?: VmAgentOverlayActivityItem[];
 }
 
+export interface VmSpatialOverlayPayload {
+  fences: Array<{
+    id: string;
+    kind: VmSpatialFenceKind;
+    rect: VmNormalizedRect;
+    label?: string;
+  }>;
+  directives: Array<{
+    id: string;
+    rect: VmNormalizedRect;
+    instruction: string;
+    status: 'pending' | 'acknowledged';
+  }>;
+  flashBlocked?: {
+    nx: number;
+    ny: number;
+    reason: string;
+  };
+}
+
+export type VmSpatialGeofenceEvaluator = (
+  action: VmActAction,
+  fences: readonly VmSpatialFence[],
+  displaySize: VmDisplaySize | undefined,
+) => VmSpatialGeofenceDecision;
+
 export type VmGuestRpcCaller = (
   method: string,
   params: Record<string, unknown>,
@@ -147,10 +188,12 @@ export interface VmAgentControllerOptions {
   callGuest: VmGuestRpcCaller;
   assessCommandRisk?: VmCommandRiskEvaluator;
   assessGuiClickRisk?: VmGuiClickRiskEvaluator;
+  evaluateSpatialGeofence?: VmSpatialGeofenceEvaluator;
   onHoldCreated?: (tx: ApprovalTransaction, trustedUiNonce: string) => void;
   onHoldResolved?: (tx: ApprovalTransaction) => void;
   onCancelPendingHolds?: () => void;
   onOverlayEvent?: (payload: VmAgentOverlayPayload) => void;
+  onSpatialStateChange?: (payload: VmSpatialOverlayPayload) => void;
   onStateChange?: () => void;
 }
 
@@ -318,12 +361,50 @@ const OVERLAY_SECRET_PATTERNS: Array<[RegExp, string]> = [
  */
 export function sanitizeOverlayText(raw: string, maxLen = MAX_OVERLAY_TEXT_CHARS): string {
   const limit = Math.max(1, Math.min(MAX_OVERLAY_TEXT_CHARS, Math.floor(maxLen)));
+  return sanitizeSpatialText(raw, limit);
+}
+
+/**
+ * Sanitizes human spatial directive/label text (up to `maxLen`, e.g. 200 chars): strips control chars,
+ * redacts inline credentials/tokens, and truncates safely.
+ */
+export function sanitizeSpatialText(raw: string, maxLen = MAX_SPATIAL_INSTRUCTION_CHARS): string {
+  const limit = Math.max(1, Math.min(MAX_SPATIAL_INSTRUCTION_CHARS, Math.floor(maxLen)));
   let clean = raw.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim();
   for (const [re, repl] of OVERLAY_SECRET_PATTERNS) {
     clean = clean.replace(re, repl);
   }
   if (clean.length <= limit) return clean;
   return limit > 1 ? `${clean.slice(0, limit - 1)}…` : clean.slice(0, limit);
+}
+
+/** Validates and normalizes a `[0, 1]` viewport rectangle so IEEE-754 `nx+nw <= 1` and `ny+nh <= 1` hold strictly. */
+export function normalizeSpatialRect(rect: VmNormalizedRect | undefined): VmNormalizedRect | null {
+  if (!rect || typeof rect !== 'object') return null;
+  const { nx, ny, nw, nh } = rect;
+  if (
+    !Number.isFinite(nx) ||
+    !Number.isFinite(ny) ||
+    !Number.isFinite(nw) ||
+    !Number.isFinite(nh)
+  ) {
+    return null;
+  }
+  if (nx < 0 || ny < 0 || nx > 1 || ny > 1 || nw <= 0 || nh <= 0) return null;
+  if (nx + nw > 1 + 1e-6 || ny + nh > 1 + 1e-6) return null;
+  const ix = Math.max(0, Math.min(10_000, Math.round(nx * 10_000)));
+  const iy = Math.max(0, Math.min(10_000, Math.round(ny * 10_000)));
+  let iw = Math.max(1, Math.min(10_000 - ix, Math.round(nw * 10_000)));
+  let ih = Math.max(1, Math.min(10_000 - iy, Math.round(nh * 10_000)));
+  while (iw > 0 && ix / 10_000 + iw / 10_000 > 1) iw -= 1;
+  while (ih > 0 && iy / 10_000 + ih / 10_000 > 1) ih -= 1;
+  if (iw <= 0 || ih <= 0) return null;
+  return {
+    nx: ix / 10_000,
+    ny: iy / 10_000,
+    nw: iw / 10_000,
+    nh: ih / 10_000,
+  };
 }
 
 /** Normalizes a logical guest display coordinate into `[0, 1]`, or `undefined` if extent is unavailable. */
@@ -638,7 +719,9 @@ export class VmAgentController {
   private readonly callGuest: VmGuestRpcCaller;
   private readonly assessCommandRisk: VmCommandRiskEvaluator;
   private readonly assessGuiClickRisk: VmGuiClickRiskEvaluator;
+  private readonly evaluateSpatialGeofence: VmSpatialGeofenceEvaluator;
   private readonly onOverlayEvent?: (payload: VmAgentOverlayPayload) => void;
+  private readonly onSpatialStateChange?: (payload: VmSpatialOverlayPayload) => void;
   private readonly onStateChange?: () => void;
 
   private readonly actIdem = new VmIdempotencyStore<VmActResult>();
@@ -666,6 +749,8 @@ export class VmAgentController {
   >();
   private activitySeq = 1;
   private activityRing: Array<{ id: number; status: VmAgentOverlayActivityStatus; text: string }> = [];
+  private spatialFences: VmSpatialFence[] = [];
+  private spatialDirectives: VmSpatialDirective[] = [];
 
   constructor(opts: VmAgentControllerOptions) {
     this.principalId = opts.principalId ?? 'agent-default';
@@ -678,7 +763,9 @@ export class VmAgentController {
     this.callGuest = opts.callGuest;
     this.assessCommandRisk = opts.assessCommandRisk ?? assessVmCommandRisk;
     this.assessGuiClickRisk = opts.assessGuiClickRisk ?? assessVmGuiClickRisk;
+    this.evaluateSpatialGeofence = opts.evaluateSpatialGeofence ?? evaluateVmSpatialGeofence;
     this.onOverlayEvent = opts.onOverlayEvent;
+    this.onSpatialStateChange = opts.onSpatialStateChange;
     this.onStateChange = opts.onStateChange;
 
     this.approvalManager = new ApprovalManager({
@@ -777,6 +864,184 @@ export class VmAgentController {
     return snap.canAgentObserve ? this.pendingVmDelta : null;
   }
 
+  // ---- Host-Only Spatial Geofence & Sketch-to-Steer Directive Control Plane (#225 Wave 2; ZERO MCP write exposure!) ----
+
+  getSpatialSummary(): {
+    fenceCount: number;
+    directiveCount: number;
+    pendingDirectiveCount: number;
+  } {
+    const pendingDirectiveCount = this.spatialDirectives.filter((d) => d.status === 'pending').length;
+    return {
+      fenceCount: this.spatialFences.length,
+      directiveCount: this.spatialDirectives.length,
+      pendingDirectiveCount,
+    };
+  }
+
+  getSpatialFences(): VmSpatialFence[] {
+    return this.spatialFences.map((f) => {
+      const pixelBounds = this.rectToPixelBounds(f.rect) ?? f.pixelBounds;
+      return {
+        id: f.id,
+        kind: f.kind,
+        rect: { ...f.rect },
+        ...(pixelBounds ? { pixelBounds: { ...pixelBounds } } : {}),
+        ...(f.label ? { label: f.label } : {}),
+        createdAt: f.createdAt,
+      };
+    });
+  }
+
+  getSpatialDirectives(): VmSpatialDirective[] {
+    return this.spatialDirectives.map((d) => {
+      const pixelBounds = this.rectToPixelBounds(d.rect) ?? d.pixelBounds;
+      return {
+        id: d.id,
+        rect: { ...d.rect },
+        ...(pixelBounds ? { pixelBounds: { ...pixelBounds } } : {}),
+        instruction: d.instruction,
+        controlsInBox: d.controlsInBox.map((c) => ({
+          ...c,
+          bounds: { ...c.bounds },
+        })),
+        status: d.status,
+        createdAt: d.createdAt,
+        ...(d.privacyRedacted ? { privacyRedacted: true } : {}),
+      };
+    });
+  }
+
+  /**
+   * Host-only mutator: adds a human-drawn visual geofence (`allow` green zone or `deny` red zone).
+   * Strictly bounded to `<= 8` fences; never exposed as an MCP write tool.
+   */
+  addSpatialFence(
+    kind: VmSpatialFenceKind,
+    rect: VmNormalizedRect,
+    rawLabel?: string,
+  ): VmSpatialFence {
+    if (kind !== 'allow' && kind !== 'deny') {
+      throw new Error(`Invalid spatial fence kind: "${String(kind)}"`);
+    }
+    const normRect = normalizeSpatialRect(rect);
+    if (!normRect) {
+      throw new Error('Invalid normalized rectangle for spatial fence');
+    }
+    const label =
+      typeof rawLabel === 'string' && rawLabel.trim().length > 0
+        ? sanitizeSpatialText(rawLabel, MAX_SPATIAL_LABEL_CHARS)
+        : undefined;
+    const pixelBounds = this.rectToPixelBounds(normRect);
+    const fence: VmSpatialFence = {
+      id: `fence_${crypto.randomUUID().slice(0, 8)}`,
+      kind,
+      rect: normRect,
+      ...(pixelBounds ? { pixelBounds } : {}),
+      ...(label ? { label } : {}),
+      createdAt: Date.now(),
+    };
+    while (this.spatialFences.length >= MAX_SPATIAL_FENCES) {
+      this.spatialFences.shift();
+    }
+    this.spatialFences.push(fence);
+    this.emitSpatialState();
+    this.notifyStateChange();
+    return {
+      ...fence,
+      rect: { ...fence.rect },
+      ...(fence.pixelBounds ? { pixelBounds: { ...fence.pixelBounds } } : {}),
+    };
+  }
+
+  /**
+   * Host-only mutator: records a human Sketch-to-Steer spatial directive and best-effort probes
+   * visible non-sensitive AX controls inside the box (ONLY when `canAgentObserve === true`; NEVER in `Human` state).
+   */
+  async addSpatialDirective(
+    rect: VmNormalizedRect,
+    rawInstruction: string,
+  ): Promise<VmSpatialDirective> {
+    const normRect = normalizeSpatialRect(rect);
+    if (!normRect) {
+      throw new Error('Invalid normalized rectangle for spatial directive');
+    }
+    const instruction = sanitizeSpatialText(
+      typeof rawInstruction === 'string' ? rawInstruction : '',
+      MAX_SPATIAL_INSTRUCTION_CHARS,
+    );
+    if (!instruction) {
+      throw new Error('Spatial directive instruction must be non-empty');
+    }
+
+    const pixelBounds = this.rectToPixelBounds(normRect);
+    const directive: VmSpatialDirective = {
+      id: `dir_${crypto.randomUUID().slice(0, 8)}`,
+      rect: normRect,
+      ...(pixelBounds ? { pixelBounds } : {}),
+      instruction,
+      controlsInBox: [],
+      status: 'pending',
+      createdAt: Date.now(),
+    };
+
+    while (this.spatialDirectives.length >= MAX_SPATIAL_DIRECTIVES) {
+      const ackIdx = this.spatialDirectives.findIndex((d) => d.status === 'acknowledged');
+      if (ackIdx >= 0) {
+        this.spatialDirectives.splice(ackIdx, 1);
+      } else {
+        this.spatialDirectives.shift();
+      }
+    }
+    this.spatialDirectives.push(directive);
+    this.emitSpatialState();
+    this.notifyStateChange();
+
+    // Privacy invariant: NEVER probe guest controls while Human holds control or VM is Paused!
+    const startSnap = this.getFloorSnapshot();
+    if (
+      startSnap.canAgentObserve &&
+      this.guestConnected &&
+      this.getVmState() === 'running' &&
+      pixelBounds
+    ) {
+      const probed = await this.probeGuestRegionSafe(pixelBounds);
+      // Post-RPC privacy double-check: discard if Human took over, epoch rotated, or spatial state was cleared
+      const postSnap = this.getFloorSnapshot();
+      const stillPresent = this.spatialDirectives.includes(directive);
+      if (
+        stillPresent &&
+        postSnap.canAgentObserve &&
+        postSnap.epoch === startSnap.epoch &&
+        postSnap.seatInstanceId === startSnap.seatInstanceId
+      ) {
+        directive.controlsInBox = probed.controls;
+        if (probed.privacyRedacted) {
+          directive.privacyRedacted = true;
+        }
+        this.notifyStateChange();
+      }
+    }
+
+    return {
+      ...directive,
+      rect: { ...directive.rect },
+      ...(directive.pixelBounds ? { pixelBounds: { ...directive.pixelBounds } } : {}),
+      controlsInBox: directive.controlsInBox.map((c) => ({ ...c, bounds: { ...c.bounds } })),
+    };
+  }
+
+  /** Host-only mutator: clears all spatial fences and Sketch-to-Steer directives. */
+  clearSpatialState(): void {
+    const hadAny = this.spatialFences.length > 0 || this.spatialDirectives.length > 0;
+    this.spatialFences = [];
+    this.spatialDirectives = [];
+    this.emitSpatialState();
+    if (hadAny) {
+      this.notifyStateChange();
+    }
+  }
+
   handleGuestAgentEvent(ev: {
     connected: boolean;
     permissions: VmGuestPermissions;
@@ -822,6 +1087,8 @@ export class VmAgentController {
     this.preTakeoverFocusedElement = null;
     this.preTakeoverTextSnapshot = [];
     this.preTakeoverPrivacyRedacted = false;
+    this.spatialFences = [];
+    this.spatialDirectives = [];
     this.arbiter.unregisterSeat(VM_MACOS_SEAT_ID);
     this.arbiter.registerSeat({
       seatId: VM_MACOS_SEAT_ID,
@@ -830,6 +1097,7 @@ export class VmAgentController {
       initialState: 'Agent',
     });
     this.clearOverlay(true);
+    this.emitSpatialState();
     this.notifyStateChange();
   }
 
@@ -895,8 +1163,11 @@ export class VmAgentController {
     this.preTakeoverPrivacyRedacted = false;
     this.pendingVmDelta = null;
     this.agentActionText = null;
+    this.spatialFences = [];
+    this.spatialDirectives = [];
     this.arbiter.pauseSeat(VM_MACOS_SEAT_ID, reason, 'seat_closed');
     this.clearOverlay(true);
+    this.emitSpatialState();
     this.notifyStateChange();
   }
 
@@ -1140,6 +1411,8 @@ export class VmAgentController {
       sharedFolders: toSanitizedSharedFolderViews(this.getEnabledFolders()),
       floor,
       pendingDelta: canObserve ? this.pendingVmDelta : null,
+      spatialFences: this.getSpatialFences(),
+      activeDirectives: canObserve ? this.getSpatialDirectives() : [],
     };
   }
 
@@ -1169,6 +1442,24 @@ export class VmAgentController {
         'GUEST_DISCONNECTED',
         { snapshot: lease.snapshot },
       );
+    }
+
+    if (Array.isArray(params.ackDirectiveIds) && params.ackDirectiveIds.length > 0) {
+      this.ackDirectivesById(params.ackDirectiveIds);
+    }
+
+    // Support ack-only observe (`want: []`) without forcing a redundant screenshot round-trip (#225)
+    if (Array.isArray(params.want) && params.want.length === 0) {
+      return {
+        seatId: VM_MACOS_SEAT_ID,
+        seatInstanceId: lease.snapshot.seatInstanceId,
+        epoch: lease.snapshot.epoch,
+        state: lease.snapshot.state,
+        ...(this.displaySize ? { displaySize: { ...this.displaySize } } : {}),
+        pendingDelta: this.pendingVmDelta,
+        spatialFences: this.getSpatialFences(),
+        activeDirectives: this.getSpatialDirectives(),
+      };
     }
 
     const wantRaw = Array.isArray(params.want) && params.want.length > 0
@@ -1289,6 +1580,8 @@ export class VmAgentController {
       ...(textSnapshot !== undefined ? { textSnapshot } : {}),
       ...(privacyRedacted !== undefined ? { privacyRedacted } : {}),
       pendingDelta: this.pendingVmDelta,
+      spatialFences: this.getSpatialFences(),
+      activeDirectives: this.getSpatialDirectives(),
     };
     return result;
   }
@@ -1405,6 +1698,64 @@ export class VmAgentController {
     };
     this.setAgentActionText(subtitle);
     try {
+      // 0a. Wave 2 Sketch-to-Steer: acknowledge requested directive IDs, then enforce pending human directives BEFORE any hover/preview/AF_VSOCK (#225)
+      if (Array.isArray(params.ackDirectiveIds) && params.ackDirectiveIds.length > 0) {
+        this.ackDirectivesById(params.ackDirectiveIds);
+      }
+      const pendingDirectives = this.getPendingSpatialDirectives();
+      if (pendingDirectives.length > 0) {
+        this.actIdem.abortInFlight(
+          principalId,
+          VM_MACOS_SEAT_ID,
+          seatInstanceId,
+          params.idempotencyKey,
+          payloadHash,
+        );
+        const snap = this.getFloorSnapshot();
+        return {
+          ok: false,
+          seatId: VM_MACOS_SEAT_ID,
+          seatInstanceId: snap.seatInstanceId,
+          epoch: snap.epoch,
+          idempotencyKey: params.idempotencyKey,
+          code: 'HUMAN_DIRECTIVE_PENDING',
+          message: `Pending human spatial directive(s): ${pendingDirectives.map((d) => d.instruction).join(' | ')}`,
+          directives: pendingDirectives,
+          snapshot: snap,
+          pendingDelta: snap.canAgentObserve ? this.pendingVmDelta : null,
+        };
+      }
+
+      // 0b. Wave 2 Visual Geofence: deterministic host-side hard block BEFORE hover/preview/probe/AF_VSOCK (#225)
+      const initialFenceCheck = this.evaluateSpatialGeofence(
+        params.action,
+        this.spatialFences,
+        this.displaySize,
+      );
+      if (!initialFenceCheck.allowed) {
+        this.actIdem.abortInFlight(
+          principalId,
+          VM_MACOS_SEAT_ID,
+          seatInstanceId,
+          params.idempotencyKey,
+          payloadHash,
+        );
+        this.notifySpatialFenceBlocked(initialFenceCheck);
+        const snap = this.getFloorSnapshot();
+        return {
+          ok: false,
+          seatId: VM_MACOS_SEAT_ID,
+          seatInstanceId: snap.seatInstanceId,
+          epoch: snap.epoch,
+          idempotencyKey: params.idempotencyKey,
+          code: 'SPATIAL_FENCE_BLOCKED',
+          message: initialFenceCheck.reason,
+          geofence: initialFenceCheck,
+          snapshot: snap,
+          pendingDelta: snap.canAgentObserve ? this.pendingVmDelta : null,
+        };
+      }
+
       // 1. Hover soft-brake gate for interactive actions (#211 Direction 2)
       if (params.action.kind !== 'wait') {
         const brake = await this.waitForHoverBrakeClear(
@@ -1768,6 +2119,71 @@ export class VmAgentController {
           code: this.getVmState() !== 'running' ? 'VM_UNAVAILABLE' : 'GUEST_DISCONNECTED',
           message: 'VM or Guest Agent disconnected before action dispatch',
           snapshot: pre.snapshot,
+        };
+      }
+
+      // 4b. Anti-TOCTOU pre-dispatch re-check: catch any Steer directive or Red/Green fence drawn during preview/brake/HOLD (#225)
+      const preDispatchDirectives = this.getPendingSpatialDirectives();
+      if (preDispatchDirectives.length > 0) {
+        if (approvalTxId) {
+          this.approvalManager.markDeliveryOutcome(approvalTxId, 'failed');
+        }
+        clearGhostPreviewIfShown(`Agent · 收到新空间指引`);
+        this.actIdem.abortInFlight(
+          principalId,
+          VM_MACOS_SEAT_ID,
+          seatInstanceId,
+          params.idempotencyKey,
+          payloadHash,
+        );
+        return {
+          ok: false,
+          seatId: VM_MACOS_SEAT_ID,
+          seatInstanceId: pre.snapshot.seatInstanceId,
+          epoch: pre.snapshot.epoch,
+          idempotencyKey: params.idempotencyKey,
+          ...(guiDecision ? { decision: guiDecision } : {}),
+          ...(guiRisk ? { risk: guiRisk } : {}),
+          ...(approvalTxId ? { approvalTxId } : {}),
+          code: 'HUMAN_DIRECTIVE_PENDING',
+          message: `Pending human spatial directive(s): ${preDispatchDirectives.map((d) => d.instruction).join(' | ')}`,
+          directives: preDispatchDirectives,
+          snapshot: pre.snapshot,
+          pendingDelta: pre.snapshot.canAgentObserve ? this.pendingVmDelta : null,
+        };
+      }
+      const preDispatchFence = this.evaluateSpatialGeofence(
+        params.action,
+        this.spatialFences,
+        this.displaySize,
+      );
+      if (!preDispatchFence.allowed) {
+        if (approvalTxId) {
+          this.approvalManager.markDeliveryOutcome(approvalTxId, 'failed');
+        }
+        clearGhostPreviewIfShown(`⛔ 电子围栏拦截`);
+        this.actIdem.abortInFlight(
+          principalId,
+          VM_MACOS_SEAT_ID,
+          seatInstanceId,
+          params.idempotencyKey,
+          payloadHash,
+        );
+        this.notifySpatialFenceBlocked(preDispatchFence);
+        return {
+          ok: false,
+          seatId: VM_MACOS_SEAT_ID,
+          seatInstanceId: pre.snapshot.seatInstanceId,
+          epoch: pre.snapshot.epoch,
+          idempotencyKey: params.idempotencyKey,
+          ...(guiDecision ? { decision: guiDecision } : {}),
+          ...(guiRisk ? { risk: guiRisk } : {}),
+          ...(approvalTxId ? { approvalTxId } : {}),
+          code: 'SPATIAL_FENCE_BLOCKED',
+          message: preDispatchFence.reason,
+          geofence: preDispatchFence,
+          snapshot: pre.snapshot,
+          pendingDelta: pre.snapshot.canAgentObserve ? this.pendingVmDelta : null,
         };
       }
 
@@ -2557,6 +2973,182 @@ export class VmAgentController {
       }
       throw err;
     }
+  }
+
+  private rectToPixelBounds(rect: VmNormalizedRect): VmBounds | undefined {
+    const ds = this.displaySize;
+    if (!ds || !Number.isFinite(ds.width) || !Number.isFinite(ds.height) || ds.width <= 0 || ds.height <= 0) {
+      return undefined;
+    }
+    return {
+      x: Math.round(rect.nx * ds.width),
+      y: Math.round(rect.ny * ds.height),
+      width: Math.max(1, Math.round(rect.nw * ds.width)),
+      height: Math.max(1, Math.round(rect.nh * ds.height)),
+    };
+  }
+
+  private getPendingSpatialDirectives(): VmSpatialDirective[] {
+    return this.getSpatialDirectives().filter((d) => d.status === 'pending');
+  }
+
+  private ackDirectivesById(ids: string[]): void {
+    const idSet = new Set(ids.filter((id) => typeof id === 'string' && id.length > 0));
+    if (idSet.size === 0) return;
+    let changed = false;
+    for (const d of this.spatialDirectives) {
+      if (d.status === 'pending' && idSet.has(d.id)) {
+        d.status = 'acknowledged';
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.emitSpatialState();
+      this.notifyStateChange();
+    }
+  }
+
+  private async probeGuestRegionSafe(bounds: VmBounds): Promise<{
+    controls: VmSpatialRegionControl[];
+    privacyRedacted: boolean;
+  }> {
+    try {
+      const raw = await this.callGuest(
+        'guest.probe_region',
+        {
+          x: bounds.x,
+          y: bounds.y,
+          width: bounds.width,
+          height: bounds.height,
+        },
+        3_000,
+      );
+      if (!raw || typeof raw !== 'object') {
+        return { controls: [], privacyRedacted: false };
+      }
+      let privacyRedacted = raw.privacyRedacted === true;
+      const rawList = Array.isArray(raw.controls)
+        ? raw.controls
+        : Array.isArray(raw.controlsInBox)
+          ? raw.controlsInBox
+          : [];
+      const controls: VmSpatialRegionControl[] = [];
+      for (const item of rawList) {
+        if (controls.length >= MAX_REGION_CONTROLS) break;
+        if (!item || typeof item !== 'object') continue;
+        const c = item as Record<string, unknown>;
+        if (typeof c.role !== 'string' || !c.role) continue;
+        const rawBounds = c.bounds as Record<string, unknown> | undefined;
+        if (
+          !rawBounds ||
+          typeof rawBounds.x !== 'number' ||
+          typeof rawBounds.y !== 'number' ||
+          typeof rawBounds.width !== 'number' ||
+          typeof rawBounds.height !== 'number' ||
+          !Number.isFinite(rawBounds.x) ||
+          !Number.isFinite(rawBounds.y) ||
+          !Number.isFinite(rawBounds.width) ||
+          !Number.isFinite(rawBounds.height)
+        ) {
+          continue;
+        }
+        const rawLabel = typeof c.label === 'string' ? c.label : undefined;
+        const rawTitle = typeof c.title === 'string' ? c.title : undefined;
+        const rawAppName =
+          typeof c.appName === 'string'
+            ? c.appName
+            : typeof raw.appName === 'string'
+              ? raw.appName
+              : undefined;
+        const sensitive =
+          /AXSecureTextField/i.test(c.role) ||
+          Boolean(rawAppName && SENSITIVE_WINDOW_APP_RE.test(rawAppName)) ||
+          Boolean(rawLabel && SENSITIVE_TEXT_CONTROL_RE.test(rawLabel)) ||
+          Boolean(rawTitle && SENSITIVE_TEXT_CONTROL_RE.test(rawTitle));
+        if (sensitive) {
+          privacyRedacted = true;
+          controls.push({
+            role: c.role,
+            bounds: {
+              x: Math.round(rawBounds.x),
+              y: Math.round(rawBounds.y),
+              width: Math.max(0, Math.round(rawBounds.width)),
+              height: Math.max(0, Math.round(rawBounds.height)),
+            },
+            ...(typeof c.enabled === 'boolean' ? { enabled: c.enabled } : {}),
+          });
+          continue;
+        }
+        const label = rawLabel ? sanitizeOverlayText(rawLabel, 80) : undefined;
+        const title = rawTitle ? sanitizeOverlayText(rawTitle, 80) : undefined;
+        controls.push({
+          role: c.role,
+          ...(label ? { label } : {}),
+          ...(title ? { title } : {}),
+          bounds: {
+            x: Math.round(rawBounds.x),
+            y: Math.round(rawBounds.y),
+            width: Math.max(0, Math.round(rawBounds.width)),
+            height: Math.max(0, Math.round(rawBounds.height)),
+          },
+          ...(typeof c.enabled === 'boolean' ? { enabled: c.enabled } : {}),
+        });
+      }
+      return { controls, privacyRedacted };
+    } catch {
+      // Best-effort: older Guest Agents without guest.probe_region or transient errors degrade cleanly to empty list
+      return { controls: [], privacyRedacted: false };
+    }
+  }
+
+  private notifySpatialFenceBlocked(decision: VmSpatialGeofenceDecision): void {
+    const safeReason = sanitizeOverlayText(decision.reason || '电子围栏拦截', 120);
+    const nx =
+      decision.attemptedPoint !== undefined
+        ? (normalizeOverlayCoord(decision.attemptedPoint.x, this.displaySize?.width) ?? 0.5)
+        : 0.5;
+    const ny =
+      decision.attemptedPoint !== undefined
+        ? (normalizeOverlayCoord(decision.attemptedPoint.y, this.displaySize?.height) ?? 0.5)
+        : 0.5;
+    this.pushActivity('error', `⛔ 电子围栏拦截: ${safeReason}`);
+    this.emitVisibleOverlay({
+      nx,
+      ny,
+      preview: false,
+      spotlight: false,
+      kind: 'hold',
+      badge: `⛔ 电子围栏拦截 · ${safeReason}`,
+    });
+    this.emitSpatialState({
+      flashBlocked: {
+        nx,
+        ny,
+        reason: safeReason,
+      },
+    });
+  }
+
+  private emitSpatialState(extra?: { flashBlocked?: { nx: number; ny: number; reason: string } }): void {
+    if (!this.onSpatialStateChange) return;
+    const payload: VmSpatialOverlayPayload = {
+      fences: this.spatialFences.slice(0, MAX_SPATIAL_FENCES).map((f) => ({
+        id: f.id,
+        kind: f.kind,
+        rect: { ...f.rect },
+        ...(f.label ? { label: f.label } : {}),
+      })),
+      directives: this.spatialDirectives.slice(0, MAX_SPATIAL_DIRECTIVES).map((d) => ({
+        id: d.id,
+        rect: { ...d.rect },
+        instruction: d.instruction,
+        status: d.status,
+      })),
+      ...(extra?.flashBlocked ? { flashBlocked: extra.flashBlocked } : {}),
+    };
+    try {
+      this.onSpatialStateChange(payload);
+    } catch {}
   }
 
   private emitVisibleOverlay(opts: {

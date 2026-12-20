@@ -63,6 +63,10 @@
         <span class="macos-spec-label" id="macos-spec-label">隔离 macOS</span>
       </div>
       <div class="macos-tb-actions">
+        <button class="ctrl-btn macos-tb-btn spatial-btn hidden" id="btn-macos-spatial-steer" type="button" aria-pressed="false" title="在玻璃层圈选目标并写一句指引让 Agent 立即转向（也可按住 Option ⌥ + 鼠标左键直接画框）">🎯 指引</button>
+        <button class="ctrl-btn macos-tb-btn spatial-btn hidden" id="btn-macos-spatial-allow" type="button" aria-pressed="false" title="在玻璃层框选绿色允许工作区（Agent 指针仅允许在绿区内操作）">🚧 绿区</button>
+        <button class="ctrl-btn macos-tb-btn spatial-btn hidden" id="btn-macos-spatial-deny" type="button" aria-pressed="false" title="在玻璃层框选红色禁触区（AF_VSOCK 发送前物理阻断，视觉模型无法绕过）">⛔ 红区</button>
+        <button class="ctrl-btn macos-tb-btn spatial-clear-btn hidden" id="btn-macos-spatial-clear" type="button" title="清除全部电子围栏与空间指引">✕ 清围栏</button>
         <button class="ctrl-btn macos-tb-btn hidden" id="btn-macos-clipboard" type="button" title="仅限人类：一键将宿主机剪贴板文本发送到虚拟 macOS 粘贴板（0 MCP 暴露）" disabled>📋 传剪贴板</button>
         <button class="ctrl-btn macos-tb-btn" id="btn-macos-folders" type="button" title="管理共享文件夹与实时 APFS 快照">📁 文件夹 (0)</button>
         <button class="ctrl-btn macos-tb-btn accent-amber hidden" id="btn-macos-handoff" type="button" title="生成脱敏交接摘要粘贴给虚拟 macOS 内的 Agent">🤝 交接摘要</button>

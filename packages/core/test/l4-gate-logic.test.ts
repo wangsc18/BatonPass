@@ -845,6 +845,12 @@ describe('BatonPassIpcServer pure RPC dispatch & MCP tool surface', () => {
       'vm.delete',
       'vm.set_folders',
       'vm.send_clipboard',
+      'vm.set_spatial_state',
+      'vm.set_spatial_tool',
+      'spatial.add_fence',
+      'spatial.add_directive',
+      'spatial.clear',
+      'guest.probe_region',
       'clipboard.read',
       'folder.grant',
     ]) {
@@ -963,9 +969,19 @@ describe('BatonPassIpcServer pure RPC dispatch & MCP tool surface', () => {
       id: 11,
       token: vmToken,
       method: 'vm.observe',
-      params: { want: ['screenshot', 'windows', 'ax', 'apps', 'focused'], maxWidth: 1280 },
+      params: { want: ['screenshot', 'windows', 'ax', 'apps', 'focused'], maxWidth: 1280, ackDirectiveIds: ['dir-1'] },
     });
     assert.equal(rObs.error, undefined);
+
+    // Wave 2: vm.observe permits empty want[] when acknowledging spatial directives without re-capturing
+    const rObsAckOnly = await vmServer.processRequest({
+      jsonrpc: '2.0',
+      id: 12,
+      token: vmToken,
+      method: 'vm.observe',
+      params: { want: [], ackDirectiveIds: ['dir-2'] },
+    });
+    assert.equal(rObsAckOnly.error, undefined);
 
     const validVmActions = [
       { kind: 'click', x: 100, y: 200, button: 'left' },
@@ -984,7 +1000,12 @@ describe('BatonPassIpcServer pure RPC dispatch & MCP tool surface', () => {
         id: 20 + i,
         token: vmToken,
         method: 'vm.act',
-        params: { epoch: 2, idempotencyKey: `vm-act-${i}`, action: validVmActions[i] },
+        params: {
+          epoch: 2,
+          idempotencyKey: `vm-act-${i}`,
+          action: validVmActions[i],
+          ...(i === 0 ? { ackDirectiveIds: ['dir-1'] } : {}),
+        },
       });
       assert.equal(rAct.error, undefined, `Expected valid vm.act ${JSON.stringify(validVmActions[i])} to succeed`);
     }
@@ -1006,7 +1027,7 @@ describe('BatonPassIpcServer pure RPC dispatch & MCP tool surface', () => {
       params: { deltaVersion: 1, seatInstanceId: 'vm-inst-1' },
     });
     assert.equal(rAck.error, undefined);
-    assert.equal(vmCalls.length, 13);
+    assert.equal(vmCalls.length, 14);
 
     // Invalid params MUST fail strict Zod validation with INVALID_PARAMS
     const badVmRequests: Array<{ label: string; method: M1McpToolName; params: Record<string, unknown> }> = [
@@ -1014,6 +1035,11 @@ describe('BatonPassIpcServer pure RPC dispatch & MCP tool surface', () => {
       { label: 'vm.observe maxWidth too small', method: 'vm.observe', params: { maxWidth: 100 } },
       { label: 'vm.observe maxWidth too large', method: 'vm.observe', params: { maxWidth: 4096 } },
       { label: 'vm.observe unknown channel', method: 'vm.observe', params: { want: ['clipboard'] } },
+      { label: 'vm.observe empty ackDirectiveId', method: 'vm.observe', params: { ackDirectiveIds: [''] } },
+      { label: 'vm.observe too many ackDirectiveIds', method: 'vm.observe', params: { ackDirectiveIds: Array.from({ length: 17 }, (_, i) => `d-${i}`) } },
+      { label: 'vm.observe NUL in ackDirectiveIds', method: 'vm.observe', params: { ackDirectiveIds: ['dir\0evil'] } },
+      { label: 'vm.act empty ackDirectiveId', method: 'vm.act', params: { epoch: 1, idempotencyKey: 'k', action: { kind: 'wait', ms: 100 }, ackDirectiveIds: [''] } },
+      { label: 'vm.act extra spatialFences write field', method: 'vm.act', params: { epoch: 1, idempotencyKey: 'k', action: { kind: 'wait', ms: 100 }, spatialFences: [] } },
       { label: 'vm.act wait < 10', method: 'vm.act', params: { epoch: 1, idempotencyKey: 'k', action: { kind: 'wait', ms: 5 } } },
       { label: 'vm.act wait > 10000', method: 'vm.act', params: { epoch: 1, idempotencyKey: 'k', action: { kind: 'wait', ms: 20_000 } } },
       { label: 'vm.act invalid modifier', method: 'vm.act', params: { epoch: 1, idempotencyKey: 'k', action: { kind: 'hotkey', key: 'c', modifiers: ['super'] } } },

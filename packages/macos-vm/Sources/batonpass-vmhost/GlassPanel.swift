@@ -16,6 +16,10 @@ enum VmHudAction {
   case suspend
   case humanTakeoverInput(String)
   case hoverBrake(Bool)
+  case spatialDirective(NormalizedOverlayRect, String)
+  case spatialFenceAdd(SpatialFenceKind, NormalizedOverlayRect)
+  case spatialClearSpatial
+  case spatialToolChanged(SpatialToolMode)
 }
 
 struct DockFrameState {
@@ -39,10 +43,14 @@ struct ElectronDipRect {
 final class NonActivatingVmPanel: NSPanel {
   var allowKey: Bool = true
   var onDirectMouseInput: ((NSEvent) -> Void)?
+  var onInterceptSpatialEvent: ((NSEvent) -> Bool)?
   override var canBecomeKey: Bool { allowKey }
   override var canBecomeMain: Bool { false }
 
   override func sendEvent(_ event: NSEvent) {
+    if let intercept = onInterceptSpatialEvent, intercept(event) {
+      return
+    }
     switch event.type {
     case .leftMouseDown, .rightMouseDown, .scrollWheel:
       onDirectMouseInput?(event)
@@ -295,18 +303,36 @@ private final class HudPillButton: NSButton {
   }
 }
 
-final class GlassPanelController: NSObject, NSWindowDelegate {
+final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
+  private struct SpatialDragState {
+    let tool: SpatialToolMode
+    let startPt: CGPoint
+    var currentPt: CGPoint
+    let triggeredByOption: Bool
+  }
+
   private let panel: NonActivatingVmPanel
   private let vmViewportContainer = ViewportTrackingContainerView()
   private let vmView: VZVirtualMachineView
+  private let spatialOverlayView = SpatialOverlayView()
   private let overlayView = AgentOverlayView()
   private let viewportHudOverlay = ViewportHudOverlayView()
   private let hudBar = DraggableHudBarView()
   private var hudHeightConstraint: NSLayoutConstraint?
 
+  private let steerComposerContainer = NSView()
+  private let steerComposerHeader = NSTextField(labelWithString: "🎯 人类空间指引（Enter 发送 · Esc 取消）")
+  private let steerTextField = NSTextField()
+  private let steerSendButton = HudPillButton()
+  private let steerCancelButton = HudPillButton()
+
   private let statusDot = NSView()
   private let statusLabel = NSTextField(labelWithString: "启动中")
   private let folderButton = HudPillButton()
+  private let steerToolButton = HudPillButton()
+  private let allowFenceButton = HudPillButton()
+  private let denyFenceButton = HudPillButton()
+  private let clearSpatialButton = HudPillButton()
   private let pauseButton = HudPillButton()
   private let pinButton = HudPillButton()
   private let redockButton = HudPillButton()
@@ -321,6 +347,12 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
   private(set) var isDockVisible: Bool = false
   private(set) var isHumanControl: Bool = false
   private(set) var isMiniLoupe: Bool = false
+  private(set) var activeSpatialTool: SpatialToolMode = .none
+  private var spatialFenceCount: Int = 0
+  private var spatialDirectiveCount: Int = 0
+  private var spatialDragState: SpatialDragState?
+  private var pendingSteerNormRect: NormalizedOverlayRect?
+  private var isSteerComposerOpen: Bool { !steerComposerContainer.isHidden }
   private var humanControlManaged: Bool = false
   private var isHoverBrakeActive: Bool = false
   private var isSpotlightHold: Bool = false
@@ -445,6 +477,9 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
     panel.minSize = NSSize(width: 160, height: 120)
     panel.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 1.0)
     panel.delegate = self
+    panel.onInterceptSpatialEvent = { [weak self] event in
+      self?.interceptSpatialEvent(event) ?? false
+    }
     panel.onDirectMouseInput = { [weak self] event in
       self?.handleDirectMouseInput(event)
     }
@@ -455,6 +490,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
       vmView.automaticallyReconfiguresDisplay = true
     }
 
+    spatialOverlayView.translatesAutoresizingMaskIntoConstraints = true
     overlayView.translatesAutoresizingMaskIntoConstraints = true
     overlayView.onInactivityFade = { [weak self] in
       self?.viewportHudOverlay.fadeOutActivityIfNotHeld()
@@ -471,6 +507,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
     }
 
     setupHudBar()
+    setupSteerComposer()
 
     if let contentView = panel.contentView {
       hudBar.translatesAutoresizingMaskIntoConstraints = false
@@ -481,8 +518,10 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
       contentView.addSubview(vmViewportContainer)
 
       vmViewportContainer.addSubview(vmView)
+      vmViewportContainer.addSubview(spatialOverlayView)
       vmViewportContainer.addSubview(overlayView)
       vmViewportContainer.addSubview(viewportHudOverlay)
+      vmViewportContainer.addSubview(steerComposerContainer)
 
       let hudHeight = hudBar.heightAnchor.constraint(equalToConstant: Self.fullHudHeight)
       self.hudHeightConstraint = hudHeight
@@ -537,6 +576,14 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
     leftStack.spacing = 8
     leftStack.translatesAutoresizingMaskIntoConstraints = false
 
+    steerToolButton.target = self
+    steerToolButton.action = #selector(handleSteerToolClick)
+    allowFenceButton.target = self
+    allowFenceButton.action = #selector(handleAllowFenceToolClick)
+    denyFenceButton.target = self
+    denyFenceButton.action = #selector(handleDenyFenceToolClick)
+    clearSpatialButton.target = self
+    clearSpatialButton.action = #selector(handleClearSpatialClick)
     pauseButton.target = self
     pauseButton.action = #selector(handlePauseToggleClick)
     pinButton.target = self
@@ -550,11 +597,17 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
     suspendButton.target = self
     suspendButton.action = #selector(handleSuspendClick)
 
-    for btn in [pauseButton, pinButton, redockButton, loupeButton, modeButton, suspendButton] {
+    for btn in [
+      steerToolButton, allowFenceButton, denyFenceButton, clearSpatialButton,
+      pauseButton, pinButton, redockButton, loupeButton, modeButton, suspendButton,
+    ] {
       btn.setContentCompressionResistancePriority(.required, for: .horizontal)
     }
 
-    let rightStack = NSStackView(views: [pauseButton, pinButton, redockButton, loupeButton, modeButton, suspendButton])
+    let rightStack = NSStackView(views: [
+      steerToolButton, allowFenceButton, denyFenceButton, clearSpatialButton,
+      pauseButton, pinButton, redockButton, loupeButton, modeButton, suspendButton,
+    ])
     rightStack.orientation = .horizontal
     rightStack.alignment = .centerY
     rightStack.spacing = 6
@@ -575,6 +628,62 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
       rightStack.trailingAnchor.constraint(equalTo: hudBar.trailingAnchor, constant: -10),
       rightStack.centerYAnchor.constraint(equalTo: hudBar.centerYAnchor),
     ])
+  }
+
+  private func setupSteerComposer() {
+    steerComposerContainer.wantsLayer = true
+    steerComposerContainer.layer?.backgroundColor = NSColor(
+      calibratedRed: 0.086,
+      green: 0.051,
+      blue: 0.165,
+      alpha: 0.96
+    ).cgColor
+    steerComposerContainer.layer?.borderColor = NSColor(
+      calibratedRed: 0.659,
+      green: 0.333,
+      blue: 0.969,
+      alpha: 0.90
+    ).cgColor
+    steerComposerContainer.layer?.borderWidth = 1.2
+    steerComposerContainer.layer?.cornerRadius = 10.0
+    steerComposerContainer.layer?.shadowColor = NSColor.black.cgColor
+    steerComposerContainer.layer?.shadowOpacity = 0.55
+    steerComposerContainer.layer?.shadowRadius = 14.0
+    steerComposerContainer.layer?.shadowOffset = .zero
+    steerComposerContainer.isHidden = true
+
+    steerComposerHeader.isEditable = false
+    steerComposerHeader.isSelectable = false
+    steerComposerHeader.isBezeled = false
+    steerComposerHeader.drawsBackground = false
+    steerComposerHeader.font = NSFont.systemFont(ofSize: 11.0, weight: .semibold)
+    steerComposerHeader.textColor = NSColor(calibratedRed: 0.93, green: 0.87, blue: 1.0, alpha: 0.96)
+
+    steerTextField.placeholderString = "输入要 Agent 在此区域执行的指引…"
+    steerTextField.font = NSFont.systemFont(ofSize: 12.0, weight: .regular)
+    steerTextField.textColor = NSColor.white
+    steerTextField.backgroundColor = NSColor(calibratedRed: 0.05, green: 0.04, blue: 0.10, alpha: 0.95)
+    steerTextField.drawsBackground = true
+    steerTextField.isBordered = true
+    steerTextField.isBezeled = true
+    steerTextField.bezelStyle = .roundedBezel
+    steerTextField.focusRingType = .none
+    steerTextField.lineBreakMode = .byTruncatingTail
+    steerTextField.usesSingleLineMode = true
+    steerTextField.delegate = self
+
+    steerSendButton.configure(title: "发送", style: .accentBlue, compact: false, enabled: true, tooltip: "发送空间指引给 Agent (Enter)")
+    steerSendButton.target = self
+    steerSendButton.action = #selector(handleSteerComposerSend)
+
+    steerCancelButton.configure(title: "取消", style: .muted, compact: false, enabled: true, tooltip: "取消本次圈选 (Esc)")
+    steerCancelButton.target = self
+    steerCancelButton.action = #selector(handleSteerComposerCancel)
+
+    steerComposerContainer.addSubview(steerComposerHeader)
+    steerComposerContainer.addSubview(steerTextField)
+    steerComposerContainer.addSubview(steerSendButton)
+    steerComposerContainer.addSubview(steerCancelButton)
   }
 
   func attachVirtualMachine(_ vm: VZVirtualMachine) {
@@ -736,6 +845,375 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
     }
   }
 
+  /// Applies authoritative host spatial state (allow/deny Visual Geofences, Sketch-to-Steer directives,
+  /// and optional blocked-attempt red shield flash).
+  func applySpatialState(_ state: SpatialOverlayState) {
+    runOnMainSync {
+      self.spatialFenceCount = state.fences.count
+      self.spatialDirectiveCount = state.directives.count
+      self.spatialOverlayView.setCompactMini(self.mode == .mini)
+      self.spatialOverlayView.applySpatialState(state)
+      self.refreshHudControls()
+    }
+  }
+
+  /// Sets the active spatial drawing tool (`none` | `steer` | `allowFence` | `denyFence`).
+  func setSpatialTool(_ tool: SpatialToolMode, notify: Bool) {
+    runOnMainSync {
+      self.applySpatialToolOnMain(tool, notify: notify)
+    }
+  }
+
+  private func applySpatialToolOnMain(_ tool: SpatialToolMode, notify: Bool) {
+    let changed = (activeSpatialTool != tool)
+    activeSpatialTool = tool
+    if tool == .none {
+      spatialDragState = nil
+      if !isSteerComposerOpen {
+        spatialOverlayView.clearDraftImmediate()
+      }
+    } else {
+      clearHoverBrakeOnMain(emitIfChanged: true)
+      if tool != .steer && isSteerComposerOpen {
+        closeSteerComposer(restoreFocus: true)
+      }
+    }
+    refreshHudControls()
+    if notify && changed {
+      onHudAction(.spatialToolChanged(tool))
+    }
+  }
+
+  private func cancelSpatialInteractionOnMain(resetTool: Bool) {
+    spatialDragState = nil
+    if isSteerComposerOpen {
+      closeSteerComposer(restoreFocus: false)
+    } else {
+      spatialOverlayView.clearDraftImmediate()
+    }
+    if resetTool && activeSpatialTool != .none {
+      activeSpatialTool = .none
+      onHudAction(.spatialToolChanged(.none))
+    }
+  }
+
+  // MARK: - Sketch-to-Steer & Visual Geofence Event Interception (Zero Guest Leak)
+
+  private func interceptSpatialEvent(_ event: NSEvent) -> Bool {
+    // 1. Inline directive composer active: handle Esc cancel, allow typing inside NSTextField,
+    //    and consume clicks outside the composer so dismissing never leaks a click into Guest macOS.
+    if isSteerComposerOpen {
+      if event.type == .keyDown {
+        if event.keyCode == 53 { // Escape
+          // Let NSTextField's field editor handle Escape first so CJK IME composition cancels cleanly
+          if let editor = steerTextField.currentEditor(), panel.firstResponder === editor {
+            return false
+          }
+          closeSteerComposer(restoreFocus: true)
+          return true
+        }
+        return false
+      }
+      if event.type == .leftMouseDown || event.type == .rightMouseDown || event.type == .scrollWheel {
+        let compPt = steerComposerContainer.convert(event.locationInWindow, from: nil)
+        if steerComposerContainer.bounds.contains(compPt) {
+          return false
+        }
+        if !hudBar.isHidden {
+          let hudPt = hudBar.convert(event.locationInWindow, from: nil)
+          if hudBar.bounds.contains(hudPt) {
+            return false
+          }
+        }
+        closeSteerComposer(restoreFocus: true)
+        return true
+      }
+      return false
+    }
+
+    // 2. Active rubber-band drag in progress
+    if var drag = spatialDragState {
+      switch event.type {
+      case .leftMouseDragged:
+        let cur = clampedSpatialPoint(from: event.locationInWindow)
+        drag.currentPt = cur
+        spatialDragState = drag
+        if let norm = normalizedRect(from: drag.startPt, to: cur, minPixels: 2.0) {
+          spatialOverlayView.updateDraftRect(norm, tool: drag.tool)
+        }
+        return true
+
+      case .leftMouseUp:
+        let endPt = clampedSpatialPoint(from: event.locationInWindow)
+        spatialDragState = nil
+        finishSpatialDrag(tool: drag.tool, startPt: drag.startPt, endPt: endPt, triggeredByOption: drag.triggeredByOption)
+        return true
+
+      case .rightMouseDown:
+        spatialDragState = nil
+        spatialOverlayView.clearDraftImmediate()
+        return true
+
+      case .keyDown where event.keyCode == 53: // Escape
+        cancelSpatialInteractionOnMain(resetTool: true)
+        refreshHudControls()
+        return true
+
+      default:
+        return false
+      }
+    }
+
+    // 3. Idle armed tool: Esc disarms cleanly
+    if activeSpatialTool != .none && event.type == .keyDown && event.keyCode == 53 {
+      applySpatialToolOnMain(.none, notify: true)
+      return true
+    }
+
+    // 4. Starting a new spatial rubber-band gesture on `.leftMouseDown`
+    guard event.type == .leftMouseDown else {
+      return false
+    }
+    let currentlyVisible = isDocked ? isDockVisible : (mode != .hidden)
+    guard currentlyVisible,
+          mode != .mini,
+          vmState == "running",
+          panel.alphaValue > 0.01,
+          !panel.ignoresMouseEvents
+    else {
+      return false
+    }
+    if !hudBar.isHidden {
+      let hudPt = hudBar.convert(event.locationInWindow, from: nil)
+      if hudBar.bounds.contains(hudPt) {
+        return false
+      }
+    }
+    let viewportPt = vmViewportContainer.convert(event.locationInWindow, from: nil)
+    guard vmViewportContainer.bounds.contains(viewportPt) else {
+      return false
+    }
+
+    let mods = event.modifierFlags.intersection([.option, .command, .control])
+    let optionShortcut = (!isHumanControl && mods == .option)
+    let effectiveTool: SpatialToolMode
+    if activeSpatialTool != .none {
+      effectiveTool = activeSpatialTool
+    } else if optionShortcut {
+      effectiveTool = .steer
+    } else {
+      return false
+    }
+
+    clearHoverBrakeOnMain(emitIfChanged: true)
+    let startPt = clampedSpatialPoint(from: event.locationInWindow)
+    spatialDragState = SpatialDragState(
+      tool: effectiveTool,
+      startPt: startPt,
+      currentPt: startPt,
+      triggeredByOption: optionShortcut && activeSpatialTool == .none
+    )
+    if let initialNorm = normalizedRect(from: startPt, to: startPt, minPixels: 4.0) {
+      spatialOverlayView.updateDraftRect(initialNorm, tool: effectiveTool)
+    }
+    return true
+  }
+
+  private func clampedSpatialPoint(from windowPoint: NSPoint) -> CGPoint {
+    let pt = spatialOverlayView.convert(windowPoint, from: nil)
+    let w = max(1.0, spatialOverlayView.bounds.width)
+    let h = max(1.0, spatialOverlayView.bounds.height)
+    return CGPoint(
+      x: min(w, max(0.0, pt.x)),
+      y: min(h, max(0.0, pt.y))
+    )
+  }
+
+  private func normalizedRect(from a: CGPoint, to b: CGPoint, minPixels: CGFloat) -> NormalizedOverlayRect? {
+    let w = spatialOverlayView.bounds.width
+    let h = spatialOverlayView.bounds.height
+    guard w >= 16, h >= 16 else { return nil }
+    var minX = min(a.x, b.x)
+    var minY = min(a.y, b.y)
+    var rw = abs(b.x - a.x)
+    var rh = abs(b.y - a.y)
+    if rw < minPixels {
+      let cx = (a.x + b.x) * 0.5
+      rw = min(w, minPixels)
+      minX = max(0.0, min(w - rw, cx - rw * 0.5))
+    }
+    if rh < minPixels {
+      let cy = (a.y + b.y) * 0.5
+      rh = min(h, minPixels)
+      minY = max(0.0, min(h - rh, cy - rh * 0.5))
+    }
+    let nw = max(0.001, min(1.0, Double(rw / w)))
+    let nh = max(0.001, min(1.0, Double(rh / h)))
+    let nx = max(0.0, min(1.0 - nw, Double(minX / w)))
+    let ny = max(0.0, min(1.0 - nh, Double(minY / h)))
+    return NormalizedOverlayRect(nx: nx, ny: ny, nw: nw, nh: nh)
+  }
+
+  private func finishSpatialDrag(
+    tool: SpatialToolMode,
+    startPt: CGPoint,
+    endPt: CGPoint,
+    triggeredByOption: Bool
+  ) {
+    let vw = spatialOverlayView.bounds.width
+    let vh = spatialOverlayView.bounds.height
+    guard vw >= 16, vh >= 16 else {
+      spatialOverlayView.clearDraftImmediate()
+      return
+    }
+
+    let rawW = abs(endPt.x - startPt.x)
+    let rawH = abs(endPt.y - startPt.y)
+
+    switch tool {
+    case .steer:
+      // Auto-expand click or tiny < 12×12pt drag into a crisp 48×48pt centered target box
+      let targetRect: CGRect
+      if rawW < 12.0 && rawH < 12.0 {
+        let cx = endPt.x
+        let cy = endPt.y
+        let side: CGFloat = 48.0
+        let x = max(0.0, min(vw - side, cx - side * 0.5))
+        let y = max(0.0, min(vh - side, cy - side * 0.5))
+        targetRect = CGRect(x: x, y: y, width: min(vw, side), height: min(vh, side))
+      } else {
+        let x = min(startPt.x, endPt.x)
+        let y = min(startPt.y, endPt.y)
+        let w = max(12.0, rawW)
+        let h = max(12.0, rawH)
+        let clampedX = max(0.0, min(vw - min(vw, w), x))
+        let clampedY = max(0.0, min(vh - min(vh, h), y))
+        targetRect = CGRect(x: clampedX, y: clampedY, width: min(vw, w), height: min(vh, h))
+      }
+      let nw = max(0.002, min(1.0, Double(targetRect.width / vw)))
+      let nh = max(0.002, min(1.0, Double(targetRect.height / vh)))
+      let nx = max(0.0, min(1.0 - nw, Double(targetRect.minX / vw)))
+      let ny = max(0.0, min(1.0 - nh, Double(targetRect.minY / vh)))
+      let norm = NormalizedOverlayRect(nx: nx, ny: ny, nw: nw, nh: nh)
+      spatialOverlayView.updateDraftRect(norm, tool: .steer)
+      openSteerComposer(for: norm, flippedRect: targetRect)
+
+    case .allowFence, .denyFence:
+      spatialOverlayView.clearDraftImmediate()
+      guard rawW >= 16.0, rawH >= 16.0 else {
+        return
+      }
+      guard let norm = normalizedRect(from: startPt, to: endPt, minPixels: 16.0) else {
+        return
+      }
+      let kind: SpatialFenceKind = (tool == .allowFence) ? .allow : .deny
+      onHudAction(.spatialFenceAdd(kind, norm))
+      if !triggeredByOption && activeSpatialTool != .none {
+        applySpatialToolOnMain(.none, notify: true)
+      }
+
+    case .none:
+      spatialOverlayView.clearDraftImmediate()
+    }
+  }
+
+  private func openSteerComposer(for normRect: NormalizedOverlayRect, flippedRect: CGRect) {
+    pendingSteerNormRect = normRect
+    let containerBounds = vmViewportContainer.bounds
+    let composerW: CGFloat = min(316.0, max(220.0, containerBounds.width - 24.0))
+    let composerH: CGFloat = 88.0
+    let margin: CGFloat = 10.0
+
+    // Convert flipped (top-left) anchor below/above target box -> AppKit bottom-left container frame
+    var flippedTop = flippedRect.maxY + 8.0
+    if flippedTop + composerH > containerBounds.height - margin {
+      flippedTop = max(margin, flippedRect.minY - composerH - 8.0)
+    }
+    let x = max(margin, min(containerBounds.width - composerW - margin, flippedRect.minX))
+    let cocoaY = max(margin, min(containerBounds.height - composerH - margin, containerBounds.height - (flippedTop + composerH)))
+
+    steerComposerContainer.frame = NSRect(x: round(x), y: round(cocoaY), width: round(composerW), height: composerH)
+    steerComposerHeader.frame = NSRect(x: 10, y: composerH - 22, width: composerW - 20, height: 15)
+    steerTextField.frame = NSRect(x: 10, y: 38, width: composerW - 20, height: 24)
+    steerCancelButton.frame = NSRect(x: composerW - 122, y: 8, width: 52, height: 24)
+    steerSendButton.frame = NSRect(x: composerW - 64, y: 8, width: 54, height: 24)
+
+    steerTextField.stringValue = ""
+    steerComposerContainer.isHidden = false
+    steerComposerContainer.alphaValue = 1.0
+
+    // Focus ONLY the host NSTextField — NEVER enable vmView.capturesSystemKeys!
+    vmView.capturesSystemKeys = false
+    panel.allowKey = true
+    panel.orderFrontRegardless()
+    panel.makeKey()
+    panel.makeFirstResponder(steerTextField)
+  }
+
+  private func submitSteerComposer() {
+    guard let rect = pendingSteerNormRect else {
+      closeSteerComposer(restoreFocus: true)
+      return
+    }
+    let cleaned = SpatialOverlayState.sanitizeSingleLine(steerTextField.stringValue)
+    guard !cleaned.isEmpty else {
+      NSSound.beep()
+      return
+    }
+    let bounded = cleaned.count <= SpatialOverlayState.maxInstructionChars
+      ? cleaned
+      : String(cleaned.prefix(SpatialOverlayState.maxInstructionChars))
+    onHudAction(.spatialDirective(rect, bounded))
+    closeSteerComposer(restoreFocus: true)
+    if activeSpatialTool != .none {
+      applySpatialToolOnMain(.none, notify: true)
+    }
+  }
+
+  private func closeSteerComposer(restoreFocus: Bool) {
+    pendingSteerNormRect = nil
+    steerTextField.stringValue = ""
+    steerComposerContainer.isHidden = true
+    steerComposerContainer.alphaValue = 0.0
+    spatialOverlayView.clearDraftImmediate()
+
+    if restoreFocus {
+      if isHumanControl {
+        vmView.capturesSystemKeys = true
+        panel.allowKey = true
+        panel.makeKey()
+        panel.makeFirstResponder(vmView)
+      } else {
+        vmView.capturesSystemKeys = false
+        panel.allowKey = (!isDocked && !humanControlManaged) ? true : false
+        panel.makeFirstResponder(nil)
+        panel.resignKey()
+      }
+    }
+  }
+
+  func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+    if control === steerTextField {
+      if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+        submitSteerComposer()
+        return true
+      }
+      if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+        closeSteerComposer(restoreFocus: true)
+        return true
+      }
+    }
+    return false
+  }
+
+  @objc private func handleSteerComposerSend() {
+    submitSteerComposer()
+  }
+
+  @objc private func handleSteerComposerCancel() {
+    closeSteerComposer(restoreFocus: true)
+  }
+
   // MARK: - Hover-Brake Safety Rail (Zero Focus Steal)
 
   private func handleViewportMouseEntered() {
@@ -748,6 +1226,9 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
           vmState == "running",
           !isHumanControl,
           !isSpotlightHold,
+          activeSpatialTool == .none,
+          spatialDragState == nil,
+          !isSteerComposerOpen,
           panel.alphaValue > 0.01,
           !panel.ignoresMouseEvents
     else {
@@ -833,23 +1314,31 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
       let targetFrame = NSRect(x: originX, y: originY, width: round(fullW), height: round(fullH))
       let visX = -originX
       let visY = (fullH - clip.height) + originY
-      overlayView.visibleViewportRect = NSRect(x: visX, y: visY, width: clip.width, height: clip.height)
+      let visRect = NSRect(x: visX, y: visY, width: clip.width, height: clip.height)
+      overlayView.visibleViewportRect = visRect
+      spatialOverlayView.visibleViewportRect = visRect
 
       if animated && vmView.frame.size == targetFrame.size {
         NSAnimationContext.runAnimationGroup { ctx in
           ctx.duration = Self.loupePanDuration
           ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
           vmView.animator().frame = targetFrame
+          spatialOverlayView.animator().frame = targetFrame
           overlayView.animator().frame = targetFrame
         }
       } else {
         vmView.frame = targetFrame
+        spatialOverlayView.frame = targetFrame
         overlayView.frame = targetFrame
       }
     } else {
       overlayView.visibleViewportRect = nil
+      spatialOverlayView.visibleViewportRect = nil
       if vmView.frame != clip {
         vmView.frame = clip
+      }
+      if spatialOverlayView.frame != clip {
+        spatialOverlayView.frame = clip
       }
       if overlayView.frame != clip {
         overlayView.frame = clip
@@ -870,6 +1359,9 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
           mode != .mini,
           vmState == "running",
           !isHumanControl,
+          activeSpatialTool == .none,
+          spatialDragState == nil,
+          !isSteerComposerOpen,
           panel.alphaValue > 0.01,
           !panel.ignoresMouseEvents
     else {
@@ -919,6 +1411,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
 
     if nextActive {
       self.isSpotlightHold = false
+      self.cancelSpatialInteractionOnMain(resetTool: true)
       self.clearHoverBrakeOnMain(emitIfChanged: true)
       self.overlayView.clearImmediate()
       self.viewportHudOverlay.clearAllImmediate()
@@ -1013,6 +1506,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
       self.vmState = nextState
       if nextState != "running" {
         self.isSpotlightHold = false
+        self.cancelSpatialInteractionOnMain(resetTool: true)
         self.clearHoverBrakeOnMain(emitIfChanged: true)
         self.overlayView.clearImmediate()
         self.viewportHudOverlay.clearAllImmediate()
@@ -1032,7 +1526,9 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
   func closePanel() {
     runOnMainSync {
       self.isSpotlightHold = false
+      self.cancelSpatialInteractionOnMain(resetTool: false)
       self.clearHoverBrakeOnMain(emitIfChanged: false)
+      self.spatialOverlayView.clearAllImmediate()
       self.overlayView.clearImmediate()
       self.viewportHudOverlay.clearAllImmediate()
       self.panel.orderOut(nil)
@@ -1091,6 +1587,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
     if visible {
       isDockVisible = true
       mode = .full
+      spatialOverlayView.setCompactMini(false)
       overlayView.setCompactMini(false)
       viewportHudOverlay.setCompactMini(false)
       if let rect = cocoaRect, panel.frame != rect {
@@ -1118,6 +1615,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
       isDockVisible = false
       mode = .hidden
       isSpotlightHold = false
+      cancelSpatialInteractionOnMain(resetTool: true)
       clearHoverBrakeOnMain(emitIfChanged: true)
       overlayView.clearImmediate()
       viewportHudOverlay.clearAllImmediate()
@@ -1162,6 +1660,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
       } else {
         mode = .full
         setBorderlessChrome(false, resizable: true)
+        spatialOverlayView.setCompactMini(false)
         overlayView.setCompactMini(false)
         viewportHudOverlay.setCompactMini(false)
         panel.allowKey = humanControlManaged ? isHumanControl : true
@@ -1189,8 +1688,10 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
         vmView.automaticallyReconfiguresDisplay = false
       }
       mode = .mini
+      cancelSpatialInteractionOnMain(resetTool: true)
       clearHoverBrakeOnMain(emitIfChanged: true)
       setBorderlessChrome(false, resizable: false)
+      spatialOverlayView.setCompactMini(true)
       overlayView.setCompactMini(true)
       viewportHudOverlay.setCompactMini(true)
       let screenFrame = (panel.screen ?? NSScreen.main)?.visibleFrame
@@ -1215,6 +1716,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
         // Invisible background parking: keeps VM display active & unthrottled without stealing clicks or focus
         mode = .hidden
         isSpotlightHold = false
+        cancelSpatialInteractionOnMain(resetTool: true)
         clearHoverBrakeOnMain(emitIfChanged: true)
         overlayView.clearImmediate()
         viewportHudOverlay.clearAllImmediate()
@@ -1293,6 +1795,46 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
         ? "打开隔离 macOS 控制台查看 \(pendingChangeCount) 处共享文件夹改动"
         : "打开隔离 macOS 控制台管理共享文件夹"
     )
+
+    // 2b. Standalone full-window compact Spatial Sketch-to-Steer & Visual Geofence buttons
+    let showSpatialHud = (!isDocked && mode == .full && vmState == "running")
+    steerToolButton.isHidden = !showSpatialHud
+    allowFenceButton.isHidden = !showSpatialHud
+    denyFenceButton.isHidden = !showSpatialHud
+    clearSpatialButton.isHidden = !(showSpatialHud && (spatialFenceCount > 0 || spatialDirectiveCount > 0))
+    if showSpatialHud {
+      steerToolButton.configure(
+        title: "🎯 指引",
+        style: activeSpatialTool == .steer ? .accentBlue : .neutral,
+        compact: false,
+        enabled: true,
+        tooltip: "框选目标区域并向 Agent 发送空间指引（或直接按住 ⌥ Option 拖拽）"
+      )
+      allowFenceButton.configure(
+        title: "🚧 绿区",
+        style: activeSpatialTool == .allowFence ? .accentEmerald : .neutral,
+        compact: false,
+        enabled: true,
+        tooltip: "在画面上划定允许 Agent 操作的绿色工作围栏"
+      )
+      denyFenceButton.configure(
+        title: "⛔ 红区",
+        style: activeSpatialTool == .denyFence ? .accentAmber : .neutral,
+        compact: false,
+        enabled: true,
+        tooltip: "在画面上划定 Agent 禁止触碰的红色禁触围栏"
+      )
+      if !clearSpatialButton.isHidden {
+        let total = spatialFenceCount + spatialDirectiveCount
+        clearSpatialButton.configure(
+          title: "✕ 清围栏(\(total))",
+          style: .muted,
+          compact: false,
+          enabled: true,
+          tooltip: "清除全部电子围栏与空间指引"
+        )
+      }
+    }
 
     // 3. Pause / Resume button
     let canTogglePause = (vmState == "running" || vmState == "paused")
@@ -1392,6 +1934,26 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
 
   @objc private func handleFolderClick() {
     onHudAction(.openStudio)
+  }
+
+  @objc private func handleSteerToolClick() {
+    let next: SpatialToolMode = (activeSpatialTool == .steer) ? .none : .steer
+    applySpatialToolOnMain(next, notify: true)
+  }
+
+  @objc private func handleAllowFenceToolClick() {
+    let next: SpatialToolMode = (activeSpatialTool == .allowFence) ? .none : .allowFence
+    applySpatialToolOnMain(next, notify: true)
+  }
+
+  @objc private func handleDenyFenceToolClick() {
+    let next: SpatialToolMode = (activeSpatialTool == .denyFence) ? .none : .denyFence
+    applySpatialToolOnMain(next, notify: true)
+  }
+
+  @objc private func handleClearSpatialClick() {
+    cancelSpatialInteractionOnMain(resetTool: true)
+    onHudAction(.spatialClearSpatial)
   }
 
   @objc private func handleRedockClick() {

@@ -6,7 +6,10 @@ Uses strictly `tempfile.TemporaryDirectory()` (never touches `~/.batonpass` or V
 from __future__ import annotations
 
 import base64
+import contextlib
 import errno
+import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -34,6 +37,10 @@ from batonpass_cua import (  # noqa: E402
     LiveStateSecurityError,
     MAX_LIVE_STATE_BYTES,
     Screenshot,
+    SpatialDirective,
+    SpatialDirectiveError,
+    SpatialFence,
+    SpatialFenceBlockedError,
     _exchange_over_socket,
     read_verified_live_state,
 )
@@ -869,6 +876,238 @@ class TestCuaClientProtocolAndCollaboration(unittest.TestCase):
         with self.assertRaises(HumanTakeoverError) as d4:
             c.click(420, 320)
         self.assertEqual(d4.exception.code, "HUMAN_TAKEOVER_ACTIVE")
+
+    def test_wave2_spatial_fences_directives_ack_and_demo_tour_handlers(self) -> None:
+        """Verifies Wave 2 SpatialFence/SpatialDirective helpers, exceptions, ack_directives, and demo tour."""
+        fence_allow = {
+            "id": "fence-allow-1",
+            "kind": "allow",
+            "rect": {"nx": 0.1, "ny": 0.1, "nw": 0.4, "nh": 0.4},
+            "pixelBounds": {"x": 144, "y": 90, "width": 576, "height": 360},
+            "label": "编辑区",
+            "createdAt": 1700000002000,
+        }
+        fence_deny = {
+            "id": "fence-deny-1",
+            "kind": "deny",
+            "rect": {"nx": 0.7, "ny": 0.7, "nw": 0.2, "nh": 0.2},
+            "label": "删除按钮禁区",
+            "createdAt": 1700000002100,
+        }
+        dir_pending = {
+            "id": "dir-1",
+            "rect": {"nx": 0.25, "ny": 0.25, "nw": 0.1, "nh": 0.1},
+            "pixelBounds": {"x": 360, "y": 225, "width": 144, "height": 90},
+            "instruction": "点这里的新建草稿按钮",
+            "controlsInBox": [
+                {"role": "AXButton", "label": "新建草稿", "bounds": {"x": 380, "y": 240, "width": 88, "height": 30}, "enabled": True}
+            ],
+            "status": "pending",
+            "createdAt": 1700000002200,
+            "privacyRedacted": False,
+        }
+        dir_acked = {
+            "id": "dir-0",
+            "rect": {"nx": 0.05, "ny": 0.05, "nw": 0.1, "nh": 0.1},
+            "instruction": "已完成指引",
+            "controlsInBox": [],
+            "status": "acknowledged",
+            "createdAt": 1700000001900,
+        }
+
+        seen_calls: list[tuple[str, dict]] = []
+        acked_ids: set[str] = set()
+
+        def spatial_transport(_ep: LiveHostEndpoint, payload: dict, _timeout: float) -> dict:
+            method = payload["method"]
+            params = payload.get("params") or {}
+            seen_calls.append((method, params))
+            if method == "vm.status":
+                dirs = [
+                    {**dir_pending, "status": "acknowledged" if "dir-1" in acked_ids else "pending"},
+                    dir_acked,
+                ]
+                return {
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "state": "running",
+                        "guestConnected": True,
+                        "guestPermissions": {"accessibility": True, "screenRecording": True},
+                        "sharedFolders": [],
+                        "floor": {"seatId": "vm_macos", "seatInstanceId": "vm-w2", "epoch": 8, "state": "Agent"},
+                        "spatialFences": [fence_allow, fence_deny],
+                        "activeDirectives": dirs,
+                    },
+                }
+            if method == "vm.observe":
+                for did in params.get("ackDirectiveIds") or []:
+                    acked_ids.add(did)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "seatId": "vm_macos",
+                        "seatInstanceId": "vm-w2",
+                        "epoch": 8,
+                        "state": "Agent",
+                        "spatialFences": [fence_allow, fence_deny],
+                        "activeDirectives": [{**dir_pending, "status": "acknowledged"}, dir_acked],
+                    },
+                }
+            if method == "vm.act":
+                for did in params.get("ackDirectiveIds") or []:
+                    acked_ids.add(did)
+                action = params["action"]
+                # First call without ack -> simulate HUMAN_DIRECTIVE_PENDING via VmActResult
+                if "dir-1" not in acked_ids:
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": payload["id"],
+                        "result": {
+                            "ok": False,
+                            "seatId": "vm_macos",
+                            "seatInstanceId": "vm-w2",
+                            "epoch": 8,
+                            "idempotencyKey": params["idempotencyKey"],
+                            "code": "HUMAN_DIRECTIVE_PENDING",
+                            "message": "1 pending human spatial directive requires acknowledgment",
+                            "directives": [dir_pending],
+                        },
+                    }
+                # Point inside red zone -> simulate SPATIAL_FENCE_BLOCKED via VmActResult
+                if action.get("kind") in ("click", "move") and float(action.get("x", 0)) >= 1000:
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": payload["id"],
+                        "result": {
+                            "ok": False,
+                            "seatId": "vm_macos",
+                            "seatInstanceId": "vm-w2",
+                            "epoch": 8,
+                            "idempotencyKey": params["idempotencyKey"],
+                            "code": "SPATIAL_FENCE_BLOCKED",
+                            "message": "目标点命中红区禁触围栏「删除按钮禁区」",
+                            "geofence": {
+                                "allowed": False,
+                                "blockedBy": "deny_fence",
+                                "fenceId": "fence-deny-1",
+                                "fenceKind": "deny",
+                                "fenceLabel": "删除按钮禁区",
+                                "reason": "目标点命中红区禁触围栏「删除按钮禁区」",
+                                "attemptedPoint": {"x": action["x"], "y": action["y"]},
+                            },
+                        },
+                    }
+                # Test JSON-RPC error path for SPATIAL_FENCE_BLOCKED too
+                if action.get("kind") == "drag":
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": payload["id"],
+                        "error": {
+                            "code": -32010,
+                            "message": "拖拽轨迹横穿红区禁触围栏",
+                            "data": {
+                                "errorCode": "SPATIAL_FENCE_BLOCKED",
+                                "geofence": {
+                                    "allowed": False,
+                                    "blockedBy": "deny_fence",
+                                    "fenceId": "fence-deny-1",
+                                    "fenceKind": "deny",
+                                    "fenceLabel": "删除按钮禁区",
+                                    "attemptedPoint": {"x": 1100, "y": 700},
+                                },
+                            },
+                        },
+                    }
+                return {
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "ok": True,
+                        "seatId": "vm_macos",
+                        "seatInstanceId": "vm-w2",
+                        "epoch": 8,
+                        "idempotencyKey": params["idempotencyKey"],
+                    },
+                }
+            raise AssertionError(f"Unexpected RPC {method}")
+
+        client = BatonPassCuaClient(socket_path="/tmp/mock.sock", token="tok-w2", transport=spatial_transport)
+
+        # 1. Read-only helpers: spatial_fences() & pending_directives()
+        fences = client.spatial_fences()
+        self.assertEqual(len(fences), 2)
+        self.assertIsInstance(fences[0], SpatialFence)
+        self.assertEqual(fences[0].kind, "allow")
+        self.assertEqual(fences[0].center_pixels(1440, 900), (432, 270))
+        self.assertEqual(fences[1].center_pixels(1440, 900), (1152, 720))
+
+        pending = client.pending_directives()
+        self.assertEqual(len(pending), 1)
+        self.assertIsInstance(pending[0], SpatialDirective)
+        self.assertEqual(pending[0].id, "dir-1")
+        self.assertEqual(pending[0].center_pixels(1440, 900), (432, 270))
+        self.assertEqual(pending[0].controls_in_box[0]["label"], "新建草稿")
+
+        # 2. Unacknowledged directive blocks vm.act with SpatialDirectiveError(.directives)
+        with self.assertRaises(SpatialDirectiveError) as dir_ctx:
+            client.move(400, 300)
+        self.assertEqual(dir_ctx.exception.code, "HUMAN_DIRECTIVE_PENDING")
+        self.assertEqual(len(dir_ctx.exception.directives), 1)
+        self.assertEqual(dir_ctx.exception.directives[0].instruction, "点这里的新建草稿按钮")
+
+        # 3. ack_directives calls vm.observe with want=[] & ackDirectiveIds=['dir-1'] (zero screenshot overhead)
+        client.ack_directives(["dir-1"])
+        obs_calls = [p for m, p in seen_calls if m == "vm.observe"]
+        self.assertEqual(obs_calls[-1]["want"], [])
+        self.assertEqual(obs_calls[-1]["ackDirectiveIds"], ["dir-1"])
+        self.assertEqual(client.pending_directives(), [])
+
+        # 4. Inline ack_directive_ids on act() forwards ackDirectiveIds cleanly
+        client.click(300, 200, ack_directive_ids=["dir-1"])
+        act_calls = [p for m, p in seen_calls if m == "vm.act"]
+        self.assertEqual(act_calls[-1]["ackDirectiveIds"], ["dir-1"])
+
+        # 5. SpatialFenceBlockedError from VmActResult & JSON-RPC error paths
+        with self.assertRaises(SpatialFenceBlockedError) as fence_ctx:
+            client.click(1100, 700)
+        self.assertEqual(fence_ctx.exception.code, "SPATIAL_FENCE_BLOCKED")
+        self.assertEqual(fence_ctx.exception.blocked_by, "deny_fence")
+        self.assertEqual(fence_ctx.exception.fence_id, "fence-deny-1")
+        self.assertEqual(fence_ctx.exception.fence_label, "删除按钮禁区")
+        self.assertEqual(fence_ctx.exception.attempted_point, {"x": 1100.0, "y": 700.0})
+
+        with self.assertRaises(SpatialFenceBlockedError) as drag_ctx:
+            client.drag(200, 200, 1200, 800)
+        self.assertEqual(drag_ctx.exception.fence_id, "fence-deny-1")
+
+        # 6. Interactive tour demo helper handles SpatialDirectiveError (acks + steers to center) & SpatialFenceBlockedError (bypasses)
+        demo_path = SDK_ROOT / "examples" / "demo_visual_cua.py"
+        spec = importlib.util.spec_from_file_location("demo_visual_cua_testmod", demo_path)
+        assert spec and spec.loader
+        demo_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(demo_mod)
+
+        acked_ids.clear()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            ok_dir = demo_mod._safe_step(client, "路径点1", lambda: client.move(400, 300), disp_w=1440, disp_h=900)
+            ok_blocked = demo_mod._safe_step(client, "路径点红区", lambda: client.move(1150, 720), disp_w=1440, disp_h=900)
+        out_text = buf.getvalue()
+        self.assertTrue(ok_dir)
+        self.assertFalse(ok_blocked)
+        self.assertIn("dir-1", acked_ids)
+        self.assertIn("新建草稿", out_text)
+        self.assertIn("(432, 270)", out_text)
+        self.assertIn("删除按钮禁区", out_text)
+        # Verify demo steered cyan cursor directly to directive center (432, 270)
+        moved_coords = [
+            (p["action"]["x"], p["action"]["y"])
+            for m, p in seen_calls
+            if m == "vm.act" and p["action"]["kind"] == "move"
+        ]
+        self.assertIn((432.0, 270.0), moved_coords)
 
 
 if __name__ == "__main__":

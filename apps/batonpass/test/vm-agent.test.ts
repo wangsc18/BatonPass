@@ -19,11 +19,14 @@ import {
   formatVmActionSubtitle,
   normalizeOverlayCoord,
   normalizeOverlayRect,
+  normalizeSpatialRect,
   sanitizeFolderChangesForAgent,
   sanitizeOverlayText,
+  sanitizeSpatialText,
   toSanitizedSharedFolderViews,
   VmAgentController,
   type VmAgentOverlayPayload,
+  type VmSpatialOverlayPayload,
 } from '../src/main/vm-agent-controller.js';
 import { parseVmHostNdjsonLine, resolveVmBinaryPaths } from '../src/main/vm-studio-state.js';
 
@@ -37,6 +40,7 @@ function makeTestHarness(opts?: {
   ghostPreviewMs?: number;
   callGuest?: (method: string, params: Record<string, unknown>, timeoutMs: number) => Promise<Record<string, unknown>>;
   onOverlayEvent?: (payload: VmAgentOverlayPayload) => void;
+  onSpatialStateChange?: (payload: VmSpatialOverlayPayload) => void;
 }) {
   let vmState: VmLifecycleState = opts?.initialVmState ?? 'stopped';
   const folders: SharedFolderGrant[] = [
@@ -145,6 +149,7 @@ function makeTestHarness(opts?: {
       holdsResolved.push(tx);
     },
     ...(opts?.onOverlayEvent ? { onOverlayEvent: opts.onOverlayEvent } : {}),
+    ...(opts?.onSpatialStateChange ? { onSpatialStateChange: opts.onSpatialStateChange } : {}),
   });
 
   return {
@@ -1885,4 +1890,424 @@ test('Stage A native macOS click gate: probe -> ALLOW/HOLD spotlight -> approve/
   const raceClickRes = await raceClickP;
   assert.equal(raceClickRes.ok, true);
   assert.equal(raceActDispatches, 1);
+});
+
+test('Wave 2 Visual Geofence enforces deterministic pre-VSOCK blocking, drag crossing, anti-TOCTOU, and flashBlocked (#225)', async () => {
+  // 1. Pure helpers: normalizeSpatialRect & sanitizeSpatialText
+  const edge = normalizeSpatialRect({ nx: 0.50005, ny: 0.50005, nw: 0.49995, nh: 0.49995 });
+  assert.ok(edge && edge.nx + edge.nw <= 1 && edge.ny + edge.nh <= 1);
+  assert.equal(normalizeSpatialRect({ nx: -0.1, ny: 0, nw: 0.2, nh: 0.2 }), null);
+  assert.equal(normalizeSpatialRect({ nx: 0.8, ny: 0, nw: 0.3, nh: 0.2 }), null);
+  const longClean = sanitizeSpatialText(
+    '请点击提交按钮不要泄露 Bearer secret_tok_999999 ' + 'a'.repeat(220),
+    200,
+  );
+  assert.ok(longClean.length <= 200);
+  assert.ok(!longClean.includes('secret_tok_999999'));
+  assert.ok(longClean.includes('[REDACTED]'));
+
+  // 2. Live geofence enforcement: 0 bytes into AF_VSOCK on block
+  const spatialEvents: VmSpatialOverlayPayload[] = [];
+  const overlayEvents: VmAgentOverlayPayload[] = [];
+  let guestCalls = 0;
+  const h = makeTestHarness({
+    initialVmState: 'running',
+    ghostPreviewMs: 0,
+    onSpatialStateChange: (p) => spatialEvents.push(p),
+    onOverlayEvent: (p) => overlayEvents.push(p),
+    callGuest: async (method) => {
+      guestCalls += 1;
+      if (method === 'guest.probe_point') return { found: false };
+      return { ok: true };
+    },
+  });
+  h.controller.onVmStartedFresh();
+  h.controller.handleGuestAgentEvent({
+    connected: true,
+    permissions: { accessibility: true, screenRecording: true },
+    displaySize: { width: 1440, height: 900, scale: 2 },
+  });
+  const ep = h.controller.getFloorSnapshot().epoch;
+
+  // Add red deny fence on right half [0.5, 0.0, 0.5, 1.0] (x in [720, 1440])
+  const red = h.controller.addSpatialFence('deny', { nx: 0.5, ny: 0.0, nw: 0.5, nh: 1.0 }, '财务禁区');
+  assert.equal(red.kind, 'deny');
+  assert.equal(red.label, '财务禁区');
+  assert.deepEqual(red.pixelBounds, { x: 720, y: 0, width: 720, height: 900 });
+  assert.equal(h.controller.getSpatialSummary().fenceCount, 1);
+
+  // Click inside red zone -> SPATIAL_FENCE_BLOCKED, flashBlocked emitted, 0 guest calls!
+  spatialEvents.length = 0;
+  overlayEvents.length = 0;
+  const blockedClick = await h.controller.vmAct('agent-main', {
+    epoch: ep,
+    idempotencyKey: 'geo-red-click',
+    action: { kind: 'click', x: 1000, y: 450 },
+  });
+  assert.equal(blockedClick.ok, false);
+  assert.equal(blockedClick.code, 'SPATIAL_FENCE_BLOCKED');
+  assert.equal(blockedClick.geofence?.blockedBy, 'deny_fence');
+  assert.equal(blockedClick.geofence?.fenceId, red.id);
+  assert.equal(guestCalls, 0, 'Blocked click MUST send 0 bytes into AF_VSOCK');
+  const flashEv = spatialEvents.find((e) => Boolean(e.flashBlocked));
+  assert.ok(flashEv?.flashBlocked, 'Blocked click must push flashBlocked ripple');
+  assert.ok(Math.abs(flashEv!.flashBlocked!.nx - 1000 / 1440) < 0.01);
+  assert.ok(overlayEvents.some((e) => e.badge?.includes('电子围栏拦截')));
+
+  // Drag crossing red zone (from x=200 to x=1200) -> Liang-Barsky hard block, 0 guest calls!
+  const blockedDrag = await h.controller.vmAct('agent-main', {
+    epoch: ep,
+    idempotencyKey: 'geo-red-drag',
+    action: { kind: 'drag', fromX: 200, fromY: 450, toX: 1200, toY: 450 },
+  });
+  assert.equal(blockedDrag.ok, false);
+  assert.equal(blockedDrag.code, 'SPATIAL_FENCE_BLOCKED');
+  assert.equal(blockedDrag.geofence?.blockedBy, 'deny_fence');
+  assert.equal(guestCalls, 0);
+
+  // Add green allow fence covering left+center [0.0, 0.0, 0.75, 1.0] (overlapping red on [0.5, 0.75])
+  h.controller.addSpatialFence('allow', { nx: 0.0, ny: 0.0, nw: 0.75, nh: 1.0 }, '工作区');
+
+  // Overlap point x=900 (inside green AND red) -> RED WINS!
+  const overlapBlocked = await h.controller.vmAct('agent-main', {
+    epoch: ep,
+    idempotencyKey: 'geo-overlap-red-wins',
+    action: { kind: 'click', x: 900, y: 300 },
+  });
+  assert.equal(overlapBlocked.ok, false);
+  assert.equal(overlapBlocked.code, 'SPATIAL_FENCE_BLOCKED');
+  assert.equal(overlapBlocked.geofence?.blockedBy, 'deny_fence');
+  assert.equal(guestCalls, 0);
+
+  // Click strictly inside green & outside red (x=300, y=300) -> ALLOWED!
+  const allowedClick = await h.controller.vmAct('agent-main', {
+    epoch: ep,
+    idempotencyKey: 'geo-green-ok',
+    action: { kind: 'click', x: 300, y: 300 },
+  });
+  assert.equal(allowedClick.ok, true);
+  assert.ok(guestCalls > 0);
+
+  // Non-pointer action (type) bypasses spatial coordinate fence
+  const typeOk = await h.controller.vmAct('agent-main', {
+    epoch: ep,
+    idempotencyKey: 'geo-type-ok',
+    action: { kind: 'type', text: 'hello' },
+  });
+  assert.equal(typeOk.ok, true);
+
+  // Cap at <= 8 fences
+  for (let i = 0; i < 10; i++) {
+    h.controller.addSpatialFence('allow', { nx: 0.05, ny: 0.05, nw: 0.2, nh: 0.2 }, `zone-${i}`);
+  }
+  assert.equal(h.controller.getSpatialFences().length, 8);
+
+  // Clear spatial state -> previously blocked x=1000 succeeds
+  h.controller.clearSpatialState();
+  assert.equal(h.controller.getSpatialFences().length, 0);
+  const afterClear = await h.controller.vmAct('agent-main', {
+    epoch: ep,
+    idempotencyKey: 'geo-after-clear',
+    action: { kind: 'click', x: 1000, y: 450 },
+  });
+  assert.equal(afterClear.ok, true);
+
+  // 3. Anti-TOCTOU: red fence drawn DURING 200ms ghost preview still blocks before guest.act!
+  let actDispatches = 0;
+  const toctouH = makeTestHarness({
+    initialVmState: 'running',
+    ghostPreviewMs: 60,
+    callGuest: async (method) => {
+      if (method === 'guest.probe_point') return { found: false };
+      if (method === 'guest.act') actDispatches += 1;
+      return { ok: true };
+    },
+  });
+  toctouH.controller.onVmStartedFresh();
+  toctouH.controller.handleGuestAgentEvent({
+    connected: true,
+    permissions: { accessibility: true, screenRecording: true },
+    displaySize: { width: 1440, height: 900, scale: 2 },
+  });
+  const toctouP = toctouH.controller.vmAct('agent-main', {
+    epoch: toctouH.controller.getFloorSnapshot().epoch,
+    idempotencyKey: 'geo-toctou-1',
+    action: { kind: 'click', x: 1080, y: 450 },
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  toctouH.controller.addSpatialFence('deny', { nx: 0.5, ny: 0.0, nw: 0.5, nh: 1.0 }, '紧急红区');
+  const toctouRes = await toctouP;
+  assert.equal(toctouRes.ok, false);
+  assert.equal(toctouRes.code, 'SPATIAL_FENCE_BLOCKED');
+  assert.equal(actDispatches, 0, 'Red fence drawn mid-preview MUST block before guest.act');
+});
+
+test('Wave 2 Sketch-to-Steer directives probe region safely, blind Human state, enforce ackDirectiveIds, and block MCP writes (#225)', async () => {
+  let observeCalls = 0;
+  let probeRegionCalls = 0;
+  let actCalls = 0;
+  let releaseRegionProbe: (() => void) | null = null;
+  let legacyProbeRegion = false;
+
+  const h = makeTestHarness({
+    initialVmState: 'running',
+    ghostPreviewMs: 0,
+    callGuest: async (method) => {
+      if (method === 'guest.observe') {
+        observeCalls += 1;
+        return {
+          displaySize: { width: 1440, height: 900, scale: 2 },
+          apps: [{ name: 'Safari', pid: 400, active: true, hidden: false }],
+        };
+      }
+      if (method === 'guest.probe_region') {
+        probeRegionCalls += 1;
+        if (legacyProbeRegion) {
+          throw new Error('Unknown method: guest.probe_region');
+        }
+        if (releaseRegionProbe) {
+          await new Promise<void>((r) => {
+            releaseRegionProbe = r;
+          });
+        }
+        return {
+          controls: [
+            {
+              role: 'AXButton',
+              label: '提交报价',
+              title: '提交报价',
+              bounds: { x: 150, y: 190, width: 120, height: 36 },
+              enabled: true,
+            },
+            {
+              role: 'AXSecureTextField',
+              label: 'Password',
+              title: 'super-secret-password-val',
+              bounds: { x: 150, y: 240, width: 200, height: 30 },
+              enabled: true,
+            },
+          ],
+          privacyRedacted: false,
+        };
+      }
+      if (method === 'guest.probe_point') return { found: false };
+      if (method === 'guest.act') {
+        actCalls += 1;
+        return { ok: true };
+      }
+      return { ok: true };
+    },
+  });
+  h.controller.onVmStartedFresh();
+  h.controller.handleGuestAgentEvent({
+    connected: true,
+    permissions: { accessibility: true, screenRecording: true },
+    displaySize: { width: 1440, height: 900, scale: 2 },
+  });
+  const ep = h.controller.getFloorSnapshot().epoch;
+
+  // 1. Add directive in Agent state -> probes region, redacts password control & inline token
+  const dir = await h.controller.addSpatialDirective(
+    { nx: 0.1, ny: 0.2, nw: 0.2, nh: 0.2 },
+    '先点这个提交按钮 password=hunter2',
+  );
+  assert.equal(probeRegionCalls, 1);
+  assert.equal(dir.status, 'pending');
+  assert.ok(!dir.instruction.includes('hunter2'));
+  assert.equal(dir.controlsInBox.length, 2);
+  assert.equal(dir.controlsInBox[0]?.label, '提交报价');
+  assert.equal(dir.controlsInBox[1]?.label, undefined, 'AXSecureTextField label must be stripped');
+  assert.equal(dir.controlsInBox[1]?.title, undefined, 'AXSecureTextField title must be stripped');
+  assert.equal(dir.privacyRedacted, true);
+
+  // vmStatus exposes read-only activeDirectives
+  const st = await h.controller.vmStatus('agent-main');
+  assert.equal(st.activeDirectives?.length, 1);
+  assert.equal(st.activeDirectives?.[0]?.id, dir.id);
+
+  // vmAct blocked with HUMAN_DIRECTIVE_PENDING (0 guest.act calls)
+  const blockedByDir = await h.controller.vmAct('agent-main', {
+    epoch: ep,
+    idempotencyKey: 'dir-block-1',
+    action: { kind: 'click', x: 200, y: 200 },
+  });
+  assert.equal(blockedByDir.ok, false);
+  assert.equal(blockedByDir.code, 'HUMAN_DIRECTIVE_PENDING');
+  assert.equal(blockedByDir.directives?.[0]?.id, dir.id);
+  assert.equal(actCalls, 0);
+
+  // Ack-only vmObserve({ want: [], ackDirectiveIds: [dir.id] }) skips guest.observe!
+  const ackObs = await h.controller.vmObserve('agent-main', {
+    want: [],
+    ackDirectiveIds: [dir.id],
+  });
+  assert.equal(observeCalls, 0, 'Ack-only observe with want: [] must NOT call guest.observe');
+  assert.equal(ackObs.activeDirectives?.[0]?.status, 'acknowledged');
+
+  // Now vmAct succeeds!
+  const afterAckAct = await h.controller.vmAct('agent-main', {
+    epoch: ep,
+    idempotencyKey: 'dir-after-ack-1',
+    action: { kind: 'click', x: 200, y: 200 },
+  });
+  assert.equal(afterAckAct.ok, true);
+  assert.equal(actCalls, 1);
+
+  // Inline ackDirectiveIds on vmAct acknowledges and dispatches in one round-trip
+  const dir2 = await h.controller.addSpatialDirective(
+    { nx: 0.2, ny: 0.2, nw: 0.2, nh: 0.2 },
+    '接着点击确认',
+  );
+  const inlineAckAct = await h.controller.vmAct('agent-main', {
+    epoch: ep,
+    idempotencyKey: 'dir-inline-ack-2',
+    ackDirectiveIds: [dir2.id],
+    action: { kind: 'click', x: 320, y: 240 },
+  });
+  assert.equal(inlineAckAct.ok, true);
+  assert.equal(actCalls, 2);
+
+  // 2. Legacy Guest Agent without guest.probe_region degrades cleanly to empty controlsInBox
+  legacyProbeRegion = true;
+  const legacyDir = await h.controller.addSpatialDirective(
+    { nx: 0.3, ny: 0.3, nw: 0.15, nh: 0.15 },
+    '旧版 Guest 优雅降级',
+  );
+  assert.deepEqual(legacyDir.controlsInBox, []);
+  legacyProbeRegion = false;
+
+  // 3. Mid-flight guest.probe_region aborted when Human takes over -> controls discarded!
+  releaseRegionProbe = () => {};
+  const raceDirP = h.controller.addSpatialDirective(
+    { nx: 0.1, ny: 0.1, nw: 0.2, nh: 0.2 },
+    '并发接管期间的指引',
+  );
+  await new Promise((r) => setImmediate(r));
+  h.controller.beginHumanTakeover();
+  releaseRegionProbe?.();
+  releaseRegionProbe = null;
+  const raceDir = await raceDirP;
+  assert.deepEqual(
+    raceDir.controlsInBox,
+    [],
+    'Controls probed across Human takeover MUST be discarded',
+  );
+
+  // 4. Adding directive WHILE Human holds control MUST NEVER invoke guest.probe_region, and vmStatus hides directives
+  const probeCountBeforeHuman = probeRegionCalls;
+  const humanDir = await h.controller.addSpatialDirective(
+    { nx: 0.4, ny: 0.4, nw: 0.2, nh: 0.2 },
+    '人类态画的指引',
+  );
+  assert.equal(probeRegionCalls, probeCountBeforeHuman, 'MUST NEVER call guest.probe_region in Human state');
+  assert.deepEqual(humanDir.controlsInBox, []);
+  const stHuman = await h.controller.vmStatus('agent-main');
+  assert.deepEqual(stHuman.activeDirectives, [], 'activeDirectives must be privacy-blinded during Human state');
+
+  // 5. End-to-end MCP IPC wiring: ackDirectiveIds allowed & ZERO spatial write MCP methods exposed!
+  h.controller.onVmStartedFresh();
+  h.controller.handleGuestAgentEvent({
+    connected: true,
+    permissions: { accessibility: true, screenRecording: true },
+    displaySize: { width: 1440, height: 900, scale: 2 },
+  });
+  const ipcDir = await h.controller.addSpatialDirective(
+    { nx: 0.1, ny: 0.1, nw: 0.2, nh: 0.2 },
+    'MCP 端到端确认测试',
+  );
+  const backend: BatonPassBackend = {
+    seatList: async () => ({ seats: [] }),
+    seatOpen: async () => { throw new Error('unused'); },
+    seatClose: async () => { throw new Error('unused'); },
+    observe: async () => { throw new Error('unused'); },
+    act: async () => { throw new Error('unused'); },
+    floorStatus: async () => { throw new Error('unused'); },
+    floorWait: async () => { throw new Error('unused'); },
+    floorAckDelta: async () => { throw new Error('unused'); },
+    outboxList: async (p) => ({ transactions: h.controller.listOutbox(p) }),
+    outboxGet: async (p, a) => ({ transaction: h.controller.getOutbox(a.txId, p) }),
+    vmStatus: (p) => h.controller.vmStatus(p),
+    vmObserve: (p, a) => h.controller.vmObserve(p, a),
+    vmAct: (p, a) => h.controller.vmAct(p, a),
+    vmExec: (p, a) => h.controller.vmExec(p, a),
+    vmFloorAckDelta: (p, a) => h.controller.vmFloorAckDelta(p, a),
+  };
+  const server = new BatonPassIpcServer({
+    socketPath: path.join(os.tmpdir(), 'unused-in-memory-spatial-ipc.sock'),
+    backend,
+  });
+  const token = server.issuePrincipalToken('agent-main');
+  const client = new BatonPassIpcClient({
+    socketPath: '/in-memory/spatial-ipc.sock',
+    token,
+    createConnection: () => {
+      let buf = '';
+      const stream = new Duplex({
+        read() {},
+        write(chunk, _enc, cb) {
+          buf += Buffer.from(chunk).toString('utf8');
+          const nl = buf.indexOf('\n');
+          if (nl !== -1) {
+            const raw = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            const req = JSON.parse(raw) as BatonPassIpcRequest;
+            void server.processRequest(req).then((resp) => {
+              stream.push(JSON.stringify(resp) + '\n');
+              stream.push(null);
+            });
+          }
+          cb();
+        },
+      });
+      queueMicrotask(() => stream.emit('connect'));
+      return stream;
+    },
+  });
+
+  const ipcObs = (await client.call('vm.observe', {
+    want: [],
+    ackDirectiveIds: [ipcDir.id],
+  })) as { activeDirectives?: Array<{ id: string; status: string }> };
+  assert.equal(ipcObs.activeDirectives?.[0]?.status, 'acknowledged');
+
+  for (const forbidden of [
+    'vm.set_spatial_tool',
+    'vm.set_spatial_state',
+    'vm.add_fence',
+    'vm.clear_fences',
+    'vm.add_directive',
+    'guest.probe_region',
+  ]) {
+    await assert.rejects(
+      () => client.call(forbidden, {}),
+      (err: unknown) => (err as { errorCode?: string }).errorCode === 'METHOD_NOT_ALLOWED',
+    );
+  }
+
+  // 6. Structural UI & host-wiring checks (zero innerHTML, 4 Glass toolbar buttons, vm-manager RPCs)
+  const glassHtml = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.html'), 'utf8');
+  const glassJs = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.js'), 'utf8');
+  const glassPreload = fs.readFileSync(
+    path.join(appRoot, 'src', 'main', 'preload', 'glass-preload.cts'),
+    'utf8',
+  );
+  const vmMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'vm-manager.ts'), 'utf8');
+
+  assert.match(glassHtml, /id="btn-macos-spatial-steer"/);
+  assert.match(glassHtml, /id="btn-macos-spatial-allow"/);
+  assert.match(glassHtml, /id="btn-macos-spatial-deny"/);
+  assert.match(glassHtml, /id="btn-macos-spatial-clear"/);
+  assert.match(glassJs, /spatial_tool_steer/);
+  assert.match(glassJs, /spatial_tool_allow/);
+  assert.match(glassJs, /spatial_tool_deny/);
+  assert.match(glassJs, /spatial_clear/);
+  assert.ok(!/innerHTML/i.test(glassJs));
+  assert.match(glassPreload, /'spatial_tool_steer'/);
+  assert.match(glassPreload, /'spatial_clear'/);
+  assert.match(vmMgrSrc, /'vm\.set_spatial_state'/);
+  assert.match(vmMgrSrc, /'vm\.set_spatial_tool'/);
+  assert.match(vmMgrSrc, /ev\.action === 'spatial_directive'/);
+  assert.match(vmMgrSrc, /ev\.action === 'spatial_fence_add'/);
+  assert.match(vmMgrSrc, /ev\.action === 'spatial_clear_spatial'/);
+  assert.match(vmMgrSrc, /ev\.action === 'spatial_tool_changed'/);
 });

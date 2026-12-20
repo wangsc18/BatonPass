@@ -634,3 +634,111 @@ test('Wave 1: guest.probe_point, focused/textSnapshot, Hover-Brake, Spotlight, G
     assert.notEqual(res.status, 0, `Expected invalid Wave 1 overlay payload rejected: ${JSON.stringify(bad)}`);
   }
 });
+
+test('Wave 2: guest.probe_region, SpatialOverlayView geofences/directives, Option-drag Sketch-to-Steer, and check-spatial (#225)', { skip: !isDarwinArm64 }, () => {
+  const overlaySrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'AgentOverlayView.swift'), 'utf8');
+  const glassSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'GlassPanel.swift'), 'utf8');
+  const runnerSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'VmRunner.swift'), 'utf8');
+  const vsockSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'VsockBridge.swift'), 'utf8');
+  const guestScreenSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-guest-agent', 'ScreenAndAx.swift'), 'utf8');
+  const guestMainSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-guest-agent', 'main.swift'), 'utf8');
+
+  // 1. Guest Agent: guest.probe_region allowlist, bounded traversal, center fallback, strict password/sensitive-app redaction
+  assert.match(vsockSrc, /"guest\.probe_region"/);
+  assert.match(guestMainSrc, /case\s+"guest\.probe_region":/);
+  assert.match(guestScreenSrc, /static func handleProbeRegion/);
+  assert.match(guestScreenSrc, /maxRegionVisitedNodes\s*=\s*250/);
+  assert.match(guestScreenSrc, /maxRegionControls\s*=\s*24/);
+  assert.match(guestScreenSrc, /nodeRect\.intersects\(targetRect\)/);
+  assert.match(guestScreenSrc, /let centerSensitiveApp\s*=\s*isSensitiveAppContext/);
+
+  // 2. Host SpatialOverlayView: green allow fence (#10b981), red 45-degree hatched deny fence (#ef4444),
+  //    purple steer directive (#a855f7), 1.8s blocked shield flash, hitTest -> nil
+  assert.match(overlaySrc, /class SpatialOverlayView:\s*NSView/);
+  assert.match(overlaySrc, /#10b981/);
+  assert.match(overlaySrc, /#ef4444/);
+  assert.match(overlaySrc, /#a855f7/);
+  assert.match(overlaySrc, /🚧 允许工作区/);
+  assert.match(overlaySrc, /⛔ 禁触区/);
+  assert.match(overlaySrc, /🎯 人类指引：/);
+  assert.match(overlaySrc, /⛔ 电子围栏拦截/);
+  assert.match(overlaySrc, /makeDiagonalHatchLayer/);
+  assert.match(overlaySrc, /flashFadeDurationSeconds:\s*TimeInterval\s*=\s*1\.8/);
+
+  // 3. GlassPanel Sketch-to-Steer interaction, Option+Drag shortcut, inline composer without capturesSystemKeys, UDS RPCs
+  assert.match(glassSrc, /onInterceptSpatialEvent/);
+  assert.match(glassSrc, /let optionShortcut\s*=\s*\(!isHumanControl && mods == \.option\)/);
+  assert.match(glassSrc, /if rawW < 12\.0 && rawH < 12\.0/);
+  assert.match(glassSrc, /let side:\s*CGFloat\s*=\s*48\.0/);
+  assert.match(glassSrc, /guard rawW >= 16\.0,\s*rawH >= 16\.0/);
+  assert.match(glassSrc, /vmView\.capturesSystemKeys\s*=\s*false/);
+  assert.match(glassSrc, /panel\.makeFirstResponder\(steerTextField\)/);
+  assert.match(glassSrc, /min\(1\.0 - nw,\s*Double\(minX \/ w\)\)/);
+  assert.match(glassSrc, /if isHumanControl \{\s*vmView\.capturesSystemKeys = true/);
+  assert.match(glassSrc, /panel\.resignKey\(\)/);
+  assert.match(runnerSrc, /case\s+"vm\.set_spatial_state":/);
+  assert.match(runnerSrc, /case\s+"vm\.set_spatial_tool":/);
+  assert.match(runnerSrc, /"action":\s*"spatial_directive"/);
+  assert.match(runnerSrc, /"action":\s*"spatial_fence_add"/);
+  assert.match(runnerSrc, /"action":\s*"spatial_clear_spatial"/);
+  assert.match(runnerSrc, /"action":\s*"spatial_tool_changed"/);
+
+  // 4. Real compiled binary validation for SpatialOverlayState via `check-spatial`
+  const validSpatial = JSON.stringify({
+    fences: [
+      { id: 'f-allow-1', kind: 'allow', rect: { nx: 0.1, ny: 0.1, nw: 0.6, nh: 0.7 }, label: '编辑区' },
+      { id: 'f-deny-1', kind: 'deny', rect: { nx: 0.75, ny: 0.05, nw: 0.2, nh: 0.3 }, label: '删除菜单' },
+    ],
+    directives: [
+      {
+        id: 'd-1',
+        rect: { nx: 0.3, ny: 0.4, nw: 0.15, nh: 0.1 },
+        instruction: '点击这个按钮\n并保存',
+        status: 'pending',
+      },
+      {
+        id: 'd-2',
+        rect: { nx: 0.5, ny: 0.5, nw: 0.1, nh: 0.08 },
+        instruction: '已确认指引',
+        status: 'acknowledged',
+      },
+    ],
+    flashBlocked: { nx: 0.82, ny: 0.15, reason: '命中红区：删除菜单' },
+  });
+  const okRes = spawnSync(vmhostBin, ['check-spatial', validSpatial], { encoding: 'utf8' });
+  assert.equal(okRes.status, 0, `Expected valid spatial payload accepted: ${okRes.stdout} ${okRes.stderr}`);
+  const okJson = JSON.parse(okRes.stdout.trim());
+  assert.equal(okJson.ok, true);
+  assert.equal(okJson.fenceCount, 2);
+  assert.equal(okJson.directiveCount, 2);
+  assert.equal(okJson.hasFlashBlocked, true);
+  assert.equal(okJson.firstFenceKind, 'allow');
+  assert.equal(okJson.firstDirectiveInstruction, '点击这个按钮 并保存');
+  assert.equal(okJson.flashBlocked.reason, '命中红区：删除菜单');
+
+  // Empty state clears cleanly
+  const emptyRes = spawnSync(vmhostBin, ['check-spatial', JSON.stringify({ fences: [], directives: [] })], { encoding: 'utf8' });
+  assert.equal(emptyRes.status, 0);
+  const emptyJson = JSON.parse(emptyRes.stdout.trim());
+  assert.equal(emptyJson.fenceCount, 0);
+  assert.equal(emptyJson.directiveCount, 0);
+
+  // Reject malformed SpatialOverlayState payloads strictly
+  const invalidSpatialPayloads = [
+    { fences: Array.from({ length: 9 }, (_, i) => ({ id: `f-${i}`, kind: 'allow', rect: { nx: 0.1, ny: 0.1, nw: 0.1, nh: 0.1 } })) }, // > 8 fences
+    { directives: Array.from({ length: 7 }, (_, i) => ({ id: `d-${i}`, rect: { nx: 0.1, ny: 0.1, nw: 0.1, nh: 0.1 }, instruction: 'ok' })) }, // > 6 directives
+    { fences: [{ id: 'f1', kind: 'invalid', rect: { nx: 0.1, ny: 0.1, nw: 0.1, nh: 0.1 } }] }, // invalid fence kind
+    { fences: [{ id: 'f1', kind: 'allow', rect: { nx: 0.8, ny: 0.1, nw: 0.3, nh: 0.1 } }] }, // nx + nw > 1
+    { fences: [{ id: 'f1', kind: 'deny', rect: { nx: 0.1, ny: 0.1, nw: 0, nh: 0.1 } }] }, // nw == 0
+    { fences: [{ id: 'f1', kind: 'deny', rect: { nx: 0.1, ny: 0.1, nw: 0.2, nh: 0.2 }, label: 'x'.repeat(61) }] }, // label > 60 chars
+    { directives: [{ id: 'd1', rect: { nx: 0.1, ny: 0.1, nw: 0.2, nh: 0.2 }, instruction: '   ' }] }, // empty instruction
+    { directives: [{ id: 'd1', rect: { nx: 0.1, ny: 0.1, nw: 0.2, nh: 0.2 }, instruction: 'a'.repeat(201) }] }, // instruction > 200 chars
+    { directives: [{ id: 'd1', rect: { nx: 0.1, ny: 0.1, nw: 0.2, nh: 0.2 }, instruction: 'go', status: 'done' }] }, // bad directive status
+    { flashBlocked: { nx: 1.2, ny: 0.5 } }, // flash nx > 1
+    { flashBlocked: { nx: 0.5, ny: 0.5, reason: 'r'.repeat(121) } }, // flash reason > 120 chars
+  ];
+  for (const bad of invalidSpatialPayloads) {
+    const res = spawnSync(vmhostBin, ['check-spatial', JSON.stringify(bad)], { encoding: 'utf8' });
+    assert.notEqual(res.status, 0, `Expected invalid spatial payload rejected: ${JSON.stringify(bad)}`);
+  }
+});

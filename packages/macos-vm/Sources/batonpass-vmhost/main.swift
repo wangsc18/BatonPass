@@ -509,6 +509,7 @@ func printUsage() {
     batonpass-vmhost run --vm-dir <dir> --control-sock <udsPath> [--window-mode full|mini|hidden] [--tools-dir <dir>]
     batonpass-vmhost check-folder <path>
     batonpass-vmhost check-overlay <json>
+    batonpass-vmhost check-spatial <json>
   """
   fputs(text + "\n", stderr)
 }
@@ -575,6 +576,42 @@ do {
       }
       if let tr = parsedUpdate.targetRect {
         resp["targetRect"] = ["nx": tr.nx, "ny": tr.ny, "nw": tr.nw, "nh": tr.nh]
+      }
+      JsonEmitter.shared.emit(resp)
+      exit(0)
+    case .invalid(let errMsg):
+      JsonEmitter.shared.emit(["ok": false, "error": errMsg])
+      exit(1)
+    }
+
+  case "check-spatial":
+    guard let rawJson = parsed.positional.first, rawJson.utf8.count <= 65_536,
+          let data = rawJson.data(using: .utf8),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    else {
+      JsonEmitter.shared.emit(["ok": false, "error": "check-spatial requires a valid JSON object argument (<= 64 KiB)"])
+      exit(1)
+    }
+    switch SpatialOverlayState.parse(from: obj) {
+    case .valid(let state):
+      var resp: [String: Any] = [
+        "ok": true,
+        "fenceCount": state.fences.count,
+        "directiveCount": state.directives.count,
+        "hasFlashBlocked": state.flashBlocked != nil,
+      ]
+      if let firstFence = state.fences.first {
+        resp["firstFenceKind"] = firstFence.kind.rawValue
+        if let lbl = firstFence.label { resp["firstFenceLabel"] = lbl }
+      }
+      if let firstDir = state.directives.first {
+        resp["firstDirectiveStatus"] = firstDir.status.rawValue
+        resp["firstDirectiveInstruction"] = firstDir.instruction
+      }
+      if let flash = state.flashBlocked {
+        var f: [String: Any] = ["nx": flash.nx, "ny": flash.ny]
+        if let r = flash.reason { f["reason"] = r }
+        resp["flashBlocked"] = f
       }
       JsonEmitter.shared.emit(resp)
       exit(0)

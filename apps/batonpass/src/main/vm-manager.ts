@@ -38,7 +38,11 @@ import type {
   GlassVmUiActionKind,
   VmAgentBridge,
 } from './seat-manager.js';
-import { VmAgentController, type VmAgentOverlayPayload } from './vm-agent-controller.js';
+import {
+  VmAgentController,
+  type VmAgentOverlayPayload,
+  type VmSpatialOverlayPayload,
+} from './vm-agent-controller.js';
 import { VmCommitCardHost } from './vm-commit-card.js';
 import {
   buildVmConfigOptions,
@@ -69,6 +73,7 @@ import {
   type VmDockFramePayload,
   type VmPresetKey,
   type VmSelectedConfig,
+  type VmSpatialToolKind,
 } from './vm-studio-state.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -207,6 +212,7 @@ export class VmManager {
   private vmHumanTakeover = false;
   private vmHoverBrake = false;
   private vmMiniLoupe = false;
+  private vmSpatialTool: VmSpatialToolKind = 'none';
   private vmHandoffNotice: string | null = null;
   private vmHandoffNoticeTimer: ReturnType<typeof setTimeout> | null = null;
   private vmTakeoverOpBusy = false;
@@ -217,6 +223,8 @@ export class VmManager {
   private lastSentDockKey: string | null = null;
   private overlaySyncInFlight = false;
   private pendingOverlayPayload: VmAgentOverlayPayload | null = null;
+  private spatialSyncInFlight = false;
+  private pendingSpatialPayload: VmSpatialOverlayPayload | null = null;
   private progress: VmProgressInfo | null = null;
   private errorMessage: string | null = null;
 
@@ -279,6 +287,9 @@ export class VmManager {
       },
       onOverlayEvent: (payload) => {
         this.enqueueAgentOverlay(payload);
+      },
+      onSpatialStateChange: (payload) => {
+        this.enqueueSpatialState(payload);
       },
       onStateChange: () => {
         if (!this.shuttingDown) {
@@ -378,6 +389,7 @@ export class VmManager {
     const activeFolderCount = this.folderStore.list().filter((g) => g.enabled).length;
     const guest = this.agentController.getGuestState();
     const floor = this.agentController.getFloorSnapshot();
+    const spatial = this.agentController.getSpatialSummary();
     return {
       state: this.state,
       installed: disk.installed,
@@ -386,6 +398,10 @@ export class VmManager {
       humanTakeover: this.vmHumanTakeover,
       hoverBrake: this.agentController.isHoverBrakeActive(),
       miniLoupe: this.vmMiniLoupe,
+      spatialTool: this.vmSpatialTool,
+      spatialFenceCount: spatial.fenceCount,
+      spatialDirectiveCount: spatial.directiveCount,
+      pendingDirectiveCount: spatial.pendingDirectiveCount,
       vmHostPid: this.vmProc?.pid ?? null,
       floorState: floor.state,
       floorEpoch: floor.epoch,
@@ -1094,6 +1110,7 @@ export class VmManager {
           if (ev.windowMode) this.windowMode = ev.windowMode;
           if (typeof ev.miniLoupe === 'boolean') this.vmMiniLoupe = ev.miniLoupe;
           this.vmHoverBrake = false;
+          this.vmSpatialTool = 'none';
           this.errorMessage = null;
           this.agentController.onVmStartedFresh();
           this.emitStateUpdate();
@@ -1140,6 +1157,48 @@ export class VmManager {
           } else if (ev.action === 'hover_brake') {
             // Hover soft-brake when human pointer enters/leaves VM glass without clicking (#211)
             this.handleHoverBrakeEvent(ev.active);
+          } else if (ev.action === 'spatial_directive') {
+            // Sketch-to-Steer spatial directive drawn by human on host glass (#225 Wave 2)
+            this.vmSpatialTool = 'none';
+            void this.agentController
+              .addSpatialDirective(ev.rect, ev.instruction)
+              .then(() => {
+                this.setVmHandoffNotice(
+                  '🎯 已发送空间指引给 Agent — Agent 下一步将优先响应你的圈选批注',
+                );
+                this.emitStateUpdate();
+              })
+              .catch((err) => {
+                console.error(
+                  '[batonpass:vm] addSpatialDirective failed:',
+                  err instanceof Error ? err.message : err,
+                );
+              });
+          } else if (ev.action === 'spatial_fence_add') {
+            // Visual Geofence drawn by human on host glass (#225 Wave 2)
+            try {
+              this.agentController.addSpatialFence(ev.kind, ev.rect, ev.label);
+              this.setVmHandoffNotice(
+                ev.kind === 'deny'
+                  ? '⛔ 已添加红色禁触围栏（AF_VSOCK 发送前物理阻断）'
+                  : '🚧 已添加绿色允许工作区（Agent 指针限定于绿区内）',
+              );
+              this.emitStateUpdate();
+            } catch (err) {
+              console.error(
+                '[batonpass:vm] addSpatialFence failed:',
+                err instanceof Error ? err.message : err,
+              );
+            }
+          } else if (ev.action === 'spatial_clear_spatial') {
+            this.vmSpatialTool = 'none';
+            this.agentController.clearSpatialState();
+            void this.setVmSpatialTool('none');
+            this.setVmHandoffNotice('已清除所有电子围栏与空间指引');
+            this.emitStateUpdate();
+          } else if (ev.action === 'spatial_tool_changed') {
+            this.vmSpatialTool = ev.tool;
+            this.emitStateUpdate();
           }
         } else if (ev.event === 'state') {
           const prevState = this.state;
@@ -1148,6 +1207,7 @@ export class VmManager {
           if (typeof ev.miniLoupe === 'boolean') this.vmMiniLoupe = ev.miniLoupe;
           if (ev.state === 'paused') {
             this.vmHoverBrake = false;
+            this.vmSpatialTool = 'none';
             this.agentController.onVmPaused('vm_paused');
           } else if (ev.state === 'running' && prevState === 'paused') {
             // Preserve privacy-blinded Human floor if human froze & resumed without clicking Handoff (#191/#192 #1)
@@ -1161,6 +1221,7 @@ export class VmManager {
           } else if (ev.state === 'stopped' || ev.state === 'suspended' || ev.state === 'error') {
             this.vmHoverBrake = false;
             this.vmMiniLoupe = false;
+            this.vmSpatialTool = 'none';
             this.agentController.onVmStopped(`vm_${ev.state}`);
           }
           this.emitStateUpdate();
@@ -1169,6 +1230,7 @@ export class VmManager {
           this.state = 'error';
           this.vmHoverBrake = false;
           this.vmMiniLoupe = false;
+          this.vmSpatialTool = 'none';
           this.agentController.onVmStopped('vm_error');
           this.emitStateUpdate();
         }
@@ -1186,10 +1248,12 @@ export class VmManager {
       this.vmHumanTakeover = false;
       this.vmHoverBrake = false;
       this.vmMiniLoupe = false;
+      this.vmSpatialTool = 'none';
       this.setVmHandoffNotice(null);
       this.lastSentDockKey = null;
       this.pendingDockPayload = null;
       this.pendingOverlayPayload = null;
+      this.pendingSpatialPayload = null;
       this.cleanupControlSockDir();
       if (!this.shuttingDown && code !== 0 && code !== null && this.state !== 'error') {
         this.errorMessage = stderrTail.trim() || `batonpass-vmhost 异常退出 (code=${code})`;
@@ -1328,6 +1392,7 @@ export class VmManager {
     await this.sendVmRpc('vm.pause');
     this.state = 'paused';
     this.vmHoverBrake = false;
+    this.vmSpatialTool = 'none';
     this.agentController.onVmPaused('vm_paused');
     this.emitStateUpdate();
     return this.buildStudioPayload();
@@ -1356,6 +1421,7 @@ export class VmManager {
       await this.setVmHumanControlRpc(false);
     }
     this.vmHoverBrake = false;
+    this.vmSpatialTool = 'none';
     this.setVmHandoffNotice(null);
     this.agentController.onVmStopped('vm_suspending');
     this.state = 'suspending';
@@ -1370,6 +1436,7 @@ export class VmManager {
       await this.setVmHumanControlRpc(false);
     }
     this.vmHoverBrake = false;
+    this.vmSpatialTool = 'none';
     this.setVmHandoffNotice(null);
     this.agentController.onVmStopped('vm_stopping');
     await this.sendVmRpc('vm.stop', { force }, 15_000);
@@ -1436,16 +1503,22 @@ export class VmManager {
     if (this.vmHumanTakeover && (ctx.activeSurface !== 'macos' || ctx.displayMode !== 'full')) {
       this.vmHumanTakeover = false;
       this.vmHoverBrake = false;
+      this.vmSpatialTool = 'none';
       this.agentController.pauseHumanOnSurfaceSwitch();
       void this.setVmHumanControlRpc(false);
       this.emitStateUpdate();
     } else if (
       (ctx.activeSurface !== 'macos' || ctx.displayMode !== 'full') &&
-      this.agentController.isHoverBrakeActive()
+      (this.agentController.isHoverBrakeActive() || this.vmSpatialTool !== 'none')
     ) {
-      // Clear hover soft-brake if user switched away from docked macOS tab or entered mini/hidden (#218)
-      this.vmHoverBrake = false;
-      this.agentController.setHoverBrake(false);
+      // Clear hover soft-brake & exit spatial draw mode if user switched away from docked macOS tab or entered mini/hidden (#218/#225)
+      if (this.agentController.isHoverBrakeActive()) {
+        this.vmHoverBrake = false;
+        this.agentController.setHoverBrake(false);
+      }
+      if (this.vmSpatialTool !== 'none') {
+        void this.setVmSpatialTool('none');
+      }
     }
 
     // Main glass entered 'mini' while on 🖥 macOS tab -> hand off to native 380x240 VM PiP HUD
@@ -1623,6 +1696,67 @@ export class VmManager {
   }
 
   /**
+   * Coalesced single-flight `vm.set_spatial_state` publisher to `batonpass-vmhost` (#225 Wave 2).
+   * Preserves transient `flashBlocked` pulses across coalescing and degrades cleanly on older binaries.
+   */
+  private enqueueSpatialState(payload: VmSpatialOverlayPayload): void {
+    if (!this.vmProc || this.shuttingDown) return;
+    if (this.state !== 'running' && this.state !== 'paused') return;
+    const prevPending = this.pendingSpatialPayload;
+    this.pendingSpatialPayload =
+      prevPending?.flashBlocked && !payload.flashBlocked
+        ? { ...payload, flashBlocked: prevPending.flashBlocked }
+        : payload;
+    if (!this.spatialSyncInFlight) {
+      void this.flushSpatialStateLoop();
+    }
+  }
+
+  private async flushSpatialStateLoop(): Promise<void> {
+    if (this.spatialSyncInFlight) return;
+    this.spatialSyncInFlight = true;
+    try {
+      while (this.pendingSpatialPayload) {
+        const next = this.pendingSpatialPayload;
+        this.pendingSpatialPayload = null;
+        if (!this.vmProc || this.shuttingDown) break;
+        try {
+          await this.sendVmRpc(
+            'vm.set_spatial_state',
+            next as unknown as Record<string, unknown>,
+            2_500,
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          // Older batonpass-vmhost binaries without vm.set_spatial_state fail gracefully
+          if (/unknown method|method not found|unsupported/i.test(msg)) {
+            this.pendingSpatialPayload = null;
+            break;
+          }
+          const queued = this.pendingSpatialPayload as VmSpatialOverlayPayload | null;
+          if (!queued) break;
+        }
+      }
+    } finally {
+      this.spatialSyncInFlight = false;
+    }
+  }
+
+  /** Switches host glass spatial drawing tool (`none` | `steer` | `allowFence` | `denyFence`, human-only, 0 MCP exposure). */
+  private async setVmSpatialTool(tool: VmSpatialToolKind): Promise<void> {
+    this.vmSpatialTool = tool;
+    this.emitStateUpdate();
+    if (!this.vmProc || (this.state !== 'running' && this.state !== 'paused')) {
+      return;
+    }
+    try {
+      await this.sendVmRpc('vm.set_spatial_tool', { tool }, 2_500);
+    } catch {
+      // Older batonpass-vmhost builds without vm.set_spatial_tool fail gracefully
+    }
+  }
+
+  /**
    * Synchronously handles direct click/wheel takeover through the glass on `VZVirtualMachineView` (#199).
    * Swift's `NonActivatingVmPanel` already enabled `isHumanControl` + cleared overlay + passed first input through;
    * here we synchronously revoke Agent FloorArbiter lease, cancel all pending HOLDs, update Glass border to `○ YOU`,
@@ -1633,6 +1767,7 @@ export class VmManager {
       Boolean(active) &&
       !this.vmHumanTakeover &&
       !this.vmTakeoverOpBusy &&
+      this.vmSpatialTool === 'none' &&
       this.state === 'running' &&
       !this.agentController.hasActiveHold();
     this.vmHoverBrake = next;
@@ -1647,6 +1782,7 @@ export class VmManager {
     const wasHuman = this.vmHumanTakeover;
     this.setVmHandoffNotice(null);
     this.vmHoverBrake = false;
+    this.vmSpatialTool = 'none';
     this.vmHumanTakeover = true;
     // Always bump epoch via beginHumanTakeover when transitioning from !wasHuman (e.g. interrupting in-flight handoffVm, #202 #1)
     if (!wasHuman || this.agentController.getFloorSnapshot().state !== 'Human') {
@@ -1700,10 +1836,12 @@ export class VmManager {
     try {
       this.setVmHandoffNotice(null);
       this.vmHoverBrake = false;
+      this.vmSpatialTool = 'none';
       this.vmHumanTakeover = true;
       // Synchronously revoke Agent observe/act lease, cancel pending VM Commit Card HOLDs & clear overlay (#181/#199/#211)
       this.agentController.beginHumanTakeover();
       this.emitStateUpdate();
+      await this.setVmSpatialTool('none');
       await this.setVmHumanControlRpc(true);
       await this.ensureRwTakeoverBaselines();
     } finally {
@@ -1820,6 +1958,21 @@ export class VmManager {
           break;
         case 'handoff':
           await this.handoffVm();
+          break;
+        case 'spatial_tool_steer':
+          await this.setVmSpatialTool(this.vmSpatialTool === 'steer' ? 'none' : 'steer');
+          break;
+        case 'spatial_tool_allow':
+          await this.setVmSpatialTool(this.vmSpatialTool === 'allowFence' ? 'none' : 'allowFence');
+          break;
+        case 'spatial_tool_deny':
+          await this.setVmSpatialTool(this.vmSpatialTool === 'denyFence' ? 'none' : 'denyFence');
+          break;
+        case 'spatial_clear':
+          this.agentController.clearSpatialState();
+          await this.setVmSpatialTool('none');
+          this.setVmHandoffNotice('已清除所有电子围栏与空间指引');
+          this.emitStateUpdate();
           break;
       }
     } catch (err) {
@@ -2402,6 +2555,8 @@ export class VmManager {
     this.vmHumanTakeover = false;
     this.vmHoverBrake = false;
     this.vmMiniLoupe = false;
+    this.vmSpatialTool = 'none';
+    this.pendingSpatialPayload = null;
     this.setVmHandoffNotice(null);
     this.agentController.onVmStopped('shutdown');
     this.commitCardHost.destroy();

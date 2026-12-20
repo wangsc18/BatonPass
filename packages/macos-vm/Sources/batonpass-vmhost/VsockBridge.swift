@@ -28,6 +28,7 @@ final class VsockBridge: NSObject, VZVirtioSocketListenerDelegate {
     "guest.permissions",
     "guest.observe",
     "guest.probe_point",
+    "guest.probe_region",
     "guest.act",
     "guest.exec",
     "guest.set_clipboard",

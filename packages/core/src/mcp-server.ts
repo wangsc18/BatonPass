@@ -213,10 +213,13 @@ const VmStatusParamsSchema = z.object({}).strict();
 
 const VmObserveChannelSchema = z.enum(['screenshot', 'windows', 'ax', 'apps', 'focused']);
 
+const VmAckDirectiveIdsSchema = z.array(NoNulString(1, 80)).max(16);
+
 const VmObserveParamsSchema = z
   .object({
-    want: z.array(VmObserveChannelSchema).max(5).optional(),
+    want: z.array(VmObserveChannelSchema).min(0).max(5).optional(),
     maxWidth: z.number().int().min(320).max(1920).optional(),
+    ackDirectiveIds: VmAckDirectiveIdsSchema.optional(),
   })
   .strict();
 
@@ -298,6 +301,7 @@ const VmActParamsSchema = z
     epoch: z.number().int().min(1),
     idempotencyKey: z.string().min(1).max(128),
     action: VmActActionSchema,
+    ackDirectiveIds: VmAckDirectiveIdsSchema.optional(),
   })
   .strict();
 
@@ -1025,10 +1029,11 @@ export function createBatonPassMcpServer(client: BatonPassIpcClient): McpServer 
 
   server.tool(
     'vm.observe',
-    'Observe the isolated macOS VM (screenshot, windows, apps, Accessibility tree, and/or focused semantic text snapshot; privacy-blinded while human holds control; password fields redacted).',
+    'Observe the isolated macOS VM (screenshot, windows, apps, Accessibility tree, focused semantic text snapshot, and read-only human spatial fences/directives; privacy-blinded while human holds control; password fields redacted).',
     {
-      want: z.array(VmObserveChannelSchema).max(5).optional(),
+      want: z.array(VmObserveChannelSchema).min(0).max(5).optional(),
       maxWidth: z.number().int().min(320).max(1920).optional(),
+      ackDirectiveIds: VmAckDirectiveIdsSchema.optional(),
     },
     async (args) => {
       const res = await client.call('vm.observe', args, { timeoutMs: 45_000 });
@@ -1038,12 +1043,13 @@ export function createBatonPassMcpServer(client: BatonPassIpcClient): McpServer 
 
   server.tool(
     'vm.act',
-    'Perform an idempotent GUI action inside the isolated macOS VM (requires active Agent lease, current epoch, and acknowledged VmHumanDelta; high-risk clicks pause for Spotlight Commit Card approval).',
+    'Perform an idempotent GUI action inside the isolated macOS VM (requires active Agent lease, current epoch, and acknowledged VmHumanDelta; enforces human-drawn visual geofences and pending spatial directives; high-risk clicks pause for Spotlight Commit Card approval).',
     {
       seatInstanceId: z.string().min(1).max(128).optional(),
       epoch: z.number().int().min(1),
       idempotencyKey: z.string().min(1).max(128),
       action: VmActActionSchema,
+      ackDirectiveIds: VmAckDirectiveIdsSchema.optional(),
     },
     async (args) => {
       const res = await client.call('vm.act', args, { timeoutMs: 180_000 });

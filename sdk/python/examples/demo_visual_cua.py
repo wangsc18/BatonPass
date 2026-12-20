@@ -7,7 +7,10 @@ Demonstrates:
 3. Capturing a clean CUA screenshot (never polluted by the host's cyan cursor overlay).
 4. Driving smooth visible host-overlay cursor trajectories + read-only observations & shell command.
 5. With `--interactive-tour`: experiencing instant through-the-glass human takeover
-   (`HumanTakeoverError` -> silent `wait_until_ready()` -> `HumanDelta` -> seamless resume).
+   (`HumanTakeoverError` -> silent `wait_until_ready()` -> `HumanDelta` -> seamless resume),
+   glass-layer Sketch-to-Steer spatial directives (`SpatialDirectiveError` -> print human instruction &
+   boxed AX controls -> `ack_directives` -> steer cursor to boxed center), and Visual Geofence
+   enforcement (`SpatialFenceBlockedError` -> print fence details & safely bypass to next waypoint).
 
 Usage:
     python3 sdk/python/examples/demo_visual_cua.py
@@ -33,6 +36,9 @@ from batonpass_cua import (  # noqa: E402
     GuestPermissionError,
     HostUnavailableError,
     HumanTakeoverError,
+    SpatialDirective,
+    SpatialDirectiveError,
+    SpatialFenceBlockedError,
 )
 
 
@@ -59,12 +65,65 @@ def _wait_ready_verbose(client: BatonPassCuaClient, *, label: str = "等待虚�
         print(f"  [handoff] 人类已交还控制权 (epoch={delta.epoch}, v{delta.delta_version}): {delta.summary}")
         if delta.changed_apps:
             print(f"            应用变化: {', '.join(delta.changed_apps)}")
+        if delta.pinned_human_edits:
+            print(f"            人类关键改动: {' ; '.join(delta.pinned_human_edits[:4])}")
         if delta.total_folder_changed_count > 0:
             print(f"            共享目录改动: {delta.total_folder_changed_count} 处")
 
 
-def _safe_step(client: BatonPassCuaClient, description: str, fn) -> bool:
-    """Runs one CUA step; if human clicks through the glass mid-step, waits & resumes cleanly."""
+def _format_control_brief(ctrl: dict) -> str:
+    role = str(ctrl.get("role") or "AXElement")
+    label = ctrl.get("label") or ctrl.get("title") or ""
+    return f"{role}({label})" if label else role
+
+
+def _handle_spatial_directives(
+    client: BatonPassCuaClient,
+    directives: tuple[SpatialDirective, ...] | list[SpatialDirective],
+    disp_w: int,
+    disp_h: int,
+) -> None:
+    """Prints human Sketch-to-Steer directives & boxed AX controls, acknowledges them, and steers cursor to center."""
+    if not directives:
+        return
+    ids_to_ack: list[str] = []
+    for d in directives:
+        ids_to_ack.append(d.id)
+        cx, cy = d.center_pixels(disp_w, disp_h)
+        print(f"\n  🎯 收到人类空间指引 [{d.id}] -> 目标中心 ({cx}, {cy})：{d.instruction}")
+        if d.controls_in_box:
+            preview = ", ".join(_format_control_brief(c) for c in d.controls_in_box[:6])
+            extra = f" (+{len(d.controls_in_box) - 6} 项)" if len(d.controls_in_box) > 6 else ""
+            print(f"            框内 AX 控件 ({len(d.controls_in_box)}): {preview}{extra}")
+        else:
+            print("            框内 AX 控件: (无可见控件或已隐私脱敏)")
+
+    client.ack_directives(ids_to_ack)
+    target = directives[-1]
+    tx, ty = target.center_pixels(disp_w, disp_h)
+    print(f"  ▶ 已确认指引并平滑引导青色光标至圈选中心 ({tx}, {ty})")
+    try:
+        client.move(tx, ty)
+    except SpatialFenceBlockedError as fence_exc:
+        print(
+            f"  ⛔ 圈选中心 ({tx}, {ty}) 命中电子围栏"
+            f"（{fence_exc.fence_label or fence_exc.fence_kind or fence_exc.blocked_by}）：{fence_exc} — 安全绕开"
+        )
+    except HumanTakeoverError as takeover_exc:
+        print(f"\n  ✋ 引导光标途中检测到人类接管（{takeover_exc.code or takeover_exc.floor_state}）— 静默等待交还…")
+        _wait_ready_verbose(client, label="等待人类点击【交还】")
+
+
+def _safe_step(
+    client: BatonPassCuaClient,
+    description: str,
+    fn,
+    *,
+    disp_w: int = 1440,
+    disp_h: int = 900,
+) -> bool:
+    """Runs one CUA step; handles human takeover, Sketch-to-Steer directives, and Visual Geofence blocks cleanly."""
+    directive_hops = 0
     while True:
         try:
             fn()
@@ -73,6 +132,18 @@ def _safe_step(client: BatonPassCuaClient, description: str, fn) -> bool:
             print(f"\n  ✋ 检测到人类接管（{exc.code or exc.floor_state}）— 立即暂停「{description}」并静默等待交还…")
             _wait_ready_verbose(client, label="等待人类点击【交还】")
             print(f"  ▶ 继续执行：{description}")
+        except SpatialDirectiveError as exc:
+            directive_hops += 1
+            directives = exc.directives or tuple(client.pending_directives())
+            _handle_spatial_directives(client, directives, disp_w, disp_h)
+            if directive_hops >= 4:
+                return True
+        except SpatialFenceBlockedError as exc:
+            fence_tag = exc.fence_label or exc.fence_kind or exc.blocked_by or "geofence"
+            pt = exc.attempted_point
+            pt_str = f" @ ({round(pt['x'])}, {round(pt['y'])})" if pt else ""
+            print(f"  ⛔ 电子围栏拦截「{description}」[{fence_tag}{pt_str}]: {exc} — 安全跳过此路径点")
+            return False
 
 
 def run_demo(args: argparse.Namespace) -> int:
@@ -141,16 +212,23 @@ def run_demo(args: argparse.Namespace) -> int:
 
     rounds = args.rounds if args.interactive_tour else 1
     if args.interactive_tour:
-        print("\n✨ 交互式穿玻璃接管演示已开启（共 %d 轮）！" % rounds)
-        print("   👉 随时在宿主机直接点击虚拟 macOS 画面，青色光标会立刻消失、边框变琥珀色 ○ YOU；")
-        print("   👉 操作完点顶栏【交还】后，本脚本会自动收到 HumanDelta 并无缝续跑。\n")
+        print("\n✨ 交互式玻璃层协同演示已开启（共 %d 轮）！" % rounds)
+        print("   👉 [接管] 随时直接点击虚拟 macOS 画面，青色光标立刻消失、边框变琥珀色 ○ YOU；点【交还】后自动续跑；")
+        print("   👉 [指引] 按住 Option (⌥) + 拖拽/点击画面（或点顶栏 🎯 指引）画框输入批注，脚本会自动读取框内控件并转向；")
+        print("   👉 [围栏] 点顶栏 🚧 绿区 / ⛔ 红区 画电子围栏，路径点触碰围栏时将被宿主物理拦截并安全绕开。\n")
 
     for r in range(1, rounds + 1):
         for idx, (x, y) in enumerate(waypoints, start=1):
             label = f"第 {r}/{rounds} 轮 · 平滑移动光标至 ({x}, {y}) [{idx}/{len(waypoints)}]"
             print(f"  [act] {label}")
             try:
-                _safe_step(client, label, lambda tx=x, ty=y: client.move(tx, ty))
+                _safe_step(
+                    client,
+                    label,
+                    lambda tx=x, ty=y: client.move(tx, ty),
+                    disp_w=disp_w,
+                    disp_h=disp_h,
+                )
             except GuestPermissionError as exc:
                 print(f"  [warn] 指针动作跳过（缺少辅助功能权限）: {exc}")
                 return 0

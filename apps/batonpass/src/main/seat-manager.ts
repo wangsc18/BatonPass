@@ -113,6 +113,10 @@ export interface GlassVmDisplaySnapshot {
   humanTakeover: boolean;
   hoverBrake?: boolean;
   miniLoupe?: boolean;
+  spatialTool?: 'none' | 'steer' | 'allowFence' | 'denyFence';
+  spatialFenceCount?: number;
+  spatialDirectiveCount?: number;
+  pendingDirectiveCount?: number;
   vmHostPid?: number | null;
   floorState?: 'Agent' | 'TakingOver' | 'Human' | 'Reconciling' | 'Paused';
   floorEpoch?: number;
@@ -144,7 +148,11 @@ export type GlassVmUiActionKind =
   | 'detach_vm'
   | 'redock_vm'
   | 'takeover'
-  | 'handoff';
+  | 'handoff'
+  | 'spatial_tool_steer'
+  | 'spatial_tool_allow'
+  | 'spatial_tool_deny'
+  | 'spatial_clear';
 
 /**
  * Narrow capability interface exposing ONLY the 5 formal MCP VM tools (plus read-only outbox lookup)
@@ -185,6 +193,10 @@ const VALID_GLASS_VM_UI_ACTIONS = new Set<GlassVmUiActionKind>([
   'redock_vm',
   'takeover',
   'handoff',
+  'spatial_tool_steer',
+  'spatial_tool_allow',
+  'spatial_tool_deny',
+  'spatial_clear',
 ]);
 
 export interface SeatManagerOptions {

@@ -7,7 +7,8 @@
 - **零配置自动发现 + 安全校验对齐**：与 `@batonpass/core` 同等严格校验 `~/.batonpass/live.json`（`0o700` 目录、`O_NOFOLLOW`、`0o600` 属主文件、`<= 64 KiB`、`AF_UNIX` socket `S_ISSOCK` 校验、错误消息与 `repr()` 永不泄露 bearer token），支持 `BatonPass.app` 重启后自动重连。
 - **宿主机青色轨迹可视化，零污染 CUA 截屏**：`click`/`move`/`drag`/`type_text`/`exec_command` 自动在宿主机穿透层绘制 60fps 青色光标与进展卡片，而 `screenshot()` 抓到的虚拟 macOS 画面始终 100% 干净。
 - **3 行代码实现优雅人机协作**：人类随时直接点击虚拟 macOS 画面（穿玻璃接管）或点【接管】时，SDK 抛出 `HumanTakeoverError`；调用 `wait_until_ready(auto_ack_delta=True)` 即可静默等待，交还后自动确认 `vm.floor.ack_delta` 并返回脱敏后的 `HumanDelta` 摘要。
-- **高危终端命令审批闭环**：`exec_command()` 自动分级（`ALLOW` / `HOLD` / `DENY`），高危命令在宿主机弹出 Commit Card 审批卡等待批准；被拒绝/取消/禁止时抛出 `ApprovalDeniedError`。
+- **高危终端与原生点击气闸审批闭环**：`exec_command()` 与 `click()`/`double_click()` 自动分级（`ALLOW` / `HOLD` / `DENY`），高危操作在宿主机弹出聚光灯 Commit Card 等待批准或一键 `✋ 我来操作`；被拒绝/取消/禁止时抛出 `ApprovalDeniedError`（接管则抛出 `HumanTakeoverError`）。
+- **玻璃层空间圈画指挥（Sketch-to-Steer）与可视化电子围栏（Visual Geofence）**：人类在宿主机玻璃层按 `Option (⌥) + 拖拽` 下发空间指引或画 `🚧 绿区` / `⛔ 红区` 围栏（100% 宿主机独占、零 MCP 写暴露）；SDK 通过 `spatial_fences()`、`pending_directives()`、`ack_directives(ids)` 读取与确认，并在 `act()` 遇未确认指引时抛出 `SpatialDirectiveError`（含 `.directives` 与框内脱敏 AX 控件）、遇围栏阻断时抛出 `SpatialFenceBlockedError`。
 
 ## 快速运行可视化演示
 
@@ -15,7 +16,7 @@
 # 确保 BatonPass.app 已启动，隔离虚拟 macOS 运行中且顶栏显示「🟢 MCP 就绪」
 python3 sdk/python/examples/demo_visual_cua.py
 
-# 交互式体验「随时直接点虚拟桌面抢占接管 → 操作 → 点交还自动续跑」
+# 交互式体验「穿玻璃接管 + ⌥ 空间圈画指挥转向 + 绿/红电子围栏拦截绕行」
 python3 sdk/python/examples/demo_visual_cua.py --interactive-tour
 ```
 

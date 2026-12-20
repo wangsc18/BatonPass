@@ -404,6 +404,35 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
         "active": active,
       ])
 
+    case .spatialDirective(let rect, let instruction):
+      JsonEmitter.shared.emit([
+        "event": "ui_action",
+        "action": "spatial_directive",
+        "rect": rect.toDict(),
+        "instruction": instruction,
+      ])
+
+    case .spatialFenceAdd(let kind, let rect):
+      JsonEmitter.shared.emit([
+        "event": "ui_action",
+        "action": "spatial_fence_add",
+        "kind": kind.rawValue,
+        "rect": rect.toDict(),
+      ])
+
+    case .spatialClearSpatial:
+      JsonEmitter.shared.emit([
+        "event": "ui_action",
+        "action": "spatial_clear_spatial",
+      ])
+
+    case .spatialToolChanged(let tool):
+      JsonEmitter.shared.emit([
+        "event": "ui_action",
+        "action": "spatial_tool_changed",
+        "tool": tool.rawValue,
+      ])
+
     case .togglePause:
       vmQueue.async { [weak self] in
         guard let self = self,
@@ -836,6 +865,43 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
       }
       let displayed = panelCtrl.applyAgentOverlay(update)
       return .success(["ok": true, "displayed": displayed])
+
+    case "vm.set_spatial_state":
+      let parsed: SpatialOverlayState
+      switch SpatialOverlayState.parse(from: params) {
+      case .valid(let state):
+        parsed = state
+      case .invalid(let errMsg):
+        return .failure(code: -32602, message: errMsg)
+      }
+      guard let panelCtrl = panel else {
+        return .failure(code: -32001, message: "VM panel not initialized")
+      }
+      panelCtrl.applySpatialState(parsed)
+      return .success([
+        "ok": true,
+        "fenceCount": parsed.fences.count,
+        "directiveCount": parsed.directives.count,
+        "flashed": parsed.flashBlocked != nil,
+      ])
+
+    case "vm.set_spatial_tool":
+      guard let rawTool = params["tool"] as? String,
+            let tool = SpatialToolMode(rawValue: rawTool)
+      else {
+        return .failure(
+          code: -32602,
+          message: "vm.set_spatial_tool requires params.tool in 'none' | 'steer' | 'allowFence' | 'denyFence'"
+        )
+      }
+      guard let panelCtrl = panel else {
+        return .failure(code: -32001, message: "VM panel not initialized")
+      }
+      panelCtrl.setSpatialTool(tool, notify: false)
+      return .success([
+        "ok": true,
+        "tool": tool.rawValue,
+      ])
 
     case "vm.guest_rpc":
       guard let guestMethod = params["method"] as? String, !guestMethod.isEmpty else {

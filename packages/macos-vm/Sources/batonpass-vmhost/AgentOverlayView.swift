@@ -26,6 +26,231 @@ struct NormalizedOverlayRect {
       y: min(1.0, max(0.0, ny + nh * 0.5))
     )
   }
+
+  func toDict() -> [String: Any] {
+    return [
+      "nx": nx,
+      "ny": ny,
+      "nw": nw,
+      "nh": nh,
+    ]
+  }
+
+  static func parse(_ raw: Any?) -> NormalizedOverlayRect? {
+    guard let rectDict = raw as? [String: Any],
+          let rNx = ControlServer.parseJsonFiniteDouble(rectDict["nx"]),
+          let rNy = ControlServer.parseJsonFiniteDouble(rectDict["ny"]),
+          let rNw = ControlServer.parseJsonFiniteDouble(rectDict["nw"]),
+          let rNh = ControlServer.parseJsonFiniteDouble(rectDict["nh"]),
+          rNx >= 0.0, rNx <= 1.0,
+          rNy >= 0.0, rNy <= 1.0,
+          rNw > 0.0, rNw <= 1.0,
+          rNh > 0.0, rNh <= 1.0,
+          rNx + rNw <= 1.0001,
+          rNy + rNh <= 1.0001
+    else {
+      return nil
+    }
+    return NormalizedOverlayRect(
+      nx: rNx,
+      ny: rNy,
+      nw: min(1.0 - rNx, rNw),
+      nh: min(1.0 - rNy, rNh)
+    )
+  }
+}
+
+enum SpatialToolMode: String {
+  case none
+  case steer
+  case allowFence
+  case denyFence
+}
+
+enum SpatialFenceKind: String {
+  case allow
+  case deny
+}
+
+enum SpatialDirectiveStatus: String {
+  case pending
+  case acknowledged
+}
+
+struct SpatialFenceEntry {
+  let id: String
+  let kind: SpatialFenceKind
+  let rect: NormalizedOverlayRect
+  let label: String?
+}
+
+struct SpatialDirectiveEntry {
+  let id: String
+  let rect: NormalizedOverlayRect
+  let instruction: String
+  let status: SpatialDirectiveStatus
+}
+
+struct SpatialFlashBlocked {
+  let nx: Double
+  let ny: Double
+  let reason: String?
+}
+
+enum SpatialParseResult {
+  case valid(SpatialOverlayState)
+  case invalid(String)
+}
+
+struct SpatialOverlayState {
+  static let maxFences = 8
+  static let maxDirectives = 6
+  static let maxIdChars = 80
+  static let maxFenceLabelChars = 60
+  static let maxInstructionChars = 200
+  static let maxFlashReasonChars = 120
+
+  static let empty = SpatialOverlayState(fences: [], directives: [], flashBlocked: nil)
+
+  let fences: [SpatialFenceEntry]
+  let directives: [SpatialDirectiveEntry]
+  let flashBlocked: SpatialFlashBlocked?
+
+  static func sanitizeSingleLine(_ raw: String) -> String {
+    var out = ""
+    out.reserveCapacity(raw.count)
+    for scalar in raw.unicodeScalars {
+      if scalar.value == 0 || (scalar.value < 0x20) || scalar.value == 0x7F {
+        if scalar == "\n" || scalar == "\r" || scalar == "\t" {
+          out.append(" ")
+        }
+      } else {
+        out.unicodeScalars.append(scalar)
+      }
+    }
+    return out.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  static func parse(from params: [String: Any]) -> SpatialParseResult {
+    var parsedFences: [SpatialFenceEntry] = []
+    if let rawFences = params["fences"], !(rawFences is NSNull) {
+      guard let list = rawFences as? [[String: Any]] else {
+        return .invalid("vm.set_spatial_state params.fences must be an array of objects")
+      }
+      guard list.count <= maxFences else {
+        return .invalid("vm.set_spatial_state params.fences exceeds \(maxFences) item limit")
+      }
+      parsedFences.reserveCapacity(list.count)
+      for item in list {
+        guard let rawId = item["id"] as? String else {
+          return .invalid("vm.set_spatial_state fence requires string id")
+        }
+        let id = sanitizeSingleLine(rawId)
+        guard !id.isEmpty, id.count <= maxIdChars, id.utf8.count <= maxIdChars * 4 else {
+          return .invalid("vm.set_spatial_state fence id must be 1..\(maxIdChars) chars")
+        }
+        guard let kindStr = item["kind"] as? String,
+              let kind = SpatialFenceKind(rawValue: kindStr)
+        else {
+          return .invalid("vm.set_spatial_state fence kind must be 'allow' | 'deny'")
+        }
+        guard let rect = NormalizedOverlayRect.parse(item["rect"]) else {
+          return .invalid("vm.set_spatial_state fence rect requires finite {nx, ny, nw, nh} in [0,1] with nw, nh > 0 and nx+nw <= 1, ny+nh <= 1")
+        }
+        var label: String?
+        if let rawLabel = item["label"], !(rawLabel is NSNull) {
+          guard let lblStr = rawLabel as? String else {
+            return .invalid("vm.set_spatial_state fence label must be string")
+          }
+          let cleaned = sanitizeSingleLine(lblStr)
+          guard cleaned.count <= maxFenceLabelChars, cleaned.utf8.count <= maxFenceLabelChars * 4 else {
+            return .invalid("vm.set_spatial_state fence label exceeds \(maxFenceLabelChars) char limit")
+          }
+          if !cleaned.isEmpty {
+            label = cleaned
+          }
+        }
+        parsedFences.append(SpatialFenceEntry(id: id, kind: kind, rect: rect, label: label))
+      }
+    }
+
+    var parsedDirectives: [SpatialDirectiveEntry] = []
+    if let rawDirectives = params["directives"], !(rawDirectives is NSNull) {
+      guard let list = rawDirectives as? [[String: Any]] else {
+        return .invalid("vm.set_spatial_state params.directives must be an array of objects")
+      }
+      guard list.count <= maxDirectives else {
+        return .invalid("vm.set_spatial_state params.directives exceeds \(maxDirectives) item limit")
+      }
+      parsedDirectives.reserveCapacity(list.count)
+      for item in list {
+        guard let rawId = item["id"] as? String else {
+          return .invalid("vm.set_spatial_state directive requires string id")
+        }
+        let id = sanitizeSingleLine(rawId)
+        guard !id.isEmpty, id.count <= maxIdChars, id.utf8.count <= maxIdChars * 4 else {
+          return .invalid("vm.set_spatial_state directive id must be 1..\(maxIdChars) chars")
+        }
+        guard let rect = NormalizedOverlayRect.parse(item["rect"]) else {
+          return .invalid("vm.set_spatial_state directive rect requires finite {nx, ny, nw, nh} in [0,1] with nw, nh > 0")
+        }
+        guard let rawInst = item["instruction"] as? String else {
+          return .invalid("vm.set_spatial_state directive requires string instruction")
+        }
+        let inst = sanitizeSingleLine(rawInst)
+        guard !inst.isEmpty, inst.count <= maxInstructionChars, inst.utf8.count <= maxInstructionChars * 4 else {
+          return .invalid("vm.set_spatial_state directive instruction must be 1..\(maxInstructionChars) chars")
+        }
+        var status: SpatialDirectiveStatus = .pending
+        if let rawStatus = item["status"], !(rawStatus is NSNull) {
+          guard let statusStr = rawStatus as? String,
+                let parsedStatus = SpatialDirectiveStatus(rawValue: statusStr)
+          else {
+            return .invalid("vm.set_spatial_state directive status must be 'pending' | 'acknowledged'")
+          }
+          status = parsedStatus
+        }
+        parsedDirectives.append(SpatialDirectiveEntry(
+          id: id,
+          rect: rect,
+          instruction: inst,
+          status: status
+        ))
+      }
+    }
+
+    var flashBlocked: SpatialFlashBlocked?
+    if let rawFlash = params["flashBlocked"], !(rawFlash is NSNull) {
+      guard let flashDict = rawFlash as? [String: Any],
+            let fx = ControlServer.parseJsonFiniteDouble(flashDict["nx"]),
+            let fy = ControlServer.parseJsonFiniteDouble(flashDict["ny"]),
+            fx >= 0.0, fx <= 1.0,
+            fy >= 0.0, fy <= 1.0
+      else {
+        return .invalid("vm.set_spatial_state params.flashBlocked requires finite nx, ny in [0.0, 1.0]")
+      }
+      var reason: String?
+      if let rawReason = flashDict["reason"], !(rawReason is NSNull) {
+        guard let reasonStr = rawReason as? String else {
+          return .invalid("vm.set_spatial_state flashBlocked.reason must be string")
+        }
+        let cleaned = sanitizeSingleLine(reasonStr)
+        guard cleaned.count <= maxFlashReasonChars, cleaned.utf8.count <= maxFlashReasonChars * 4 else {
+          return .invalid("vm.set_spatial_state flashBlocked.reason exceeds \(maxFlashReasonChars) char limit")
+        }
+        if !cleaned.isEmpty {
+          reason = cleaned
+        }
+      }
+      flashBlocked = SpatialFlashBlocked(nx: fx, ny: fy, reason: reason)
+    }
+
+    return .valid(SpatialOverlayState(
+      fences: parsedFences,
+      directives: parsedDirectives,
+      flashBlocked: flashBlocked
+    ))
+  }
 }
 
 enum OverlayParseResult {
@@ -217,26 +442,10 @@ struct AgentOverlayUpdate {
 
     var targetRect: NormalizedOverlayRect?
     if let rawRect = params["targetRect"], !(rawRect is NSNull) {
-      guard let rectDict = rawRect as? [String: Any],
-            let rNx = ControlServer.parseJsonFiniteDouble(rectDict["nx"]),
-            let rNy = ControlServer.parseJsonFiniteDouble(rectDict["ny"]),
-            let rNw = ControlServer.parseJsonFiniteDouble(rectDict["nw"]),
-            let rNh = ControlServer.parseJsonFiniteDouble(rectDict["nh"]),
-            rNx >= 0.0, rNx <= 1.0,
-            rNy >= 0.0, rNy <= 1.0,
-            rNw > 0.0, rNw <= 1.0,
-            rNh > 0.0, rNh <= 1.0,
-            rNx + rNw <= 1.0001,
-            rNy + rNh <= 1.0001
-      else {
+      guard let parsedRect = NormalizedOverlayRect.parse(rawRect) else {
         return .invalid("vm.agent_overlay params.targetRect requires finite normalized {nx, ny, nw, nh} in [0.0, 1.0] with nw, nh > 0")
       }
-      targetRect = NormalizedOverlayRect(
-        nx: rNx,
-        ny: rNy,
-        nw: min(1.0 - rNx, rNw),
-        nh: min(1.0 - rNy, rNh)
-      )
+      targetRect = parsedRect
     }
 
     var badge: String?
@@ -1519,5 +1728,575 @@ final class ViewportHudOverlayView: NSView {
     let y = max(margin, bounds.height - pillH - margin)
 
     activityContainer.frame = NSRect(x: margin, y: round(y), width: pillW, height: pillH)
+  }
+}
+
+/// Persistent host-side Sketch-to-Steer & Visual Geofence visualization canvas pinned 1:1 to `vmView`.
+/// Keeps `hitTest(_) -> nil` at all times (drawing gestures are intercepted before `super.sendEvent`
+/// in `NonActivatingVmPanel`) and NEVER pollutes Guest macOS ScreenCaptureKit frames.
+final class SpatialOverlayView: NSView {
+  override var isFlipped: Bool { true }
+  override var acceptsFirstResponder: Bool { false }
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+  // Wave 2 spatial palette
+  private static let allowGreenColor = NSColor(calibratedRed: 0.063, green: 0.725, blue: 0.506, alpha: 1.0) // #10b981
+  private static let denyRedColor = NSColor(calibratedRed: 0.937, green: 0.267, blue: 0.267, alpha: 1.0) // #ef4444
+  private static let steerPurpleColor = NSColor(calibratedRed: 0.659, green: 0.333, blue: 0.969, alpha: 1.0) // #a855f7
+  private static let steerAckPurpleColor = NSColor(calibratedRed: 0.753, green: 0.518, blue: 0.988, alpha: 1.0) // #c084fc
+
+  private static let flashFadeDurationSeconds: TimeInterval = 1.8
+  private static let maxActiveFlashRipples = 6
+
+  private let persistentContainerLayer = CALayer()
+  private var persistentBadgeViews: [NSView] = []
+
+  private let draftBoxLayer = CAShapeLayer()
+  private let draftBadgeContainer = NSView()
+  private let draftBadgeLabel = NSTextField(labelWithString: "")
+
+  private var activeFlashRipples: [CAShapeLayer] = []
+  private let flashBadgeContainer = NSView()
+  private let flashBadgeLabel = NSTextField(labelWithString: "")
+  private var flashGeneration: UInt64 = 0
+  private var flashFadeWorkItem: DispatchWorkItem?
+  private var flashAnchorNorm: CGPoint?
+
+  private var currentState: SpatialOverlayState = .empty
+  private var draftRectNorm: NormalizedOverlayRect?
+  private var draftTool: SpatialToolMode = .none
+  private var compactMini: Bool = false
+
+  var visibleViewportRect: NSRect? {
+    didSet {
+      if oldValue != visibleViewportRect {
+        relayoutAll()
+      }
+    }
+  }
+
+  override init(frame frameRect: NSRect) {
+    super.init(frame: frameRect)
+    wantsLayer = true
+    layer?.backgroundColor = NSColor.clear.cgColor
+    layer?.masksToBounds = true
+
+    if let root = layer {
+      persistentContainerLayer.zPosition = 2
+      root.addSublayer(persistentContainerLayer)
+
+      draftBoxLayer.zPosition = 18
+      draftBoxLayer.opacity = 0
+      root.addSublayer(draftBoxLayer)
+    }
+
+    setupPill(container: draftBadgeContainer, label: draftBadgeLabel, bg: NSColor(calibratedRed: 0.08, green: 0.06, blue: 0.16, alpha: 0.92), border: Self.steerPurpleColor)
+    setupPill(container: flashBadgeContainer, label: flashBadgeLabel, bg: NSColor(calibratedRed: 0.24, green: 0.04, blue: 0.06, alpha: 0.94), border: Self.denyRedColor)
+  }
+
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) not supported")
+  }
+
+  private func setupPill(container: NSView, label: NSTextField, bg: NSColor, border: NSColor) {
+    container.wantsLayer = true
+    container.layer?.backgroundColor = bg.cgColor
+    container.layer?.borderColor = border.withAlphaComponent(0.85).cgColor
+    container.layer?.borderWidth = 1.1
+    container.layer?.cornerRadius = 8.0
+    container.layer?.shadowColor = NSColor.black.cgColor
+    container.layer?.shadowOpacity = 0.45
+    container.layer?.shadowRadius = 7.0
+    container.layer?.shadowOffset = .zero
+    container.isHidden = true
+
+    label.isEditable = false
+    label.isSelectable = false
+    label.isBezeled = false
+    label.drawsBackground = false
+    label.lineBreakMode = .byTruncatingTail
+    label.maximumNumberOfLines = 1
+    label.font = NSFont.systemFont(ofSize: 11.0, weight: .semibold)
+    label.textColor = NSColor(calibratedRed: 0.96, green: 0.97, blue: 1.0, alpha: 0.98)
+
+    container.addSubview(label)
+    addSubview(container)
+  }
+
+  // MARK: - Public API (Main Thread Only)
+
+  func setCompactMini(_ mini: Bool) {
+    if compactMini == mini { return }
+    compactMini = mini
+    relayoutAll()
+  }
+
+  func applySpatialState(_ state: SpatialOverlayState) {
+    currentState = SpatialOverlayState(
+      fences: state.fences,
+      directives: state.directives,
+      flashBlocked: nil
+    )
+    rebuildPersistentElements()
+    if let flash = state.flashBlocked {
+      triggerBlockedFlash(flash)
+    }
+  }
+
+  func updateDraftRect(_ normRect: NormalizedOverlayRect?, tool: SpatialToolMode) {
+    draftRectNorm = normRect
+    draftTool = tool
+    renderDraftRect()
+  }
+
+  func clearDraftImmediate() {
+    draftRectNorm = nil
+    draftTool = .none
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    draftBoxLayer.removeAllAnimations()
+    draftBoxLayer.opacity = 0
+    draftBoxLayer.path = nil
+    CATransaction.commit()
+    draftBadgeContainer.alphaValue = 0
+    draftBadgeContainer.isHidden = true
+    draftBadgeLabel.stringValue = ""
+  }
+
+  func clearAllImmediate() {
+    clearDraftImmediate()
+    clearFlashImmediate()
+    currentState = .empty
+    rebuildPersistentElements()
+  }
+
+  override func layout() {
+    super.layout()
+    relayoutAll()
+  }
+
+  // MARK: - Rendering
+
+  private var effectiveClampBounds: NSRect {
+    if let vis = visibleViewportRect, vis.width >= 40, vis.height >= 40 {
+      return vis
+    }
+    return bounds
+  }
+
+  private func pixelRect(for norm: NormalizedOverlayRect) -> CGRect {
+    let w = max(1.0, bounds.width)
+    let h = max(1.0, bounds.height)
+    return CGRect(
+      x: norm.nx * w,
+      y: norm.ny * h,
+      width: max(6.0, norm.nw * w),
+      height: max(6.0, norm.nh * h)
+    )
+  }
+
+  private func pixelPoint(nx: Double, ny: Double) -> CGPoint {
+    let w = max(1.0, bounds.width)
+    let h = max(1.0, bounds.height)
+    return CGPoint(
+      x: min(1.0, max(0.0, nx)) * w,
+      y: min(1.0, max(0.0, ny)) * h
+    )
+  }
+
+  private func relayoutAll() {
+    persistentContainerLayer.frame = bounds
+    rebuildPersistentElements()
+    renderDraftRect()
+    if let anchor = flashAnchorNorm, !flashBadgeContainer.isHidden {
+      positionFlashBadge(at: pixelPoint(nx: Double(anchor.x), ny: Double(anchor.y)))
+    }
+  }
+
+  private func rebuildPersistentElements() {
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    persistentContainerLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
+    CATransaction.commit()
+
+    for badge in persistentBadgeViews {
+      badge.removeFromSuperview()
+    }
+    persistentBadgeViews.removeAll()
+
+    guard bounds.width >= 20, bounds.height >= 20 else { return }
+
+    // 1. Render allow (green) & deny (red 45-degree hatched) Visual Geofences
+    for fence in currentState.fences {
+      let rect = pixelRect(for: fence.rect).intersection(bounds)
+      guard !rect.isNull, rect.width >= 4, rect.height >= 4 else { continue }
+      let corner: CGFloat = min(8.0, min(rect.width, rect.height) * 0.18)
+      let boxPath = CGPath(roundedRect: rect, cornerWidth: corner, cornerHeight: corner, transform: nil)
+
+      if fence.kind == .allow {
+        let shape = CAShapeLayer()
+        shape.path = boxPath
+        shape.fillColor = Self.allowGreenColor.withAlphaComponent(0.06).cgColor
+        shape.strokeColor = Self.allowGreenColor.withAlphaComponent(0.92).cgColor
+        shape.lineWidth = 2.0
+        shape.lineDashPattern = [7, 5]
+        shape.shadowColor = Self.allowGreenColor.cgColor
+        shape.shadowOpacity = 0.55
+        shape.shadowRadius = 6.0
+        shape.shadowOffset = .zero
+        persistentContainerLayer.addSublayer(shape)
+
+        let title = fence.label.map { "🚧 \($0)" } ?? "🚧 允许工作区"
+        let pill = makeFloatingTag(
+          text: title,
+          bg: NSColor(calibratedRed: 0.024, green: 0.157, blue: 0.110, alpha: 0.88),
+          border: Self.allowGreenColor,
+          fg: NSColor(calibratedRed: 0.78, green: 0.99, blue: 0.90, alpha: 0.98)
+        )
+        placeTag(pill, anchorTopLeft: CGPoint(x: rect.minX + 6, y: rect.minY + 6), maxWidth: min(210, rect.width - 8))
+      } else {
+        // Red deny fence: solid crimson border + clipped 45° red diagonal hatch lines
+        let fillWash = CAShapeLayer()
+        fillWash.path = boxPath
+        fillWash.fillColor = Self.denyRedColor.withAlphaComponent(0.08).cgColor
+        fillWash.strokeColor = NSColor.clear.cgColor
+        persistentContainerLayer.addSublayer(fillWash)
+
+        let hatchLayer = makeDiagonalHatchLayer(in: rect, clipPath: boxPath, strokeColor: Self.denyRedColor.withAlphaComponent(0.22).cgColor)
+        persistentContainerLayer.addSublayer(hatchLayer)
+
+        let border = CAShapeLayer()
+        border.path = boxPath
+        border.fillColor = NSColor.clear.cgColor
+        border.strokeColor = Self.denyRedColor.withAlphaComponent(0.95).cgColor
+        border.lineWidth = 2.2
+        border.shadowColor = Self.denyRedColor.cgColor
+        border.shadowOpacity = 0.55
+        border.shadowRadius = 6.0
+        border.shadowOffset = .zero
+        persistentContainerLayer.addSublayer(border)
+
+        let title = fence.label.map { "⛔ \($0)" } ?? "⛔ 禁触区"
+        let pill = makeFloatingTag(
+          text: title,
+          bg: NSColor(calibratedRed: 0.21, green: 0.04, blue: 0.06, alpha: 0.90),
+          border: Self.denyRedColor,
+          fg: NSColor(calibratedRed: 1.0, green: 0.84, blue: 0.85, alpha: 0.98)
+        )
+        placeTag(pill, anchorTopLeft: CGPoint(x: rect.minX + 6, y: rect.minY + 6), maxWidth: min(210, rect.width - 8))
+      }
+    }
+
+    // 2. Render purple Sketch-to-Steer human directives
+    for directive in currentState.directives {
+      let rect = pixelRect(for: directive.rect).intersection(bounds)
+      guard !rect.isNull, rect.width >= 4, rect.height >= 4 else { continue }
+      let corner: CGFloat = min(9.0, min(rect.width, rect.height) * 0.22)
+      let boxPath = CGPath(roundedRect: rect, cornerWidth: corner, cornerHeight: corner, transform: nil)
+      let isPending = (directive.status == .pending)
+
+      let shape = CAShapeLayer()
+      shape.path = boxPath
+      if isPending {
+        shape.fillColor = Self.steerPurpleColor.withAlphaComponent(0.10).cgColor
+        shape.strokeColor = Self.steerPurpleColor.cgColor
+        shape.lineWidth = 2.2
+        shape.lineDashPattern = [6, 4]
+        shape.shadowColor = Self.steerPurpleColor.cgColor
+        shape.shadowOpacity = 0.78
+        shape.shadowRadius = 8.0
+        shape.shadowOffset = .zero
+
+        let pulse = CABasicAnimation(keyPath: "opacity")
+        pulse.fromValue = Float(1.0)
+        pulse.toValue = Float(0.56)
+        pulse.duration = 0.90
+        pulse.autoreverses = true
+        pulse.repeatCount = .infinity
+        pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        shape.add(pulse, forKey: "spatialSteerPulse")
+      } else {
+        shape.fillColor = Self.steerAckPurpleColor.withAlphaComponent(0.05).cgColor
+        shape.strokeColor = Self.steerAckPurpleColor.withAlphaComponent(0.62).cgColor
+        shape.lineWidth = 1.5
+      }
+      persistentContainerLayer.addSublayer(shape)
+
+      let prefix = isPending ? "🎯 人类指引：" : "✓ 已接收："
+      let pill = makeFloatingTag(
+        text: "\(prefix)\(directive.instruction)",
+        bg: isPending
+          ? NSColor(calibratedRed: 0.14, green: 0.06, blue: 0.24, alpha: 0.92)
+          : NSColor(calibratedRed: 0.10, green: 0.07, blue: 0.18, alpha: 0.78),
+        border: isPending ? Self.steerPurpleColor : Self.steerAckPurpleColor.withAlphaComponent(0.60),
+        fg: isPending
+          ? NSColor(calibratedRed: 0.95, green: 0.89, blue: 1.0, alpha: 0.99)
+          : NSColor(calibratedRed: 0.85, green: 0.78, blue: 0.96, alpha: 0.88)
+      )
+      let preferredY = rect.minY >= 34 ? (rect.minY - 26) : (rect.maxY + 6)
+      placeTag(pill, anchorTopLeft: CGPoint(x: rect.minX, y: preferredY), maxWidth: compactMini ? 220 : 300)
+    }
+  }
+
+  private func makeDiagonalHatchLayer(in rect: CGRect, clipPath: CGPath, strokeColor: CGColor) -> CAShapeLayer {
+    let hatch = CAShapeLayer()
+    let spacing: CGFloat = 12.0
+    let path = CGMutablePath()
+    let span = rect.width + rect.height
+    var offset: CGFloat = -rect.height
+    while offset < span {
+      let start = CGPoint(x: rect.minX + offset, y: rect.minY)
+      let end = CGPoint(x: rect.minX + offset + rect.height, y: rect.maxY)
+      path.move(to: start)
+      path.addLine(to: end)
+      offset += spacing
+    }
+    hatch.path = path
+    hatch.strokeColor = strokeColor
+    hatch.lineWidth = 1.4
+    hatch.fillColor = NSColor.clear.cgColor
+
+    let mask = CAShapeLayer()
+    mask.path = clipPath
+    hatch.mask = mask
+    return hatch
+  }
+
+  private func makeFloatingTag(text: String, bg: NSColor, border: NSColor, fg: NSColor) -> NSView {
+    let container = NSView()
+    container.wantsLayer = true
+    container.layer?.backgroundColor = bg.cgColor
+    container.layer?.borderColor = border.withAlphaComponent(0.82).cgColor
+    container.layer?.borderWidth = 1.0
+    container.layer?.cornerRadius = 7.0
+    container.layer?.shadowColor = NSColor.black.cgColor
+    container.layer?.shadowOpacity = 0.35
+    container.layer?.shadowRadius = 6.0
+    container.layer?.shadowOffset = .zero
+
+    let label = NSTextField(labelWithString: text)
+    label.isEditable = false
+    label.isSelectable = false
+    label.isBezeled = false
+    label.drawsBackground = false
+    label.lineBreakMode = .byTruncatingTail
+    label.maximumNumberOfLines = 1
+    label.font = NSFont.systemFont(ofSize: compactMini ? 9.5 : 10.5, weight: .semibold)
+    label.textColor = fg
+
+    container.addSubview(label)
+    addSubview(container, positioned: .below, relativeTo: draftBadgeContainer)
+    persistentBadgeViews.append(container)
+    return container
+  }
+
+  private func placeTag(_ container: NSView, anchorTopLeft: CGPoint, maxWidth: CGFloat) {
+    guard let label = container.subviews.first as? NSTextField else { return }
+    let clamp = effectiveClampBounds
+    let padX: CGFloat = compactMini ? 5.0 : 7.0
+    let padY: CGFloat = compactMini ? 2.5 : 3.5
+    let usableMaxW = max(64.0, min(max(64.0, maxWidth), clamp.width - 12.0))
+    let measured = label.sizeThatFits(NSSize(width: usableMaxW - padX * 2, height: 22))
+    let lw = min(ceil(measured.width), usableMaxW - padX * 2)
+    let lh = ceil(measured.height)
+    let pw = lw + padX * 2
+    let ph = lh + padY * 2
+    label.frame = NSRect(x: padX, y: padY, width: lw, height: lh)
+
+    let margin: CGFloat = 6.0
+    let x = max(clamp.minX + margin, min(clamp.maxX - pw - margin, anchorTopLeft.x))
+    let y = max(clamp.minY + margin, min(clamp.maxY - ph - margin, anchorTopLeft.y))
+    container.frame = NSRect(x: round(x), y: round(y), width: pw, height: ph)
+  }
+
+  private func renderDraftRect() {
+    guard let norm = draftRectNorm, draftTool != .none, bounds.width >= 20, bounds.height >= 20 else {
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      draftBoxLayer.opacity = 0
+      draftBoxLayer.path = nil
+      CATransaction.commit()
+      draftBadgeContainer.isHidden = true
+      return
+    }
+
+    let rect = pixelRect(for: norm).intersection(bounds)
+    guard !rect.isNull, rect.width >= 2, rect.height >= 2 else { return }
+
+    let color: NSColor
+    let hintText: String
+    let dashed: Bool
+    switch draftTool {
+    case .allowFence:
+      color = Self.allowGreenColor
+      hintText = "🚧 划定允许工作区"
+      dashed = true
+    case .denyFence:
+      color = Self.denyRedColor
+      hintText = "⛔ 划定禁触红区"
+      dashed = false
+    case .steer, .none:
+      color = Self.steerPurpleColor
+      hintText = "🎯 圈选指引目标"
+      dashed = true
+    }
+
+    let corner: CGFloat = min(8.0, min(rect.width, rect.height) * 0.20)
+    let path = CGPath(roundedRect: rect, cornerWidth: corner, cornerHeight: corner, transform: nil)
+
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    draftBoxLayer.path = path
+    draftBoxLayer.fillColor = color.withAlphaComponent(0.12).cgColor
+    draftBoxLayer.strokeColor = color.cgColor
+    draftBoxLayer.lineWidth = 2.2
+    draftBoxLayer.lineDashPattern = dashed ? [6, 4] : nil
+    draftBoxLayer.shadowColor = color.cgColor
+    draftBoxLayer.shadowOpacity = 0.75
+    draftBoxLayer.shadowRadius = 7.0
+    draftBoxLayer.shadowOffset = .zero
+    draftBoxLayer.opacity = 1.0
+    CATransaction.commit()
+
+    draftBadgeContainer.layer?.borderColor = color.withAlphaComponent(0.90).cgColor
+    draftBadgeLabel.stringValue = hintText
+    let clamp = effectiveClampBounds
+    let padX: CGFloat = 8.0
+    let padY: CGFloat = 4.0
+    let maxW = max(80.0, min(220.0, clamp.width - 16.0))
+    let measured = draftBadgeLabel.sizeThatFits(NSSize(width: maxW - padX * 2, height: 22))
+    let lw = min(ceil(measured.width), maxW - padX * 2)
+    let lh = ceil(measured.height)
+    let pw = lw + padX * 2
+    let ph = lh + padY * 2
+    draftBadgeLabel.frame = NSRect(x: padX, y: padY, width: lw, height: lh)
+    var bx = rect.minX
+    var by = rect.minY - ph - 6.0
+    if by < clamp.minY + 6.0 { by = rect.maxY + 6.0 }
+    bx = max(clamp.minX + 6.0, min(clamp.maxX - pw - 6.0, bx))
+    by = max(clamp.minY + 6.0, min(clamp.maxY - ph - 6.0, by))
+    draftBadgeContainer.frame = NSRect(x: round(bx), y: round(by), width: pw, height: ph)
+    draftBadgeContainer.isHidden = false
+    draftBadgeContainer.alphaValue = 1.0
+  }
+
+  private func triggerBlockedFlash(_ flash: SpatialFlashBlocked) {
+    flashGeneration &+= 1
+    let expectedGen = flashGeneration
+    flashFadeWorkItem?.cancel()
+    flashAnchorNorm = CGPoint(x: flash.nx, y: flash.ny)
+
+    let pt = pixelPoint(nx: flash.nx, ny: flash.ny)
+    spawnBlockedShieldRipple(at: pt, delay: 0.0)
+    spawnBlockedShieldRipple(at: pt, delay: 0.14)
+
+    if let reason = flash.reason, !reason.isEmpty {
+      flashBadgeLabel.stringValue = "⛔ 电子围栏拦截 · \(reason)"
+    } else {
+      flashBadgeLabel.stringValue = "⛔ 电子围栏拦截"
+    }
+    positionFlashBadge(at: pt)
+    flashBadgeContainer.isHidden = false
+    flashBadgeContainer.alphaValue = 1.0
+
+    let work = DispatchWorkItem { [weak self] in
+      guard let self = self, self.flashGeneration == expectedGen else { return }
+      NSAnimationContext.runAnimationGroup({ ctx in
+        ctx.duration = 0.32
+        self.flashBadgeContainer.animator().alphaValue = 0.0
+      }, completionHandler: { [weak self] in
+        guard let self = self, self.flashGeneration == expectedGen else { return }
+        self.flashBadgeContainer.isHidden = true
+        self.flashAnchorNorm = nil
+      })
+    }
+    flashFadeWorkItem = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + Self.flashFadeDurationSeconds, execute: work)
+  }
+
+  private func positionFlashBadge(at pt: CGPoint) {
+    let clamp = effectiveClampBounds
+    let padX: CGFloat = 9.0
+    let padY: CGFloat = 5.0
+    let maxW = max(100.0, min(280.0, clamp.width - 16.0))
+    let measured = flashBadgeLabel.sizeThatFits(NSSize(width: maxW - padX * 2, height: 24))
+    let lw = min(ceil(measured.width), maxW - padX * 2)
+    let lh = ceil(measured.height)
+    let pw = lw + padX * 2
+    let ph = lh + padY * 2
+    flashBadgeLabel.frame = NSRect(x: padX, y: padY, width: lw, height: lh)
+
+    var bx = pt.x - pw * 0.5
+    var by = pt.y - ph - 18.0
+    if by < clamp.minY + 8.0 { by = pt.y + 18.0 }
+    bx = max(clamp.minX + 8.0, min(clamp.maxX - pw - 8.0, bx))
+    by = max(clamp.minY + 8.0, min(clamp.maxY - ph - 8.0, by))
+    flashBadgeContainer.frame = NSRect(x: round(bx), y: round(by), width: pw, height: ph)
+  }
+
+  private func spawnBlockedShieldRipple(at center: CGPoint, delay: CFTimeInterval) {
+    guard let root = layer else { return }
+    while activeFlashRipples.count >= Self.maxActiveFlashRipples {
+      let oldest = activeFlashRipples.removeFirst()
+      oldest.removeAllAnimations()
+      oldest.removeFromSuperlayer()
+    }
+
+    let ripple = CAShapeLayer()
+    let r: CGFloat = 22.0
+    let path = CGMutablePath()
+    path.addEllipse(in: CGRect(x: -r, y: -r, width: r * 2, height: r * 2))
+    ripple.path = path
+    ripple.position = center
+    ripple.fillColor = Self.denyRedColor.withAlphaComponent(0.22).cgColor
+    ripple.strokeColor = Self.denyRedColor.cgColor
+    ripple.lineWidth = 2.6
+    ripple.opacity = 0
+    ripple.zPosition = 24
+    root.addSublayer(ripple)
+    activeFlashRipples.append(ripple)
+
+    let scale = CABasicAnimation(keyPath: "transform.scale")
+    scale.fromValue = 0.25
+    scale.toValue = 1.45
+    scale.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.30, 1.0)
+
+    let opacity = CABasicAnimation(keyPath: "opacity")
+    opacity.fromValue = Float(0.95)
+    opacity.toValue = Float(0.0)
+    opacity.timingFunction = CAMediaTimingFunction(name: .easeOut)
+
+    let group = CAAnimationGroup()
+    group.animations = [scale, opacity]
+    group.duration = 0.55
+    group.beginTime = CACurrentMediaTime() + delay
+    group.fillMode = .forwards
+    group.isRemovedOnCompletion = false
+    ripple.add(group, forKey: "spatialBlockedRipple")
+
+    DispatchQueue.main.asyncAfter(deadline: .now() + delay + 0.60) { [weak self, weak ripple] in
+      guard let self = self, let ripple = ripple else { return }
+      ripple.removeAllAnimations()
+      ripple.removeFromSuperlayer()
+      self.activeFlashRipples.removeAll(where: { $0 === ripple })
+    }
+  }
+
+  private func clearFlashImmediate() {
+    flashGeneration &+= 1
+    flashFadeWorkItem?.cancel()
+    flashFadeWorkItem = nil
+    flashAnchorNorm = nil
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    for r in activeFlashRipples {
+      r.removeAllAnimations()
+      r.removeFromSuperlayer()
+    }
+    activeFlashRipples.removeAll()
+    CATransaction.commit()
+    flashBadgeContainer.alphaValue = 0
+    flashBadgeContainer.isHidden = true
+    flashBadgeLabel.stringValue = ""
   }
 }

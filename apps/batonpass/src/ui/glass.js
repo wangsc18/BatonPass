@@ -12,6 +12,10 @@
   const macosStatusPill = document.getElementById('macos-status-pill');
   const btnMacosGuestAgent = document.getElementById('btn-macos-guest-agent');
   const macosSpecLabel = document.getElementById('macos-spec-label');
+  const btnMacosSpatialSteer = document.getElementById('btn-macos-spatial-steer');
+  const btnMacosSpatialAllow = document.getElementById('btn-macos-spatial-allow');
+  const btnMacosSpatialDeny = document.getElementById('btn-macos-spatial-deny');
+  const btnMacosSpatialClear = document.getElementById('btn-macos-spatial-clear');
   const btnMacosClipboard = document.getElementById('btn-macos-clipboard');
   const btnMacosFolders = document.getElementById('btn-macos-folders');
   const btnMacosHandoff = document.getElementById('btn-macos-handoff');
@@ -103,6 +107,15 @@
     if (vm.humanTakeover && (vm.state === 'running' || vm.state === 'paused')) {
       return '已由你接管隔离 macOS（MCP 观察已隐私致盲）— 键鼠与系统快捷键直通虚拟 macOS；改完点右上角【交还】同步给 Agent 并还回焦点';
     }
+    if (vm.state === 'running' && vm.spatialTool === 'steer') {
+      return '🎯 空间指引画框中 — 在画面拖拽圈选目标并写一句指引（松手输入，Esc 取消）';
+    }
+    if (vm.state === 'running' && vm.spatialTool === 'allowFence') {
+      return '🚧 允许工作区画框中 — 在画面拖拽框选绿区，Agent 指针将被物理限定在绿区内';
+    }
+    if (vm.state === 'running' && vm.spatialTool === 'denyFence') {
+      return '⛔ 禁触区画框中 — 在画面拖拽框选红区，AF_VSOCK 发送前物理阻断任何越界操作';
+    }
     if (vm.hoverBrake && vm.state === 'running') {
       return '⏸ 悬停软刹车已触发 — Agent 暂时礼让，移开鼠标即自动继续，直接点击画面立即接管';
     }
@@ -110,11 +123,11 @@
       return '已交还并生成人类改动摘要 — 等待外部 MCP Agent 调用 vm.floor.ack_delta 确认后恢复写入…';
     }
     if (vm.agentActionText && vm.state === 'running') {
-      return `Agent · ${vm.agentActionText} — 随时直接点击画面即可接管，或点【接管】`;
+      return `Agent · ${vm.agentActionText} — 随时直接点击画面即可接管，或按 ⌥+拖拽圈选指引`;
     }
     if (vm.state === 'running' && vm.docked) {
       return vm.guestConnected
-        ? 'Agent 正在虚拟 macOS 协作（不抢宿主机焦点）— 随时直接点击画面即可接管，或点【接管】'
+        ? 'Agent 正在虚拟 macOS 协作（不抢宿主机焦点）— 随时直接点击画面即可接管，或按 ⌥+拖拽圈选指引'
         : '隔离 macOS 后台运行中（不抢宿主机焦点）— 随时直接点击画面即可接管，或点【⚪ 安装 Guest Agent】开启 MCP 操控';
     }
     if (vm.state === 'paused') {
@@ -210,6 +223,50 @@
         btnMacosGuestAgent.textContent = '⚪ 安装 Guest Agent';
         btnMacosGuestAgent.title = '点击查看 2 步中文指引：在虚拟 macOS 打开 My Shared Files → BatonPass Tools 双击安装';
       }
+    }
+    const spatialTool = vm.spatialTool || 'none';
+    const fenceCount =
+      typeof vm.spatialFenceCount === 'number' && vm.spatialFenceCount > 0
+        ? Math.floor(vm.spatialFenceCount)
+        : 0;
+    const directiveCount =
+      typeof vm.spatialDirectiveCount === 'number' && vm.spatialDirectiveCount > 0
+        ? Math.floor(vm.spatialDirectiveCount)
+        : 0;
+    const pendingDirectiveCount =
+      typeof vm.pendingDirectiveCount === 'number' && vm.pendingDirectiveCount > 0
+        ? Math.floor(vm.pendingDirectiveCount)
+        : 0;
+    const totalSpatialCount = fenceCount + directiveCount;
+    const showSpatialTools = vst === 'running';
+    if (btnMacosSpatialSteer) {
+      btnMacosSpatialSteer.classList.toggle('hidden', !showSpatialTools);
+      const active = spatialTool === 'steer';
+      btnMacosSpatialSteer.classList.toggle('active-steer', active);
+      btnMacosSpatialSteer.setAttribute('aria-pressed', active ? 'true' : 'false');
+      btnMacosSpatialSteer.textContent =
+        pendingDirectiveCount > 0
+          ? `🎯 指引 (${pendingDirectiveCount})`
+          : directiveCount > 0
+            ? `🎯 指引 (${directiveCount})`
+            : '🎯 指引';
+    }
+    if (btnMacosSpatialAllow) {
+      btnMacosSpatialAllow.classList.toggle('hidden', !showSpatialTools);
+      const active = spatialTool === 'allowFence';
+      btnMacosSpatialAllow.classList.toggle('active-allow', active);
+      btnMacosSpatialAllow.setAttribute('aria-pressed', active ? 'true' : 'false');
+    }
+    if (btnMacosSpatialDeny) {
+      btnMacosSpatialDeny.classList.toggle('hidden', !showSpatialTools);
+      const active = spatialTool === 'denyFence';
+      btnMacosSpatialDeny.classList.toggle('active-deny', active);
+      btnMacosSpatialDeny.setAttribute('aria-pressed', active ? 'true' : 'false');
+    }
+    if (btnMacosSpatialClear) {
+      btnMacosSpatialClear.classList.toggle('hidden', !(showSpatialTools && totalSpatialCount > 0));
+      btnMacosSpatialClear.textContent =
+        totalSpatialCount > 0 ? `✕ 清围栏 (${totalSpatialCount})` : '✕ 清围栏';
     }
     if (btnMacosClipboard) {
       btnMacosClipboard.classList.toggle('hidden', !isRunningOrPaused);
@@ -550,6 +607,10 @@
       window.__batonpassGlass?.selectSurface('macos');
     }
   });
+  btnMacosSpatialSteer?.addEventListener('click', () => window.__batonpassGlass?.vmAction('spatial_tool_steer'));
+  btnMacosSpatialAllow?.addEventListener('click', () => window.__batonpassGlass?.vmAction('spatial_tool_allow'));
+  btnMacosSpatialDeny?.addEventListener('click', () => window.__batonpassGlass?.vmAction('spatial_tool_deny'));
+  btnMacosSpatialClear?.addEventListener('click', () => window.__batonpassGlass?.vmAction('spatial_clear'));
   btnMacosGuestAgent?.addEventListener('click', () => window.__batonpassGlass?.vmAction('show_guest_agent_guide'));
   btnMacosClipboard?.addEventListener('click', () => window.__batonpassGlass?.vmAction('send_clipboard'));
   btnMacosFolders?.addEventListener('click', () => window.__batonpassGlass?.vmAction('open_studio'));

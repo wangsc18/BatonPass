@@ -35,6 +35,15 @@ export interface VmGuestDisplaySize {
   scale: number;
 }
 
+export type VmSpatialToolKind = 'none' | 'steer' | 'allowFence' | 'denyFence';
+
+export interface VmHostNormalizedRect {
+  nx: number;
+  ny: number;
+  nw: number;
+  nh: number;
+}
+
 export type VmHostNdjsonEvent =
   | {
       event: 'progress';
@@ -88,6 +97,28 @@ export type VmHostNdjsonEvent =
       active: boolean;
     }
   | {
+      event: 'ui_action';
+      action: 'spatial_directive';
+      rect: VmHostNormalizedRect;
+      instruction: string;
+    }
+  | {
+      event: 'ui_action';
+      action: 'spatial_fence_add';
+      kind: 'allow' | 'deny';
+      rect: VmHostNormalizedRect;
+      label?: string;
+    }
+  | {
+      event: 'ui_action';
+      action: 'spatial_clear_spatial';
+    }
+  | {
+      event: 'ui_action';
+      action: 'spatial_tool_changed';
+      tool: VmSpatialToolKind;
+    }
+  | {
       event: 'error';
       message: string;
     };
@@ -120,6 +151,43 @@ const VALID_VM_STATES = new Set<VmLifecycleState>([
 ]);
 
 const VALID_WINDOW_MODES = new Set<VmWindowMode>(['full', 'mini', 'hidden']);
+const VALID_SPATIAL_TOOLS = new Set<VmSpatialToolKind>(['none', 'steer', 'allowFence', 'denyFence']);
+
+function parseNormalizedRectField(raw: unknown): VmHostNormalizedRect | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (
+    typeof r.nx !== 'number' ||
+    typeof r.ny !== 'number' ||
+    typeof r.nw !== 'number' ||
+    typeof r.nh !== 'number' ||
+    !Number.isFinite(r.nx) ||
+    !Number.isFinite(r.ny) ||
+    !Number.isFinite(r.nw) ||
+    !Number.isFinite(r.nh)
+  ) {
+    return null;
+  }
+  if (r.nx < 0 || r.ny < 0 || r.nx > 1 || r.ny > 1 || r.nw <= 0 || r.nh <= 0) {
+    return null;
+  }
+  if (r.nx + r.nw > 1 + 1e-6 || r.ny + r.nh > 1 + 1e-6) {
+    return null;
+  }
+  const ix = Math.max(0, Math.min(10_000, Math.round(r.nx * 10_000)));
+  const iy = Math.max(0, Math.min(10_000, Math.round(r.ny * 10_000)));
+  let iw = Math.max(1, Math.min(10_000 - ix, Math.round(r.nw * 10_000)));
+  let ih = Math.max(1, Math.min(10_000 - iy, Math.round(r.nh * 10_000)));
+  while (iw > 0 && ix / 10_000 + iw / 10_000 > 1) iw -= 1;
+  while (ih > 0 && iy / 10_000 + ih / 10_000 > 1) ih -= 1;
+  if (iw <= 0 || ih <= 0) return null;
+  return {
+    nx: ix / 10_000,
+    ny: iy / 10_000,
+    nw: iw / 10_000,
+    nh: ih / 10_000,
+  };
+}
 
 /**
  * Resolves `packages/macos-vm/bin/{batonpass-vmhost,batonpass-clone}` cleanly across both
@@ -313,6 +381,52 @@ export function parseVmHostNdjsonLine(rawLine: string): VmHostNdjsonEvent | null
         event: 'ui_action',
         action: 'hover_brake',
         active: obj.active,
+      };
+    }
+    if (obj.action === 'spatial_directive') {
+      const rect = parseNormalizedRectField(obj.rect);
+      if (!rect || typeof obj.instruction !== 'string') return null;
+      const instruction = obj.instruction.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim();
+      if (instruction.length === 0 || instruction.length > 200) return null;
+      return {
+        event: 'ui_action',
+        action: 'spatial_directive',
+        rect,
+        instruction,
+      };
+    }
+    if (obj.action === 'spatial_fence_add') {
+      const rect = parseNormalizedRectField(obj.rect);
+      if (!rect || (obj.kind !== 'allow' && obj.kind !== 'deny')) return null;
+      let label: string | undefined;
+      if (obj.label !== undefined) {
+        if (typeof obj.label !== 'string') return null;
+        const cleanLabel = obj.label.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim();
+        if (cleanLabel.length > 60) return null;
+        if (cleanLabel.length > 0) label = cleanLabel;
+      }
+      return {
+        event: 'ui_action',
+        action: 'spatial_fence_add',
+        kind: obj.kind,
+        rect,
+        ...(label ? { label } : {}),
+      };
+    }
+    if (obj.action === 'spatial_clear_spatial') {
+      return {
+        event: 'ui_action',
+        action: 'spatial_clear_spatial',
+      };
+    }
+    if (obj.action === 'spatial_tool_changed') {
+      if (typeof obj.tool !== 'string' || !VALID_SPATIAL_TOOLS.has(obj.tool as VmSpatialToolKind)) {
+        return null;
+      }
+      return {
+        event: 'ui_action',
+        action: 'spatial_tool_changed',
+        tool: obj.tool as VmSpatialToolKind,
       };
     }
     return null;

@@ -149,6 +149,104 @@ test('parseVmHostNdjsonLine parses all batonpass-vmhost NDJSON events safely and
     null,
     'hover_brake missing active must be rejected',
   );
+  // Wave 2 spatial UI actions (#225)
+  assert.deepEqual(
+    parseVmHostNdjsonLine(
+      JSON.stringify({
+        event: 'ui_action',
+        action: 'spatial_directive',
+        rect: { nx: 0.1, ny: 0.2, nw: 0.3, nh: 0.4 },
+        instruction: '点击这个蓝色提交按钮',
+      }),
+    ),
+    {
+      event: 'ui_action',
+      action: 'spatial_directive',
+      rect: { nx: 0.1, ny: 0.2, nw: 0.3, nh: 0.4 },
+      instruction: '点击这个蓝色提交按钮',
+    },
+  );
+  assert.equal(
+    parseVmHostNdjsonLine(
+      JSON.stringify({
+        event: 'ui_action',
+        action: 'spatial_directive',
+        rect: { nx: 0.1, ny: 0.2, nw: 0.3, nh: 0.4 },
+        instruction: '   ',
+      }),
+    ),
+    null,
+    'Blank spatial_directive instruction must be rejected',
+  );
+  assert.equal(
+    parseVmHostNdjsonLine(
+      JSON.stringify({
+        event: 'ui_action',
+        action: 'spatial_directive',
+        rect: { nx: 0.1, ny: 0.2, nw: 0.3, nh: 0.4 },
+        instruction: 'x'.repeat(201),
+      }),
+    ),
+    null,
+    'Oversized spatial_directive instruction (>200 chars) must be rejected',
+  );
+  assert.equal(
+    parseVmHostNdjsonLine(
+      JSON.stringify({
+        event: 'ui_action',
+        action: 'spatial_directive',
+        rect: { nx: 0.8, ny: 0.2, nw: 0.3, nh: 0.4 },
+        instruction: 'out of bounds',
+      }),
+    ),
+    null,
+    'Out-of-bounds rect (nx+nw > 1) must be rejected',
+  );
+  assert.deepEqual(
+    parseVmHostNdjsonLine(
+      JSON.stringify({
+        event: 'ui_action',
+        action: 'spatial_fence_add',
+        kind: 'deny',
+        rect: { nx: 0.5, ny: 0.5, nw: 0.4, nh: 0.4 },
+        label: '财务禁区',
+      }),
+    ),
+    {
+      event: 'ui_action',
+      action: 'spatial_fence_add',
+      kind: 'deny',
+      rect: { nx: 0.5, ny: 0.5, nw: 0.4, nh: 0.4 },
+      label: '财务禁区',
+    },
+  );
+  assert.equal(
+    parseVmHostNdjsonLine(
+      JSON.stringify({
+        event: 'ui_action',
+        action: 'spatial_fence_add',
+        kind: 'invalid',
+        rect: { nx: 0.1, ny: 0.1, nw: 0.2, nh: 0.2 },
+      }),
+    ),
+    null,
+  );
+  assert.deepEqual(
+    parseVmHostNdjsonLine(JSON.stringify({ event: 'ui_action', action: 'spatial_clear_spatial' })),
+    { event: 'ui_action', action: 'spatial_clear_spatial' },
+  );
+  assert.deepEqual(
+    parseVmHostNdjsonLine(
+      JSON.stringify({ event: 'ui_action', action: 'spatial_tool_changed', tool: 'allowFence' }),
+    ),
+    { event: 'ui_action', action: 'spatial_tool_changed', tool: 'allowFence' },
+  );
+  assert.equal(
+    parseVmHostNdjsonLine(
+      JSON.stringify({ event: 'ui_action', action: 'spatial_tool_changed', tool: 'eraser' }),
+    ),
+    null,
+  );
   assert.equal(parseVmHostNdjsonLine(JSON.stringify({ event: 'ui_action', action: 'unknown' })), null);
 
   // Non-JSON, malformed, or unknown events return null without throwing
@@ -388,7 +486,7 @@ test('VM Studio enforces protocol-scheme whitelist, strict CSP, env-only VM toke
   // 4. SeatManager (BatonPassBackend exposed to MCP) MUST NEVER expose host-admin VM, clipboard, or folder-grant methods!
   const seatMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'seat-manager.ts'), 'utf8');
   assert.ok(
-    !/FolderGrantStore|ApfsFolderTimeMachine|VmDiskSnapshotManager|SharedFolderChangeRadar|buildFolderHandoffBrief|expandVmSparseDiskOnDisk|gpt-relocate|relocateTrailingRecoveryPartitionInFd|inspectGptRecoveryLayout|sendClipboardToGuest|guest\.set_clipboard|guest\.probe_point|clipboard\.readText|VmManager|vm\.set_folders|vm\.agent_overlay|vm\.set_mini_loupe|vm\.snapshot_|vm\.folder_handoff_|vm\.expand_disk|vm\.relocate_recovery|vm\.copy_disk_resize_cmd|hover_brake|mini_loupe|batonpass:commit:takeover|assessVmGuiClickRisk|startInstall/.test(
+    !/FolderGrantStore|ApfsFolderTimeMachine|VmDiskSnapshotManager|SharedFolderChangeRadar|buildFolderHandoffBrief|expandVmSparseDiskOnDisk|gpt-relocate|relocateTrailingRecoveryPartitionInFd|inspectGptRecoveryLayout|sendClipboardToGuest|guest\.set_clipboard|guest\.probe_point|guest\.probe_region|clipboard\.readText|VmManager|vm\.set_folders|vm\.agent_overlay|vm\.set_mini_loupe|vm\.set_spatial_tool|vm\.set_spatial_state|vm\.snapshot_|vm\.folder_handoff_|vm\.expand_disk|vm\.relocate_recovery|vm\.copy_disk_resize_cmd|hover_brake|mini_loupe|batonpass:commit:takeover|assessVmGuiClickRisk|evaluateVmSpatialGeofence|addSpatialFence|addSpatialDirective|clearSpatialState|startInstall/.test(
       seatMgrSrc,
     ),
     'SeatManager / MCP backend must have ZERO host-admin VM, clipboard, or folder-grant exposure',

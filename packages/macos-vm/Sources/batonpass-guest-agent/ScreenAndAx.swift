@@ -17,6 +17,17 @@ enum ScreenAndAx {
   private static let maxSnapshotWalkDepth = 8
   private static let maxSnapshotVisitedNodes = 400
   private static let maxProbeParentClimb = 3
+  private static let maxRegionVisitedNodes = 250
+  private static let maxRegionControls = 24
+  private static let maxRegionWalkDepth = 8
+
+  private static let regionControlRoles: Set<String> = [
+    "AXButton", "AXMenuItem", "AXMenuBarItem", "AXLink",
+    "AXPopUpButton", "AXCheckBox", "AXRadioButton", "AXSwitch",
+    "AXTab", "AXMenuButton", "AXToolbarButton", "AXTextField",
+    "AXTextArea", "AXSearchField", "AXComboBox", "AXSlider",
+    "AXStaticText", "AXCell", "AXRow", "AXImage", "AXDisclosureTriangle",
+  ]
 
   private static let probeInteractiveRoles: Set<String> = [
     "AXButton", "AXMenuItem", "AXMenuBarItem", "AXLink",
@@ -303,6 +314,186 @@ enum ScreenAndAx {
     }
 
     return .success(probe)
+  }
+
+  // MARK: - Read-only Region Control Sampling (`guest.probe_region`)
+
+  static func handleProbeRegion(params: [String: Any]) -> Result<[String: Any], GuestAgentError> {
+    guard let x = GuestJson.parseFiniteDouble(params["x"]),
+          let y = GuestJson.parseFiniteDouble(params["y"]),
+          let width = GuestJson.parseFiniteDouble(params["width"]),
+          let height = GuestJson.parseFiniteDouble(params["height"]),
+          abs(x) <= 32_768, abs(y) <= 32_768,
+          width > 0, height > 0,
+          width <= 32_768, height <= 32_768
+    else {
+      return .failure(.invalidArguments("guest.probe_region requires finite numeric x, y and positive width, height"))
+    }
+
+    guard AXIsProcessTrusted() else {
+      return .success([
+        "controls": [],
+        "privacyRedacted": false,
+        "permissionMissing": true,
+      ])
+    }
+
+    let targetRect = CGRect(x: x, y: y, width: width, height: height)
+
+    var frontApp: NSRunningApplication?
+    if Thread.isMainThread {
+      frontApp = NSWorkspace.shared.frontmostApplication
+    } else {
+      DispatchQueue.main.sync {
+        frontApp = NSWorkspace.shared.frontmostApplication
+      }
+    }
+
+    var controls: [[String: Any]] = []
+    var seenKeys: Set<String> = []
+    var privacyRedacted = false
+
+    if let app = frontApp {
+      let appName = app.localizedName ?? app.executableURL?.lastPathComponent
+      let bundleId = app.bundleIdentifier
+      let appEl = AXUIElementCreateApplication(app.processIdentifier)
+      let rootWindow = axElementAttribute(appEl, kAXFocusedWindowAttribute as CFString)
+        ?? axArrayAttribute(appEl, kAXWindowsAttribute as CFString)?.first
+      let rootWinTitle = rootWindow.flatMap { axStringAttribute($0, kAXTitleAttribute as CFString) }
+
+      // HARD SECURITY REDLINE: NEVER traverse or read any AX text inside password managers / security dialogs!
+      if isSensitiveAppContext(appName: appName, bundleId: bundleId, windowTitle: rootWinTitle) {
+        return .success([
+          "controls": [],
+          "privacyRedacted": true,
+        ])
+      }
+
+      if let root = rootWindow {
+        var visited = 0
+
+        func walkRegion(_ el: AXUIElement, depth: Int) {
+          if visited >= maxRegionVisitedNodes || controls.count >= maxRegionControls {
+            return
+          }
+          visited += 1
+
+          if axBoolAttribute(el, kAXHiddenAttribute as CFString) == true {
+            return
+          }
+
+          let meta = readElementMeta(el)
+          // HARD SECURITY REDLINE: NEVER read kAXValueAttribute or descend into password/sensitive controls!
+          if meta.isSensitive {
+            privacyRedacted = true
+            return
+          }
+
+          if regionControlRoles.contains(meta.role),
+             let bounds = axBoundsAttribute(el),
+             let bx = bounds["x"] as? Int,
+             let by = bounds["y"] as? Int,
+             let bw = bounds["width"] as? Int,
+             let bh = bounds["height"] as? Int,
+             bw > 0, bh > 0
+          {
+            let nodeRect = CGRect(x: bx, y: by, width: bw, height: bh)
+            if nodeRect.intersects(targetRect) {
+              var staticTextFallback: String?
+              if meta.role == "AXStaticText"
+                && (meta.title ?? "").isEmpty
+                && (meta.description ?? "").isEmpty
+              {
+                staticTextFallback = extractStaticTextContent(el, meta: meta)
+              }
+
+              let rawLabel = firstNonEmpty([
+                meta.description,
+                meta.linkedLabel,
+                meta.placeholder,
+                meta.title,
+                staticTextFallback,
+              ])
+              let rawTitle = firstNonEmpty([meta.title, staticTextFallback])
+              let cleanLabel = rawLabel.map { truncateText(normalizeInlineText($0), limit: 120) }
+              let cleanTitle = rawTitle.map { truncateText(normalizeInlineText($0), limit: 120) }
+
+              let isMeaningful = (cleanLabel != nil && !cleanLabel!.isEmpty)
+                || (cleanTitle != nil && !cleanTitle!.isEmpty)
+                || probeInteractiveRoles.contains(meta.role)
+
+              if isMeaningful {
+                let dedupeKey = "\(meta.role)|\(cleanLabel ?? "")|\(cleanTitle ?? "")|\(bx),\(by),\(bw),\(bh)"
+                if !seenKeys.contains(dedupeKey) {
+                  seenKeys.insert(dedupeKey)
+                  var item: [String: Any] = [
+                    "role": meta.role,
+                    "bounds": bounds,
+                  ]
+                  if let l = cleanLabel, !l.isEmpty { item["label"] = l }
+                  if let t = cleanTitle, !t.isEmpty { item["title"] = t }
+                  if let en = axBoolAttribute(el, kAXEnabledAttribute as CFString) {
+                    item["enabled"] = en
+                  }
+                  controls.append(item)
+                }
+              }
+            }
+          }
+
+          guard depth < maxRegionWalkDepth,
+                visited < maxRegionVisitedNodes,
+                controls.count < maxRegionControls
+          else {
+            return
+          }
+          if let kids = axArrayAttribute(el, kAXChildrenAttribute as CFString) {
+            for child in kids {
+              if visited >= maxRegionVisitedNodes || controls.count >= maxRegionControls {
+                break
+              }
+              walkRegion(child, depth: depth + 1)
+            }
+          }
+        }
+
+        walkRegion(root, depth: 0)
+      }
+    }
+
+    // Fallback: if frontmost window traversal yielded no intersecting controls, probe rectangle center
+    if controls.isEmpty && !privacyRedacted {
+      if case .success(let centerProbe) = handleProbePoint(params: [
+        "x": Double(targetRect.midX),
+        "y": Double(targetRect.midY),
+      ]) {
+        let centerSensitiveApp = isSensitiveAppContext(
+          appName: centerProbe["appName"] as? String,
+          bundleId: centerProbe["bundleId"] as? String,
+          windowTitle: centerProbe["windowTitle"] as? String
+        )
+        if (centerProbe["isPasswordField"] as? Bool) == true || centerSensitiveApp {
+          privacyRedacted = true
+        } else if (centerProbe["found"] as? Bool) == true,
+                  let role = centerProbe["role"] as? String,
+                  let bounds = centerProbe["bounds"] as? [String: Any]
+        {
+          var item: [String: Any] = [
+            "role": role,
+            "bounds": bounds,
+          ]
+          if let l = centerProbe["label"] as? String, !l.isEmpty { item["label"] = truncateText(l, limit: 120) }
+          if let t = centerProbe["title"] as? String, !t.isEmpty { item["title"] = truncateText(t, limit: 120) }
+          if let en = centerProbe["enabled"] as? Bool { item["enabled"] = en }
+          controls.append(item)
+        }
+      }
+    }
+
+    return .success([
+      "controls": controls,
+      "privacyRedacted": privacyRedacted,
+    ])
   }
 
   // MARK: - ScreenCaptureKit Screenshot (macOS 14.0+)

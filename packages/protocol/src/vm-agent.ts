@@ -37,6 +37,58 @@ export interface VmBounds {
   height: number;
 }
 
+/** Normalized viewport rectangle with coordinates in `[0, 1]` (top-left origin). */
+export interface VmNormalizedRect {
+  nx: number;
+  ny: number;
+  nw: number;
+  nh: number;
+}
+
+export type VmSpatialFenceKind = 'allow' | 'deny';
+
+/** Human-drawn visual geofence stored authoritatively on the host glass layer (read-only to MCP Agents). */
+export interface VmSpatialFence {
+  id: string;
+  kind: VmSpatialFenceKind;
+  rect: VmNormalizedRect;
+  pixelBounds?: VmBounds;
+  label?: string;
+  createdAt: number;
+}
+
+/** Sanitized visible Accessibility control discovered inside a human-drawn Sketch-to-Steer box. */
+export interface VmSpatialRegionControl {
+  role: string;
+  label?: string;
+  title?: string;
+  bounds: VmBounds;
+  enabled?: boolean;
+}
+
+/** Human-drawn spatial steering directive with optional sanitized AX controls inside the boxed region. */
+export interface VmSpatialDirective {
+  id: string;
+  rect: VmNormalizedRect;
+  pixelBounds?: VmBounds;
+  instruction: string;
+  controlsInBox: VmSpatialRegionControl[];
+  status: 'pending' | 'acknowledged';
+  createdAt: number;
+  privacyRedacted?: boolean;
+}
+
+/** Deterministic geofence verdict produced by `evaluateVmSpatialGeofence` before AF_VSOCK dispatch. */
+export interface VmSpatialGeofenceDecision {
+  allowed: boolean;
+  blockedBy?: 'deny_fence' | 'outside_allow_fence' | 'invalid_coords';
+  fenceId?: string;
+  fenceKind?: VmSpatialFenceKind;
+  fenceLabel?: string;
+  reason: string;
+  attemptedPoint?: { x: number; y: number };
+}
+
 export interface VmWindowInfo {
   windowId: number;
   ownerName: string;
@@ -152,6 +204,8 @@ export interface VmAgentStatusResult {
   sharedFolders: VmSharedFolderPublicView[];
   floor: FloorSnapshot;
   pendingDelta?: VmHumanDelta | null;
+  spatialFences?: VmSpatialFence[];
+  activeDirectives?: VmSpatialDirective[];
 }
 
 export type VmObserveChannel = 'screenshot' | 'windows' | 'ax' | 'apps' | 'focused';
@@ -160,6 +214,8 @@ export interface VmObserveParams {
   want?: VmObserveChannel[];
   /** Optional target max screenshot width in pixels (`320..1920`, default `1280`). */
   maxWidth?: number;
+  /** Optional IDs of pending human spatial directives to acknowledge (read-only ack, no fence write). */
+  ackDirectiveIds?: string[];
 }
 
 export interface VmObserveResult {
@@ -184,6 +240,8 @@ export interface VmObserveResult {
   textSnapshot?: VmTextSnapshotItem[];
   privacyRedacted?: boolean;
   pendingDelta?: VmHumanDelta | null;
+  spatialFences?: VmSpatialFence[];
+  activeDirectives?: VmSpatialDirective[];
 }
 
 export type VmKeyModifier = 'command' | 'control' | 'option' | 'shift';
@@ -204,6 +262,8 @@ export interface VmActParams {
   epoch: number;
   idempotencyKey: string;
   action: VmActAction;
+  /** Optional IDs of pending human spatial directives to acknowledge before acting. */
+  ackDirectiveIds?: string[];
 }
 
 /** Read-only AX hit-test metadata returned by `guest.probe_point(x, y)` before native macOS clicks. */
@@ -240,6 +300,8 @@ export type VmAgentErrorCode =
   | LeaseCheckErrorCode
   | 'IDEMPOTENCY_CONFLICT'
   | 'ACTION_BLOCKED'
+  | 'SPATIAL_FENCE_BLOCKED'
+  | 'HUMAN_DIRECTIVE_PENDING'
   | 'HUMAN_TAKEOVER_ACTIVE'
   | 'VM_UNAVAILABLE'
   | 'GUEST_DISCONNECTED'
@@ -265,6 +327,8 @@ export interface VmActResult {
   decision?: VmGuiRiskDecision;
   approvalTxId?: string;
   risk?: VmGuiRiskAssessment;
+  geofence?: VmSpatialGeofenceDecision;
+  directives?: VmSpatialDirective[];
   code?: VmAgentErrorCode;
   message?: string;
   snapshot?: FloorSnapshot;

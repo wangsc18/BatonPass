@@ -36,7 +36,11 @@ contextBridge.exposeInMainWorld('__batonpassGlass', {
       | 'detach_vm'
       | 'redock_vm'
       | 'takeover'
-      | 'handoff',
+      | 'handoff'
+      | 'spatial_tool_steer'
+      | 'spatial_tool_allow'
+      | 'spatial_tool_deny'
+      | 'spatial_clear',
   ) {
     ipcRenderer.send('batonpass:glass:action', { action: 'vm_action', vmAction });
   },

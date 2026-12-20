@@ -18,6 +18,7 @@ BatonPass 为外部 AI Agent（通过标准 MCP 协议）提供一组轻量级�
 - **隔离虚拟 macOS 座席 + 可视化 GUI Agent / CUA 协作 + 悬停软刹车 & 聚光灯微审批 + 1:1 焦点放大条**：基于 Apple 原生 `Virtualization.framework`（零第三方虚拟机软件、本机自动编译 ad-hoc 签名），提供**面向任意 Apple Silicon Mac 的一键自动检测与部署**（自动适配本机芯片/macOS 版本/CPU/内存/本机或外置 APFS 盘，自动断点续传官方匹配 IPSW 并在安装后删除临时镜像）；内置原生 **`AF_VSOCK`（端口 `52910`，零 SSH/零网卡暴露）+ 独立 Swift Guest Agent**（通过只读 VirtioFS `BatonPass Tools` 一键双击安装），让外部 MCP Agent 与 CUA / GUI Agent（OpenAI CUA / Anthropic Computer Use / UI-TARS / Qwen-VL 等）安全截屏、读脱敏 `AX` 树、平滑操控键鼠、打开应用与执行命令：
   - **60fps 透明视觉叠加层 + 悬停软刹车 + 穿玻璃直点接管**：在宿主机透明层绘制青色 Agent 光标、拖尾、点击波纹、拖拽虚线与 200ms 点击前虚线幽灵预告（不进入 Guest `ScreenCaptureKit` 截屏，零视觉模型污染）；**鼠标滑入虚拟画面自动触发靛蓝悬停软刹车**（移开 0.5s 自动继续），**直接点击或滚动画面首击零丢失同步抢权接管**；
   - **原生 macOS Stage A 点击门控 + 聚光灯微审批 + 语义级交还增量**：点击前 `<5ms` 通过 `guest.probe_point` 探测原生 `AX` 控件，命中「发送 / 付款 / 删除 / 授权 / 密码域 / 系统安全弹窗」自动用聚光灯挖空照亮目标按钮并弹出带 **`✋ 我来操作`** 的可信审批卡；交还时自动生成脱敏语义 `textChanges` 与 `pinnedHumanEdits` 防覆盖提示；
+  - **玻璃层空间圈画指挥（Sketch-to-Steer）& 可视化电子围栏（Visual Geofence）**：无需抢焦点，在虚拟 macOS 画面上点击顶栏 **`🎯 指引`** 或直接**按住 `Option (⌥)` + 拖拽/点击**即可画框并就地输入短批注，将精确坐标 + 框内脱敏原生 `AX` 控件列表 + 人类指示作为高优先级 Steering 信号注入运行中的 CUA / MCP Agent；一键绘制 **`🚧 绿区`（仅限此区操作）** 或 **`⛔ 红区`（禁触区）** 持久渲染在宿主机玻璃层（0 污染截屏），由宿主机主进程在 `AF_VSOCK` 前确定性硬拦截越界点击与横穿红区拖拽（瞬闪红色盾牌波纹 `⛔ 电子围栏拦截`），100% 仅人类可画可清、零 MCP 写暴露；
   - **1:1 Retina 动态焦点放大条（WinCuts 模式）**：迷你浮窗顶栏一键切换 **`🔍 1:1 焦点` / `🖥 全览`**，零 CPU 编码 60fps Metal 局部裁切紧盯 Agent 光标操作区，并行干活时余光也能看清每一个字；支持运行中**零重启热增删共享文件夹**、无损扩容与 UEFI GPT 恢复分区尾迁、以及原生 POSIX `clonefile(2)` 毫秒级快照。
 
 ---
