@@ -148,6 +148,64 @@
             虚拟 macOS 运行在非激活 NSPanel 中，绝不抢宿主机焦点；支持随时冻结、挂起到磁盘释放全部内存。
           </div>
 
+          <!-- 稀疏磁盘无损扩容面板（只增不减 + APFS 回滚快照兜底，#171） -->
+          <div class="vm-expand-box" id="vm-disk-expand-box">
+            <div class="vm-expand-head">
+              <div>
+                <h3>📈 稀疏磁盘扩容（无损 · 不预占空间）</h3>
+                <p class="vm-snap-hint" id="expand-disk-hint">扩容前自动保存 APFS 回滚快照；稀疏盘按实际写入占用，扩容不立即占宿主机空间。</p>
+              </div>
+              <span class="disk-pill" id="expand-disk-current">当前 —</span>
+            </div>
+
+            <div class="vm-expand-row">
+              <label class="field-label" for="expand-disk-select">扩容目标</label>
+              <select class="select-input compact expand-select" id="expand-disk-select" aria-label="快捷选择扩容目标容量"></select>
+              <input
+                class="number-input compact"
+                id="expand-disk-input"
+                type="number"
+                min="25"
+                max="512"
+                step="1"
+                inputmode="numeric"
+                aria-label="自定义扩容目标 GB"
+                title="可输入严格大于当前容量的整数 GB（上限 512 GB）"
+              >
+              <span class="unit-tag">GB</span>
+              <button class="btn sky small" id="btn-expand-disk" type="button">📈 一键扩容</button>
+            </div>
+
+            <!-- 扩容二次确认抽屉 -->
+            <div class="diff-drawer hidden" id="expand-confirm-drawer">
+              <div class="diff-head">
+                <strong id="expand-confirm-title">确认无损扩容虚拟磁盘</strong>
+                <span class="diff-git-badge">自动留 APFS 回滚快照</span>
+              </div>
+              <div class="diff-summary" id="expand-confirm-summary"></div>
+              <div class="diff-actions">
+                <button class="btn ghost small" id="btn-expand-cancel" type="button">取消</button>
+                <button class="btn primary small" id="btn-expand-confirm" type="button">确认扩容</button>
+              </div>
+            </div>
+
+            <!-- 扩容完成后的开机终端命令引导卡片 -->
+            <div class="expand-guide-box hidden" id="expand-guide-box">
+              <div class="expand-guide-head">
+                <strong id="expand-guide-title">✅ 已无损扩容</strong>
+                <button class="banner-close" id="btn-expand-guide-close" type="button" aria-label="关闭扩容引导">×</button>
+              </div>
+              <div class="diff-summary">
+                开机进入虚拟 macOS 后，打开「终端」粘贴运行以下两行命令即可让 macOS 识别新增空间（无损，不丢数据）：
+              </div>
+              <pre class="diff-files expand-cmd-pre" id="expand-guide-cmd"></pre>
+              <div class="diff-actions">
+                <button class="btn sky small" id="btn-copy-resize-cmd" type="button">📋 一键复制终端命令</button>
+                <button class="btn primary small" id="btn-expand-start-vm" type="button">▶ 立即启动虚拟 macOS</button>
+              </div>
+            </div>
+          </div>
+
           <!-- 整机干净母盘快照（APFS < 2ms CoW） -->
           <div class="vm-snapshots-box" id="vm-snapshots-box">
             <div class="vm-snap-head">

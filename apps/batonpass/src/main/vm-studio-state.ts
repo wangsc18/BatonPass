@@ -67,6 +67,7 @@ export interface VmActionAvailability {
   canStop: boolean;
   canSwitchWindowMode: boolean;
   canSnapshotVm: boolean;
+  canExpandDisk: boolean;
 }
 
 const VALID_VM_STATES = new Set<VmLifecycleState>([
@@ -400,6 +401,7 @@ export function computeVmActionAvailability(ctx: {
   vmHostBinaryReady: boolean;
   virtualizationSupported: boolean;
   hasInstalledImage: boolean;
+  currentDiskGb?: number;
 }): VmActionAvailability {
   const st = ctx.state;
   const hostReady = ctx.vmHostBinaryReady && ctx.virtualizationSupported;
@@ -421,6 +423,11 @@ export function computeVmActionAvailability(ctx: {
     canStop: isActiveVm || st === 'starting',
     canSwitchWindowMode: isActiveVm,
     canSnapshotVm: ctx.hasInstalledImage && !ctx.hasSavedState && st === 'stopped',
+    canExpandDisk:
+      ctx.hasInstalledImage &&
+      !ctx.hasSavedState &&
+      st === 'stopped' &&
+      (typeof ctx.currentDiskGb !== 'number' || ctx.currentDiskGb < MAX_DISK_GB),
   };
 }
 
@@ -868,6 +875,191 @@ export function updateVmBundleConfigOnDisk(
       ? existingObj.diskSizeBytes
       : 0;
   return { cpuCount, memoryBytes, diskSizeBytes };
+}
+
+export const GUEST_APFS_RESIZE_COMMAND =
+  'diskutil repairDisk disk0\nsudo diskutil apfs resizeContainer disk0s2 0';
+
+const DISK_EXPAND_CANDIDATES_GB = [40, 48, 64, 80, 96, 128, 192, 256, 384, 512] as const;
+
+/**
+ * Returns strictly larger standard sparse-disk expansion targets (`> currentDiskGb`, `<= MAX_DISK_GB`).
+ */
+export function computeDiskExpandOptions(currentDiskGb: number): number[] {
+  const cur = Number.isFinite(currentDiskGb) ? Math.max(MIN_DISK_GB, Math.round(currentDiskGb)) : MIN_DISK_GB;
+  if (cur >= MAX_DISK_GB) return [];
+  const filtered = DISK_EXPAND_CANDIDATES_GB.filter((gb) => gb > cur && gb <= MAX_DISK_GB);
+  return filtered.length > 0 ? [...filtered] : [MAX_DISK_GB];
+}
+
+export interface VmDiskExpandResult {
+  previousBytes: number;
+  newBytes: number;
+  previousGb: number;
+  newGb: number;
+}
+
+/**
+ * Losslessly expands an installed, cleanly stopped VM's sparse APFS `disk.img` (grow-only, zero extra
+ * physical block allocation) and atomically updates `diskSizeBytes` in `vm-config.json` (#171).
+ *
+ * Security & crash-safety invariants:
+ * - Strictly requires finite positive integer `targetDiskGb <= MAX_DISK_GB (512)`.
+ * - Refuses symlinks, non-regular files, and foreign-owned `vmDir`, `disk.img`, `AuxiliaryStorage.img`, `vm-config.json`.
+ * - Refuses if `state.vzsave` exists (even as a symlink) to prevent saved-state corruption.
+ * - Reads & validates `vm-config.json` (`O_NOFOLLOW` + `<= 64 KiB`) BEFORE calling `ftruncateSync` on `disk.img`.
+ * - Enforces strict grow-only (`newBytes > currentBytes`, 512-byte aligned) via `O_RDWR | O_NOFOLLOW` fd + `fsyncSync`.
+ * - Atomically writes `vm-config.json` via `0o600` temp file (`O_EXCL | O_NOFOLLOW`) + `fsyncSync` + `preRename` check + `renameSync`.
+ */
+export function expandVmSparseDiskOnDisk(vmDir: string, targetDiskGb: number): VmDiskExpandResult {
+  if (
+    typeof targetDiskGb !== 'number' ||
+    !Number.isFinite(targetDiskGb) ||
+    !Number.isInteger(targetDiskGb) ||
+    targetDiskGb <= 0 ||
+    targetDiskGb > MAX_DISK_GB
+  ) {
+    throw new Error(`扩容目标容量必须为 1–${MAX_DISK_GB} GB 的正整数`);
+  }
+
+  const dirSt = fs.lstatSync(vmDir);
+  if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
+    throw new Error(`Refusing unsafe symlink or non-directory VM bundle path: ${vmDir}`);
+  }
+  if (typeof process.getuid === 'function' && dirSt.uid !== process.getuid()) {
+    throw new Error(`VM bundle directory is not owned by current user: ${vmDir}`);
+  }
+
+  // Refuse if state.vzsave exists (even as symlink!)
+  const savePath = path.join(vmDir, 'state.vzsave');
+  let saveExists = false;
+  try {
+    fs.lstatSync(savePath);
+    saveExists = true;
+  } catch (err) {
+    if (!err || (err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw err;
+    }
+  }
+  if (saveExists) {
+    throw new Error('检测到挂起状态文件 state.vzsave，请先恢复并正常关机后再扩容虚拟磁盘');
+  }
+
+  const diskPath = path.join(vmDir, 'disk.img');
+  const auxPath = path.join(vmDir, 'AuxiliaryStorage.img');
+  const cfgPath = path.join(vmDir, 'vm-config.json');
+
+  for (const [label, p] of [
+    ['disk.img', diskPath],
+    ['AuxiliaryStorage.img', auxPath],
+    ['vm-config.json', cfgPath],
+  ] as const) {
+    const st = fs.lstatSync(p);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new Error(`Refusing symlink or non-regular ${label}: ${p}`);
+    }
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+      throw new Error(`${label} is not owned by current user: ${p}`);
+    }
+  }
+
+  // Validate & parse vm-config.json BEFORE mutating disk.img so malformed config never leaves half-updated state
+  let cfgReadFd: number | null = null;
+  let existingCfg: Record<string, unknown>;
+  try {
+    cfgReadFd = fs.openSync(cfgPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    const st = fs.fstatSync(cfgReadFd);
+    if (!st.isFile()) {
+      throw new Error(`vm-config.json is not a regular file: ${cfgPath}`);
+    }
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+      throw new Error(`vm-config.json is not owned by current user: ${cfgPath}`);
+    }
+    if (st.size > 64 * 1024) {
+      throw new Error(`vm-config.json exceeds 64 KiB safety limit: ${cfgPath}`);
+    }
+    const parsed = JSON.parse(fs.readFileSync(cfgReadFd, 'utf8')) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('vm-config.json must contain a JSON object');
+    }
+    existingCfg = parsed as Record<string, unknown>;
+  } finally {
+    if (cfgReadFd !== null) {
+      try { fs.closeSync(cfgReadFd); } catch {}
+    }
+  }
+
+  // Exact 512-byte aligned target byte size
+  const newBytes = Math.trunc(targetDiskGb) * GIB;
+  let previousBytes = 0;
+
+  let diskFd: number | null = null;
+  try {
+    diskFd = fs.openSync(diskPath, fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW ?? 0));
+    const st = fs.fstatSync(diskFd);
+    if (!st.isFile()) {
+      throw new Error(`disk.img is not a regular file: ${diskPath}`);
+    }
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+      throw new Error(`disk.img is not owned by current user: ${diskPath}`);
+    }
+    previousBytes = st.size;
+    if (newBytes <= previousBytes) {
+      throw new Error(
+        `仅支持无损扩容：目标容量 (${targetDiskGb} GB) 必须严格大于当前磁盘容量 (${Math.round(previousBytes / GIB)} GB)`,
+      );
+    }
+    fs.ftruncateSync(diskFd, newBytes);
+    fs.fsyncSync(diskFd);
+  } finally {
+    if (diskFd !== null) {
+      try { fs.closeSync(diskFd); } catch {}
+    }
+  }
+
+  // Atomically persist new diskSizeBytes into vm-config.json (0600, O_EXCL | O_NOFOLLOW)
+  const nextCfg: Record<string, unknown> = {
+    ...existingCfg,
+    diskSizeBytes: newBytes,
+  };
+  const payload = JSON.stringify(nextCfg, null, 2) + '\n';
+  const tmpName = `.vm-config.json.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  const tmpPath = path.join(vmDir, tmpName);
+  let cfgWriteFd: number | null = null;
+  try {
+    cfgWriteFd = fs.openSync(
+      tmpPath,
+      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0),
+      0o600,
+    );
+    fs.writeFileSync(cfgWriteFd, payload, 'utf8');
+    fs.fchmodSync(cfgWriteFd, 0o600);
+    fs.fsyncSync(cfgWriteFd);
+    fs.closeSync(cfgWriteFd);
+    cfgWriteFd = null;
+
+    const preRename = fs.lstatSync(cfgPath);
+    if (preRename.isSymbolicLink() || !preRename.isFile()) {
+      throw new Error(`Refusing to overwrite symlink or non-regular file: ${cfgPath}`);
+    }
+    if (typeof process.getuid === 'function' && preRename.uid !== process.getuid()) {
+      throw new Error(`Refusing to overwrite foreign-owned vm-config.json: ${cfgPath}`);
+    }
+    fs.renameSync(tmpPath, cfgPath);
+  } catch (err) {
+    if (cfgWriteFd !== null) {
+      try { fs.closeSync(cfgWriteFd); } catch {}
+    }
+    try { fs.unlinkSync(tmpPath); } catch {}
+    throw err;
+  }
+
+  return {
+    previousBytes,
+    newBytes,
+    previousGb: Math.round(previousBytes / GIB),
+    newGb: targetDiskGb,
+  };
 }
 
 export interface ScreenRect {

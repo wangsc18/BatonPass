@@ -52,6 +52,23 @@
   const btnVmSuspend = document.getElementById('btn-vm-suspend');
   const btnVmStop = document.getElementById('btn-vm-stop');
 
+  const expandDiskHint = document.getElementById('expand-disk-hint');
+  const expandDiskCurrent = document.getElementById('expand-disk-current');
+  const expandDiskSelect = document.getElementById('expand-disk-select');
+  const expandDiskInput = document.getElementById('expand-disk-input');
+  const btnExpandDisk = document.getElementById('btn-expand-disk');
+  const expandConfirmDrawer = document.getElementById('expand-confirm-drawer');
+  const expandConfirmTitle = document.getElementById('expand-confirm-title');
+  const expandConfirmSummary = document.getElementById('expand-confirm-summary');
+  const btnExpandCancel = document.getElementById('btn-expand-cancel');
+  const btnExpandConfirm = document.getElementById('btn-expand-confirm');
+  const expandGuideBox = document.getElementById('expand-guide-box');
+  const expandGuideTitle = document.getElementById('expand-guide-title');
+  const expandGuideCmd = document.getElementById('expand-guide-cmd');
+  const btnExpandGuideClose = document.getElementById('btn-expand-guide-close');
+  const btnCopyResizeCmd = document.getElementById('btn-copy-resize-cmd');
+  const btnExpandStartVm = document.getElementById('btn-expand-start-vm');
+
   const vmSnapHint = document.getElementById('vm-snap-hint');
   const vmSnapLabel = document.getElementById('vm-snap-label');
   const vmSnapGolden = document.getElementById('vm-snap-golden');
@@ -105,6 +122,7 @@
   let pendingRestore = null; // { grantId, snapshotId }
   let pendingVmSnapRestore = null; // { snapshotId, label }
   let pendingHandoff = null; // { grantId?: string }
+  let pendingDiskExpandGb = null; // number
   let lastProgressSample = null; // { ts, bytes }
   let smoothedBps = 0;
 
@@ -158,6 +176,96 @@
   function hideHandoffDrawer() {
     pendingHandoff = null;
     handoffDrawer?.classList.add('hidden');
+  }
+
+  function hideExpandConfirmDrawer() {
+    pendingDiskExpandGb = null;
+    expandConfirmDrawer?.classList.add('hidden');
+  }
+
+  function renderDiskExpandPanel(vm, selectedConfig, diskExpandOptions, lastExpandInfo, avail) {
+    const curGb =
+      typeof selectedConfig?.diskGb === 'number' && selectedConfig.diskGb > 0
+        ? selectedConfig.diskGb
+        : Math.max(24, Math.round((vm.diskProvisionedBytes || 0) / (1024 ** 3)));
+    const canExpand = Boolean(avail?.canExpandDisk);
+    const opts = Array.isArray(diskExpandOptions) ? diskExpandOptions : [];
+
+    if (expandDiskCurrent) {
+      expandDiskCurrent.textContent = `当前 ${curGb} GB，实占 ${fmtBytes(vm.diskUsedBytes)}`;
+    }
+    if (expandDiskHint) {
+      if (curGb >= 512) {
+        expandDiskHint.textContent = '当前稀疏磁盘已达到最大上限（512 GB）。';
+      } else if (!canExpand) {
+        expandDiskHint.textContent = '请先正常关机（非挂起）后再扩容虚拟磁盘。';
+      } else {
+        expandDiskHint.textContent =
+          '扩容前自动保存 APFS 回滚快照；稀疏盘按实际写入占用，扩容不立即占宿主机空间。';
+      }
+    }
+
+    const minTarget = Math.min(512, curGb + 1);
+    if (expandDiskSelect) {
+      const prevVal = Number(expandDiskSelect.value);
+      const chosen =
+        Number.isFinite(prevVal) && prevVal > curGb && prevVal <= 512
+          ? prevVal
+          : (opts[0] ?? minTarget);
+      expandDiskSelect.textContent = '';
+      for (const gb of opts) {
+        const opt = document.createElement('option');
+        opt.value = String(gb);
+        opt.textContent = `${gb} GB（+${gb - curGb} GB）`;
+        if (gb === chosen) opt.selected = true;
+        expandDiskSelect.appendChild(opt);
+      }
+      if (opts.length === 0 && curGb < 512) {
+        const opt = document.createElement('option');
+        opt.value = String(minTarget);
+        opt.textContent = `${minTarget} GB`;
+        opt.selected = true;
+        expandDiskSelect.appendChild(opt);
+      }
+      expandDiskSelect.disabled = !canExpand || curGb >= 512;
+    }
+
+    if (expandDiskInput) {
+      expandDiskInput.min = String(minTarget);
+      expandDiskInput.max = '512';
+      const curInputVal = Number(expandDiskInput.value);
+      if (
+        document.activeElement !== expandDiskInput &&
+        (!Number.isFinite(curInputVal) || curInputVal <= curGb || curInputVal > 512)
+      ) {
+        expandDiskInput.value = String(opts[0] ?? minTarget);
+      }
+      expandDiskInput.disabled = !canExpand || curGb >= 512;
+    }
+    if (btnExpandDisk) {
+      btnExpandDisk.disabled = !canExpand || curGb >= 512;
+    }
+    if (!canExpand) {
+      hideExpandConfirmDrawer();
+    }
+
+    if (expandGuideBox) {
+      if (lastExpandInfo && typeof lastExpandInfo.newGb === 'number') {
+        if (expandGuideTitle) {
+          expandGuideTitle.textContent =
+            `✅ 已无损扩容：${lastExpandInfo.previousGb} GB → ${lastExpandInfo.newGb} GB（已自动留好 APFS 回滚快照）`;
+        }
+        if (expandGuideCmd) {
+          expandGuideCmd.textContent = lastExpandInfo.guestCommand || '';
+        }
+        if (btnExpandStartVm) {
+          btnExpandStartVm.disabled = !avail?.canStart;
+        }
+        expandGuideBox.classList.remove('hidden');
+      } else {
+        expandGuideBox.classList.add('hidden');
+      }
+    }
   }
 
   async function openFolderHandoffDrawer(grantId) {
@@ -799,6 +907,13 @@
     }
 
     const busyVm = busyInstall || st === 'running' || st === 'paused' || st === 'starting' || st === 'suspending';
+    renderDiskExpandPanel(
+      vm,
+      selectedConfig,
+      payload.diskExpandOptions || [],
+      payload.lastDiskExpandInfo || null,
+      avail,
+    );
     renderVmSnapshots(vmSnapshots, Boolean(avail.canSnapshotVm), busyVm);
     renderFolders(vm.folders || [], busyInstall, folderChanges);
   }
@@ -947,6 +1062,74 @@
   btnVmStop?.addEventListener('click', async () => {
     const res = await api.vmStop(false);
     if (!res?.ok) showBanner(res?.error || '关机失败', 'error');
+  });
+
+  expandDiskSelect?.addEventListener('change', () => {
+    const v = Number(expandDiskSelect.value);
+    if (expandDiskInput && Number.isFinite(v)) {
+      expandDiskInput.value = String(v);
+    }
+  });
+
+  btnExpandDisk?.addEventListener('click', () => {
+    hideBanner();
+    const curGb = lastPayload?.selectedConfig?.diskGb ?? 0;
+    const rawTarget = Number(expandDiskInput?.value || expandDiskSelect?.value);
+    if (!Number.isFinite(rawTarget) || !Number.isInteger(rawTarget) || rawTarget <= curGb || rawTarget > 512) {
+      showBanner(`请输入严格大于当前容量（${curGb} GB）且不超过 512 GB 的整数`, 'error');
+      return;
+    }
+    pendingDiskExpandGb = rawTarget;
+    if (expandConfirmTitle) {
+      expandConfirmTitle.textContent = `确认无损扩容：${curGb} GB → ${rawTarget} GB`;
+    }
+    if (expandConfirmSummary) {
+      expandConfirmSummary.textContent =
+        `扩容前会自动创建一份 APFS 毫秒回滚快照（扩容前备份 ${curGb}G→${rawTarget}G）。稀疏盘按实际写入占用，扩容本身不会立即占用额外宿主机空间。`;
+    }
+    expandConfirmDrawer?.classList.remove('hidden');
+  });
+
+  btnExpandCancel?.addEventListener('click', hideExpandConfirmDrawer);
+  btnExpandConfirm?.addEventListener('click', async () => {
+    if (!pendingDiskExpandGb || typeof api.expandVmDisk !== 'function') return;
+    const targetGb = pendingDiskExpandGb;
+    btnExpandConfirm.disabled = true;
+    const res = await api.expandVmDisk(targetGb);
+    btnExpandConfirm.disabled = false;
+    hideExpandConfirmDrawer();
+    if (!res?.ok) {
+      showBanner(res?.error || '扩容虚拟磁盘失败', 'error');
+    } else {
+      showBanner(
+        `✅ 虚拟磁盘已无损扩容至 ${res.expanded?.newGb ?? targetGb} GB（已自动留存回滚快照 ${res.backupSnapshotId || ''}）`,
+        'success',
+      );
+    }
+  });
+
+  btnExpandGuideClose?.addEventListener('click', async () => {
+    if (typeof api.dismissDiskExpandGuide === 'function') {
+      await api.dismissDiskExpandGuide();
+    } else {
+      expandGuideBox?.classList.add('hidden');
+    }
+  });
+
+  btnCopyResizeCmd?.addEventListener('click', async () => {
+    if (typeof api.copyDiskResizeCommand !== 'function') return;
+    const res = await api.copyDiskResizeCommand();
+    if (!res?.ok) {
+      showBanner(res?.error || '复制终端命令失败', 'error');
+    } else {
+      showBanner('已复制两行 diskutil APFS 扩容命令到剪贴板 — 启动虚拟 macOS 后粘贴到终端执行即可', 'success');
+    }
+  });
+
+  btnExpandStartVm?.addEventListener('click', async () => {
+    hideBanner();
+    const res = await api.vmStart();
+    if (!res?.ok) showBanner(res?.error || '启动虚拟 macOS 失败', 'error');
   });
 
   btnVmSnapCreate?.addEventListener('click', async () => {

@@ -89,6 +89,22 @@ contextBridge.exposeInMainWorld('__batonpassVmStudio', {
       snapshotId,
     });
   },
+  expandVmDisk(targetDiskGb: number) {
+    return ipcRenderer.invoke('batonpass:vm:invoke', {
+      action: 'vm.expand_disk',
+      targetDiskGb,
+    });
+  },
+  copyDiskResizeCommand() {
+    return ipcRenderer.invoke('batonpass:vm:invoke', {
+      action: 'vm.copy_disk_resize_cmd',
+    });
+  },
+  dismissDiskExpandGuide() {
+    return ipcRenderer.invoke('batonpass:vm:invoke', {
+      action: 'vm.dismiss_disk_expand_guide',
+    });
+  },
   pickAndAddFolder(defaultMode: 'ro' | 'rw' = 'ro') {
     return ipcRenderer.invoke('batonpass:vm:invoke', {
       action: 'pick_and_add_folder',

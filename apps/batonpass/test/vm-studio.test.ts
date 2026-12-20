@@ -9,14 +9,17 @@ import {
   buildVmDockFramePayload,
   buildVmRpcRequestLine,
   computeAllowedVmStorageDirs,
+  computeDiskExpandOptions,
   computeVmActionAvailability,
   computeVmConfigEditMode,
   computeVmDockScreenRect,
   computeVmTakeoverUiState,
   electronDipRectToCocoaRect,
+  expandVmSparseDiskOnDisk,
   externalVolumeVmStorageDir,
   formatVmLifecycleLabel,
   getVmDiskWarning,
+  GUEST_APFS_RESIZE_COMMAND,
   inspectVmBundleOnDisk,
   isVmStudioSenderAllowed,
   MAX_DISK_GB,
@@ -340,7 +343,7 @@ test('VM Studio enforces protocol-scheme whitelist, strict CSP, env-only VM toke
   // 4. SeatManager (BatonPassBackend exposed to MCP) MUST NEVER expose VM or folder-grant methods!
   const seatMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'seat-manager.ts'), 'utf8');
   assert.ok(
-    !/FolderGrantStore|ApfsFolderTimeMachine|VmDiskSnapshotManager|SharedFolderChangeRadar|buildFolderHandoffBrief|VmManager|vm\.set_folders|vm\.snapshot_|vm\.folder_handoff_|startInstall/.test(
+    !/FolderGrantStore|ApfsFolderTimeMachine|VmDiskSnapshotManager|SharedFolderChangeRadar|buildFolderHandoffBrief|expandVmSparseDiskOnDisk|VmManager|vm\.set_folders|vm\.snapshot_|vm\.folder_handoff_|vm\.expand_disk|vm\.copy_disk_resize_cmd|startInstall/.test(
       seatMgrSrc,
     ),
     'SeatManager / MCP backend must have ZERO VM or folder-grant exposure',
@@ -853,4 +856,169 @@ test('macOS tab Takeover / Handoff state machine, vm.set_human_control RPC, APFS
   assert.match(glassJs, /vmAction\('handoff'\)/);
   assert.match(glassJs, /document\.body\.dataset\.state = isHuman \? 'Human'/);
   assert.ok(!/innerHTML/i.test(glassJs));
+});
+
+test('Lossless sparse VM disk expansion enforces grow-only APFS ftruncate, 0600 atomic config, state.vzsave/symlink rejection, and UI/mutex guards (#171)', () => {
+  const GIB = 1024 ** 3;
+  assert.equal(
+    GUEST_APFS_RESIZE_COMMAND,
+    'diskutil repairDisk disk0\nsudo diskutil apfs resizeContainer disk0s2 0',
+  );
+  assert.deepEqual(computeDiskExpandOptions(40), [48, 64, 80, 96, 128, 192, 256, 384, 512]);
+  assert.deepEqual(computeDiskExpandOptions(511), [512]);
+  assert.deepEqual(computeDiskExpandOptions(512), []);
+
+  // Availability gating for canExpandDisk
+  assert.equal(
+    computeVmActionAvailability({
+      state: 'stopped',
+      hasSavedState: false,
+      vmHostBinaryReady: true,
+      virtualizationSupported: true,
+      hasInstalledImage: true,
+      currentDiskGb: 40,
+    }).canExpandDisk,
+    true,
+  );
+  assert.equal(
+    computeVmActionAvailability({
+      state: 'stopped',
+      hasSavedState: false,
+      vmHostBinaryReady: true,
+      virtualizationSupported: true,
+      hasInstalledImage: true,
+      currentDiskGb: 512,
+    }).canExpandDisk,
+    false,
+    'Already at 512 GB max must disable expand',
+  );
+  assert.equal(
+    computeVmActionAvailability({
+      state: 'stopped',
+      hasSavedState: true,
+      vmHostBinaryReady: true,
+      virtualizationSupported: true,
+      hasInstalledImage: true,
+      currentDiskGb: 40,
+    }).canExpandDisk,
+    false,
+    'Present state.vzsave must disable expand',
+  );
+  assert.equal(
+    computeVmActionAvailability({
+      state: 'running',
+      hasSavedState: false,
+      vmHostBinaryReady: true,
+      virtualizationSupported: true,
+      hasInstalledImage: true,
+      currentDiskGb: 40,
+    }).canExpandDisk,
+    false,
+  );
+
+  // Real sparse APFS disk expansion in isolated os.tmpdir()
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-vm-expand-test-'));
+  fs.chmodSync(tmpDir, 0o700);
+  try {
+    const diskPath = path.join(tmpDir, 'disk.img');
+    const auxPath = path.join(tmpDir, 'AuxiliaryStorage.img');
+    const cfgPath = path.join(tmpDir, 'vm-config.json');
+
+    // Create 40 GiB sparse file (0 physical blocks allocated on APFS!)
+    const initFd = fs.openSync(diskPath, 'w', 0o600);
+    try {
+      fs.ftruncateSync(initFd, 40 * GIB);
+    } finally {
+      fs.closeSync(initFd);
+    }
+    fs.writeFileSync(auxPath, Buffer.alloc(1024), { mode: 0o600 });
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        vmId: 'default-macos',
+        name: 'BatonPass Isolated macOS',
+        cpuCount: 4,
+        memoryBytes: 6 * GIB,
+        diskSizeBytes: 40 * GIB,
+        macosVersion: '26.6.2',
+        installedAt: 1700000000000,
+      }),
+      { mode: 0o600 },
+    );
+
+    const blocksBefore = fs.lstatSync(diskPath).blocks;
+    const res = expandVmSparseDiskOnDisk(tmpDir, 64);
+    assert.deepEqual(res, {
+      previousBytes: 40 * GIB,
+      newBytes: 64 * GIB,
+      previousGb: 40,
+      newGb: 64,
+    });
+
+    const diskAfter = fs.lstatSync(diskPath);
+    assert.equal(diskAfter.size, 64 * GIB, 'Logical sparse disk size must be exactly 64 GiB');
+    assert.equal(diskAfter.blocks, blocksBefore, 'APFS sparse ftruncate must allocate ZERO extra physical blocks');
+
+    const cfgAfterSt = fs.lstatSync(cfgPath);
+    assert.equal(cfgAfterSt.mode & 0o777, 0o600, 'Updated vm-config.json must stay 0600');
+    const cfgAfter = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as Record<string, unknown>;
+    assert.equal(cfgAfter.diskSizeBytes, 64 * GIB);
+    assert.equal(cfgAfter.cpuCount, 4);
+    assert.equal(cfgAfter.memoryBytes, 6 * GIB);
+    assert.equal(cfgAfter.macosVersion, '26.6.2');
+
+    // Grow-only & range enforcement: reject shrink, same-size, float, NaN, > 512
+    assert.throws(() => expandVmSparseDiskOnDisk(tmpDir, 48), /无损扩容|严格大于/);
+    assert.throws(() => expandVmSparseDiskOnDisk(tmpDir, 64), /无损扩容|严格大于/);
+    assert.throws(() => expandVmSparseDiskOnDisk(tmpDir, 80.5), /正整数/);
+    assert.throws(() => expandVmSparseDiskOnDisk(tmpDir, Number.NaN), /正整数/);
+    assert.throws(() => expandVmSparseDiskOnDisk(tmpDir, 513), /512/);
+
+    // Reject when state.vzsave exists (even tiny file)
+    const savePath = path.join(tmpDir, 'state.vzsave');
+    fs.writeFileSync(savePath, Buffer.alloc(16), { mode: 0o600 });
+    assert.throws(() => expandVmSparseDiskOnDisk(tmpDir, 80), /state\.vzsave/);
+    assert.equal(fs.lstatSync(diskPath).size, 64 * GIB, 'Refused expand must leave disk.img untouched');
+    fs.unlinkSync(savePath);
+
+    // Reject symlinked disk.img
+    const symDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-vm-expand-sym-'));
+    try {
+      fs.symlinkSync(diskPath, path.join(symDir, 'disk.img'));
+      fs.writeFileSync(path.join(symDir, 'AuxiliaryStorage.img'), Buffer.alloc(512), { mode: 0o600 });
+      fs.copyFileSync(cfgPath, path.join(symDir, 'vm-config.json'));
+      assert.throws(() => expandVmSparseDiskOnDisk(symDir, 80), /symlink|regular/i);
+    } finally {
+      fs.rmSync(symDir, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // Main-process IPC mutex, auto APFS backup snapshot, hardcoded clipboard copy & zero-innerHTML UI
+  const vmMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'vm-manager.ts'), 'utf8');
+  assert.match(vmMgrSrc, /case 'vm\.expand_disk':/);
+  assert.match(vmMgrSrc, /case 'vm\.copy_disk_resize_cmd':/);
+  assert.match(vmMgrSrc, /扩容前备份/);
+  assert.match(vmMgrSrc, /expandVmSparseDiskOnDisk\(vmDir,\s*rawTarget\)/);
+  assert.match(vmMgrSrc, /clipboard\.writeText\(GUEST_APFS_RESIZE_COMMAND\)/);
+  assert.ok(
+    (vmMgrSrc.match(/if \(this\.vmSnapshotBusy\)/g) ?? []).length >= 8,
+    'vmSnapshotBusy must mutually exclude vm.expand_disk alongside all snapshot/lifecycle/config entries',
+  );
+
+  const studioHtml = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'vm-studio.html'), 'utf8');
+  const studioJs = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'vm-studio.js'), 'utf8');
+  const studioPreload = fs.readFileSync(
+    path.join(appRoot, 'src', 'main', 'preload', 'vm-studio-preload.cts'),
+    'utf8',
+  );
+  assert.match(studioHtml, /id="vm-disk-expand-box"/);
+  assert.match(studioHtml, /id="btn-expand-disk"/);
+  assert.match(studioHtml, /id="expand-guide-box"/);
+  assert.match(studioHtml, /id="btn-copy-resize-cmd"/);
+  assert.match(studioPreload, /action:\s*'vm\.expand_disk'/);
+  assert.match(studioPreload, /action:\s*'vm\.copy_disk_resize_cmd'/);
+  assert.match(studioJs, /expandGuideCmd\.textContent/);
+  assert.ok(!/innerHTML/i.test(studioJs));
 });

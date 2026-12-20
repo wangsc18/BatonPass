@@ -42,9 +42,12 @@ import {
   buildVmDockFramePayload,
   buildVmRpcRequestLine,
   computeAllowedVmStorageDirs,
+  computeDiskExpandOptions,
   computeVmActionAvailability,
   computeVmConfigEditMode,
+  expandVmSparseDiskOnDisk,
   getVmDiskWarning,
+  GUEST_APFS_RESIZE_COMMAND,
   inspectVmBundleOnDisk,
   isVmStudioSenderAllowed,
   matchVmConfigPreset,
@@ -69,6 +72,14 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_VM_ID = 'default-macos';
 const DEFAULT_VM_NAME = 'BatonPass Isolated macOS';
 
+export interface VmLastDiskExpandInfo {
+  previousGb: number;
+  newGb: number;
+  backupSnapshotId: string;
+  expandedAt: number;
+  guestCommand: string;
+}
+
 export interface VmStudioPayload {
   vm: VmStatusSnapshot;
   vmInstalled: boolean;
@@ -79,6 +90,8 @@ export interface VmStudioPayload {
   selectedConfig: VmSelectedConfig;
   configEditMode: VmConfigEditMode;
   diskWarning: string | null;
+  diskExpandOptions: number[];
+  lastDiskExpandInfo: VmLastDiskExpandInfo | null;
   vmSnapshots: VmDiskSnapshotMeta[];
   folderChanges: FolderChangeWatchItem[];
   totalChangedCount: number;
@@ -195,6 +208,7 @@ export class VmManager {
   private rpcSeq = 1;
   private vmSnapshotBusy = false;
   private folderHandoffBusy = false;
+  private lastDiskExpandInfo: VmLastDiskExpandInfo | null = null;
   private shuttingDown = false;
 
   constructor(opts: VmManagerOptions = {}) {
@@ -465,6 +479,7 @@ export class VmManager {
       vmHostBinaryReady: this.binaries.vmHostExists,
       virtualizationSupported: Boolean(this.profile?.virtualizationSupported ?? false),
       hasInstalledImage: disk.installed,
+      currentDiskGb: selectedConfig.diskGb,
     });
     const availability: VmActionAvailability = this.vmSnapshotBusy
       ? {
@@ -472,6 +487,7 @@ export class VmManager {
           canInstall: false,
           canStart: false,
           canSnapshotVm: false,
+          canExpandDisk: false,
         }
       : rawAvailability;
 
@@ -485,6 +501,7 @@ export class VmManager {
     }
     const folderChanges = this.folderRadar.getChanges();
     const totalChangedCount = this.folderRadar.getTotalChangedCount();
+    const diskExpandOptions = disk.installed ? computeDiskExpandOptions(selectedConfig.diskGb) : [];
 
     return {
       vm,
@@ -496,6 +513,8 @@ export class VmManager {
       selectedConfig,
       configEditMode,
       diskWarning: getVmDiskWarning(selectedConfig.diskGb),
+      diskExpandOptions,
+      lastDiskExpandInfo: this.lastDiskExpandInfo,
       vmSnapshots,
       folderChanges,
       totalChangedCount,
@@ -654,6 +673,7 @@ export class VmManager {
     }
     this.userSelectedStorageDir = candidate;
     this.storageDir = candidate;
+    this.lastDiskExpandInfo = null;
     if (this.profile) {
       this.plan = computeVmAutoPlan(this.profile, {
         restoreImage: this.restoreImage,
@@ -1666,6 +1686,93 @@ export class VmManager {
         const deleted = this.vmDiskSnapshots.deleteVmSnapshot(this.getVmDir(), req.snapshotId.trim());
         this.emitStateUpdate();
         return { ok: deleted, payload: this.buildStudioPayload() };
+      }
+
+      case 'vm.expand_disk': {
+        if (this.vmSnapshotBusy) {
+          return { ok: false, error: '正在执行整机快照或磁盘扩容操作，请稍候' };
+        }
+        if (this.installProc || this.vmProc) {
+          return { ok: false, error: '请先正常关机后再扩容虚拟磁盘' };
+        }
+        const rawTarget = req?.targetDiskGb;
+        if (
+          typeof rawTarget !== 'number' ||
+          !Number.isFinite(rawTarget) ||
+          !Number.isInteger(rawTarget) ||
+          rawTarget <= 0 ||
+          rawTarget > MAX_DISK_GB
+        ) {
+          return { ok: false, error: `目标容量必须为不超过 ${MAX_DISK_GB} GB 的正整数` };
+        }
+        this.refreshInstalledDiskState();
+        const vmDir = this.getVmDir();
+        const disk = inspectVmBundleOnDisk(vmDir);
+        if (!disk.installed) {
+          return { ok: false, error: '尚未部署隔离 macOS 虚拟机' };
+        }
+        if (disk.hasSavedState || this.state !== 'stopped') {
+          return { ok: false, error: '请先正常关机（非挂起）后再扩容虚拟磁盘' };
+        }
+        const GIB = 1024 ** 3;
+        const currentDiskGb = Math.max(MIN_DISK_GB, Math.round(disk.diskProvisionedBytes / GIB));
+        if (rawTarget <= currentDiskGb) {
+          return {
+            ok: false,
+            error: `仅支持无损扩容：目标容量 (${rawTarget} GB) 必须严格大于当前容量 (${currentDiskGb} GB)`,
+          };
+        }
+
+        this.vmSnapshotBusy = true;
+        this.emitStateUpdate();
+        try {
+          // 1. Auto-snapshot via APFS CoW before modifying disk.img for instant rollback safety (#171)
+          const backup = await this.vmDiskSnapshots.createVmSnapshot(vmDir, {
+            label: `扩容前备份 (${currentDiskGb}G→${rawTarget}G)`,
+            isGolden: false,
+            vmState: this.state,
+          });
+          // 2. Grow-only sparse ftruncate + atomic vm-config.json update
+          const expanded = expandVmSparseDiskOnDisk(vmDir, rawTarget);
+          if (this.selectedConfig) {
+            this.selectedConfig = {
+              ...this.selectedConfig,
+              diskGb: expanded.newGb,
+              diskSizeBytes: expanded.newBytes,
+            };
+          }
+          this.lastDiskExpandInfo = {
+            previousGb: expanded.previousGb,
+            newGb: expanded.newGb,
+            backupSnapshotId: backup.snapshotId,
+            expandedAt: Date.now(),
+            guestCommand: GUEST_APFS_RESIZE_COMMAND,
+          };
+          this.refreshInstalledDiskState();
+          this.vmSnapshotBusy = false;
+          return {
+            ok: true,
+            expanded,
+            backupSnapshotId: backup.snapshotId,
+            lastDiskExpandInfo: this.lastDiskExpandInfo,
+            payload: this.buildStudioPayload(),
+          };
+        } finally {
+          this.vmSnapshotBusy = false;
+          this.emitStateUpdate();
+        }
+      }
+
+      case 'vm.copy_disk_resize_cmd': {
+        // Strictly writes hardcoded safe guest diskutil constant — NEVER accepts arbitrary renderer text (#171)
+        clipboard.writeText(GUEST_APFS_RESIZE_COMMAND);
+        return { ok: true, command: GUEST_APFS_RESIZE_COMMAND };
+      }
+
+      case 'vm.dismiss_disk_expand_guide': {
+        this.lastDiskExpandInfo = null;
+        this.emitStateUpdate();
+        return { ok: true, payload: this.buildStudioPayload() };
       }
 
       case 'pick_and_add_folder': {

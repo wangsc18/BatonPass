@@ -985,3 +985,65 @@ h2 {
   border-color: rgba(125, 211, 252, 0.9);
   color: #ffffff;
 }
+
+.vm-expand-box {
+  margin-top: 6px;
+  padding: 12px 13px;
+  border-radius: 10px;
+  background: rgba(11, 18, 34, 0.76);
+  border: 1px solid rgba(56, 189, 248, 0.22);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.vm-expand-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.vm-expand-head h3 {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #e2e8f0;
+}
+
+.vm-expand-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.expand-select {
+  flex: 1;
+  min-width: 140px;
+  max-width: 240px;
+}
+
+.expand-guide-box {
+  padding: 11px 13px;
+  border-radius: 10px;
+  background: rgba(6, 78, 59, 0.34);
+  border: 1px solid rgba(52, 211, 153, 0.5);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.expand-guide-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  color: #a7f3d0;
+}
+
+.expand-cmd-pre {
+  user-select: text;
+  color: #e0f2fe;
+}
