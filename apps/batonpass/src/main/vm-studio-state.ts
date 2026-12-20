@@ -18,8 +18,21 @@ export interface VmBinaryPaths {
   workspaceRoot: string;
   vmHostBin: string;
   cloneBin: string;
+  guestToolsDir: string;
   vmHostExists: boolean;
   cloneExists: boolean;
+  guestToolsExists: boolean;
+}
+
+export interface VmGuestPermissionsState {
+  accessibility: boolean;
+  screenRecording: boolean;
+}
+
+export interface VmGuestDisplaySize {
+  width: number;
+  height: number;
+  scale: number;
 }
 
 export type VmHostNdjsonEvent =
@@ -51,6 +64,12 @@ export type VmHostNdjsonEvent =
       state: VmLifecycleState;
       windowMode?: VmWindowMode;
       message?: string;
+    }
+  | {
+      event: 'guest_agent';
+      connected: boolean;
+      permissions: VmGuestPermissionsState;
+      displaySize?: VmGuestDisplaySize;
     }
   | {
       event: 'ui_action';
@@ -122,12 +141,22 @@ export function resolveVmBinaryPaths(opts?: {
   const binDir = path.join(chosenRoot, 'packages', 'macos-vm', 'bin');
   const vmHostBin = path.join(binDir, 'batonpass-vmhost');
   const cloneBin = path.join(binDir, 'batonpass-clone');
+  const guestToolsDir = path.join(binDir, 'guest-tools');
+  let guestToolsExists = false;
+  try {
+    const st = fs.lstatSync(guestToolsDir);
+    guestToolsExists = !st.isSymbolicLink() && st.isDirectory();
+  } catch {
+    guestToolsExists = false;
+  }
   return {
     workspaceRoot: chosenRoot,
     vmHostBin,
     cloneBin,
+    guestToolsDir,
     vmHostExists: fs.existsSync(vmHostBin),
     cloneExists: fs.existsSync(cloneBin),
+    guestToolsExists,
   };
 }
 
@@ -208,6 +237,42 @@ export function parseVmHostNdjsonLine(rawLine: string): VmHostNdjsonEvent | null
       state: obj.state as VmLifecycleState,
       ...(windowMode ? { windowMode } : {}),
       ...(typeof obj.message === 'string' ? { message: obj.message } : {}),
+    };
+  }
+
+  if (ev === 'guest_agent') {
+    const connected = Boolean(obj.connected);
+    const rawPerms =
+      obj.permissions && typeof obj.permissions === 'object' && !Array.isArray(obj.permissions)
+        ? (obj.permissions as Record<string, unknown>)
+        : {};
+    const permissions: VmGuestPermissionsState = {
+      accessibility: Boolean(rawPerms.accessibility),
+      screenRecording: Boolean(rawPerms.screenRecording),
+    };
+    let displaySize: VmGuestDisplaySize | undefined;
+    if (obj.displaySize && typeof obj.displaySize === 'object' && !Array.isArray(obj.displaySize)) {
+      const ds = obj.displaySize as Record<string, unknown>;
+      if (
+        typeof ds.width === 'number' &&
+        Number.isFinite(ds.width) &&
+        ds.width > 0 &&
+        typeof ds.height === 'number' &&
+        Number.isFinite(ds.height) &&
+        ds.height > 0
+      ) {
+        displaySize = {
+          width: Math.round(ds.width),
+          height: Math.round(ds.height),
+          scale: typeof ds.scale === 'number' && Number.isFinite(ds.scale) && ds.scale > 0 ? ds.scale : 1,
+        };
+      }
+    }
+    return {
+      event: 'guest_agent',
+      connected,
+      permissions,
+      ...(displaySize ? { displaySize } : {}),
     };
   }
 

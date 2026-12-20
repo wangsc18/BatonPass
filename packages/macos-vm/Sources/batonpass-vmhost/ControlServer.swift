@@ -168,6 +168,8 @@ final class ControlServer {
     _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
     var recvTimeout = timeval(tv_sec: 15, tv_usec: 0)
     _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &recvTimeout, socklen_t(MemoryLayout<timeval>.size))
+    var sendTimeout = timeval(tv_sec: 15, tv_usec: 0)
+    _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, socklen_t(MemoryLayout<timeval>.size))
 
     var buffer = Data()
     var chunk = [UInt8](repeating: 0, count: 4096)
@@ -278,7 +280,11 @@ final class ControlServer {
       var offset = 0
       while offset < rawBuf.count {
         let n = write(fd, base.advanced(by: offset), rawBuf.count - offset)
-        if n <= 0 { break }
+        if n < 0 {
+          if errno == EINTR { continue }
+          break
+        }
+        if n == 0 { break }
         offset += n
       }
     }

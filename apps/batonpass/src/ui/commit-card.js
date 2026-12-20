@@ -31,15 +31,20 @@
     if (!payload || !payload.transaction) return;
 
     const tx = payload.transaction;
+    const isVmExec = tx.target?.operationId === 'vm.exec' || tx.target?.method === 'EXEC';
     const isPreClick = tx.target?.operationId === 'stage_a.pre_click' || tx.target?.method === 'CLICK';
     const titleEl = document.getElementById('card-title');
     if (titleEl) {
-      titleEl.textContent = isPreClick ? '确认高风险点击操作' : '确认外部提交';
+      titleEl.textContent = isVmExec
+        ? '确认虚拟 macOS 高危命令'
+        : isPreClick
+          ? '确认高风险点击操作'
+          : '确认外部提交';
     }
     if (btnApprove) {
-      btnApprove.textContent = isPreClick ? '批准点击' : '批准提交';
+      btnApprove.textContent = isVmExec ? '批准执行' : isPreClick ? '批准点击' : '批准提交';
     }
-    if (methodEl) methodEl.textContent = isPreClick ? 'CLICK' : (tx.target?.method || 'POST');
+    if (methodEl) methodEl.textContent = isVmExec ? 'EXEC' : isPreClick ? 'CLICK' : (tx.target?.method || 'POST');
     if (urlEl) urlEl.textContent = tx.target?.url || '';
     if (metaEl) {
       metaEl.textContent = `tx=${tx.txId} · seat=${tx.seatId} · ep=${tx.epoch} · docGen=${tx.docGen} · policy=${tx.policyVersion}`;
@@ -59,7 +64,18 @@
           dt.textContent = k;
           const dd = document.createElement('dd');
           dd.textContent = typeof v === 'string' ? v : JSON.stringify(v);
-          if (k === 'amount' || k === 'customer' || k === 'recipient' || k === 'action' || k === 'button') {
+          if (
+            k === 'amount' ||
+            k === 'customer' ||
+            k === 'recipient' ||
+            k === 'action' ||
+            k === 'button' ||
+            k === 'command' ||
+            k === 'cwd' ||
+            k === 'riskLevel' ||
+            k === 'reason' ||
+            k === 'ruleId'
+          ) {
             dd.className = 'highlight';
           }
           fieldsEl.append(dt, dd);

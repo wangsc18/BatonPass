@@ -52,6 +52,12 @@
   const btnVmSuspend = document.getElementById('btn-vm-suspend');
   const btnVmStop = document.getElementById('btn-vm-stop');
 
+  const vmGuestAgentBox = document.getElementById('vm-guest-agent-box');
+  const guestAgentHint = document.getElementById('guest-agent-hint');
+  const btnStudioGuestBadge = document.getElementById('btn-studio-guest-badge');
+  const btnStudioSendClipboard = document.getElementById('btn-studio-send-clipboard');
+  const guestAgentGuide = document.getElementById('guest-agent-guide');
+
   const expandDiskHint = document.getElementById('expand-disk-hint');
   const expandDiskCurrent = document.getElementById('expand-disk-current');
   const relocateRecoveryBanner = document.getElementById('relocate-recovery-banner');
@@ -127,6 +133,7 @@
   let pendingVmSnapRestore = null; // { snapshotId, label }
   let pendingHandoff = null; // { grantId?: string }
   let pendingDiskExpandGb = null; // number
+  let guestGuideManuallyOpen = false;
   let lastProgressSample = null; // { ts, bytes }
   let smoothedBps = 0;
 
@@ -185,6 +192,54 @@
   function hideExpandConfirmDrawer() {
     pendingDiskExpandGb = null;
     expandConfirmDrawer?.classList.add('hidden');
+  }
+
+  function renderGuestAgentBox(vm, guestAgent) {
+    const ga = guestAgent && typeof guestAgent === 'object' ? guestAgent : null;
+    const isRunning = vm.state === 'running' || vm.state === 'paused';
+    const connected = Boolean(ga?.connected) && isRunning;
+    const perms = ga?.permissions || { accessibility: false, screenRecording: false };
+    const permsReady = Boolean(perms.accessibility && perms.screenRecording);
+
+    if (btnStudioGuestBadge) {
+      if (connected && permsReady) {
+        btnStudioGuestBadge.dataset.guestState = 'ready';
+        btnStudioGuestBadge.textContent = '🟢 MCP 就绪';
+      } else if (connected) {
+        const missing = [];
+        if (!perms.accessibility) missing.push('辅助功能');
+        if (!perms.screenRecording) missing.push('录屏');
+        btnStudioGuestBadge.dataset.guestState = 'warn';
+        btnStudioGuestBadge.textContent = `🟡 缺${missing.join('/')}`;
+      } else {
+        btnStudioGuestBadge.dataset.guestState = 'disconnected';
+        btnStudioGuestBadge.textContent = '⚪ 安装 Guest Agent';
+      }
+    }
+
+    if (guestAgentHint) {
+      if (connected && permsReady) {
+        const ds = ga?.displaySize ? ` · ${ga.displaySize.width}×${ga.displaySize.height}@${ga.displaySize.scale}x` : '';
+        guestAgentHint.textContent = `AF_VSOCK 52910 已就绪${ds} — 外部 MCP Agent 可安全观察与操控（人类接管立即隐私致盲，高危命令走审批卡）。`;
+      } else if (connected) {
+        guestAgentHint.textContent = 'Guest Agent 已连上 AF_VSOCK 52910，请在虚拟 macOS「系统设置 → 隐私与安全性」勾选辅助功能与录屏权限。';
+      } else if (isRunning) {
+        guestAgentHint.textContent = '虚拟 macOS 运行中但尚未连上 Guest Agent — 点击右侧「⚪ 安装 Guest Agent」查看 2 步中文安装指引。';
+      } else {
+        guestAgentHint.textContent = '通过 Apple 原生 AF_VSOCK 52910 零网络暴露通道连接隔离 macOS；启动虚拟机后自动挂载只读 BatonPass Tools 供一键安装。';
+      }
+    }
+
+    if (btnStudioSendClipboard) {
+      btnStudioSendClipboard.disabled = !connected;
+      btnStudioSendClipboard.title = connected
+        ? '仅限人类：一键把宿主机剪贴板文本安全发送到虚拟 macOS 粘贴板（0 MCP 暴露）'
+        : '请先启动虚拟 macOS 并连上 Guest Agent';
+    }
+
+    if (guestAgentGuide) {
+      guestAgentGuide.classList.toggle('hidden', !guestGuideManuallyOpen);
+    }
   }
 
   function renderDiskExpandPanel(
@@ -952,6 +1007,7 @@
     }
 
     const busyVm = busyInstall || st === 'running' || st === 'paused' || st === 'starting' || st === 'suspending';
+    renderGuestAgentBox(vm, payload.guestAgent || null);
     renderDiskExpandPanel(
       vm,
       selectedConfig,
@@ -1109,6 +1165,27 @@
   btnVmStop?.addEventListener('click', async () => {
     const res = await api.vmStop(false);
     if (!res?.ok) showBanner(res?.error || '关机失败', 'error');
+  });
+
+  btnStudioGuestBadge?.addEventListener('click', () => {
+    guestGuideManuallyOpen = !guestGuideManuallyOpen;
+    guestAgentGuide?.classList.toggle('hidden', !guestGuideManuallyOpen);
+  });
+
+  btnStudioSendClipboard?.addEventListener('click', async () => {
+    if (typeof api.sendClipboardToGuest !== 'function') {
+      showBanner('当前运行实例暂未加载剪贴板直传模块，请重启最新编译版本后使用', 'error');
+      return;
+    }
+    hideBanner();
+    btnStudioSendClipboard.disabled = true;
+    const res = await api.sendClipboardToGuest();
+    btnStudioSendClipboard.disabled = !Boolean(lastPayload?.guestAgent?.connected);
+    if (!res?.ok) {
+      showBanner(res?.error || '发送剪贴板到虚拟 macOS 失败', 'error');
+    } else {
+      showBanner(`✅ 已将宿主机剪贴板（${res.charCount ?? 0} 字符）发送至虚拟 macOS 粘贴板，直接 ⌘V 即可粘贴`, 'success');
+    }
   });
 
   expandDiskSelect?.addEventListener('change', () => {
@@ -1310,6 +1387,10 @@
   api.onCommand?.((cmd) => {
     if (cmd && cmd.command === 'open_handoff') {
       void openFolderHandoffDrawer();
+    } else if (cmd && cmd.command === 'show_guest_agent_guide') {
+      guestGuideManuallyOpen = true;
+      guestAgentGuide?.classList.remove('hidden');
+      vmGuestAgentBox?.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
   });
   void api.getState().then((res) => {

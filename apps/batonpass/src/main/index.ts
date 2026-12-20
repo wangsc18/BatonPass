@@ -211,6 +211,7 @@ async function main(): Promise<void> {
   if (realWebMode) {
     vmManager = new VmManager({
       workspaceRoot: process.env.BATONPASS_WORKSPACE_ROOT,
+      principalId,
       onSummaryChange: () => pushMergedTraySummary(),
       onDisplaySnapshotChange: (snapshot) => {
         seatManager?.updateVmDisplaySnapshot(snapshot);
@@ -242,6 +243,7 @@ async function main(): Promise<void> {
     uaProfile,
     ...(vmManager
       ? {
+          vmBridge: vmManager.getAgentBridge(),
           onOpenVmStudio: () => void vmManager?.openStudioWindow(),
           onVmUiAction: (action) => void vmManager?.handleGlassVmAction(action),
           onDockViewportChange: (ev) => vmManager?.syncDockFrameFromHost(ev),

@@ -18,6 +18,10 @@ import type {
   OutboxListParams,
   SeatCloseParams,
   SeatOpenParams,
+  VmActParams,
+  VmExecParams,
+  VmFloorAckDeltaParams,
+  VmObserveParams,
 } from '@batonpass/protocol';
 
 export const M1_MCP_TOOLS: readonly M1McpToolName[] = [
@@ -31,6 +35,11 @@ export const M1_MCP_TOOLS: readonly M1McpToolName[] = [
   'floor.ack_delta',
   'outbox.list',
   'outbox.get',
+  'vm.status',
+  'vm.observe',
+  'vm.act',
+  'vm.exec',
+  'vm.floor.ack_delta',
 ] as const;
 
 const M1_TOOL_SET = new Set<string>(M1_MCP_TOOLS);
@@ -192,6 +201,121 @@ const OutboxListParamsSchema = z
   .strict();
 
 const OutboxGetParamsSchema = z.object({ txId: z.string().min(1).max(128) }).strict();
+
+const NoNulString = (minLen: number, maxLen: number) =>
+  z
+    .string()
+    .min(minLen)
+    .max(maxLen)
+    .refine((s) => !s.includes('\0'), { message: 'NUL byte is not allowed' });
+
+const VmStatusParamsSchema = z.object({}).strict();
+
+const VmObserveParamsSchema = z
+  .object({
+    want: z.array(z.enum(['screenshot', 'windows', 'ax', 'apps'])).max(4).optional(),
+    maxWidth: z.number().int().min(320).max(1920).optional(),
+  })
+  .strict();
+
+const VmKeyModifierSchema = z.enum(['command', 'control', 'option', 'shift']);
+
+const VmActActionSchema = z.discriminatedUnion('kind', [
+  z
+    .object({
+      kind: z.literal('click'),
+      x: z.number().finite(),
+      y: z.number().finite(),
+      button: z.enum(['left', 'right', 'middle']).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('double_click'),
+      x: z.number().finite(),
+      y: z.number().finite(),
+      button: z.enum(['left', 'right']).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('move'),
+      x: z.number().finite(),
+      y: z.number().finite(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('drag'),
+      fromX: z.number().finite(),
+      fromY: z.number().finite(),
+      toX: z.number().finite(),
+      toY: z.number().finite(),
+      durationMs: z.number().int().min(10).max(5_000).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('scroll'),
+      x: z.number().finite(),
+      y: z.number().finite(),
+      deltaX: z.number().finite(),
+      deltaY: z.number().finite(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('type'),
+      text: z.string().min(1).max(4096),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('hotkey'),
+      key: NoNulString(1, 64),
+      modifiers: z.array(VmKeyModifierSchema).max(4).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('open_app'),
+      app: NoNulString(1, 256),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('wait'),
+      ms: z.number().int().min(10).max(10_000),
+    })
+    .strict(),
+]);
+
+const VmActParamsSchema = z
+  .object({
+    seatInstanceId: z.string().min(1).max(128).optional(),
+    epoch: z.number().int().min(1),
+    idempotencyKey: z.string().min(1).max(128),
+    action: VmActActionSchema,
+  })
+  .strict();
+
+const VmExecParamsSchema = z
+  .object({
+    seatInstanceId: z.string().min(1).max(128).optional(),
+    epoch: z.number().int().min(1),
+    idempotencyKey: z.string().min(1).max(128),
+    command: NoNulString(1, 8192),
+    cwd: NoNulString(1, 1024).optional(),
+    timeoutMs: z.number().int().min(1000).max(60_000).optional(),
+  })
+  .strict();
+
+const VmFloorAckDeltaParamsSchema = z
+  .object({
+    deltaVersion: z.number().int().min(1),
+    seatInstanceId: z.string().min(1).max(128).optional(),
+  })
+  .strict();
 
 function parseParamsOrThrow<T>(schema: z.ZodType<T>, raw: unknown): T {
   const parsed = schema.safeParse(raw);
@@ -493,6 +617,64 @@ export class BatonPassIpcServer {
           principalId,
           parseParamsOrThrow(OutboxGetParamsSchema, params) as OutboxGetParams,
         );
+      case 'vm.status': {
+        parseParamsOrThrow(VmStatusParamsSchema, params);
+        if (!this.backend.vmStatus) {
+          throw new BatonPassIpcErrorResponse(
+            'Isolated macOS VM agent backend is not enabled on this host',
+            -32004,
+            'VM_UNAVAILABLE',
+          );
+        }
+        return this.backend.vmStatus(principalId);
+      }
+      case 'vm.observe': {
+        const clean = parseParamsOrThrow(VmObserveParamsSchema, params) as VmObserveParams;
+        if (!this.backend.vmObserve) {
+          throw new BatonPassIpcErrorResponse(
+            'Isolated macOS VM agent backend is not enabled on this host',
+            -32004,
+            'VM_UNAVAILABLE',
+          );
+        }
+        return this.backend.vmObserve(principalId, clean);
+      }
+      case 'vm.act': {
+        const clean = parseParamsOrThrow(VmActParamsSchema, params) as VmActParams;
+        if (!this.backend.vmAct) {
+          throw new BatonPassIpcErrorResponse(
+            'Isolated macOS VM agent backend is not enabled on this host',
+            -32004,
+            'VM_UNAVAILABLE',
+          );
+        }
+        return this.backend.vmAct(principalId, clean);
+      }
+      case 'vm.exec': {
+        const clean = parseParamsOrThrow(VmExecParamsSchema, params) as VmExecParams;
+        if (!this.backend.vmExec) {
+          throw new BatonPassIpcErrorResponse(
+            'Isolated macOS VM agent backend is not enabled on this host',
+            -32004,
+            'VM_UNAVAILABLE',
+          );
+        }
+        return this.backend.vmExec(principalId, clean);
+      }
+      case 'vm.floor.ack_delta': {
+        const clean = parseParamsOrThrow(
+          VmFloorAckDeltaParamsSchema,
+          params,
+        ) as VmFloorAckDeltaParams;
+        if (!this.backend.vmFloorAckDelta) {
+          throw new BatonPassIpcErrorResponse(
+            'Isolated macOS VM agent backend is not enabled on this host',
+            -32004,
+            'VM_UNAVAILABLE',
+          );
+        }
+        return this.backend.vmFloorAckDelta(principalId, clean);
+      }
     }
   }
 }
@@ -555,6 +737,7 @@ export class BatonPassIpcClient {
   call<T = unknown>(
     method: M1McpToolName | string,
     params?: Record<string, unknown>,
+    opts?: { timeoutMs?: number },
   ): Promise<T> {
     let endpoint: BatonPassIpcEndpoint;
     try {
@@ -607,15 +790,19 @@ export class BatonPassIpcClient {
         else resolve(val as T);
       };
 
+      const effectiveTimeoutMs =
+        typeof opts?.timeoutMs === 'number' && opts.timeoutMs > 0
+          ? opts.timeoutMs
+          : this.requestTimeoutMs;
       const timer = setTimeout(() => {
         finish(
           new BatonPassIpcErrorResponse(
-            `BatonPass IPC request "${method}" timed out after ${this.requestTimeoutMs}ms`,
+            `BatonPass IPC request "${method}" timed out after ${effectiveTimeoutMs}ms`,
             -32000,
             'IPC_TIMEOUT',
           ),
         );
-      }, this.requestTimeoutMs);
+      }, effectiveTimeoutMs);
       timer.unref?.();
 
       let buf = '';
@@ -696,8 +883,9 @@ function asToolText(data: unknown) {
 }
 
 /**
- * Creates an official MCP Server exposing ONLY the 10 M1 BatonPass Web-seat tools.
+ * Creates an official MCP Server exposing ONLY the 15 BatonPass tools (10 Web-seat + 5 isolated macOS VM tools).
  * Backed by an authenticated `BatonPassIpcClient` talking to the running BatonPass app.
+ * Strictly NEVER exposes `approve`, host clipboard, hostPath, folder grants, or VM install/expand/snapshot/delete.
  */
 export function createBatonPassMcpServer(client: BatonPassIpcClient): McpServer {
   const server = new McpServer({
@@ -820,6 +1008,74 @@ export function createBatonPassMcpServer(client: BatonPassIpcClient): McpServer 
     { txId: z.string().min(1) },
     async (args) => {
       const res = await client.call('outbox.get', args);
+      return asToolText(res);
+    },
+  );
+
+  server.tool(
+    'vm.status',
+    'Get isolated macOS VM lifecycle state, guest agent connectivity, permissions, sanitized shared folder mounts (guestPath only), floor state, and any pending VmHumanDelta.',
+    async () => {
+      const res = await client.call('vm.status');
+      return asToolText(res);
+    },
+  );
+
+  server.tool(
+    'vm.observe',
+    'Observe the isolated macOS VM (screenshot, windows, apps, and/or Accessibility tree; privacy-blinded while human holds control; password fields redacted).',
+    {
+      want: z.array(z.enum(['screenshot', 'windows', 'ax', 'apps'])).max(4).optional(),
+      maxWidth: z.number().int().min(320).max(1920).optional(),
+    },
+    async (args) => {
+      const res = await client.call('vm.observe', args, { timeoutMs: 45_000 });
+      return asToolText(res);
+    },
+  );
+
+  server.tool(
+    'vm.act',
+    'Perform an idempotent GUI action inside the isolated macOS VM (requires active Agent lease, current epoch, and acknowledged VmHumanDelta).',
+    {
+      seatInstanceId: z.string().min(1).max(128).optional(),
+      epoch: z.number().int().min(1),
+      idempotencyKey: z.string().min(1).max(128),
+      action: VmActActionSchema,
+    },
+    async (args) => {
+      const res = await client.call('vm.act', args, { timeoutMs: 45_000 });
+      return asToolText(res);
+    },
+  );
+
+  server.tool(
+    'vm.exec',
+    'Execute a shell command inside the isolated macOS VM (risk-classified as ALLOW/HOLD/DENY; high-risk commands pause for human Commit Card approval; catastrophic commands are denied).',
+    {
+      seatInstanceId: z.string().min(1).max(128).optional(),
+      epoch: z.number().int().min(1),
+      idempotencyKey: z.string().min(1).max(128),
+      command: NoNulString(1, 8192),
+      cwd: NoNulString(1, 1024).optional(),
+      timeoutMs: z.number().int().min(1000).max(60_000).optional(),
+    },
+    async (args) => {
+      const ipcTimeoutMs = Math.max(300_000, (args.timeoutMs ?? 30_000) + 240_000);
+      const res = await client.call('vm.exec', args, { timeoutMs: ipcTimeoutMs });
+      return asToolText(res);
+    },
+  );
+
+  server.tool(
+    'vm.floor.ack_delta',
+    'Explicitly acknowledge VmHumanDelta deltaVersion after human handback to transition the isolated macOS VM seat from Reconciling to Agent.',
+    {
+      deltaVersion: z.number().int().min(1),
+      seatInstanceId: z.string().min(1).max(128).optional(),
+    },
+    async (args) => {
+      const res = await client.call('vm.floor.ack_delta', args);
       return asToolText(res);
     },
   );

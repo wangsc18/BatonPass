@@ -10,7 +10,9 @@
   const webToolbar = document.getElementById('toolbar');
   const macosToolbar = document.getElementById('macos-toolbar');
   const macosStatusPill = document.getElementById('macos-status-pill');
+  const btnMacosGuestAgent = document.getElementById('btn-macos-guest-agent');
   const macosSpecLabel = document.getElementById('macos-spec-label');
+  const btnMacosClipboard = document.getElementById('btn-macos-clipboard');
   const btnMacosFolders = document.getElementById('btn-macos-folders');
   const btnMacosHandoff = document.getElementById('btn-macos-handoff');
   const btnMacosPause = document.getElementById('btn-macos-pause');
@@ -92,14 +94,25 @@
 
   function buildMacosGuideText(vm) {
     if (!vm) return '隔离 macOS 虚拟桌面 — 点击按钮一键部署或管理共享文件夹';
+    if (vm.hasActiveHold) {
+      return '⛔ 虚拟 macOS 高危命令已被气闸拦截 — 请核对审批卡中的精确命令与风险原因，点击【批准执行】或【拒绝】';
+    }
     if (vm.handoffNotice) {
       return vm.handoffNotice;
     }
     if (vm.humanTakeover && (vm.state === 'running' || vm.state === 'paused')) {
-      return '已由你接管隔离 macOS — 键鼠与系统快捷键直通虚拟 macOS；改完点右上角【交还】同步给 Agent 并还回焦点';
+      return '已由你接管隔离 macOS（MCP 观察已隐私致盲）— 键鼠与系统快捷键直通虚拟 macOS；改完点右上角【交还】同步给 Agent 并还回焦点';
+    }
+    if (vm.floorState === 'Reconciling' && vm.state === 'running') {
+      return '已交还并生成人类改动摘要 — 等待外部 MCP Agent 调用 vm.floor.ack_delta 确认后恢复写入…';
+    }
+    if (vm.agentActionText && vm.state === 'running') {
+      return `Agent · ${vm.agentActionText} — 随时点右上角【接管】立即中断并隐私致盲`;
     }
     if (vm.state === 'running' && vm.docked) {
-      return 'Agent 正在隔离 macOS 后台运行（不抢宿主机焦点）— 点右上角【接管】获取完整键鼠与快捷键控制';
+      return vm.guestConnected
+        ? 'MCP Guest Agent 已就绪（AF_VSOCK 52910，不抢宿主机焦点）— 点右上角【接管】获取键鼠控制并立即隐私致盲'
+        : '隔离 macOS 后台运行中（不抢宿主机焦点）— 点【⚪ 安装 Guest Agent】开启 MCP 操控，或点【接管】键鼠操作';
     }
     if (vm.state === 'paused') {
       return '隔离 macOS 已冻结（0 CPU 占用）— 点【接管】手动接管，或点【交还】自动恢复 Agent 运行';
@@ -113,7 +126,7 @@
     if (vm.state === 'stopped') {
       return '隔离 macOS 已关机 — 点击【▶ 启动隔离 macOS】直接在此标签页内开机，或点【⚙️ 设置】打 APFS 干净母盘';
     }
-    return '隔离 macOS 硬件级沙箱 — 仅你授权的单个工作文件夹可见，零 MCP 控制暴露';
+    return '隔离 macOS 硬件级沙箱 — 仅你授权的单个工作文件夹可见，高危命令走可信审批卡';
   }
 
   function renderMacosSurface(vm, isMacosActive) {
@@ -146,20 +159,28 @@
     const vst = vm.state || 'not_installed';
     const isRunningOrPaused = vst === 'running' || vst === 'paused';
     const isHuman = Boolean(vm.humanTakeover) && isRunningOrPaused;
+    const isReconciling = !isHuman && vm.floorState === 'Reconciling' && vst === 'running';
+    const hasVmHold = Boolean(vm.hasActiveHold);
+    const guestConnected = Boolean(vm.guestConnected) && isRunningOrPaused;
+    const guestPerms = vm.guestPermissions || { accessibility: false, screenRecording: false };
+    const guestPermsReady = Boolean(guestPerms.accessibility && guestPerms.screenRecording);
     const isDockedLive = Boolean(vm.docked) && isRunningOrPaused;
     const changed = typeof vm.folderChangedCount === 'number' && vm.folderChangedCount > 0
       ? Math.floor(vm.folderChangedCount)
       : 0;
     const folderCount = typeof vm.activeFolderCount === 'number' ? Math.max(0, Math.floor(vm.activeFolderCount)) : 0;
 
-    // Unify glass glowing frame border with Web tab semantics: cyan (Agent) / warm amber (Human) / orange (Paused) (#164)
-    document.body.dataset.state = isHuman ? 'Human' : (vst === 'paused' ? 'Paused' : 'Agent');
-    document.body.dataset.hold = 'false';
+    // Unify glass glowing frame border with Web tab semantics: cyan (Agent) / warm amber (Human) / violet (Reconciling) / orange (Paused/Hold) (#164/#181)
+    document.body.dataset.state = isHuman ? 'Human' : (isReconciling ? 'Reconciling' : (vst === 'paused' ? 'Paused' : 'Agent'));
+    document.body.dataset.hold = hasVmHold ? 'true' : 'false';
 
     if (macosStatusPill) {
-      if (vst === 'running') {
-        macosStatusPill.dataset.vmState = isHuman ? 'human' : 'running';
-        macosStatusPill.textContent = isHuman ? '○ YOU' : '● AGENT';
+      if (hasVmHold) {
+        macosStatusPill.dataset.vmState = 'hold';
+        macosStatusPill.textContent = '⛨ HOLD · 待审批';
+      } else if (vst === 'running') {
+        macosStatusPill.dataset.vmState = isHuman ? 'human' : (isReconciling ? 'reconciling' : 'running');
+        macosStatusPill.textContent = isHuman ? '○ YOU' : (isReconciling ? '⟳ SYNCING' : '● AGENT');
       } else if (vst === 'paused') {
         macosStatusPill.dataset.vmState = isHuman ? 'human' : 'paused';
         macosStatusPill.textContent = isHuman ? '○ YOU · 已冻结' : '⏸ PAUSED';
@@ -167,6 +188,32 @@
         macosStatusPill.dataset.vmState = vst;
         macosStatusPill.textContent = VM_STATUS_LABELS[vst] || vst;
       }
+    }
+    if (btnMacosGuestAgent) {
+      btnMacosGuestAgent.classList.toggle('hidden', !isRunningOrPaused);
+      if (guestConnected && guestPermsReady) {
+        btnMacosGuestAgent.dataset.guestState = 'ready';
+        btnMacosGuestAgent.textContent = '🟢 MCP 就绪';
+        btnMacosGuestAgent.title = 'Guest Agent 已通过 AF_VSOCK 52910 连接，辅助功能与录屏权限均已就绪（点击查看详情）';
+      } else if (guestConnected) {
+        const missing = [];
+        if (!guestPerms.accessibility) missing.push('辅助功能');
+        if (!guestPerms.screenRecording) missing.push('录屏');
+        btnMacosGuestAgent.dataset.guestState = 'warn';
+        btnMacosGuestAgent.textContent = `🟡 缺${missing.join('/')}`;
+        btnMacosGuestAgent.title = `Guest Agent 已连接，但缺少「${missing.join('、')}」权限 — 点击查看授权步骤`;
+      } else {
+        btnMacosGuestAgent.dataset.guestState = 'disconnected';
+        btnMacosGuestAgent.textContent = '⚪ 安装 Guest Agent';
+        btnMacosGuestAgent.title = '点击查看 2 步中文指引：在虚拟 macOS 打开 My Shared Files → BatonPass Tools 双击安装';
+      }
+    }
+    if (btnMacosClipboard) {
+      btnMacosClipboard.classList.toggle('hidden', !isRunningOrPaused);
+      btnMacosClipboard.disabled = !guestConnected;
+      btnMacosClipboard.title = guestConnected
+        ? '仅限人类：一键把宿主机剪贴板文本发送到虚拟 macOS 粘贴板（0 MCP 暴露）'
+        : '请先在虚拟 macOS 中安装并连接 Guest Agent';
     }
     if (btnVmTakeover) {
       btnVmTakeover.disabled = !isRunningOrPaused || isHuman;
@@ -500,6 +547,8 @@
       window.__batonpassGlass?.selectSurface('macos');
     }
   });
+  btnMacosGuestAgent?.addEventListener('click', () => window.__batonpassGlass?.vmAction('show_guest_agent_guide'));
+  btnMacosClipboard?.addEventListener('click', () => window.__batonpassGlass?.vmAction('send_clipboard'));
   btnMacosFolders?.addEventListener('click', () => window.__batonpassGlass?.vmAction('open_studio'));
   btnMacosHandoff?.addEventListener('click', () => window.__batonpassGlass?.vmAction('open_handoff'));
   btnMacosPause?.addEventListener('click', () => window.__batonpassGlass?.vmAction('pause_vm'));

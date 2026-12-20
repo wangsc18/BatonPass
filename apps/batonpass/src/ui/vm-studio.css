@@ -1075,3 +1075,87 @@ h2 {
   color: #fde68a;
   line-height: 1.5;
 }
+
+.vm-guest-box {
+  margin-top: 4px;
+  padding: 12px 13px;
+  border-radius: 10px;
+  background: rgba(11, 18, 34, 0.78);
+  border: 1px solid rgba(139, 92, 246, 0.3);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.vm-guest-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.vm-guest-head h3 {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #e2e8f0;
+}
+
+.vm-guest-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.guest-status-pill[data-guest-state="ready"] {
+  border-color: rgba(34, 197, 94, 0.65);
+  background: rgba(22, 163, 74, 0.24);
+  color: #bbf7d0;
+}
+
+.guest-status-pill[data-guest-state="warn"] {
+  border-color: rgba(245, 158, 11, 0.72);
+  background: rgba(217, 119, 6, 0.28);
+  color: #fef3c7;
+}
+
+.guest-status-pill[data-guest-state="disconnected"] {
+  border-color: rgba(148, 163, 184, 0.42);
+  background: rgba(51, 65, 85, 0.52);
+  color: #e2e8f0;
+}
+
+.guest-guide-panel {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid rgba(56, 189, 248, 0.36);
+  color: #e2e8f0;
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.guest-guide-title {
+  font-weight: 700;
+  color: #bae6fd;
+  margin-bottom: 5px;
+}
+
+.guest-guide-steps {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.guest-guide-steps code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(30, 41, 59, 0.95);
+  color: #7dd3fc;
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 11px;
+}

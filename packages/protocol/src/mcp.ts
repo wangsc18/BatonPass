@@ -12,6 +12,19 @@ import type {
   HumanDelta,
   LeaseCheckErrorCode,
 } from './floor.js';
+import type {
+  VmActParams,
+  VmActResult,
+  VmAgentStatusResult,
+  VmExecParams,
+  VmExecResult,
+  VmFloorAckDeltaParams,
+  VmFloorAckDeltaResult,
+  VmObserveParams,
+  VmObserveResult,
+} from './vm-agent.js';
+
+export * from './vm-agent.js';
 
 export type M1McpToolName =
   | 'seat.list'
@@ -23,7 +36,12 @@ export type M1McpToolName =
   | 'floor.wait'
   | 'floor.ack_delta'
   | 'outbox.list'
-  | 'outbox.get';
+  | 'outbox.get'
+  | 'vm.status'
+  | 'vm.observe'
+  | 'vm.act'
+  | 'vm.exec'
+  | 'vm.floor.ack_delta';
 
 export interface SeatSummary {
   seatId: string;
@@ -256,4 +274,12 @@ export interface BatonPassBackend {
   floorAckDelta(principalId: string, params: FloorAckDeltaParams): Promise<FloorAckDeltaResult>;
   outboxList(principalId: string, params: OutboxListParams): Promise<OutboxListResult>;
   outboxGet(principalId: string, params: OutboxGetParams): Promise<OutboxGetResult>;
+  vmStatus?(principalId: string): Promise<VmAgentStatusResult>;
+  vmObserve?(principalId: string, params: VmObserveParams): Promise<VmObserveResult>;
+  vmAct?(principalId: string, params: VmActParams): Promise<VmActResult>;
+  vmExec?(principalId: string, params: VmExecParams): Promise<VmExecResult>;
+  vmFloorAckDelta?(
+    principalId: string,
+    params: VmFloorAckDeltaParams,
+  ): Promise<VmFloorAckDeltaResult>;
 }

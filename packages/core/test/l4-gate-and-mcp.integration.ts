@@ -292,11 +292,11 @@ describe('BatonPassIpcServer & createBatonPassMcpServer (authenticated UDS + M1 
       assert.equal(openCalls[0]?.principalId, 'agent-alpha');
       assert.deepEqual(openCalls[0]?.params, { url: 'http://127.0.0.1:4100/quote' });
 
-      // MCP server builds cleanly and M1 tool list excludes `approve`
+      // MCP server builds cleanly and M1+VM tool list excludes `approve`
       const mcp = createBatonPassMcpServer(okClient);
       assert.ok(mcp);
       assert.equal(M1_MCP_TOOLS.includes('approve' as never), false);
-      assert.equal(M1_MCP_TOOLS.length, 10);
+      assert.equal(M1_MCP_TOOLS.length, 15);
     } finally {
       await server.stop();
       fs.rmSync(tmpDir, { recursive: true, force: true });

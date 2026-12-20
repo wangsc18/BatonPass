@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { Duplex, PassThrough } from 'node:stream';
-import type { BatonPassBackend, L4SeatGrant } from '@batonpass/protocol';
+import type { BatonPassBackend, L4SeatGrant, M1McpToolName } from '@batonpass/protocol';
 import {
   L4GateServer,
   isClashFakeIp,
@@ -591,7 +591,7 @@ describe('L4GateServer pure access policy (sandbox-safe unit tests)', () => {
 });
 
 describe('BatonPassIpcServer pure RPC dispatch & MCP tool surface', () => {
-  it('authenticates bearer token, blocks approve, strips policy_pack, and builds 10-tool MCP server', async () => {
+  it('authenticates bearer token, blocks approve, strips policy_pack, and builds 15-tool MCP server', async () => {
     const opened: Array<{ principalId: string; params: unknown }> = [];
     const mockBackend: BatonPassBackend = {
       async seatList() { return { seats: [] }; },
@@ -692,11 +692,14 @@ describe('BatonPassIpcServer pure RPC dispatch & MCP tool surface', () => {
     });
     assert.equal(rBadAct.error?.data?.errorCode, 'INVALID_PARAMS');
 
-    // MCP server creates cleanly & strictly exposes 10 M1 tools without `approve`
+    // MCP server creates cleanly & strictly exposes 15 M1+VM tools without `approve` or privileged VM admin methods
     const mcp = createBatonPassMcpServer(new BatonPassIpcClient({ socketPath: '/tmp/unused.sock', token }));
     assert.ok(mcp);
-    assert.equal(M1_MCP_TOOLS.length, 10);
+    assert.equal(M1_MCP_TOOLS.length, 15);
     assert.equal(M1_MCP_TOOLS.includes('approve' as never), false);
+    assert.equal(M1_MCP_TOOLS.includes('vm.install' as never), false);
+    assert.equal(M1_MCP_TOOLS.includes('vm.set_folders' as never), false);
+    assert.equal(M1_MCP_TOOLS.includes('vm.send_clipboard' as never), false);
   });
 
   it('validates W3-W4 observe interactive channel and 5 new ActAction kinds on UDS RPC', async () => {
@@ -791,6 +794,253 @@ describe('BatonPassIpcServer pure RPC dispatch & MCP tool surface', () => {
         params: { seatId: 'seat-1', epoch: 1, idempotencyKey: 'k-bad', action: badAction },
       });
       assert.equal(r.error?.data?.errorCode, 'INVALID_PARAMS', `Expected INVALID_PARAMS for ${JSON.stringify(badAction)}`);
+    }
+  });
+
+  it('dispatches all 5 vm.* MCP tools with strict Zod validation, VM_UNAVAILABLE fallback, and blocks privileged VM/host methods', async () => {
+    // 1. Backend without optional vm* methods -> VM_UNAVAILABLE on valid params, INVALID_PARAMS on malformed params
+    const noVmBackend: BatonPassBackend = {
+      async seatList() { return { seats: [] }; },
+      async seatOpen() { throw new Error('unused'); },
+      async seatClose() { throw new Error('unused'); },
+      async observe() { throw new Error('unused'); },
+      async act() { throw new Error('unused'); },
+      async floorStatus() { throw new Error('unused'); },
+      async floorWait() { throw new Error('unused'); },
+      async floorAckDelta() { throw new Error('unused'); },
+      async outboxList() { return { transactions: [] }; },
+      async outboxGet() { return { transaction: null }; },
+    };
+    const noVmServer = new BatonPassIpcServer({ socketPath: '/tmp/unused-novm.sock', backend: noVmBackend });
+    const noVmToken = noVmServer.issuePrincipalToken('agent-novm');
+
+    for (const [method, params] of [
+      ['vm.status', {}],
+      ['vm.observe', { want: ['screenshot', 'windows'], maxWidth: 1280 }],
+      ['vm.act', { epoch: 1, idempotencyKey: 'k1', action: { kind: 'wait', ms: 100 } }],
+      ['vm.exec', { epoch: 1, idempotencyKey: 'k2', command: 'ls -la', timeoutMs: 5000 }],
+      ['vm.floor.ack_delta', { deltaVersion: 1 }],
+    ] as const) {
+      const res = await noVmServer.processRequest({
+        jsonrpc: '2.0',
+        id: 1,
+        token: noVmToken,
+        method,
+        params: { ...params },
+      });
+      assert.equal(
+        res.error?.data?.errorCode,
+        'VM_UNAVAILABLE',
+        `Expected VM_UNAVAILABLE for ${method} when backend lacks vm* methods`,
+      );
+    }
+
+    // 2. Privileged VM/host methods MUST stay 100% blocked (METHOD_NOT_ALLOWED)
+    for (const forbidden of [
+      'approve',
+      'vm.install',
+      'vm.expand_disk',
+      'vm.snapshot_create',
+      'vm.snapshot_restore',
+      'vm.delete',
+      'vm.set_folders',
+      'vm.send_clipboard',
+      'clipboard.read',
+      'folder.grant',
+    ]) {
+      const res = await noVmServer.processRequest({
+        jsonrpc: '2.0',
+        id: 2,
+        token: noVmToken,
+        method: forbidden as never,
+        params: {},
+      });
+      assert.equal(
+        res.error?.data?.errorCode,
+        'METHOD_NOT_ALLOWED',
+        `Expected METHOD_NOT_ALLOWED for forbidden method ${forbidden}`,
+      );
+    }
+
+    // 3. Full VM backend happy path + all 9 VmActAction kinds + strict Zod rejection matrix
+    const vmCalls: Array<{ method: string; principalId: string; params?: unknown }> = [];
+    const vmBackend: BatonPassBackend = {
+      ...noVmBackend,
+      async vmStatus(principalId) {
+        vmCalls.push({ method: 'vm.status', principalId });
+        return {
+          state: 'running',
+          guestConnected: true,
+          guestPermissions: { accessibility: true, screenRecording: true },
+          sharedFolders: [{ mountName: 'proj', guestPath: '/Volumes/My Shared Files/proj', mode: 'ro' }],
+          floor: {
+            seatId: 'vm_macos',
+            seatInstanceId: 'vm-inst-1',
+            epoch: 2,
+            globalFocusSeq: 1,
+            docGen: 1,
+            owner: 'AGENT',
+            state: 'Agent',
+            pendingDeltaVersion: null,
+            ackedDeltaVersion: 0,
+            canAgentObserve: true,
+            canAgentAct: true,
+            updatedAt: Date.now(),
+          },
+          pendingDelta: null,
+        };
+      },
+      async vmObserve(principalId, params) {
+        vmCalls.push({ method: 'vm.observe', principalId, params });
+        return {
+          seatId: 'vm_macos',
+          seatInstanceId: 'vm-inst-1',
+          epoch: 2,
+          state: 'Agent',
+          apps: [{ name: 'Finder', bundleId: 'com.apple.finder', pid: 100, active: true, hidden: false }],
+        };
+      },
+      async vmAct(principalId, params) {
+        vmCalls.push({ method: 'vm.act', principalId, params });
+        return {
+          ok: true,
+          seatId: 'vm_macos',
+          seatInstanceId: 'vm-inst-1',
+          epoch: params.epoch,
+          idempotencyKey: params.idempotencyKey,
+        };
+      },
+      async vmExec(principalId, params) {
+        vmCalls.push({ method: 'vm.exec', principalId, params });
+        return {
+          ok: true,
+          seatId: 'vm_macos',
+          seatInstanceId: 'vm-inst-1',
+          epoch: params.epoch,
+          idempotencyKey: params.idempotencyKey,
+          decision: 'ALLOW',
+          exitCode: 0,
+          stdout: 'ok\n',
+          stderr: '',
+        };
+      },
+      async vmFloorAckDelta(principalId, params) {
+        vmCalls.push({ method: 'vm.floor.ack_delta', principalId, params });
+        return {
+          ok: true,
+          floor: {
+            seatId: 'vm_macos',
+            seatInstanceId: 'vm-inst-1',
+            epoch: 3,
+            globalFocusSeq: 2,
+            docGen: 1,
+            owner: 'AGENT',
+            state: 'Agent',
+            pendingDeltaVersion: null,
+            ackedDeltaVersion: params.deltaVersion,
+            canAgentObserve: true,
+            canAgentAct: true,
+            updatedAt: Date.now(),
+          },
+        };
+      },
+    };
+
+    const vmServer = new BatonPassIpcServer({ socketPath: '/tmp/unused-vm.sock', backend: vmBackend });
+    const vmToken = vmServer.issuePrincipalToken('agent-vm');
+
+    const rStatus = await vmServer.processRequest({
+      jsonrpc: '2.0',
+      id: 10,
+      token: vmToken,
+      method: 'vm.status',
+      params: {},
+    });
+    assert.equal(rStatus.error, undefined);
+
+    const rObs = await vmServer.processRequest({
+      jsonrpc: '2.0',
+      id: 11,
+      token: vmToken,
+      method: 'vm.observe',
+      params: { want: ['screenshot', 'windows', 'ax', 'apps'], maxWidth: 1280 },
+    });
+    assert.equal(rObs.error, undefined);
+
+    const validVmActions = [
+      { kind: 'click', x: 100, y: 200, button: 'left' },
+      { kind: 'double_click', x: 120, y: 220, button: 'left' },
+      { kind: 'move', x: 150, y: 250 },
+      { kind: 'drag', fromX: 10, fromY: 10, toX: 200, toY: 200, durationMs: 300 },
+      { kind: 'scroll', x: 300, y: 300, deltaX: 0, deltaY: -120 },
+      { kind: 'type', text: 'hello vm' },
+      { kind: 'hotkey', key: 'k', modifiers: ['command', 'shift'] },
+      { kind: 'open_app', app: 'TextEdit' },
+      { kind: 'wait', ms: 500 },
+    ];
+    for (let i = 0; i < validVmActions.length; i += 1) {
+      const rAct = await vmServer.processRequest({
+        jsonrpc: '2.0',
+        id: 20 + i,
+        token: vmToken,
+        method: 'vm.act',
+        params: { epoch: 2, idempotencyKey: `vm-act-${i}`, action: validVmActions[i] },
+      });
+      assert.equal(rAct.error, undefined, `Expected valid vm.act ${JSON.stringify(validVmActions[i])} to succeed`);
+    }
+
+    const rExec = await vmServer.processRequest({
+      jsonrpc: '2.0',
+      id: 40,
+      token: vmToken,
+      method: 'vm.exec',
+      params: { epoch: 2, idempotencyKey: 'vm-exec-1', command: 'uname -a', cwd: '/tmp', timeoutMs: 10_000 },
+    });
+    assert.equal(rExec.error, undefined);
+
+    const rAck = await vmServer.processRequest({
+      jsonrpc: '2.0',
+      id: 41,
+      token: vmToken,
+      method: 'vm.floor.ack_delta',
+      params: { deltaVersion: 1, seatInstanceId: 'vm-inst-1' },
+    });
+    assert.equal(rAck.error, undefined);
+    assert.equal(vmCalls.length, 13);
+
+    // Invalid params MUST fail strict Zod validation with INVALID_PARAMS
+    const badVmRequests: Array<{ label: string; method: M1McpToolName; params: Record<string, unknown> }> = [
+      { label: 'vm.status extra key', method: 'vm.status', params: { hostPath: '/Users/secret' } },
+      { label: 'vm.observe maxWidth too small', method: 'vm.observe', params: { maxWidth: 100 } },
+      { label: 'vm.observe maxWidth too large', method: 'vm.observe', params: { maxWidth: 4096 } },
+      { label: 'vm.observe unknown channel', method: 'vm.observe', params: { want: ['clipboard'] } },
+      { label: 'vm.act wait < 10', method: 'vm.act', params: { epoch: 1, idempotencyKey: 'k', action: { kind: 'wait', ms: 5 } } },
+      { label: 'vm.act wait > 10000', method: 'vm.act', params: { epoch: 1, idempotencyKey: 'k', action: { kind: 'wait', ms: 20_000 } } },
+      { label: 'vm.act invalid modifier', method: 'vm.act', params: { epoch: 1, idempotencyKey: 'k', action: { kind: 'hotkey', key: 'c', modifiers: ['super'] } } },
+      { label: 'vm.act open_app NUL', method: 'vm.act', params: { epoch: 1, idempotencyKey: 'k', action: { kind: 'open_app', app: 'Mail\0evil' } } },
+      { label: 'vm.act type > 4096', method: 'vm.act', params: { epoch: 1, idempotencyKey: 'k', action: { kind: 'type', text: 'x'.repeat(4097) } } },
+      { label: 'vm.act unknown kind', method: 'vm.act', params: { epoch: 1, idempotencyKey: 'k', action: { kind: 'paste_clipboard' } } },
+      { label: 'vm.exec empty command', method: 'vm.exec', params: { epoch: 1, idempotencyKey: 'k', command: '' } },
+      { label: 'vm.exec command > 8192', method: 'vm.exec', params: { epoch: 1, idempotencyKey: 'k', command: 'a'.repeat(8193) } },
+      { label: 'vm.exec command NUL', method: 'vm.exec', params: { epoch: 1, idempotencyKey: 'k', command: 'ls\0-la' } },
+      { label: 'vm.exec timeout < 1000', method: 'vm.exec', params: { epoch: 1, idempotencyKey: 'k', command: 'ls', timeoutMs: 500 } },
+      { label: 'vm.exec timeout > 60000', method: 'vm.exec', params: { epoch: 1, idempotencyKey: 'k', command: 'ls', timeoutMs: 90_000 } },
+      { label: 'vm.exec extra approve key', method: 'vm.exec', params: { epoch: 1, idempotencyKey: 'k', command: 'ls', approve: true } },
+      { label: 'vm.floor.ack_delta version 0', method: 'vm.floor.ack_delta', params: { deltaVersion: 0 } },
+    ];
+    for (const tc of badVmRequests) {
+      const r = await vmServer.processRequest({
+        jsonrpc: '2.0',
+        id: 99,
+        token: vmToken,
+        method: tc.method,
+        params: tc.params,
+      });
+      assert.equal(
+        r.error?.data?.errorCode,
+        'INVALID_PARAMS',
+        `Expected INVALID_PARAMS for ${tc.label}, got ${JSON.stringify(r)}`,
+      );
     }
   });
 });

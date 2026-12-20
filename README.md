@@ -14,8 +14,8 @@ BatonPass 为外部 AI Agent（通过标准 MCP 协议）提供一组轻量级�
 - **Open-Web 默认模式 + Strict Airlock 双档气闸**：
   - **Open-Web（默认）**：任意公网 HTTP(S) 站点开箱即用；独立 `utilityProcess` L4 代理（强制公网 DNS 443/80，拦截所有 IP 字面量、私网/回环、云元数据、`198.18/15`、本地代理端口与 `deniedHosts`）+ L7 跨站写/WebSocket/高熵 GET 外泄拦截 + **Stage A 通用点击前审批**（覆盖 `click`/`click_selector`/`drag`/`press_key` 与反 TOCTOU 复探针）+ 站点包精细 HOLD（GitHub / Notion / Figma）。
   - **Strict Airlock（严格白名单）**：仅放行白名单站点及经人类在顶部可信栏显式授权的会话域名，可通过菜单栏一键切换并安全重启。
-- **底部 Dock + 顶部菜单栏双入口 & 零配置 MCP 自动发现**：打包为热联版 `/Applications/BatonPass.app`（底部 Dock 图标与顶部菜单栏并存，点 Dock 图标即可唤回玻璃窗，待审批时菜单栏显示 `⛨` 角标）；暴露标准 10 工具 MCP stdio 桥接，自动发现 `~/.batonpass/live.json`（`0600` + 非 symlink/属主/UDS 校验），重启 App 后外部 Agent 无需重连。
-- **隔离虚拟 macOS 座席 + 热控共享文件夹 + 原生 APFS 时光机**：基于 Apple 原生 `Virtualization.framework`（零第三方虚拟机软件、本机自动编译 ad-hoc 签名），提供**面向任意 Apple Silicon Mac 的一键自动检测与部署**（自动适配本机芯片/macOS 版本/CPU/内存/本机或外置 APFS 盘，自动断点续传官方匹配 IPSW 并在安装后删除临时镜像）；支持运行中**零重启热增删共享文件夹与切换只读/可读写（`VZVirtioFileSystemDevice.share`）**、硬拦截 `~/.ssh`/Keychains/Chrome 等敏感目录，并为每个可读写目录提供原生 POSIX `clonefile(2)` 毫秒级快照与 `.git` 安全回滚。
+- **底部 Dock + 顶部菜单栏双入口 & 零配置 MCP 自动发现**：打包为热联版 `/Applications/BatonPass.app`（底部 Dock 图标与顶部菜单栏并存，点 Dock 图标即可唤回玻璃窗，待审批时菜单栏显示 `⛨` 角标）；暴露标准 **15 工具** MCP stdio 桥接（10 个 Web 座席工具 + 5 个隔离 macOS 座席 `vm.*` 工具），自动发现 `~/.batonpass/live.json`（`0600` + 非 symlink/属主/UDS 校验），重启 App 后外部 Agent 无需重连。
+- **隔离虚拟 macOS 座席 + 外部 MCP 接管操控 + 热控共享文件夹 + 原生 APFS 时光机**：基于 Apple 原生 `Virtualization.framework`（零第三方虚拟机软件、本机自动编译 ad-hoc 签名），提供**面向任意 Apple Silicon Mac 的一键自动检测与部署**（自动适配本机芯片/macOS 版本/CPU/内存/本机或外置 APFS 盘，自动断点续传官方匹配 IPSW 并在安装后删除临时镜像）；内置原生 **`AF_VSOCK`（端口 `52910`，零 SSH/零网卡暴露）+ 独立 Swift Guest Agent**（通过只读 VirtioFS `BatonPass Tools` 一键双击安装），让外部 MCP Agent 也能安全截屏、读脱敏 AX 树、操控键鼠、打开应用与执行命令（受 5 态 `FloorArbiter` 隐私致盲 + 高危命令可信 Commit Card 审批卡管控）；支持运行中**零重启热增删共享文件夹与切换只读/可读写**、无损扩容与 UEFI GPT 恢复分区尾迁、以及原生 POSIX `clonefile(2)` 毫秒级快照与交接摘要。
 
 ---
 
@@ -84,7 +84,7 @@ open -a BatonPass
 # 查看已连接宿主信息（不输出密钥）
 npm run mcp:call -- --info
 
-# 列出 10 个标准 MCP 工具（不含 approve）
+# 列出 15 个标准 MCP 工具（10 个 Web + 5 个虚拟 macOS，不含 approve）
 npm run mcp:call -- --list
 
 # 打开一个新隔离标签页
@@ -142,7 +142,7 @@ npm run test:sockets
 
 1. **Web 座席 ≠ 完整 VM 隔离**：BatonPass 的浏览器座席基于 Chromium 沙箱 + 独立内存分区 + L4/L7 代理气闸，适合隔离网页交互与人工审批；它不能替代 OS 级虚拟机或容器隔离。
 2. **外部 Agent 自身宿主机工具不受座席气闸限制**：若你为同一个 LLM 同时挂载了宿主机 Shell / 文件系统 / 网络请求工具，这些工具绕过 BatonPass 座席策略；请按最小权限配置外部 Agent 工具集。
-3. **零 `approve` MCP 工具**：MCP 协议仅暴露 10 个观测/操控/移交工具，审批确认（`batonpass:commit:decision`）只能由人类点击受信任的完整 Commit Card 完成（Mini-HUD 同样不提供审批按钮）。
+3. **零 `approve` MCP 工具**：MCP 协议仅暴露 15 个观测/操控/移交工具（10 个 Web + 5 个虚拟 macOS），审批确认（`batonpass:commit:decision`）只能由人类点击受信任的完整 Commit Card 完成（Mini-HUD 同样不提供审批按钮）；文件夹授权、宿主机剪贴板发送与 VM 生命周期管理均 100% 不向 MCP 暴露。
 4. **Stage A 已知残留边界**：跨域 `<iframe>` 内部控件受浏览器同源策略限制无法由顶层 Stage A 探针穿透，但其向第三方域发起的写请求仍由 Open-Web L7 跨站写拦截阻断；若配置了远程 HTTP/SOCKS5H 上游代理，实际 DNS 解析发生在远端代理侧（L4 在建连前已完成主机名/端口/IP/`deniedHosts` 红线拦截）。
 
 ---

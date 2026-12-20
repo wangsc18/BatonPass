@@ -9,8 +9,10 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
   private let vmDir: String
   private let controlSockPath: String
   private let authToken: String
+  private let toolsDir: String?
   private let bundleConfig: VmBundleConfig
   private let vmQueue = DispatchQueue(label: "dev.batonpass.vmhost.vm")
+  private let vsockBridge = VsockBridge(port: VsockBridge.defaultPort)
 
   private var vm: VZVirtualMachine?
   private var panel: GlassPanelController?
@@ -35,7 +37,8 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
     controlSockPath: String,
     authToken: String,
     initialWindowMode: VmWindowMode,
-    initialFolders: [ValidatedFolderShare]
+    initialFolders: [ValidatedFolderShare],
+    toolsDir: String? = nil
   ) throws {
     guard VZVirtualMachine.isSupported else {
       throw VmHostError.unsupportedHost("Apple Virtualization.framework is not supported on this Mac")
@@ -43,6 +46,7 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
     self.vmDir = try ensurePrivateDirectory(rawVmDir)
     self.controlSockPath = controlSockPath
     self.authToken = authToken
+    self.toolsDir = toolsDir
     self.bundleConfig = try readVmBundleConfig(vmDir: self.vmDir)
     self.currentWindowMode = initialWindowMode
     self.activeFolders = initialFolders
@@ -57,7 +61,8 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
     diskURL: URL,
     cpuCount: Int,
     memoryBytes: UInt64,
-    initialFolders: [ValidatedFolderShare]
+    initialFolders: [ValidatedFolderShare],
+    toolsDir: String? = nil
   ) throws -> VZVirtualMachineConfiguration {
     let platform = VZMacPlatformConfiguration()
     platform.hardwareModel = hardwareModel
@@ -102,23 +107,39 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
     netDev.attachment = VZNATNetworkDeviceAttachment()
     config.networkDevices = [netDev]
 
+    // Virtio VSOCK device for zero-TCP / zero-SSH authenticated Host <-> Guest Agent bridge (port 52910)
+    config.socketDevices = [VZVirtioSocketDeviceConfiguration()]
+
     // Live hot-swappable shared folders via macOS guest automount tag (/Volumes/My Shared Files)
     let fsConfig = VZVirtioFileSystemDeviceConfiguration(
       tag: VZVirtioFileSystemDeviceConfiguration.macOSGuestAutomountTag
     )
-    fsConfig.share = buildDirectoryShare(from: initialFolders)
+    fsConfig.share = buildDirectoryShare(from: initialFolders, toolsDir: toolsDir)
     config.directorySharingDevices = [fsConfig]
 
     try config.validate()
     return config
   }
 
-  static func buildDirectoryShare(from folders: [ValidatedFolderShare]) -> VZMultipleDirectoryShare {
+  static func buildDirectoryShare(
+    from folders: [ValidatedFolderShare],
+    toolsDir: String? = nil
+  ) -> VZMultipleDirectoryShare {
     var map: [String: VZSharedDirectory] = [:]
     for f in folders {
+      if f.mountName.lowercased() == "batonpass tools" {
+        continue
+      }
       map[f.mountName] = VZSharedDirectory(
         url: URL(fileURLWithPath: f.hostPath),
         readOnly: f.readOnly
+      )
+    }
+    if let tDir = toolsDir {
+      // Read-only BatonPass Guest Tools share (persists across all live vm.set_folders hot-swaps)
+      map["BatonPass Tools"] = VZSharedDirectory(
+        url: URL(fileURLWithPath: tDir),
+        readOnly: true
       )
     }
     return VZMultipleDirectoryShare(directories: map)
@@ -220,6 +241,7 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
   }
 
   private func finishAndExit(code: Int32) {
+    vsockBridge.stop()
     controlServer?.stop()
     panel?.closePanel()
     DispatchQueue.main.async {
@@ -261,12 +283,14 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
           diskURL: diskURL,
           cpuCount: self.bundleConfig.cpuCount,
           memoryBytes: self.bundleConfig.memoryBytes,
-          initialFolders: self.activeFolders
+          initialFolders: self.activeFolders,
+          toolsDir: self.toolsDir
         )
 
         let vm = VZVirtualMachine(configuration: vmConfig, queue: self.vmQueue)
         vm.delegate = self
         self.vm = vm
+        self.vsockBridge.attach(to: vm)
         self.panel?.attachVirtualMachine(vm)
 
         let saveURL = dirURL.appendingPathComponent("state.vzsave")
@@ -474,7 +498,8 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
           return .failure(code: -32002, message: "VirtioFS automount device not attached")
         }
         // Live hot-swap directory share on running guest — ZERO reboot required!
-        fsDev.share = Self.buildDirectoryShare(from: validated)
+        // Read-only "BatonPass Tools" share is always preserved across hot-swaps.
+        fsDev.share = Self.buildDirectoryShare(from: validated, toolsDir: self.toolsDir)
         self.activeFolders = validated
         self.activeFolderCount = validated.count
         self.panel?.updateHud(
@@ -724,6 +749,28 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
       vmQueue.sync { self.isHumanControl = effective }
       return .success(["ok": true, "humanControl": effective])
 
+    case "vm.guest_rpc":
+      guard let guestMethod = params["method"] as? String, !guestMethod.isEmpty else {
+        return .failure(code: -32602, message: "vm.guest_rpc requires string params.method")
+      }
+      let guestParams: [String: Any]
+      if let rawP = params["params"], !(rawP is NSNull) {
+        guard let dict = rawP as? [String: Any] else {
+          return .failure(code: -32602, message: "vm.guest_rpc params.params must be an object")
+        }
+        guestParams = dict
+      } else {
+        guestParams = [:]
+      }
+      var timeoutMs = 15_000
+      if let rawTimeout = params["timeoutMs"], !(rawTimeout is NSNull) {
+        guard let parsed = ControlServer.parseJsonNonNegativeInt(rawTimeout, maxValue: 90_000), parsed >= 1_000 else {
+          return .failure(code: -32602, message: "vm.guest_rpc timeoutMs must be integer in 1000..90000")
+        }
+        timeoutMs = parsed
+      }
+      return vsockBridge.callGuest(method: guestMethod, params: guestParams, timeoutMs: timeoutMs)
+
     default:
       return .failure(code: -32601, message: "Method not found: \(method)")
     }
@@ -735,7 +782,8 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
     var saveSt = stat()
     let hasSavedState = lstat(dirURL.appendingPathComponent("state.vzsave").path, &saveSt) == 0
       && (saveSt.st_mode & S_IFMT) == S_IFREG
-    return .success([
+    let guestSnap = vsockBridge.currentSnapshot()
+    var payload: [String: Any] = [
       "state": currentState,
       "vmId": bundleConfig.vmId,
       "name": bundleConfig.name,
@@ -751,12 +799,19 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
       "dockVisible": isDockVisible,
       "pinned": isPinned,
       "humanControl": isHumanControl,
+      "guestConnected": guestSnap.connected,
+      "guestPermissions": guestSnap.permissionsDict(),
+      "toolsDirMounted": toolsDir != nil,
       "activeFolderCount": activeFolderCount,
       "pendingChangeCount": pendingChangeCount,
       "folders": activeFolders.map {
         ["mountName": $0.mountName, "hostPath": $0.hostPath, "readOnly": $0.readOnly]
       },
-    ])
+    ]
+    if let disp = guestSnap.displaySize {
+      payload["guestDisplaySize"] = disp
+    }
+    return .success(payload)
   }
 
   private func performAsyncVmOp(
@@ -938,7 +993,8 @@ final class VmRunner {
     controlSockPath: String,
     authToken: String,
     initialWindowMode: VmWindowMode,
-    initialFolders: [ValidatedFolderShare]
+    initialFolders: [ValidatedFolderShare],
+    toolsDir: String? = nil
   ) throws {
     throw VmHostError.unsupportedHost("macOS Virtualization.framework runner requires Apple Silicon (arm64)")
   }

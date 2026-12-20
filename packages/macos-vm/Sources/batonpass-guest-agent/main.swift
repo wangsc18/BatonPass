@@ -1,0 +1,132 @@
+import AppKit
+import Darwin
+import Foundation
+
+enum GuestAgentError: LocalizedError {
+  case invalidArguments(String)
+  case permissionDenied(String)
+  case invalidTarget(String)
+  case internalError(String)
+
+  var errorDescription: String? {
+    switch self {
+    case .invalidArguments(let msg): return msg
+    case .permissionDenied(let msg): return msg
+    case .invalidTarget(let msg): return msg
+    case .internalError(let msg): return msg
+    }
+  }
+}
+
+enum GuestJson {
+  static func parseBool(_ value: Any?) -> Bool? {
+    guard let num = value as? NSNumber else { return nil }
+    guard CFGetTypeID(num) == CFBooleanGetTypeID() else { return nil }
+    return num.boolValue
+  }
+
+  static func parseNonNegativeInt(_ value: Any?, maxValue: Int = 1_000_000) -> Int? {
+    guard let num = value as? NSNumber else { return nil }
+    guard CFGetTypeID(num) != CFBooleanGetTypeID() else { return nil }
+    let d = num.doubleValue
+    guard d.isFinite, d >= 0, d == floor(d) else { return nil }
+    return Int(min(Double(maxValue), d))
+  }
+
+  static func parseFiniteDouble(_ value: Any?) -> Double? {
+    guard let num = value as? NSNumber else { return nil }
+    guard CFGetTypeID(num) != CFBooleanGetTypeID() else { return nil }
+    let d = num.doubleValue
+    guard d.isFinite else { return nil }
+    return d
+  }
+}
+
+func guestLog(_ message: String) {
+  fputs("[batonpass-guest-agent] \(message)\n", stderr)
+  fflush(stderr)
+}
+
+func dispatchGuestRpc(method: String, params: [String: Any]) -> Result<[String: Any], GuestAgentError> {
+  switch method {
+  case "guest.ping":
+    return .success(["ok": true, "pong": true, "pid": Int(getpid())])
+  case "guest.permissions":
+    return .success(ScreenAndAx.permissionsPayload())
+  case "guest.observe":
+    return ScreenAndAx.handleObserve(params: params)
+  case "guest.act":
+    return InputDriver.handleAct(params: params)
+  case "guest.exec":
+    return ShellRunner.handleExec(params: params)
+  case "guest.set_clipboard":
+    return ClipboardBridge.handleSetClipboard(params: params)
+  default:
+    return .failure(.invalidArguments("Unknown guest RPC method: \(method)"))
+  }
+}
+
+// MARK: - CLI Entry Point
+
+let cliArgs = Array(CommandLine.arguments.dropFirst())
+
+if cliArgs.contains("--version") {
+  print("batonpass-guest-agent 0.1.0")
+  exit(0)
+}
+
+if cliArgs.contains("--check-permissions") {
+  let payload = ScreenAndAx.permissionsPayload()
+  if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
+     let line = String(data: data, encoding: .utf8)
+  {
+    print(line)
+    exit(0)
+  }
+  exit(1)
+}
+
+var vsockPort = VsockClient.defaultPort
+if let portIdx = cliArgs.firstIndex(of: "--port"), portIdx + 1 < cliArgs.count,
+   let parsedPort = UInt32(cliArgs[portIdx + 1]), parsedPort > 0
+{
+  vsockPort = parsedPort
+}
+
+// Initialize NSApplication with `.prohibited` policy (pure background agent: zero Dock icon, zero menu bar)
+let app = NSApplication.shared
+app.setActivationPolicy(.prohibited)
+
+let client = VsockClient(
+  port: vsockPort,
+  statusProvider: { ScreenAndAx.permissionsPayload() },
+  handler: { method, params in dispatchGuestRpc(method: method, params: params) }
+)
+
+signal(SIGINT, SIG_IGN)
+signal(SIGTERM, SIG_IGN)
+let sigQueue = DispatchQueue(label: "dev.batonpass.guest.signals")
+let sigintSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: sigQueue)
+sigintSrc.setEventHandler {
+  guestLog("Received SIGINT, shutting down")
+  client.stop()
+  DispatchQueue.main.async { NSApplication.shared.terminate(nil); exit(0) }
+}
+sigintSrc.resume()
+
+let sigtermSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: sigQueue)
+sigtermSrc.setEventHandler {
+  guestLog("Received SIGTERM, shutting down")
+  client.stop()
+  DispatchQueue.main.async { NSApplication.shared.terminate(nil); exit(0) }
+}
+sigtermSrc.resume()
+
+let vsockThread = Thread {
+  client.runForever()
+}
+vsockThread.name = "dev.batonpass.guest.vsock"
+vsockThread.start()
+
+guestLog("Starting batonpass-guest-agent (AF_VSOCK port \(vsockPort))")
+app.run()

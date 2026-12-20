@@ -110,6 +110,11 @@ contextBridge.exposeInMainWorld('__batonpassVmStudio', {
       action: 'vm.dismiss_disk_expand_guide',
     });
   },
+  sendClipboardToGuest() {
+    return ipcRenderer.invoke('batonpass:vm:invoke', {
+      action: 'vm.send_clipboard_to_guest',
+    });
+  },
   pickAndAddFolder(defaultMode: 'ro' | 'rw' = 'ro') {
     return ipcRenderer.invoke('batonpass:vm:invoke', {
       action: 'pick_and_add_folder',

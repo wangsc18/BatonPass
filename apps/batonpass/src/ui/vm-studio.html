@@ -148,6 +148,27 @@
             虚拟 macOS 运行在非激活 NSPanel 中，绝不抢宿主机焦点；支持随时冻结、挂起到磁盘释放全部内存。
           </div>
 
+          <!-- MCP Guest Agent（AF_VSOCK 52910）实时状态与 2 步安装指引 (#181) -->
+          <div class="vm-guest-box" id="vm-guest-agent-box">
+            <div class="vm-guest-head">
+              <div>
+                <h3>🤖 外部 MCP Agent 操控通道（AF_VSOCK 52910 · 零网络暴露）</h3>
+                <p class="vm-snap-hint" id="guest-agent-hint">通过 Apple 原生 VirtioSocket 连接隔离 macOS，支持接管即隐私致盲、交还 delta 同步与高危命令审批卡。</p>
+              </div>
+              <div class="vm-guest-actions">
+                <button class="btn small guest-status-pill" id="btn-studio-guest-badge" type="button" data-guest-state="disconnected">⚪ 安装 Guest Agent</button>
+                <button class="btn sky small" id="btn-studio-send-clipboard" type="button" title="仅限人类：把宿主机剪贴板文本安全发送到虚拟 macOS 粘贴板（0 MCP 暴露）" disabled>📋 传剪贴板</button>
+              </div>
+            </div>
+            <div class="guest-guide-panel hidden" id="guest-agent-guide">
+              <div class="guest-guide-title">2 步启用虚拟 macOS 的 MCP Guest Agent：</div>
+              <ol class="guest-guide-steps">
+                <li><strong>第 1 步：</strong>在虚拟 macOS 中打开「访达」→ 侧边栏进入 <code>My Shared Files</code> → <code>BatonPass Tools</code> → 双击 <code>Install BatonPass Agent.command</code>。</li>
+                <li><strong>第 2 步：</strong>安装器会自动配置开机自启并打开「系统设置」，在「隐私与安全性 → 辅助功能」与「录屏与系统录音」中勾选 <code>batonpass-guest-agent</code>，勾选后此处自动变为 <strong>🟢 MCP 就绪</strong>。</li>
+              </ol>
+            </div>
+          </div>
+
           <!-- 稀疏磁盘无损扩容面板（只增不减 + 自动迁移恢复分区防 -69519 + APFS 回滚快照兜底，#171/#176） -->
           <div class="vm-expand-box" id="vm-disk-expand-box">
             <div class="vm-expand-head">

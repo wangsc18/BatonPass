@@ -15,6 +15,12 @@ const cloneBin = process.env.BATONPASS_CLONE_BIN
 const vmhostBin = process.env.BATONPASS_VMHOST_BIN
   ? path.resolve(process.env.BATONPASS_VMHOST_BIN)
   : path.join(pkgRoot, 'bin', 'batonpass-vmhost');
+const guestToolsDir = process.env.BATONPASS_GUEST_TOOLS_DIR
+  ? path.resolve(process.env.BATONPASS_GUEST_TOOLS_DIR)
+  : path.join(path.dirname(vmhostBin), 'guest-tools');
+const guestAgentBin = process.env.BATONPASS_GUEST_AGENT_BIN
+  ? path.resolve(process.env.BATONPASS_GUEST_AGENT_BIN)
+  : path.join(guestToolsDir, 'batonpass-guest-agent');
 const entitlementsPath = path.join(pkgRoot, 'entitlements.plist');
 const setupCliPath = path.join(pkgRoot, 'scripts', 'vm-setup-cli.mjs');
 
@@ -334,4 +340,100 @@ test('native VM HUD topbar & UDS RPC contracts (vm.set_hud_info, vm.set_pin, ui_
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   assert.match(entOut, /com\.apple\.security\.virtualization/);
+});
+
+test('VSOCK host bridge, read-only BatonPass Tools share, and native batonpass-guest-agent contracts + execution (#181)', { skip: !isDarwinArm64 }, () => {
+  // 1. Host VSOCK bridge + read-only BatonPass Tools mount + --tools-dir symlink rejection
+  const vsockSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'VsockBridge.swift'), 'utf8');
+  const runnerSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'VmRunner.swift'), 'utf8');
+  const mainSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'main.swift'), 'utf8');
+
+  assert.match(vsockSrc, /defaultPort:\s*UInt32\s*=\s*52910/);
+  assert.match(vsockSrc, /maxFrameBytes:\s*Int\s*=\s*12\s*\*\s*1024\s*\*\s*1024/);
+  assert.match(vsockSrc, /"event":\s*"guest_agent"/);
+  assert.match(vsockSrc, /"guest\.observe"/);
+  assert.match(vsockSrc, /"guest\.act"/);
+  assert.match(vsockSrc, /"guest\.exec"/);
+  assert.match(vsockSrc, /"guest\.set_clipboard"/);
+  assert.match(runnerSrc, /VZVirtioSocketDeviceConfiguration\(\)/);
+  assert.match(runnerSrc, /case\s+"vm\.guest_rpc":/);
+  assert.match(runnerSrc, /map\["BatonPass Tools"\]\s*=\s*VZSharedDirectory\([\s\S]*?readOnly:\s*true/);
+  assert.match(mainSrc, /"--tools-dir"/);
+  assert.match(mainSrc, /Refusing symlink --tools-dir/);
+
+  // Real binary CLI test: batonpass-vmhost run refuses symlink --tools-dir
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-toolsdir-sec-'));
+  try {
+    const vmDir = path.join(tmpBase, 'vm');
+    const realTools = path.join(tmpBase, 'real-tools');
+    const symTools = path.join(tmpBase, 'sym-tools');
+    fs.mkdirSync(vmDir, { mode: 0o700 });
+    fs.mkdirSync(realTools, { mode: 0o755 });
+    fs.symlinkSync(realTools, symTools);
+    const symRes = spawnSync(
+      vmhostBin,
+      ['run', '--vm-dir', vmDir, '--control-sock', path.join(tmpBase, 'ctl.sock'), '--tools-dir', symTools],
+      { encoding: 'utf8', env: { ...process.env, BATONPASS_VM_TOKEN: 'test-token-value' } },
+    );
+    assert.notEqual(symRes.status, 0);
+    assert.match(symRes.stdout + symRes.stderr, /symlink/i);
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+
+  // 2. Guest Agent source invariants (AF_VSOCK, AXSecureTextField redaction, Unicode CGEvent, pgid kill, 64 KiB cap)
+  const guestVsockSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-guest-agent', 'VsockClient.swift'), 'utf8');
+  const guestScreenSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-guest-agent', 'ScreenAndAx.swift'), 'utf8');
+  const guestInputSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-guest-agent', 'InputDriver.swift'), 'utf8');
+  const guestShellSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-guest-agent', 'ShellRunner.swift'), 'utf8');
+  const guestClipSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-guest-agent', 'ClipboardBridge.swift'), 'utf8');
+
+  assert.match(vsockSrc, /SO_SNDTIMEO/);
+  assert.match(vsockSrc, /closeHandleOnWriteQueue/);
+  assert.match(guestVsockSrc, /socket\(AF_VSOCK,\s*SOCK_STREAM,\s*0\)/);
+  assert.match(guestVsockSrc, /SO_SNDTIMEO/);
+  assert.match(guestVsockSrc, /closeSocketOnWriteQueue/);
+  assert.match(guestVsockSrc, /hostCid:\s*UInt32\s*=\s*2/);
+  assert.match(guestVsockSrc, /defaultPort:\s*UInt32\s*=\s*52910/);
+  assert.match(guestScreenSrc, /AXSecureTextField/);
+  assert.match(guestScreenSrc, /kAXTitleUIElementAttribute/);
+  assert.match(guestScreenSrc, /kAXHelpAttribute/);
+  assert.match(guestScreenSrc, /SCScreenshotManager\.captureImage/);
+  assert.match(guestScreenSrc, /SCREEN_RECORDING_DENIED/);
+  assert.match(guestScreenSrc, /ACCESSIBILITY_DENIED/);
+  assert.match(guestInputSrc, /keyboardSetUnicodeString/);
+  assert.match(guestInputSrc, /if rawKey == " "/);
+  assert.match(guestShellSrc, /POSIX_SPAWN_SETPGROUP/);
+  assert.match(guestShellSrc, /LockedCappedBuffer/);
+  assert.match(guestShellSrc, /kill\(-childPid,\s*SIGKILL\)/);
+  assert.match(guestShellSrc, /maxOutputBytes\s*=\s*64\s*\*\s*1024/);
+  assert.match(guestClipSrc, /NSPasteboard\.general/);
+
+  // 3. Real compiled guest-tools artifacts & executable verification
+  assert.ok(fs.existsSync(guestAgentBin), `Expected compiled guest agent at ${guestAgentBin}`);
+  const verOut = execFileSync(guestAgentBin, ['--version'], { encoding: 'utf8' }).trim();
+  assert.match(verOut, /^batonpass-guest-agent\s+\d+\.\d+\.\d+$/);
+
+  const permOut = execFileSync(guestAgentBin, ['--check-permissions'], { encoding: 'utf8' }).trim();
+  const permJson = JSON.parse(permOut);
+  assert.equal(typeof permJson.accessibility, 'boolean');
+  assert.equal(typeof permJson.screenRecording, 'boolean');
+  assert.ok(permJson.displaySize && permJson.displaySize.width > 0 && permJson.displaySize.height > 0);
+
+  const signInfo = spawnSync('codesign', ['-dv', guestAgentBin], { encoding: 'utf8' });
+  assert.equal(signInfo.status, 0, `codesign -dv failed: ${signInfo.stderr}`);
+  assert.match(signInfo.stderr + signInfo.stdout, /Identifier=dev\.batonpass\.guest-agent/);
+
+  const installerScript = path.join(guestToolsDir, 'Install BatonPass Agent.command');
+  const readmeFile = path.join(guestToolsDir, 'README.txt');
+  assert.ok(fs.existsSync(installerScript), `Expected installer script at ${installerScript}`);
+  assert.ok(fs.existsSync(readmeFile), `Expected README at ${readmeFile}`);
+  const instMode = fs.statSync(installerScript).mode & 0o111;
+  assert.ok(instMode !== 0, 'Install BatonPass Agent.command must be executable');
+  // Validate zsh syntax of generated double-click installer script
+  execFileSync('/bin/zsh', ['-n', installerScript], { stdio: 'pipe' });
+  const instBody = fs.readFileSync(installerScript, 'utf8');
+  assert.match(instBody, /dev\.batonpass\.guest-agent\.plist/);
+  assert.match(instBody, /Privacy_Accessibility/);
+  assert.match(instBody, /Privacy_ScreenCapture/);
 });

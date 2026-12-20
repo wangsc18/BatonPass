@@ -26,6 +26,8 @@ contextBridge.exposeInMainWorld('__batonpassGlass', {
     vmAction:
       | 'open_studio'
       | 'open_handoff'
+      | 'show_guest_agent_guide'
+      | 'send_clipboard'
       | 'start_vm'
       | 'pause_vm'
       | 'resume_vm'

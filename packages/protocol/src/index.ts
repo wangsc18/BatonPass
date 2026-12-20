@@ -3,3 +3,4 @@ export * from './approval.js';
 export * from './policy.js';
 export * from './mcp.js';
 export * from './vm.js';
+export * from './vm-agent.js';

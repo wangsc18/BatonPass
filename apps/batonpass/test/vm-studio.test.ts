@@ -340,13 +340,13 @@ test('VM Studio enforces protocol-scheme whitelist, strict CSP, env-only VM toke
     'computeVmAutoPlan external SSD storageDir MUST be accepted by setStorageDir allowlist',
   );
 
-  // 4. SeatManager (BatonPassBackend exposed to MCP) MUST NEVER expose VM or folder-grant methods!
+  // 4. SeatManager (BatonPassBackend exposed to MCP) MUST NEVER expose host-admin VM, clipboard, or folder-grant methods!
   const seatMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'seat-manager.ts'), 'utf8');
   assert.ok(
-    !/FolderGrantStore|ApfsFolderTimeMachine|VmDiskSnapshotManager|SharedFolderChangeRadar|buildFolderHandoffBrief|expandVmSparseDiskOnDisk|gpt-relocate|relocateTrailingRecoveryPartitionInFd|inspectGptRecoveryLayout|VmManager|vm\.set_folders|vm\.snapshot_|vm\.folder_handoff_|vm\.expand_disk|vm\.relocate_recovery|vm\.copy_disk_resize_cmd|startInstall/.test(
+    !/FolderGrantStore|ApfsFolderTimeMachine|VmDiskSnapshotManager|SharedFolderChangeRadar|buildFolderHandoffBrief|expandVmSparseDiskOnDisk|gpt-relocate|relocateTrailingRecoveryPartitionInFd|inspectGptRecoveryLayout|sendClipboardToGuest|guest\.set_clipboard|clipboard\.readText|VmManager|vm\.set_folders|vm\.snapshot_|vm\.folder_handoff_|vm\.expand_disk|vm\.relocate_recovery|vm\.copy_disk_resize_cmd|startInstall/.test(
       seatMgrSrc,
     ),
-    'SeatManager / MCP backend must have ZERO VM or folder-grant exposure',
+    'SeatManager / MCP backend must have ZERO host-admin VM, clipboard, or folder-grant exposure',
   );
 
   // 5. index.ts initializes VmManager and shuts it down cleanly before exit/relaunch

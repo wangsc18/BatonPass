@@ -26,7 +26,16 @@ import type {
   SeatPolicyConfig,
   SeatSummary,
   TakeoverTrigger,
+  VmActParams,
+  VmActResult,
+  VmAgentStatusResult,
+  VmExecParams,
+  VmExecResult,
+  VmFloorAckDeltaParams,
+  VmFloorAckDeltaResult,
   VmLifecycleState,
+  VmObserveParams,
+  VmObserveResult,
 } from '@batonpass/protocol';
 import {
   ActionIdempotencyStore,
@@ -102,6 +111,13 @@ export interface GlassVmDisplaySnapshot {
   hasSavedState: boolean;
   docked: boolean;
   humanTakeover: boolean;
+  floorState?: 'Agent' | 'TakingOver' | 'Human' | 'Reconciling' | 'Paused';
+  floorEpoch?: number;
+  hasActiveHold?: boolean;
+  guestConnected?: boolean;
+  guestPermissions?: { accessibility: boolean; screenRecording: boolean };
+  guestToolsReady?: boolean;
+  agentActionText?: string | null;
   handoffNotice?: string | null;
   activeFolderCount: number;
   folderChangedCount: number;
@@ -115,6 +131,8 @@ export interface GlassVmDisplaySnapshot {
 export type GlassVmUiActionKind =
   | 'open_studio'
   | 'open_handoff'
+  | 'show_guest_agent_guide'
+  | 'send_clipboard'
   | 'start_vm'
   | 'pause_vm'
   | 'resume_vm'
@@ -124,6 +142,24 @@ export type GlassVmUiActionKind =
   | 'redock_vm'
   | 'takeover'
   | 'handoff';
+
+/**
+ * Narrow capability interface exposing ONLY the 5 formal MCP VM tools (plus read-only outbox lookup)
+ * to `BatonPassIpcServer` — strictly excludes host paths, folder grants, clipboard, lifecycle install/expand/snapshot,
+ * and human-only approval decisions (#181).
+ */
+export interface VmAgentBridge {
+  vmStatus(principalId: string): Promise<VmAgentStatusResult>;
+  vmObserve(principalId: string, params: VmObserveParams): Promise<VmObserveResult>;
+  vmAct(principalId: string, params: VmActParams): Promise<VmActResult>;
+  vmExec(principalId: string, params: VmExecParams): Promise<VmExecResult>;
+  vmFloorAckDelta(
+    principalId: string,
+    params: VmFloorAckDeltaParams,
+  ): Promise<VmFloorAckDeltaResult>;
+  listVmOutbox?(principalId: string): ApprovalTransaction[];
+  getVmOutbox?(txId: string, principalId: string): ApprovalTransaction | null;
+}
 
 export interface GlassDockViewportEvent {
   activeSurface: GlassSurfaceKind;
@@ -135,6 +171,8 @@ export interface GlassDockViewportEvent {
 const VALID_GLASS_VM_UI_ACTIONS = new Set<GlassVmUiActionKind>([
   'open_studio',
   'open_handoff',
+  'show_guest_agent_guide',
+  'send_clipboard',
   'start_vm',
   'pause_vm',
   'resume_vm',
@@ -152,6 +190,7 @@ export interface SeatManagerOptions {
   maxConcurrentSeats?: number;
   windowSize?: { width: number; height: number };
   uaProfile?: ChromeUserAgentProfile;
+  vmBridge?: VmAgentBridge;
   onTraySummaryChange?: (summary: TraySeatSummary) => void;
   onOpenVmStudio?: () => void;
   onVmUiAction?: (action: GlassVmUiActionKind) => void;
@@ -211,6 +250,7 @@ export class SeatManager implements BatonPassBackend {
   private readonly maxConcurrentSeats: number;
   private readonly windowSize: { width: number; height: number };
   private readonly uaProfile?: ChromeUserAgentProfile;
+  private readonly vmBridge?: VmAgentBridge;
   private readonly onTraySummaryChange?: (summary: TraySeatSummary) => void;
   private readonly onOpenVmStudio?: () => void;
   private readonly onVmUiAction?: (action: GlassVmUiActionKind) => void;
@@ -248,6 +288,7 @@ export class SeatManager implements BatonPassBackend {
     this.maxConcurrentSeats = opts.maxConcurrentSeats ?? MAX_SEATS_DEFAULT;
     this.windowSize = opts.windowSize ?? { width: DEFAULT_GLASS_WIDTH, height: DEFAULT_GLASS_HEIGHT };
     this.uaProfile = opts.uaProfile;
+    this.vmBridge = opts.vmBridge;
     this.onTraySummaryChange = opts.onTraySummaryChange;
     this.onOpenVmStudio = opts.onOpenVmStudio;
     this.onVmUiAction = opts.onVmUiAction;
@@ -729,6 +770,9 @@ export class SeatManager implements BatonPassBackend {
       if (s.activeCommitTxId !== null) pendingHoldCount += 1;
       pendingHoldCount += s.commitCardQueue.length;
     }
+    if (this.vmDisplay?.hasActiveHold) {
+      pendingHoldCount += 1;
+    }
     const hasLiveSurface = seatCount > 0 || (this.primaryHost !== null && !this.primaryHost.closed && this.activeSurface === 'macos');
     return {
       policyMode: this.policyConfig.mode ?? 'strict',
@@ -748,6 +792,7 @@ export class SeatManager implements BatonPassBackend {
   }
 
   private hasAnyActiveHoldSeat(): boolean {
+    if (this.vmDisplay?.hasActiveHold) return true;
     for (const s of this.seats.values()) {
       if (!s.closed && (s.activeCommitTxId !== null || s.commitCardQueue.length > 0)) {
         return true;
@@ -1560,6 +1605,10 @@ export class SeatManager implements BatonPassBackend {
   }
 
   async outboxList(principalId: string, params: OutboxListParams): Promise<OutboxListResult> {
+    if (params.seatId === 'vm_macos') {
+      const vmTxs = this.vmBridge?.listVmOutbox ? this.vmBridge.listVmOutbox(principalId) : [];
+      return { transactions: vmTxs };
+    }
     if (params.seatId) {
       this.requireOwnedSeat(principalId, params.seatId);
     }
@@ -1567,12 +1616,53 @@ export class SeatManager implements BatonPassBackend {
       principalId,
       seatId: params.seatId,
     });
+    if (!params.seatId && this.vmBridge?.listVmOutbox) {
+      transactions.push(...this.vmBridge.listVmOutbox(principalId));
+    }
     return { transactions };
   }
 
   async outboxGet(principalId: string, params: OutboxGetParams): Promise<OutboxGetResult> {
-    const transaction = this.approvalManager.getTransaction(params.txId, principalId);
+    const transaction =
+      this.approvalManager.getTransaction(params.txId, principalId) ??
+      (this.vmBridge?.getVmOutbox ? this.vmBridge.getVmOutbox(params.txId, principalId) : null);
     return { transaction };
+  }
+
+  // ---- Isolated macOS VM MCP delegation (strictly 5 formal tools via narrow VmAgentBridge, #181) ----
+
+  private requireVmBridge(): VmAgentBridge {
+    if (!this.vmBridge) {
+      throw new BatonPassIpcErrorResponse(
+        'Isolated macOS VM seat is not enabled in this mode',
+        -32010,
+        'VM_UNAVAILABLE',
+      );
+    }
+    return this.vmBridge;
+  }
+
+  async vmStatus(principalId: string): Promise<VmAgentStatusResult> {
+    return this.requireVmBridge().vmStatus(principalId);
+  }
+
+  async vmObserve(principalId: string, params: VmObserveParams): Promise<VmObserveResult> {
+    return this.requireVmBridge().vmObserve(principalId, params);
+  }
+
+  async vmAct(principalId: string, params: VmActParams): Promise<VmActResult> {
+    return this.requireVmBridge().vmAct(principalId, params);
+  }
+
+  async vmExec(principalId: string, params: VmExecParams): Promise<VmExecResult> {
+    return this.requireVmBridge().vmExec(principalId, params);
+  }
+
+  async vmFloorAckDelta(
+    principalId: string,
+    params: VmFloorAckDeltaParams,
+  ): Promise<VmFloorAckDeltaResult> {
+    return this.requireVmBridge().vmFloorAckDelta(principalId, params);
   }
 
   // ---- Takeover / Handoff / Commit Card orchestration ----
@@ -2309,6 +2399,7 @@ export class SeatManager implements BatonPassBackend {
 
   private hasAnyActiveHumanOrHoldSeat(): boolean {
     if (this.vmDisplay?.humanTakeover) return true;
+    if (this.vmDisplay?.hasActiveHold) return true;
     for (const s of this.seats.values()) {
       if (s.closed) continue;
       if (s.activeCommitTxId !== null) return true;

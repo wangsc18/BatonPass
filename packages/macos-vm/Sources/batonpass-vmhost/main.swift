@@ -408,6 +408,9 @@ enum HostFolderPolicy {
     guard trimmed != ".", trimmed != "..", !trimmed.contains("/"), !trimmed.contains("\0") else {
       throw VmHostError.securityViolation("Invalid mountName characters: \"\(rawName)\"")
     }
+    if trimmed.lowercased() == "batonpass tools" {
+      throw VmHostError.securityViolation("mountName \"BatonPass Tools\" is reserved for read-only BatonPass Guest Tools")
+    }
     do {
       try VZMultipleDirectoryShare.validateName(trimmed)
     } catch {
@@ -479,7 +482,7 @@ func parseCliFlags(_ args: [String]) throws -> (flags: Set<String>, options: [St
         // Known value-taking options
         let valueOptions: Set<String> = [
           "--vm-dir", "--cpu", "--memory-mb", "--disk-gb", "--ipsw",
-          "--control-sock", "--window-mode", "--folders-json", "--name", "--vm-id",
+          "--control-sock", "--window-mode", "--folders-json", "--tools-dir", "--name", "--vm-id",
         ]
         if valueOptions.contains(a) {
           options[a] = args[i + 1]
@@ -503,7 +506,7 @@ func printUsage() {
   Usage:
     batonpass-vmhost preflight [--fetch-restore-info]
     batonpass-vmhost install --vm-dir <dir> --cpu <n> --memory-mb <mb> --disk-gb <gb> [--ipsw <localPath>]
-    batonpass-vmhost run --vm-dir <dir> --control-sock <udsPath> [--window-mode full|mini|hidden]
+    batonpass-vmhost run --vm-dir <dir> --control-sock <udsPath> [--window-mode full|mini|hidden] [--tools-dir <dir>]
     batonpass-vmhost check-folder <path>
   """
   fputs(text + "\n", stderr)
@@ -586,12 +589,34 @@ do {
       initialFolders = try HostFolderPolicy.validateFolders(arr)
     }
 
+    var validatedToolsDir: String?
+    if let rawTools = parsed.options["--tools-dir"], !rawTools.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      let expandedTools = (rawTools.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
+      var noTrailingTools = expandedTools
+      while noTrailingTools.count > 1 && noTrailingTools.hasSuffix("/") {
+        noTrailingTools.removeLast()
+      }
+      var toolsSt = stat()
+      guard lstat(noTrailingTools, &toolsSt) == 0 else {
+        let err = errno
+        throw VmHostError.ioError("Cannot stat --tools-dir \(rawTools): \(String(cString: strerror(err)))")
+      }
+      if (toolsSt.st_mode & S_IFMT) == S_IFLNK {
+        throw VmHostError.securityViolation("Refusing symlink --tools-dir: \(rawTools)")
+      }
+      guard (toolsSt.st_mode & S_IFMT) == S_IFDIR else {
+        throw VmHostError.invalidArguments("--tools-dir must be a directory: \(rawTools)")
+      }
+      validatedToolsDir = try resolveCanonicalRealpath(noTrailingTools)
+    }
+
     let runner = try VmRunner(
       vmDir: vmDir,
       controlSockPath: controlSock,
       authToken: envToken,
       initialWindowMode: initialMode,
-      initialFolders: initialFolders
+      initialFolders: initialFolders,
+      toolsDir: validatedToolsDir
     )
     runner.startMainLoop()
     exit(0)

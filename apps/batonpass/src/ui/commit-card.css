@@ -134,6 +134,7 @@ html, body {
   color: #f8fafc;
   font-family: ui-monospace, "SF Mono", Menlo, monospace;
   word-break: break-word;
+  white-space: pre-wrap;
 }
 
 .fields-list dd.highlight {

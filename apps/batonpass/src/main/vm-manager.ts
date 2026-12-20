@@ -36,7 +36,10 @@ import type {
   GlassDockViewportEvent,
   GlassVmDisplaySnapshot,
   GlassVmUiActionKind,
+  VmAgentBridge,
 } from './seat-manager.js';
+import { VmAgentController } from './vm-agent-controller.js';
+import { VmCommitCardHost } from './vm-commit-card.js';
 import {
   buildVmConfigOptions,
   buildVmDockFramePayload,
@@ -102,6 +105,14 @@ export interface VmStudioPayload {
   availability: VmActionAvailability;
   vmHostBinaryReady: boolean;
   cloneBinaryReady: boolean;
+  guestAgent: {
+    connected: boolean;
+    permissions: { accessibility: boolean; screenRecording: boolean };
+    displaySize?: { width: number; height: number; scale: number };
+    toolsDirReady: boolean;
+    floorState: string;
+    hasActiveHold: boolean;
+  };
 }
 
 export interface VmSummaryForTray {
@@ -112,6 +123,7 @@ export interface VmSummaryForTray {
 
 export interface VmManagerOptions {
   workspaceRoot?: string;
+  principalId?: string;
   onSummaryChange?: (summary: VmSummaryForTray) => void;
   onDisplaySnapshotChange?: (snapshot: GlassVmDisplaySnapshot) => void;
   onRequestActivateMacosSurface?: () => void;
@@ -170,6 +182,8 @@ export class VmManager {
   private readonly timeMachine: ApfsFolderTimeMachine;
   private readonly vmDiskSnapshots: VmDiskSnapshotManager;
   private readonly folderRadar: SharedFolderChangeRadar;
+  private readonly agentController: VmAgentController;
+  private readonly commitCardHost: VmCommitCardHost;
   private readonly onSummaryChange?: (summary: VmSummaryForTray) => void;
   private readonly onDisplaySnapshotChange?: (snapshot: GlassVmDisplaySnapshot) => void;
   private readonly onRequestActivateMacosSurface?: () => void;
@@ -238,8 +252,58 @@ export class VmManager {
         void this.syncHudInfoToRunningVm();
       },
     });
+    this.agentController = new VmAgentController({
+      principalId: opts.principalId ?? 'agent-default',
+      getVmState: () => this.state,
+      getEnabledFolders: () => this.folderStore.list().filter((g) => g.enabled),
+      getFolderChanges: () => this.folderRadar.getChanges(),
+      callGuest: (method, params, timeoutMs) =>
+        this.sendVmRpc(
+          'vm.guest_rpc',
+          { method, params, timeoutMs },
+          Math.max(5_000, timeoutMs + 5_000),
+        ),
+      onHoldCreated: (tx, nonce) => {
+        this.commitCardHost.enqueueHold(tx, nonce);
+      },
+      onHoldResolved: (tx) => {
+        this.commitCardHost.handleTransactionResolved(tx);
+      },
+      onCancelPendingHolds: () => {
+        this.commitCardHost.clearAll();
+      },
+      onStateChange: () => {
+        if (!this.shuttingDown) {
+          this.emitStateUpdate();
+        }
+      },
+    });
+    this.commitCardHost = new VmCommitCardHost({
+      approvalManager: this.agentController.approvalManager,
+      onRequestRestoreHostFocus: () => {
+        this.onRequestRestoreHostFocus?.();
+      },
+    });
     this.refreshInstalledDiskState();
     this.syncFolderRadar();
+  }
+
+  /**
+   * Returns a narrow 5-tool MCP capability bridge (`vm.status`/`vm.observe`/`vm.act`/`vm.exec`/`vm.floor.ack_delta`
+   * + read-only outbox lookup) for `SeatManager` / `BatonPassIpcServer`.
+   * Strictly excludes host paths, folder grants, clipboard, lifecycle install/expand/snapshot, and approve (#181).
+   */
+  getAgentBridge(): VmAgentBridge {
+    return {
+      vmStatus: (principalId) => this.agentController.vmStatus(principalId),
+      vmObserve: (principalId, params) => this.agentController.vmObserve(principalId, params),
+      vmAct: (principalId, params) => this.agentController.vmAct(principalId, params),
+      vmExec: (principalId, params) => this.agentController.vmExec(principalId, params),
+      vmFloorAckDelta: (principalId, params) =>
+        this.agentController.vmFloorAckDelta(principalId, params),
+      listVmOutbox: (principalId) => this.agentController.listOutbox(principalId),
+      getVmOutbox: (txId, principalId) => this.agentController.getOutbox(txId, principalId),
+    };
   }
 
   installIpcHandlers(): void {
@@ -301,12 +365,21 @@ export class VmManager {
     const options = buildVmConfigOptions(this.profile, this.plan, this.restoreImage);
     const cfg = this.resolveEffectiveSelectedConfig(disk, options);
     const activeFolderCount = this.folderStore.list().filter((g) => g.enabled).length;
+    const guest = this.agentController.getGuestState();
+    const floor = this.agentController.getFloorSnapshot();
     return {
       state: this.state,
       installed: disk.installed,
       hasSavedState: disk.hasSavedState,
       docked: this.vmDocked,
       humanTakeover: this.vmHumanTakeover,
+      floorState: floor.state,
+      floorEpoch: floor.epoch,
+      hasActiveHold: this.agentController.hasActiveHold(),
+      guestConnected: guest.connected,
+      guestPermissions: guest.permissions,
+      guestToolsReady: this.binaries.guestToolsExists,
+      agentActionText: this.agentController.getAgentActionText(),
       handoffNotice: this.vmHandoffNotice,
       activeFolderCount,
       folderChangedCount: this.folderRadar.getTotalChangedCount(),
@@ -529,11 +602,20 @@ export class VmManager {
       availability,
       vmHostBinaryReady: this.binaries.vmHostExists,
       cloneBinaryReady: this.binaries.cloneExists,
+      guestAgent: {
+        ...this.agentController.getGuestState(),
+        toolsDirReady: this.binaries.guestToolsExists,
+        floorState: this.agentController.getFloorSnapshot().state,
+        hasActiveHold: this.agentController.hasActiveHold(),
+      },
     };
   }
 
   /** Opens or focuses the human-only trusted VM Studio window strictly above floating Glass/Mini-HUD (`modal-panel`, #123 #1). Never triggers IPSW download automatically. */
-  async openStudioWindow(opts?: { autoOpenHandoff?: boolean }): Promise<void> {
+  async openStudioWindow(opts?: {
+    autoOpenHandoff?: boolean;
+    showGuestAgentGuide?: boolean;
+  }): Promise<void> {
     this.installIpcHandlers();
 
     if (this.studioWindow && !this.studioWindow.isDestroyed()) {
@@ -546,6 +628,13 @@ export class VmManager {
       if (opts?.autoOpenHandoff) {
         try {
           this.studioWindow.webContents.send('batonpass:vm:command', { command: 'open_handoff' });
+        } catch {}
+      }
+      if (opts?.showGuestAgentGuide) {
+        try {
+          this.studioWindow.webContents.send('batonpass:vm:command', {
+            command: 'show_guest_agent_guide',
+          });
         } catch {}
       }
       return;
@@ -618,6 +707,11 @@ export class VmManager {
     if (opts?.autoOpenHandoff && !win.isDestroyed()) {
       try {
         win.webContents.send('batonpass:vm:command', { command: 'open_handoff' });
+      } catch {}
+    }
+    if (opts?.showGuestAgentGuide && !win.isDestroyed()) {
+      try {
+        win.webContents.send('batonpass:vm:command', { command: 'show_guest_agent_guide' });
       } catch {}
     }
   }
@@ -954,17 +1048,21 @@ export class VmManager {
     this.emitStateUpdate();
 
     // Pass BATONPASS_VM_TOKEN strictly via env (NEVER CLI argv!)
-    const child = spawn(
-      this.binaries.vmHostBin,
-      ['run', '--vm-dir', vmDir, '--control-sock', sockPath],
-      {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: {
-          ...process.env,
-          BATONPASS_VM_TOKEN: token,
-        },
+    const runArgs = ['run', '--vm-dir', vmDir, '--control-sock', sockPath];
+    // Mount read-only `BatonPass Tools` VirtioFS share when verified non-symlink guest-tools dir exists (#181)
+    try {
+      const toolsSt = fs.lstatSync(this.binaries.guestToolsDir);
+      if (!toolsSt.isSymbolicLink() && toolsSt.isDirectory()) {
+        runArgs.push('--tools-dir', this.binaries.guestToolsDir);
+      }
+    } catch {}
+    const child = spawn(this.binaries.vmHostBin, runArgs, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        BATONPASS_VM_TOKEN: token,
       },
-    );
+    });
     this.vmProc = child;
 
     let stdoutBuf = '';
@@ -981,6 +1079,7 @@ export class VmManager {
           this.state = ev.state;
           if (ev.windowMode) this.windowMode = ev.windowMode;
           this.errorMessage = null;
+          this.agentController.onVmStartedFresh();
           this.emitStateUpdate();
           // Immediately hot-sync all authorized shared folders, HUD badges, and docked viewport frame (#154)
           void this.syncFoldersToRunningVm()
@@ -997,6 +1096,8 @@ export class VmManager {
                 err instanceof Error ? err.message : err,
               );
             });
+        } else if (ev.event === 'guest_agent') {
+          this.agentController.handleGuestAgentEvent(ev);
         } else if (ev.event === 'ui_action') {
           if (ev.action === 'open_studio') {
             void this.openStudioWindow().catch((err) => {
@@ -1018,12 +1119,28 @@ export class VmManager {
             this.emitStateUpdate();
           }
         } else if (ev.event === 'state') {
+          const prevState = this.state;
           this.state = ev.state;
           if (ev.windowMode) this.windowMode = ev.windowMode;
+          if (ev.state === 'paused') {
+            this.agentController.onVmPaused('vm_paused');
+          } else if (ev.state === 'running' && prevState === 'paused') {
+            // Preserve privacy-blinded Human floor if human froze & resumed without clicking Handoff (#191/#192 #1)
+            if (this.vmHumanTakeover) {
+              if (this.agentController.getFloorSnapshot().state !== 'Human') {
+                this.agentController.beginHumanTakeover();
+              }
+            } else if (!this.vmTakeoverOpBusy) {
+              this.agentController.onVmResumedFromPause();
+            }
+          } else if (ev.state === 'stopped' || ev.state === 'suspended' || ev.state === 'error') {
+            this.agentController.onVmStopped(`vm_${ev.state}`);
+          }
           this.emitStateUpdate();
         } else if (ev.event === 'error') {
           this.errorMessage = ev.message;
           this.state = 'error';
+          this.agentController.onVmStopped('vm_error');
           this.emitStateUpdate();
         }
       }
@@ -1049,6 +1166,7 @@ export class VmManager {
         const disk = inspectVmBundleOnDisk(vmDir);
         this.state = disk.installed ? (disk.hasSavedState ? 'suspended' : 'stopped') : 'not_installed';
       }
+      this.agentController.onVmStopped('vm_exited');
       this.emitStateUpdate();
     });
 
@@ -1121,9 +1239,10 @@ export class VmManager {
         sock.write(line, 'utf8');
       });
 
+      const maxResponseBytes = method === 'vm.guest_rpc' ? 16 * 1024 * 1024 : 256 * 1024;
       sock.on('data', (chunk: Buffer) => {
         buf += chunk.toString('utf8');
-        if (buf.length > 256 * 1024) {
+        if (buf.length > maxResponseBytes) {
           finish(new Error(`Oversized JSON response from VM host for ${method}`));
           return;
         }
@@ -1176,13 +1295,24 @@ export class VmManager {
   async pauseVm(): Promise<VmStudioPayload> {
     await this.sendVmRpc('vm.pause');
     this.state = 'paused';
+    this.agentController.onVmPaused('vm_paused');
     this.emitStateUpdate();
     return this.buildStudioPayload();
   }
 
-  async resumeVm(): Promise<VmStudioPayload> {
+  async resumeVm(opts?: { skipFloorReconcile?: boolean }): Promise<VmStudioPayload> {
     await this.sendVmRpc('vm.resume');
     this.state = 'running';
+    if (!opts?.skipFloorReconcile) {
+      // Never leak Reconciling (canAgentObserve=true) when resuming while human still holds takeover (#192 #1)
+      if (this.vmHumanTakeover) {
+        if (this.agentController.getFloorSnapshot().state !== 'Human') {
+          this.agentController.beginHumanTakeover();
+        }
+      } else {
+        this.agentController.onVmResumedFromPause();
+      }
+    }
     this.emitStateUpdate();
     return this.buildStudioPayload();
   }
@@ -1193,6 +1323,7 @@ export class VmManager {
       await this.setVmHumanControlRpc(false);
     }
     this.setVmHandoffNotice(null);
+    this.agentController.onVmStopped('vm_suspending');
     this.state = 'suspending';
     this.emitStateUpdate();
     await this.sendVmRpc('vm.suspend', {}, 45_000);
@@ -1205,8 +1336,36 @@ export class VmManager {
       await this.setVmHumanControlRpc(false);
     }
     this.setVmHandoffNotice(null);
+    this.agentController.onVmStopped('vm_stopping');
     await this.sendVmRpc('vm.stop', { force }, 15_000);
     return this.buildStudioPayload();
+  }
+
+  /**
+   * Human-only shortcut: reads current host clipboard text and sends it into virtual macOS
+   * via AF_VSOCK `guest.set_clipboard`. Strictly ZERO MCP exposure (#181).
+   */
+  async sendClipboardToGuest(): Promise<{ ok: true; charCount: number }> {
+    if (!this.vmProc || (this.state !== 'running' && this.state !== 'paused')) {
+      throw new Error('隔离 macOS 虚拟机当前未运行');
+    }
+    if (!this.agentController.getGuestState().connected) {
+      throw new Error('Guest Agent 尚未连接 — 请先在虚拟 macOS 中运行 BatonPass Tools 里的安装器');
+    }
+    const text = await Promise.resolve(clipboard.readText());
+    if (!text) {
+      throw new Error('宿主机剪贴板当前为空（仅支持发送文本内容）');
+    }
+    if (Buffer.byteLength(text, 'utf8') > 256 * 1024) {
+      throw new Error('剪贴板文本超过 256 KiB 安全上限');
+    }
+    await this.sendVmRpc(
+      'vm.guest_rpc',
+      { method: 'guest.set_clipboard', params: { text }, timeoutMs: 5_000 },
+      8_000,
+    );
+    this.setVmHandoffNotice(`📋 已发送宿主机剪贴板（${text.length} 字符）到虚拟 macOS，直接 ⌘V 即可粘贴`);
+    return { ok: true, charCount: text.length };
   }
 
   async setVmWindowMode(mode: VmWindowMode): Promise<VmStudioPayload> {
@@ -1238,9 +1397,10 @@ export class VmManager {
       return;
     }
 
-    // Automatically release human keyboard capture when switching back to Web tab or hiding/minimizing glass (#164)
+    // Automatically release human keyboard capture & pause floor fail-closed when switching away (#164/#181)
     if (this.vmHumanTakeover && (ctx.activeSurface !== 'macos' || ctx.displayMode !== 'full')) {
       this.vmHumanTakeover = false;
+      this.agentController.pauseHumanOnSurfaceSwitch();
       void this.setVmHumanControlRpc(false);
       this.emitStateUpdate();
     }
@@ -1381,6 +1541,8 @@ export class VmManager {
     try {
       this.setVmHandoffNotice(null);
       this.vmHumanTakeover = true;
+      // Synchronously revoke Agent observe/act lease & cancel all pending VM Commit Card HOLDs (#181)
+      this.agentController.beginHumanTakeover();
       this.emitStateUpdate();
       await this.setVmHumanControlRpc(true);
 
@@ -1428,7 +1590,7 @@ export class VmManager {
       await this.setVmHumanControlRpc(false);
 
       if (this.state === 'paused') {
-        await this.resumeVm().catch((err) => {
+        await this.resumeVm({ skipFloorReconcile: true }).catch((err) => {
           console.error(
             '[batonpass:vm] auto-resume on handoff failed:',
             err instanceof Error ? err.message : err,
@@ -1441,10 +1603,21 @@ export class VmManager {
       const changed = this.folderRadar.getTotalChangedCount();
       await this.syncHudInfoToRunningVm();
 
+      // Transition FloorArbiter Human/Paused -> Reconciling and capture VmHumanDelta (#181)
+      const floorStateBefore = this.agentController.getFloorSnapshot().state;
+      if (floorStateBefore === 'Human' || floorStateBefore === 'Paused') {
+        await this.agentController.completeHumanHandoff().catch((err) => {
+          console.error(
+            '[batonpass:vm] completeHumanHandoff failed:',
+            err instanceof Error ? err.message : err,
+          );
+        });
+      }
+
       this.setVmHandoffNotice(
         changed > 0
-          ? `已交还 · 检测到共享目录有 ${changed} 处改动，可点工具栏【🤝 交接摘要】同步给 Agent`
-          : '已交还给 Agent 继续运行（不抢宿主机焦点）',
+          ? `已交还并生成人类改动摘要（共享目录 ${changed} 处改动）— 等待 Agent 确认 ack_delta 或点【🤝 交接摘要】`
+          : '已交还控制权并生成改动摘要（不抢宿主机焦点）— 等待 Agent 确认 ack_delta 后恢复写入',
       );
       this.emitStateUpdate();
       this.onRequestRestoreHostFocus?.();
@@ -1462,6 +1635,12 @@ export class VmManager {
           break;
         case 'open_handoff':
           await this.openStudioWindow({ autoOpenHandoff: true });
+          break;
+        case 'show_guest_agent_guide':
+          await this.openStudioWindow({ showGuestAgentGuide: true });
+          break;
+        case 'send_clipboard':
+          await this.sendClipboardToGuest();
           break;
         case 'start_vm':
           this.vmDocked = true;
@@ -1842,6 +2021,11 @@ export class VmManager {
         return { ok: true, payload: this.buildStudioPayload() };
       }
 
+      case 'vm.send_clipboard_to_guest': {
+        const sent = await this.sendClipboardToGuest();
+        return { ...sent, payload: this.buildStudioPayload() };
+      }
+
       case 'pick_and_add_folder': {
         const mode: FolderAccessMode = req?.mode === 'rw' ? 'rw' : 'ro';
         const dialogOpts = {
@@ -2066,6 +2250,8 @@ export class VmManager {
     this.shuttingDown = true;
     this.vmHumanTakeover = false;
     this.setVmHandoffNotice(null);
+    this.agentController.onVmStopped('shutdown');
+    this.commitCardHost.destroy();
     try {
       this.folderRadar.stopAll();
     } catch {}

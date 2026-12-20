@@ -59,9 +59,11 @@
     <div class="toolbar macos-toolbar hidden" id="macos-toolbar">
       <div class="macos-tb-left">
         <span class="status-pill macos-pill" id="macos-status-pill" data-vm-state="stopped">⏹ 已关机</span>
+        <button class="ctrl-btn macos-guest-badge hidden" id="btn-macos-guest-agent" type="button" data-guest-state="disconnected" title="点击查看 Guest Agent 2 步安装与授权指引">⚪ 安装 Guest Agent</button>
         <span class="macos-spec-label" id="macos-spec-label">隔离 macOS</span>
       </div>
       <div class="macos-tb-actions">
+        <button class="ctrl-btn macos-tb-btn hidden" id="btn-macos-clipboard" type="button" title="仅限人类：一键将宿主机剪贴板文本发送到虚拟 macOS 粘贴板（0 MCP 暴露）" disabled>📋 传剪贴板</button>
         <button class="ctrl-btn macos-tb-btn" id="btn-macos-folders" type="button" title="管理共享文件夹与实时 APFS 快照">📁 文件夹 (0)</button>
         <button class="ctrl-btn macos-tb-btn accent-amber hidden" id="btn-macos-handoff" type="button" title="生成脱敏交接摘要粘贴给虚拟 macOS 内的 Agent">🤝 交接摘要</button>
         <button class="ctrl-btn macos-tb-btn hidden" id="btn-macos-pause" type="button" title="冻结隔离 macOS CPU">⏸ 冻结</button>
