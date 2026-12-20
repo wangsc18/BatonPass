@@ -177,6 +177,7 @@ export interface GlassDockViewportEvent {
   displayMode: GlassDisplayMode;
   viewport: ViewportBounds | null;
   pinnedOnTop: boolean;
+  forceOrderFront?: boolean;
 }
 
 const VALID_GLASS_VM_UI_ACTIONS = new Set<GlassVmUiActionKind>([
@@ -295,6 +296,7 @@ export class SeatManager implements BatonPassBackend {
   private lastHostFrontPid: number | null = null;
   private frontCaptureInFlight = false;
   private frontSamplerTimer: ReturnType<typeof setInterval> | null = null;
+  private unpinnedDockRaiseTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(opts: SeatManagerOptions) {
     this.l4Host = opts.l4Host;
@@ -682,7 +684,7 @@ export class SeatManager implements BatonPassBackend {
     return st === 'running' || st === 'paused' || st === 'starting' || st === 'suspending';
   }
 
-  private emitDockViewportChange(): void {
+  private emitDockViewportChange(opts?: { forceOrderFront?: boolean }): void {
     if (!this.onDockViewportChange) return;
     const host = this.primaryHost;
     const viewport =
@@ -693,8 +695,27 @@ export class SeatManager implements BatonPassBackend {
         displayMode: this.displayMode,
         viewport,
         pinnedOnTop: this.pinnedOnTop,
+        ...(opts?.forceOrderFront ? { forceOrderFront: true } : {}),
       });
     } catch {}
+  }
+
+  private scheduleUnpinnedDockRaise(): void {
+    if (this.unpinnedDockRaiseTimer) {
+      clearTimeout(this.unpinnedDockRaiseTimer);
+      this.unpinnedDockRaiseTimer = null;
+    }
+    if (this.pinnedOnTop || this.activeSurface !== 'macos' || this.displayMode !== 'full') {
+      return;
+    }
+    this.unpinnedDockRaiseTimer = setTimeout(() => {
+      this.unpinnedDockRaiseTimer = null;
+      if (this.pinnedOnTop || this.activeSurface !== 'macos' || this.displayMode !== 'full') {
+        return;
+      }
+      this.emitDockViewportChange({ forceOrderFront: true });
+    }, 60);
+    this.unpinnedDockRaiseTimer.unref?.();
   }
 
   /** Receives display-only macOS VM summary for the first-class 🖥 macOS tab (zero MCP/VM control exposure, #154). */
@@ -1907,7 +1928,8 @@ export class SeatManager implements BatonPassBackend {
         this.emitDockViewportChange();
       },
       onShowOrFocus: () => {
-        this.emitDockViewportChange();
+        this.emitDockViewportChange({ forceOrderFront: true });
+        this.scheduleUnpinnedDockRaise();
       },
       onWindowClosed: (h) => {
         this.unregisterGlassHost(h);
@@ -2444,6 +2466,10 @@ export class SeatManager implements BatonPassBackend {
     if (this.frontSamplerTimer) {
       clearInterval(this.frontSamplerTimer);
       this.frontSamplerTimer = null;
+    }
+    if (this.unpinnedDockRaiseTimer) {
+      clearTimeout(this.unpinnedDockRaiseTimer);
+      this.unpinnedDockRaiseTimer = null;
     }
   }
 

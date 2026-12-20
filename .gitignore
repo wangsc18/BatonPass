@@ -26,3 +26,5 @@ npm-debug.log*
 
 # Test / coverage artifacts
 coverage/
+__pycache__/
+*.py[cod]

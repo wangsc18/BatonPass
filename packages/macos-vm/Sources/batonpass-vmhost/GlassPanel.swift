@@ -879,6 +879,9 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
       }
     }
     refreshHudControls()
+    if isDocked && isDockVisible {
+      panel.orderFrontRegardless()
+    }
     if notify && changed {
       onHudAction(.spatialToolChanged(tool))
     }
@@ -1289,6 +1292,9 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
     }
 
     refreshHudControls()
+    if isDocked && isDockVisible {
+      panel.orderFrontRegardless()
+    }
     if notify && changed {
       onMiniLoupeChanged(isMiniLoupe)
     }
@@ -1424,6 +1430,9 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
       self.vmView.capturesSystemKeys = false
       self.panel.allowKey = false
       self.panel.resignKey()
+      if self.isDocked && self.isDockVisible {
+        self.panel.orderFrontRegardless()
+      }
     }
 
     self.refreshHudControls()

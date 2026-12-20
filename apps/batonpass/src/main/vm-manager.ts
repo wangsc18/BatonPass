@@ -1547,12 +1547,38 @@ export class VmManager {
       viewport: ctx.viewport,
       pinnedOnTop: ctx.pinnedOnTop,
     });
-    this.enqueueDockFrame(payload);
+    this.enqueueDockFrame(payload, Boolean(ctx.forceOrderFront));
   }
 
-  private enqueueDockFrame(payload: VmDockFramePayload): void {
+  private forceRaiseDockedVmIfVisible(): void {
+    const ctx = this.lastHostDockCtx;
+    if (!this.vmDocked || !ctx || ctx.activeSurface !== 'macos' || ctx.displayMode !== 'full') {
+      return;
+    }
+    this.syncDockFrameFromHost({ ...ctx, forceOrderFront: true });
+    if (!ctx.pinnedOnTop) {
+      setTimeout(() => {
+        const latest = this.lastHostDockCtx;
+        if (
+          this.shuttingDown ||
+          !this.vmDocked ||
+          !latest ||
+          latest.pinnedOnTop ||
+          latest.activeSurface !== 'macos' ||
+          latest.displayMode !== 'full'
+        ) {
+          return;
+        }
+        this.syncDockFrameFromHost({ ...latest, forceOrderFront: true });
+      }, 60);
+    }
+  }
+
+  private enqueueDockFrame(payload: VmDockFramePayload, forceOrderFront = false): void {
     const key = JSON.stringify(payload);
-    if (key === this.lastSentDockKey && !this.pendingDockPayload) {
+    if (forceOrderFront) {
+      this.lastSentDockKey = null;
+    } else if (key === this.lastSentDockKey && !this.pendingDockPayload) {
       return;
     }
     this.pendingDockPayload = payload;
@@ -1930,6 +1956,7 @@ export class VmManager {
           break;
         case 'send_clipboard':
           await this.sendClipboardToGuest();
+          this.forceRaiseDockedVmIfVisible();
           break;
         case 'start_vm':
           this.vmDocked = true;
@@ -1937,9 +1964,11 @@ export class VmManager {
           break;
         case 'pause_vm':
           await this.pauseVm();
+          this.forceRaiseDockedVmIfVisible();
           break;
         case 'resume_vm':
           await this.resumeVm();
+          this.forceRaiseDockedVmIfVisible();
           break;
         case 'suspend_vm':
           await this.suspendVm();
@@ -1955,24 +1984,30 @@ export class VmManager {
           break;
         case 'takeover':
           await this.takeoverVm();
+          this.forceRaiseDockedVmIfVisible();
           break;
         case 'handoff':
           await this.handoffVm();
+          this.forceRaiseDockedVmIfVisible();
           break;
         case 'spatial_tool_steer':
           await this.setVmSpatialTool(this.vmSpatialTool === 'steer' ? 'none' : 'steer');
+          this.forceRaiseDockedVmIfVisible();
           break;
         case 'spatial_tool_allow':
           await this.setVmSpatialTool(this.vmSpatialTool === 'allowFence' ? 'none' : 'allowFence');
+          this.forceRaiseDockedVmIfVisible();
           break;
         case 'spatial_tool_deny':
           await this.setVmSpatialTool(this.vmSpatialTool === 'denyFence' ? 'none' : 'denyFence');
+          this.forceRaiseDockedVmIfVisible();
           break;
         case 'spatial_clear':
           this.agentController.clearSpatialState();
           await this.setVmSpatialTool('none');
           this.setVmHandoffNotice('已清除所有电子围栏与空间指引');
           this.emitStateUpdate();
+          this.forceRaiseDockedVmIfVisible();
           break;
       }
     } catch (err) {
