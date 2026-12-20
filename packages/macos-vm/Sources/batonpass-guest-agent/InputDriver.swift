@@ -8,6 +8,10 @@ import Foundation
 enum InputDriver {
   private static let maxTypeChars = 4096
   private static let maxWaitMs = 10_000
+  private static let smoothGlideSteps = 6
+  private static let smoothGlideDurationSec: Double = 0.09
+  private static let pointerLock = NSLock()
+  private static var lastCursorPoint: CGPoint?
 
   static func handleAct(params: [String: Any]) -> Result<[String: Any], GuestAgentError> {
     let actionDict = (params["action"] as? [String: Any]) ?? params
@@ -50,7 +54,7 @@ enum InputDriver {
       guard let pt = parsePoint(actionDict, xKey: "x", yKey: "y") else {
         return .failure(.invalidArguments("move requires finite numeric x and y"))
       }
-      postMouseMove(to: pt)
+      smoothMovePointer(to: pt)
       return .success(["ok": true, "kind": "move"])
 
     case "click":
@@ -122,10 +126,61 @@ enum InputDriver {
     return CGPoint(x: x, y: y)
   }
 
-  private static func postMouseMove(to pt: CGPoint) {
-    let src = CGEventSource(stateID: .hidSystemState)
+  private static func currentPointerStartPoint() -> CGPoint? {
+    pointerLock.lock()
+    let saved = lastCursorPoint
+    pointerLock.unlock()
+    if let saved = saved {
+      return saved
+    }
+    return CGEvent(source: nil)?.location
+  }
+
+  private static func recordLastCursorPoint(_ pt: CGPoint) {
+    pointerLock.lock()
+    lastCursorPoint = pt
+    pointerLock.unlock()
+  }
+
+  private static func postMouseMove(to pt: CGPoint, source: CGEventSource? = nil) {
+    let src = source ?? CGEventSource(stateID: .hidSystemState)
     let ev = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)
     ev?.post(tap: .cghidEventTap)
+  }
+
+  /// Glides the synthetic macOS cursor smoothly over ~90ms / 6 ease-out steps so native hover
+  /// states, menus, and tooltips stay naturally synchronized with the host-side cyan Agent cursor.
+  private static func smoothMovePointer(
+    to target: CGPoint,
+    steps: Int = smoothGlideSteps,
+    durationSec: Double = smoothGlideDurationSec
+  ) {
+    let src = CGEventSource(stateID: .hidSystemState)
+    if let start = currentPointerStartPoint() {
+      let dx = target.x - start.x
+      let dy = target.y - start.y
+      let dist = hypot(dx, dy)
+      if dist >= 8.0 && steps > 1 {
+        let stepDelay = durationSec / Double(steps)
+        for i in 1...steps {
+          let rawT = Double(i) / Double(steps)
+          // Cubic ease-out matches host AgentOverlayView glide curve
+          let eased = 1.0 - pow(1.0 - rawT, 3.0)
+          let cur = CGPoint(
+            x: start.x + dx * CGFloat(eased),
+            y: start.y + dy * CGFloat(eased)
+          )
+          postMouseMove(to: cur, source: src)
+          if i < steps {
+            Thread.sleep(forTimeInterval: stepDelay)
+          }
+        }
+        recordLastCursorPoint(target)
+        return
+      }
+    }
+    postMouseMove(to: target, source: src)
+    recordLastCursorPoint(target)
   }
 
   private static func postClick(at pt: CGPoint, button: String, clickCount: Int) {
@@ -149,7 +204,7 @@ enum InputDriver {
       cgButton = .left
     }
 
-    postMouseMove(to: pt)
+    smoothMovePointer(to: pt)
     Thread.sleep(forTimeInterval: 0.015)
 
     for state in 1...max(1, clickCount) {
@@ -173,7 +228,7 @@ enum InputDriver {
     let steps = max(8, min(30, durationMs / 16))
     let stepDelay = Double(durationMs) / 1000.0 / Double(steps)
 
-    postMouseMove(to: start)
+    smoothMovePointer(to: start)
     Thread.sleep(forTimeInterval: 0.02)
 
     if let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left) {
@@ -196,11 +251,12 @@ enum InputDriver {
     if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left) {
       up.post(tap: .cghidEventTap)
     }
+    recordLastCursorPoint(end)
   }
 
   private static func postScroll(at pt: CGPoint, deltaX: Int32, deltaY: Int32) {
     let src = CGEventSource(stateID: .hidSystemState)
-    postMouseMove(to: pt)
+    smoothMovePointer(to: pt)
     Thread.sleep(forTimeInterval: 0.01)
     if let ev = CGEvent(
       scrollWheelEvent2Source: src,

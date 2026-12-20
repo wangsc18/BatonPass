@@ -437,3 +437,99 @@ test('VSOCK host bridge, read-only BatonPass Tools share, and native batonpass-g
   assert.match(instBody, /Privacy_Accessibility/);
   assert.match(instBody, /Privacy_ScreenCapture/);
 });
+
+test('AgentOverlayView, direct click-through-glass takeover, vm.agent_overlay validation, and smooth guest pointer (#199)', { skip: !isDarwinArm64 }, () => {
+  const overlaySrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'AgentOverlayView.swift'), 'utf8');
+  const glassSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'GlassPanel.swift'), 'utf8');
+  const runnerSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'VmRunner.swift'), 'utf8');
+  const inputSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-guest-agent', 'InputDriver.swift'), 'utf8');
+
+  // 1. Host transparent click-through AgentOverlayView invariants
+  assert.match(overlaySrc, /override var isFlipped:\s*Bool\s*\{\s*true\s*\}/);
+  assert.match(overlaySrc, /override func hitTest\(_ point:\s*NSPoint\)\s*->\s*NSView\?\s*\{\s*nil\s*\}/);
+  assert.match(overlaySrc, /override var acceptsFirstResponder:\s*Bool\s*\{\s*false\s*\}/);
+  assert.match(overlaySrc, /#38bdf8/);
+  assert.match(overlaySrc, /cursorSlideDuration:\s*CFTimeInterval\s*=\s*0\.16/);
+  assert.match(overlaySrc, /inactivityFadeSeconds:\s*TimeInterval\s*=\s*6\.0/);
+  assert.match(overlaySrc, /lineDashPattern\s*=\s*\[5,\s*4\]/);
+  assert.match(overlaySrc, /doublePulse/);
+  assert.match(overlaySrc, /setCompactMini/);
+  assert.match(overlaySrc, /clearImmediate/);
+
+  // 2. Direct click-through-glass takeover in GlassPanel.swift (zero lost first click + HUD bar protection)
+  assert.match(glassSrc, /override func sendEvent\(_ event:\s*NSEvent\)/);
+  assert.match(glassSrc, /case \.leftMouseDown,\s*\.rightMouseDown,\s*\.scrollWheel:/);
+  assert.match(glassSrc, /event\.momentumPhase\.isEmpty/);
+  assert.match(glassSrc, /hudBar\.bounds\.contains\(hudPt\)/);
+  assert.match(glassSrc, /vmView\.bounds\.contains\(vmPt\)/);
+  assert.match(glassSrc, /overlayView\.clearImmediate\(\)/);
+  assert.match(glassSrc, /onHudAction\(\.humanTakeoverInput\(trigger\)\)/);
+  assert.match(glassSrc, /func applyAgentOverlay\(_ update:\s*AgentOverlayUpdate\)/);
+  assert.match(glassSrc, /self\.isHumanControl\s*\|\|\s*!currentlyVisible\s*\|\|\s*self\.vmState\s*!=\s*"running"/);
+
+  // 3. VmRunner UDS RPC vm.agent_overlay + human_takeover_input event + privacy suppression
+  assert.match(runnerSrc, /"action":\s*"human_takeover_input"/);
+  assert.match(runnerSrc, /"trigger":\s*trigger/);
+  assert.match(runnerSrc, /case\s+"vm\.agent_overlay":/);
+  assert.match(runnerSrc, /"human_control_active"/);
+  assert.match(runnerSrc, /clearAgentOverlayAsync\(\)/);
+
+  // 4. Guest InputDriver smooth ~6-step / ~90ms pointer glide with persistent cursor tracking
+  assert.match(inputSrc, /smoothGlideSteps\s*=\s*6/);
+  assert.match(inputSrc, /smoothGlideDurationSec:\s*Double\s*=\s*0\.09/);
+  assert.match(inputSrc, /lastCursorPoint:\s*CGPoint\?/);
+  assert.match(inputSrc, /smoothMovePointer\(to:/);
+
+  // 5. Real compiled binary validation for vm.agent_overlay payload rules via `check-overlay`
+  const validPayload = JSON.stringify({
+    visible: true,
+    clear: false,
+    nx: 0.52,
+    ny: 0.34,
+    fromNx: 0.2,
+    fromNy: 0.2,
+    pulse: true,
+    doublePulse: false,
+    kind: 'drag',
+    badge: 'Agent · 点击 (536, 228)\nnewline',
+    activity: [
+      { status: 'done', text: '观察虚拟桌面' },
+      { status: 'active', text: '拖拽窗口' },
+    ],
+  });
+  const okRes = spawnSync(vmhostBin, ['check-overlay', validPayload], { encoding: 'utf8' });
+  assert.equal(okRes.status, 0, `Expected valid overlay accepted: ${okRes.stdout} ${okRes.stderr}`);
+  const okJson = JSON.parse(okRes.stdout.trim());
+  assert.equal(okJson.ok, true);
+  assert.equal(okJson.visible, true);
+  assert.equal(okJson.kind, 'drag');
+  assert.equal(okJson.activityCount, 2);
+  assert.equal(okJson.badge, 'Agent · 点击 (536, 228) newline');
+
+  // Clear payload works cleanly
+  const clearRes = spawnSync(vmhostBin, ['check-overlay', JSON.stringify({ visible: false, clear: true })], { encoding: 'utf8' });
+  assert.equal(clearRes.status, 0);
+  const clearJson = JSON.parse(clearRes.stdout.trim());
+  assert.equal(clearJson.clear, true);
+  assert.equal(clearJson.visible, false);
+
+  // Reject invalid payloads strictly
+  const invalidPayloads = [
+    { nx: 1.05, ny: 0.5 }, // out of range > 1
+    { nx: -0.01, ny: 0.5 }, // out of range < 0
+    { nx: 0.5 }, // missing ny
+    { fromNx: 0.2 }, // missing fromNy
+    { clear: 1 }, // non-bool integer
+    { visible: 'true' }, // non-bool string
+    { pulse: 1 }, // non-bool integer
+    { kind: 'arbitrary_shell' }, // non-whitelisted kind
+    { badge: 'x'.repeat(121) }, // exceeds 120 char cap
+    { activity: Array.from({ length: 6 }, (_, i) => ({ status: 'done', text: `step ${i}` })) }, // exceeds 5 items
+    { activity: [{ status: 'unknown', text: 'bad status' }] }, // bad status enum
+    { activity: [{ status: 'active', text: 'a'.repeat(121) }] }, // activity text > 120 chars
+  ];
+  for (const bad of invalidPayloads) {
+    const res = spawnSync(vmhostBin, ['check-overlay', JSON.stringify(bad)], { encoding: 'utf8' });
+    assert.notEqual(res.status, 0, `Expected invalid overlay payload rejected: ${JSON.stringify(bad)}`);
+  }
+});

@@ -508,6 +508,7 @@ func printUsage() {
     batonpass-vmhost install --vm-dir <dir> --cpu <n> --memory-mb <mb> --disk-gb <gb> [--ipsw <localPath>]
     batonpass-vmhost run --vm-dir <dir> --control-sock <udsPath> [--window-mode full|mini|hidden] [--tools-dir <dir>]
     batonpass-vmhost check-folder <path>
+    batonpass-vmhost check-overlay <json>
   """
   fputs(text + "\n", stderr)
 }
@@ -538,6 +539,41 @@ do {
       exit(0)
     } catch {
       JsonEmitter.shared.emit(["ok": false, "error": error.localizedDescription])
+      exit(1)
+    }
+
+  case "check-overlay":
+    guard let rawJson = parsed.positional.first, rawJson.utf8.count <= 65_536,
+          let data = rawJson.data(using: .utf8),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    else {
+      JsonEmitter.shared.emit(["ok": false, "error": "check-overlay requires a valid JSON object argument (<= 64 KiB)"])
+      exit(1)
+    }
+    switch AgentOverlayUpdate.parse(from: obj) {
+    case .valid(let parsedUpdate):
+      var resp: [String: Any] = [
+        "ok": true,
+        "visible": parsedUpdate.visible,
+        "clear": parsedUpdate.clear,
+        "pulse": parsedUpdate.pulse,
+        "doublePulse": parsedUpdate.doublePulse,
+        "activityCount": parsedUpdate.activity?.count ?? -1,
+      ]
+      if let k = parsedUpdate.kind { resp["kind"] = k }
+      if let b = parsedUpdate.badge { resp["badge"] = b }
+      if let nx = parsedUpdate.nx, let ny = parsedUpdate.ny {
+        resp["nx"] = nx
+        resp["ny"] = ny
+      }
+      if let fx = parsedUpdate.fromNx, let fy = parsedUpdate.fromNy {
+        resp["fromNx"] = fx
+        resp["fromNy"] = fy
+      }
+      JsonEmitter.shared.emit(resp)
+      exit(0)
+    case .invalid(let errMsg):
+      JsonEmitter.shared.emit(["ok": false, "error": errMsg])
       exit(1)
     }
 

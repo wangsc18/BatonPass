@@ -107,12 +107,12 @@
       return '已交还并生成人类改动摘要 — 等待外部 MCP Agent 调用 vm.floor.ack_delta 确认后恢复写入…';
     }
     if (vm.agentActionText && vm.state === 'running') {
-      return `Agent · ${vm.agentActionText} — 随时点右上角【接管】立即中断并隐私致盲`;
+      return `Agent · ${vm.agentActionText} — 随时直接点击画面即可接管，或点【接管】`;
     }
     if (vm.state === 'running' && vm.docked) {
       return vm.guestConnected
-        ? 'MCP Guest Agent 已就绪（AF_VSOCK 52910，不抢宿主机焦点）— 点右上角【接管】获取键鼠控制并立即隐私致盲'
-        : '隔离 macOS 后台运行中（不抢宿主机焦点）— 点【⚪ 安装 Guest Agent】开启 MCP 操控，或点【接管】键鼠操作';
+        ? 'Agent 正在虚拟 macOS 协作（不抢宿主机焦点）— 随时直接点击画面即可接管，或点【接管】'
+        : '隔离 macOS 后台运行中（不抢宿主机焦点）— 随时直接点击画面即可接管，或点【⚪ 安装 Guest Agent】开启 MCP 操控';
     }
     if (vm.state === 'paused') {
       return '隔离 macOS 已冻结（0 CPU 占用）— 点【接管】手动接管，或点【交还】自动恢复 Agent 运行';

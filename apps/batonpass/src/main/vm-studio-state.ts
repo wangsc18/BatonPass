@@ -76,6 +76,11 @@ export type VmHostNdjsonEvent =
       action: 'open_studio' | 'redock' | 'expand_from_mini';
     }
   | {
+      event: 'ui_action';
+      action: 'human_takeover_input';
+      trigger?: 'pointer' | 'wheel';
+    }
+  | {
       event: 'error';
       message: string;
     };
@@ -283,6 +288,15 @@ export function parseVmHostNdjsonLine(rawLine: string): VmHostNdjsonEvent | null
       obj.action === 'expand_from_mini'
     ) {
       return { event: 'ui_action', action: obj.action };
+    }
+    if (obj.action === 'human_takeover_input') {
+      const trigger =
+        obj.trigger === 'pointer' || obj.trigger === 'wheel' ? obj.trigger : undefined;
+      return {
+        event: 'ui_action',
+        action: 'human_takeover_input',
+        ...(trigger ? { trigger } : {}),
+      };
     }
     return null;
   }

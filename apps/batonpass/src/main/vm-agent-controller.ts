@@ -53,8 +53,45 @@ const MIN_MAX_WIDTH = 320;
 const MAX_MAX_WIDTH = 1920;
 const DEFAULT_MAX_WIDTH = 1280;
 const MAX_IDEMPOTENCY_ENTRIES = 1_000;
+const MAX_ACTIVITY_ITEMS = 4;
+const MAX_OVERLAY_TEXT_CHARS = 120;
 
 const VALID_OBSERVE_CHANNELS = new Set<VmObserveChannel>(['screenshot', 'windows', 'ax', 'apps']);
+
+export type VmAgentOverlayKind =
+  | 'click'
+  | 'double_click'
+  | 'move'
+  | 'drag'
+  | 'scroll'
+  | 'type'
+  | 'hotkey'
+  | 'open_app'
+  | 'exec'
+  | 'observe'
+  | 'hold'
+  | 'clear';
+
+export type VmAgentOverlayActivityStatus = 'done' | 'active' | 'hold' | 'error';
+
+export interface VmAgentOverlayActivityItem {
+  status: VmAgentOverlayActivityStatus;
+  text: string;
+}
+
+export interface VmAgentOverlayPayload {
+  visible: boolean;
+  clear?: boolean;
+  nx?: number;
+  ny?: number;
+  fromNx?: number;
+  fromNy?: number;
+  pulse?: boolean;
+  doublePulse?: boolean;
+  kind?: VmAgentOverlayKind;
+  badge?: string;
+  activity?: VmAgentOverlayActivityItem[];
+}
 
 export type VmGuestRpcCaller = (
   method: string,
@@ -78,6 +115,7 @@ export interface VmAgentControllerOptions {
   onHoldCreated?: (tx: ApprovalTransaction, trustedUiNonce: string) => void;
   onHoldResolved?: (tx: ApprovalTransaction) => void;
   onCancelPendingHolds?: () => void;
+  onOverlayEvent?: (payload: VmAgentOverlayPayload) => void;
   onStateChange?: () => void;
 }
 
@@ -232,6 +270,42 @@ function classifyGuestRpcError(err: unknown): { code: VmAgentErrorCode; message:
   return { code: 'INTERNAL_ERROR', message: msg };
 }
 
+const OVERLAY_SECRET_PATTERNS: Array<[RegExp, string]> = [
+  [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, '$1 [REDACTED]'],
+  [/\b(sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{12,}|gho_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|AKIA[0-9A-Z]{16})\b/g, '[REDACTED]'],
+  [/([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:)([^/\s@]+)(@)/gi, '$1[REDACTED]$3'],
+  [/(\b(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth(?:orization)?)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s;&|]+)/gi, '$1[REDACTED]'],
+];
+
+/**
+ * Sanitizes text for host overlay badges & live activity pills: strips control chars,
+ * redacts inline credentials/tokens, and truncates strictly to `<= maxLen` characters (hard cap 120).
+ */
+export function sanitizeOverlayText(raw: string, maxLen = MAX_OVERLAY_TEXT_CHARS): string {
+  const limit = Math.max(1, Math.min(MAX_OVERLAY_TEXT_CHARS, Math.floor(maxLen)));
+  let clean = raw.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  for (const [re, repl] of OVERLAY_SECRET_PATTERNS) {
+    clean = clean.replace(re, repl);
+  }
+  if (clean.length <= limit) return clean;
+  return limit > 1 ? `${clean.slice(0, limit - 1)}…` : clean.slice(0, limit);
+}
+
+/** Normalizes a logical guest display coordinate into `[0, 1]`, or `undefined` if extent is unavailable. */
+export function normalizeOverlayCoord(value: number, extent: number | undefined): number | undefined {
+  if (
+    typeof value !== 'number' ||
+    !Number.isFinite(value) ||
+    typeof extent !== 'number' ||
+    !Number.isFinite(extent) ||
+    extent <= 0
+  ) {
+    return undefined;
+  }
+  const clamped = Math.max(0, Math.min(1, value / extent));
+  return Math.round(clamped * 10_000) / 10_000;
+}
+
 export function formatVmActionSubtitle(action: VmActAction): string {
   switch (action.kind) {
     case 'click':
@@ -250,10 +324,11 @@ export function formatVmActionSubtitle(action: VmActAction): string {
       const mods = Array.isArray(action.modifiers) && action.modifiers.length > 0
         ? action.modifiers.join('+') + '+'
         : '';
-      return `快捷键 ${mods}${action.key}`;
+      const keyDisp = action.key === ' ' ? 'Space' : sanitizeOverlayText(action.key, 24);
+      return `快捷键 ${mods}${keyDisp}`;
     }
     case 'open_app':
-      return `打开 ${action.app.slice(0, 48)}`;
+      return `打开 ${sanitizeOverlayText(action.app, 48)}`;
     case 'wait':
       return `等待 ${Math.round(action.ms)}ms`;
   }
@@ -312,6 +387,7 @@ export class VmAgentController {
   private readonly getFolderChanges: () => FolderChangeWatchItem[];
   private readonly callGuest: VmGuestRpcCaller;
   private readonly assessCommandRisk: VmCommandRiskEvaluator;
+  private readonly onOverlayEvent?: (payload: VmAgentOverlayPayload) => void;
   private readonly onStateChange?: () => void;
 
   private readonly actIdem = new VmIdempotencyStore<VmActResult>();
@@ -326,6 +402,8 @@ export class VmAgentController {
   private preTakeoverApps: string[] = [];
   private pendingVmDelta: VmHumanDelta | null = null;
   private agentActionText: string | null = null;
+  private activitySeq = 1;
+  private activityRing: Array<{ id: number; status: VmAgentOverlayActivityStatus; text: string }> = [];
 
   constructor(opts: VmAgentControllerOptions) {
     this.principalId = opts.principalId ?? 'agent-default';
@@ -335,6 +413,7 @@ export class VmAgentController {
     this.getFolderChanges = opts.getFolderChanges;
     this.callGuest = opts.callGuest;
     this.assessCommandRisk = opts.assessCommandRisk ?? assessVmCommandRisk;
+    this.onOverlayEvent = opts.onOverlayEvent;
     this.onStateChange = opts.onStateChange;
 
     this.approvalManager = new ApprovalManager({
@@ -417,6 +496,7 @@ export class VmAgentController {
     if (!this.guestConnected) {
       this.activeApp = null;
       this.approvalManager.cancelForSeat(VM_MACOS_SEAT_ID, 'seat_closed');
+      this.clearOverlay(false);
     }
     this.notifyStateChange();
   }
@@ -437,6 +517,7 @@ export class VmAgentController {
       principalId: this.principalId,
       initialState: 'Agent',
     });
+    this.clearOverlay(true);
     this.notifyStateChange();
   }
 
@@ -444,6 +525,7 @@ export class VmAgentController {
     this.agentActionText = null;
     this.pendingVmDelta = null;
     this.arbiter.pauseSeat(VM_MACOS_SEAT_ID, reason, 'policy_revoked');
+    this.clearOverlay(false);
     this.notifyStateChange();
   }
 
@@ -492,12 +574,13 @@ export class VmAgentController {
     this.pendingVmDelta = null;
     this.agentActionText = null;
     this.arbiter.pauseSeat(VM_MACOS_SEAT_ID, reason, 'seat_closed');
+    this.clearOverlay(true);
     this.notifyStateChange();
   }
 
   /**
    * Synchronously revokes Agent observation & write leases, cancels all pending VM Commit Card HOLDs,
-   * and transitions `vm_macos` into `Human` (privacy-blinded).
+   * clears host Agent visual overlay, and transitions `vm_macos` into `Human` (privacy-blinded).
    */
   beginHumanTakeover(): FloorSnapshot {
     this.preTakeoverActiveApp = this.activeApp;
@@ -511,6 +594,7 @@ export class VmAgentController {
       begin.snapshot.epoch,
       begin.focusSeq,
     );
+    this.clearOverlay(true);
     this.notifyStateChange();
     return confirmed.snapshot;
   }
@@ -523,6 +607,7 @@ export class VmAgentController {
     const cur = this.getFloorSnapshot();
     if (cur.state === 'Human' || cur.state === 'TakingOver') {
       this.arbiter.pauseSeat(VM_MACOS_SEAT_ID, 'switched_away_from_macos', 'human_takeover');
+      this.clearOverlay(true);
       this.notifyStateChange();
     }
   }
@@ -722,12 +807,22 @@ export class VmAgentController {
 
     const startEpoch = lease.snapshot.epoch;
     const startInstanceId = lease.snapshot.seatInstanceId;
+    const obsActId = this.pushActivity('active', '观察虚拟桌面');
+    this.emitVisibleOverlay({
+      kind: 'observe',
+      badge: 'Agent · 观察虚拟桌面',
+    });
 
     let raw: Record<string, unknown>;
     try {
       raw = await this.callGuest('guest.observe', { want, maxWidth }, 15_000);
     } catch (err) {
       const mapped = classifyGuestRpcError(err);
+      this.updateActivity(obsActId, 'error', `观察失败 (${mapped.code})`);
+      this.emitVisibleOverlay({
+        kind: 'observe',
+        badge: `Agent · 观察失败 (${mapped.code})`,
+      });
       throw new BatonPassIpcErrorResponse(mapped.message, -32010, mapped.code, {
         snapshot: this.getFloorSnapshot(),
       });
@@ -765,6 +860,12 @@ export class VmAgentController {
       const active = apps.find((a) => a.active);
       this.activeApp = active ? active.name : null;
     }
+
+    this.updateActivity(obsActId, 'done', '观察虚拟桌面');
+    this.emitVisibleOverlay({
+      kind: 'observe',
+      badge: 'Agent · 已观察虚拟桌面',
+    });
 
     const result: VmObserveResult = {
       seatId: VM_MACOS_SEAT_ID,
@@ -883,7 +984,12 @@ export class VmAgentController {
     }
 
     const payloadHash = idem.payloadHash;
-    this.setAgentActionText(formatVmActionSubtitle(params.action));
+    const subtitle = formatVmActionSubtitle(params.action);
+    const coords = this.computeActOverlayCoords(params.action);
+    const actOverlayKind: VmAgentOverlayKind =
+      params.action.kind === 'wait' ? 'observe' : params.action.kind;
+    let actEntryId: number | null = null;
+    this.setAgentActionText(subtitle);
     try {
       // Pre-dispatch lease re-check
       const pre = this.arbiter.checkActLease(
@@ -913,6 +1019,15 @@ export class VmAgentController {
         };
       }
 
+      actEntryId = this.pushActivity('active', subtitle);
+      this.emitVisibleOverlay({
+        ...coords,
+        pulse: params.action.kind === 'click',
+        doublePulse: params.action.kind === 'double_click',
+        kind: actOverlayKind,
+        badge: `Agent · ${subtitle}`,
+      });
+
       const rpcTimeout =
         params.action.kind === 'wait'
           ? Math.min(MAX_WAIT_ACTION_MS, Math.max(0, params.action.ms)) + 5_000
@@ -921,6 +1036,16 @@ export class VmAgentController {
             : 15_000;
 
       await this.callGuest('guest.act', { action: params.action }, rpcTimeout);
+      if (actEntryId !== null) {
+        this.updateActivity(actEntryId, 'done', subtitle);
+        this.emitVisibleOverlay({
+          ...coords,
+          pulse: false,
+          doublePulse: false,
+          kind: actOverlayKind,
+          badge: `Agent · ${subtitle}`,
+        });
+      }
       const postSnap = this.getFloorSnapshot();
       const result: VmActResult = {
         ok: true,
@@ -948,6 +1073,16 @@ export class VmAgentController {
         payloadHash,
       );
       const mapped = classifyGuestRpcError(err);
+      if (actEntryId !== null) {
+        this.updateActivity(actEntryId, 'error', `${subtitle} 失败`);
+        this.emitVisibleOverlay({
+          ...coords,
+          pulse: false,
+          doublePulse: false,
+          kind: actOverlayKind,
+          badge: `Agent · ${subtitle} 失败`,
+        });
+      }
       const snap = this.getFloorSnapshot();
       return {
         ok: false,
@@ -1059,6 +1194,7 @@ export class VmAgentController {
 
     const payloadHash = idem.payloadHash;
     const risk = this.assessCommandRisk(params.command, params.cwd);
+    const safeCmdPreview = sanitizeOverlayText(params.command, 56);
 
     // 1. DENY -> immediately block without touching guest
     if (risk.decision === 'DENY') {
@@ -1069,6 +1205,11 @@ export class VmAgentController {
         params.idempotencyKey,
         payloadHash,
       );
+      this.pushActivity('error', `已拦截高危命令: ${safeCmdPreview}`);
+      this.emitVisibleOverlay({
+        kind: 'exec',
+        badge: `⛔ 已拦截 · ${safeCmdPreview}`,
+      });
       return {
         ok: false,
         seatId: VM_MACOS_SEAT_ID,
@@ -1085,7 +1226,14 @@ export class VmAgentController {
 
     // 2. HOLD -> pop up trusted host Commit Card and await human decision
     let approvalTxId: string | undefined;
+    let execEntryId: number | null = null;
     if (risk.decision === 'HOLD') {
+      execEntryId = this.pushActivity('hold', `待审批: ${safeCmdPreview}`);
+      this.emitVisibleOverlay({
+        kind: 'hold',
+        badge: `⛨ 待审批 · ${safeCmdPreview}`,
+      });
+
       let resolveOutcome!: (outcome: HoldReleaseOutcome) => void;
       const outcomePromise = new Promise<HoldReleaseOutcome>((resolve) => {
         resolveOutcome = resolve;
@@ -1137,6 +1285,13 @@ export class VmAgentController {
               ? 'APPROVAL_TIMEOUT'
               : 'APPROVAL_CANCELLED';
         const snap = this.getFloorSnapshot();
+        if (execEntryId !== null && snap.canAgentObserve) {
+          this.updateActivity(execEntryId, 'error', `审批未通过: ${safeCmdPreview}`);
+          this.emitVisibleOverlay({
+            kind: 'hold',
+            badge: `✕ 审批未通过 · ${safeCmdPreview}`,
+          });
+        }
         return {
           ok: false,
           seatId: VM_MACOS_SEAT_ID,
@@ -1208,8 +1363,16 @@ export class VmAgentController {
     }
 
     // 3. Execute via VSOCK guest.exec
-    const compactCmd = params.command.replace(/\s+/g, ' ').trim().slice(0, 64);
-    this.setAgentActionText(`执行命令: ${compactCmd}`);
+    this.setAgentActionText(`执行命令: ${safeCmdPreview}`);
+    if (execEntryId !== null) {
+      this.updateActivity(execEntryId, 'active', `执行命令: ${safeCmdPreview}`);
+    } else {
+      execEntryId = this.pushActivity('active', `执行命令: ${safeCmdPreview}`);
+    }
+    this.emitVisibleOverlay({
+      kind: 'exec',
+      badge: `Agent · 执行命令: ${safeCmdPreview}`,
+    });
     const t0 = Date.now();
     try {
       const raw = await this.callGuest(
@@ -1241,6 +1404,21 @@ export class VmAgentController {
         typeof raw.durationMs === 'number' && Number.isFinite(raw.durationMs)
           ? Math.max(0, Math.round(raw.durationMs))
           : Date.now() - t0;
+
+      if (execEntryId !== null) {
+        const failed = timedOut || (exitCode !== null && exitCode !== 0);
+        this.updateActivity(
+          execEntryId,
+          failed ? 'error' : 'done',
+          failed ? `命令退出(${exitCode ?? 'timeout'}): ${safeCmdPreview}` : `执行命令: ${safeCmdPreview}`,
+        );
+        this.emitVisibleOverlay({
+          kind: 'exec',
+          badge: failed
+            ? `Agent · 命令退出(${exitCode ?? 'timeout'}): ${safeCmdPreview}`
+            : `Agent · 完成命令: ${safeCmdPreview}`,
+        });
+      }
 
       const postSnap = this.getFloorSnapshot();
       const result: VmExecResult = {
@@ -1282,6 +1460,13 @@ export class VmAgentController {
         payloadHash,
       );
       const mapped = classifyGuestRpcError(err);
+      if (execEntryId !== null) {
+        this.updateActivity(execEntryId, 'error', `命令失败: ${safeCmdPreview}`);
+        this.emitVisibleOverlay({
+          kind: 'exec',
+          badge: `Agent · 命令失败: ${safeCmdPreview}`,
+        });
+      }
       const snap = this.getFloorSnapshot();
       return {
         ok: false,
@@ -1398,6 +1583,109 @@ export class VmAgentController {
         'FORBIDDEN_PRINCIPAL',
       );
     }
+  }
+
+  private computeActOverlayCoords(action: VmActAction): {
+    nx?: number;
+    ny?: number;
+    fromNx?: number;
+    fromNy?: number;
+  } {
+    const w = this.displaySize?.width;
+    const h = this.displaySize?.height;
+    if (action.kind === 'click' || action.kind === 'double_click' || action.kind === 'move' || action.kind === 'scroll') {
+      const nx = normalizeOverlayCoord(action.x, w);
+      const ny = normalizeOverlayCoord(action.y, h);
+      return nx !== undefined && ny !== undefined ? { nx, ny } : {};
+    }
+    if (action.kind === 'drag') {
+      const fromNx = normalizeOverlayCoord(action.fromX, w);
+      const fromNy = normalizeOverlayCoord(action.fromY, h);
+      const nx = normalizeOverlayCoord(action.toX, w);
+      const ny = normalizeOverlayCoord(action.toY, h);
+      if (nx !== undefined && ny !== undefined) {
+        return {
+          nx,
+          ny,
+          ...(fromNx !== undefined && fromNy !== undefined ? { fromNx, fromNy } : {}),
+        };
+      }
+    }
+    return {};
+  }
+
+  private pushActivity(status: VmAgentOverlayActivityStatus, rawText: string): number {
+    const id = this.activitySeq++;
+    const text = sanitizeOverlayText(rawText, MAX_OVERLAY_TEXT_CHARS);
+    this.activityRing.push({ id, status, text });
+    if (this.activityRing.length > MAX_ACTIVITY_ITEMS) {
+      this.activityRing = this.activityRing.slice(-MAX_ACTIVITY_ITEMS);
+    }
+    return id;
+  }
+
+  private updateActivity(id: number, status: VmAgentOverlayActivityStatus, rawText?: string): void {
+    const item = this.activityRing.find((a) => a.id === id);
+    if (!item) return;
+    item.status = status;
+    if (rawText !== undefined) {
+      item.text = sanitizeOverlayText(rawText, MAX_OVERLAY_TEXT_CHARS);
+    }
+  }
+
+  private snapshotActivity(): VmAgentOverlayActivityItem[] {
+    return this.activityRing.slice(-MAX_ACTIVITY_ITEMS).map((a) => ({
+      status: a.status,
+      text: a.text,
+    }));
+  }
+
+  private emitVisibleOverlay(opts: {
+    nx?: number;
+    ny?: number;
+    fromNx?: number;
+    fromNy?: number;
+    pulse?: boolean;
+    doublePulse?: boolean;
+    kind: VmAgentOverlayKind;
+    badge: string;
+  }): void {
+    if (!this.onOverlayEvent) return;
+    // Privacy guard: NEVER emit a visible Agent overlay while Human holds control or seat is Paused (#199)
+    const floor = this.getFloorSnapshot();
+    if (!floor.canAgentObserve) return;
+    const payload: VmAgentOverlayPayload = {
+      visible: true,
+      clear: false,
+      ...(opts.nx !== undefined && opts.ny !== undefined ? { nx: opts.nx, ny: opts.ny } : {}),
+      ...(opts.fromNx !== undefined && opts.fromNy !== undefined
+        ? { fromNx: opts.fromNx, fromNy: opts.fromNy }
+        : {}),
+      ...(opts.pulse !== undefined ? { pulse: opts.pulse } : {}),
+      ...(opts.doublePulse !== undefined ? { doublePulse: opts.doublePulse } : {}),
+      kind: opts.kind,
+      badge: sanitizeOverlayText(opts.badge, MAX_OVERLAY_TEXT_CHARS),
+      activity: this.snapshotActivity(),
+    };
+    try {
+      this.onOverlayEvent(payload);
+    } catch {}
+  }
+
+  private clearOverlay(clearHistory: boolean): void {
+    if (clearHistory) {
+      this.activityRing = [];
+    } else {
+      for (const item of this.activityRing) {
+        if (item.status === 'active' || item.status === 'hold') {
+          item.status = 'error';
+        }
+      }
+    }
+    if (!this.onOverlayEvent) return;
+    try {
+      this.onOverlayEvent({ visible: false, clear: true, kind: 'clear' });
+    } catch {}
   }
 
   private setAgentActionText(text: string | null): void {

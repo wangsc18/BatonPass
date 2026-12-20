@@ -14,6 +14,7 @@ enum VmHudAction {
   case expandFromMini
   case togglePause
   case suspend
+  case humanTakeoverInput(String)
 }
 
 struct DockFrameState {
@@ -35,8 +36,19 @@ struct ElectronDipRect {
 /// in `full` (standalone or docked visible) mode.
 final class NonActivatingVmPanel: NSPanel {
   var allowKey: Bool = true
+  var onDirectMouseInput: ((NSEvent) -> Void)?
   override var canBecomeKey: Bool { allowKey }
   override var canBecomeMain: Bool { false }
+
+  override func sendEvent(_ event: NSEvent) {
+    switch event.type {
+    case .leftMouseDown, .rightMouseDown, .scrollWheel:
+      onDirectMouseInput?(event)
+    default:
+      break
+    }
+    super.sendEvent(event)
+  }
 }
 
 /// Draggable translucent deep-ocean HUD topbar container.
@@ -237,6 +249,7 @@ private final class HudPillButton: NSButton {
 final class GlassPanelController: NSObject, NSWindowDelegate {
   private let panel: NonActivatingVmPanel
   private let vmView: VZVirtualMachineView
+  private let overlayView = AgentOverlayView()
   private let hudBar = DraggableHudBarView()
   private var hudHeightConstraint: NSLayoutConstraint?
 
@@ -368,6 +381,9 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
     panel.minSize = NSSize(width: 160, height: 120)
     panel.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 1.0)
     panel.delegate = self
+    panel.onDirectMouseInput = { [weak self] event in
+      self?.handleDirectMouseInput(event)
+    }
 
     vmView.translatesAutoresizingMaskIntoConstraints = false
     vmView.capturesSystemKeys = false
@@ -379,8 +395,10 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
 
     if let contentView = panel.contentView {
       hudBar.translatesAutoresizingMaskIntoConstraints = false
+      overlayView.translatesAutoresizingMaskIntoConstraints = false
       contentView.addSubview(hudBar)
       contentView.addSubview(vmView)
+      contentView.addSubview(overlayView)
 
       let hudHeight = hudBar.heightAnchor.constraint(equalToConstant: Self.fullHudHeight)
       self.hudHeightConstraint = hudHeight
@@ -395,6 +413,11 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
         vmView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
         vmView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
         vmView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+
+        overlayView.topAnchor.constraint(equalTo: vmView.topAnchor),
+        overlayView.leadingAnchor.constraint(equalTo: vmView.leadingAnchor),
+        overlayView.trailingAnchor.constraint(equalTo: vmView.trailingAnchor),
+        overlayView.bottomAnchor.constraint(equalTo: vmView.bottomAnchor),
       ])
     }
 
@@ -532,6 +555,79 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
     }
   }
 
+  /// Renders or clears the host-side Agent cursor/activity visualization overlay.
+  /// Always enforces privacy: refuses/clears overlay whenever human control is active,
+  /// the VM is not running, or the panel is hidden.
+  func applyAgentOverlay(_ update: AgentOverlayUpdate) -> Bool {
+    var displayed = false
+    runOnMainSync {
+      let currentlyVisible = self.isDocked ? self.isDockVisible : (self.mode != .hidden)
+      if update.clear || !update.visible || self.isHumanControl || !currentlyVisible || self.vmState != "running" {
+        self.overlayView.clearImmediate()
+        displayed = false
+        return
+      }
+      self.overlayView.setCompactMini(self.mode == .mini)
+      self.overlayView.apply(update)
+      displayed = true
+    }
+    return displayed
+  }
+
+  /// Async overlay clear safe to call from `vmQueue` without ever nesting `vmQueue -> main.sync`.
+  func clearAgentOverlayAsync() {
+    DispatchQueue.main.async {
+      self.overlayView.clearImmediate()
+    }
+  }
+
+  /// Synchronous click-through-the-glass takeover invoked from `NonActivatingVmPanel.sendEvent(_:)`
+  /// BEFORE `super.sendEvent(event)` so the very first click/scroll lands inside the guest macOS
+  /// with zero dropped input while immediately revoking Agent visibility and notifying Electron.
+  private func handleDirectMouseInput(_ event: NSEvent) {
+    // Ignore residual macOS trackpad inertial momentum after human fingers lifted
+    if event.type == .scrollWheel && !event.momentumPhase.isEmpty {
+      return
+    }
+    let currentlyVisible = isDocked ? isDockVisible : (mode != .hidden)
+    guard currentlyVisible,
+          mode != .mini,
+          vmState == "running",
+          !isHumanControl,
+          panel.alphaValue > 0.01,
+          !panel.ignoresMouseEvents
+    else {
+      return
+    }
+
+    // Never intercept clicks/scrolls targeting the native HUD topbar buttons or drag chrome
+    if !hudBar.isHidden {
+      let hudPt = hudBar.convert(event.locationInWindow, from: nil)
+      if hudBar.bounds.contains(hudPt) {
+        return
+      }
+    }
+
+    // Trigger ONLY when the pointer lands strictly inside the VM framebuffer view
+    let vmPt = vmView.convert(event.locationInWindow, from: nil)
+    guard vmView.bounds.contains(vmPt) else {
+      return
+    }
+
+    let trigger = (event.type == .scrollWheel) ? "wheel" : "pointer"
+    humanControlManaged = true
+    isHumanControl = true
+    overlayView.clearImmediate()
+    panel.allowKey = true
+    vmView.capturesSystemKeys = true
+    panel.orderFrontRegardless()
+    panel.makeKey()
+    panel.makeFirstResponder(vmView)
+    refreshHudControls()
+    onHumanControlChanged(true)
+    onHudAction(.humanTakeoverInput(trigger))
+  }
+
   private func applyHumanControlOnMain(_ active: Bool, notify: Bool) -> Bool {
     let currentlyVisible = self.isDocked ? self.isDockVisible : (self.mode != .hidden)
     let nextActive = active && currentlyVisible && self.mode != .mini
@@ -539,6 +635,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
     self.isHumanControl = nextActive
 
     if nextActive {
+      self.overlayView.clearImmediate()
       self.panel.allowKey = true
       self.vmView.capturesSystemKeys = true
       self.panel.orderFrontRegardless()
@@ -626,6 +723,9 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
   func updateState(_ nextState: String) {
     DispatchQueue.main.async {
       self.vmState = nextState
+      if nextState != "running" {
+        self.overlayView.clearImmediate()
+      }
       self.refreshHudControls()
     }
   }
@@ -640,6 +740,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
 
   func closePanel() {
     runOnMainSync {
+      self.overlayView.clearImmediate()
       self.panel.orderOut(nil)
       self.panel.close()
     }
@@ -691,6 +792,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
     if visible {
       isDockVisible = true
       mode = .full
+      overlayView.setCompactMini(false)
       if let rect = cocoaRect, panel.frame != rect {
         panel.setFrame(rect, display: true, animate: false)
       }
@@ -711,6 +813,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
       // keeps macOS guest rendering & executing with zero freeze and zero click/focus interference.
       isDockVisible = false
       mode = .hidden
+      overlayView.clearImmediate()
       if let rect = cocoaRect, panel.frame != rect {
         panel.setFrame(rect, display: false, animate: false)
       }
@@ -752,6 +855,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
       } else {
         mode = .full
         setBorderlessChrome(false, resizable: true)
+        overlayView.setCompactMini(false)
         panel.allowKey = humanControlManaged ? isHumanControl : true
         vmView.capturesSystemKeys = isHumanControl
         panel.ignoresMouseEvents = false
@@ -770,6 +874,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
       }
       mode = .mini
       setBorderlessChrome(false, resizable: false)
+      overlayView.setCompactMini(true)
       let screenFrame = (panel.screen ?? NSScreen.main)?.visibleFrame
         ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
       let x = round(max(screenFrame.minX, screenFrame.maxX - Self.miniWidth - Self.miniMargin))
@@ -789,6 +894,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate {
       } else {
         // Invisible background parking: keeps VM display active & unthrottled without stealing clicks or focus
         mode = .hidden
+        overlayView.clearImmediate()
         _ = applyHumanControlOnMain(false, notify: true)
         panel.ignoresMouseEvents = true
         panel.level = .normal

@@ -38,7 +38,7 @@ import type {
   GlassVmUiActionKind,
   VmAgentBridge,
 } from './seat-manager.js';
-import { VmAgentController } from './vm-agent-controller.js';
+import { VmAgentController, type VmAgentOverlayPayload } from './vm-agent-controller.js';
 import { VmCommitCardHost } from './vm-commit-card.js';
 import {
   buildVmConfigOptions,
@@ -208,10 +208,13 @@ export class VmManager {
   private vmHandoffNotice: string | null = null;
   private vmHandoffNoticeTimer: ReturnType<typeof setTimeout> | null = null;
   private vmTakeoverOpBusy = false;
+  private rwBaselineInFlight = false;
   private lastHostDockCtx: GlassDockViewportEvent | null = null;
   private dockSyncInFlight = false;
   private pendingDockPayload: VmDockFramePayload | null = null;
   private lastSentDockKey: string | null = null;
+  private overlaySyncInFlight = false;
+  private pendingOverlayPayload: VmAgentOverlayPayload | null = null;
   private progress: VmProgressInfo | null = null;
   private errorMessage: string | null = null;
 
@@ -271,6 +274,9 @@ export class VmManager {
       },
       onCancelPendingHolds: () => {
         this.commitCardHost.clearAll();
+      },
+      onOverlayEvent: (payload) => {
+        this.enqueueAgentOverlay(payload);
       },
       onStateChange: () => {
         if (!this.shuttingDown) {
@@ -373,6 +379,7 @@ export class VmManager {
       hasSavedState: disk.hasSavedState,
       docked: this.vmDocked,
       humanTakeover: this.vmHumanTakeover,
+      vmHostPid: this.vmProc?.pid ?? null,
       floorState: floor.state,
       floorEpoch: floor.epoch,
       hasActiveHold: this.agentController.hasActiveHold(),
@@ -1117,6 +1124,10 @@ export class VmManager {
             // Standalone popped-out VM expanded back to its own standalone full window (#159 #2)
             this.windowMode = 'full';
             this.emitStateUpdate();
+          } else if (ev.action === 'human_takeover_input') {
+            // Direct click/wheel through the glass into VZVirtualMachineView (#199):
+            // synchronously revoke Agent lease, cancel pending HOLDs, clear overlay, flip UI to amber ○ YOU!
+            this.handleDirectGlassHumanTakeover(ev.trigger ?? 'pointer');
           }
         } else if (ev.event === 'state') {
           const prevState = this.state;
@@ -1158,6 +1169,7 @@ export class VmManager {
       this.setVmHandoffNotice(null);
       this.lastSentDockKey = null;
       this.pendingDockPayload = null;
+      this.pendingOverlayPayload = null;
       this.cleanupControlSockDir();
       if (!this.shuttingDown && code !== 0 && code !== null && this.state !== 'error') {
         this.errorMessage = stderrTail.trim() || `batonpass-vmhost 异常退出 (code=${code})`;
@@ -1529,24 +1541,83 @@ export class VmManager {
   }
 
   /**
-   * Human takes over keyboard/mouse & system shortcut capture on the running/paused virtual macOS (#164).
-   * Automatically creates an APFS millisecond baseline snapshot for any enabled RW shared folder lacking one.
+   * Coalesced single-flight `vm.agent_overlay` publisher to `batonpass-vmhost` (#199).
+   * - Never displays a visible Agent overlay while human holds control.
+   * - Clear payloads (`clear: true`) always preempt queued visible frames.
+   * - Gracefully ignores older `batonpass-vmhost` binaries lacking `vm.agent_overlay`.
    */
-  async takeoverVm(): Promise<void> {
-    if (this.vmTakeoverOpBusy) return;
+  private enqueueAgentOverlay(payload: VmAgentOverlayPayload): void {
+    if (!this.vmProc || this.shuttingDown) return;
+    if (payload.visible && this.vmHumanTakeover) return;
+    if (this.state !== 'running' && this.state !== 'paused' && !payload.clear) return;
+    this.pendingOverlayPayload = payload;
+    if (!this.overlaySyncInFlight) {
+      void this.flushAgentOverlayLoop();
+    }
+  }
+
+  private async flushAgentOverlayLoop(): Promise<void> {
+    if (this.overlaySyncInFlight) return;
+    this.overlaySyncInFlight = true;
+    try {
+      while (this.pendingOverlayPayload) {
+        const next = this.pendingOverlayPayload;
+        this.pendingOverlayPayload = null;
+        if (!this.vmProc || this.shuttingDown) break;
+        if (next.visible && this.vmHumanTakeover) continue;
+        try {
+          await this.sendVmRpc(
+            'vm.agent_overlay',
+            next as unknown as Record<string, unknown>,
+            2_000,
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          // Older batonpass-vmhost binaries without vm.agent_overlay fail gracefully
+          if (/unknown method|method not found|unsupported/i.test(msg)) {
+            this.pendingOverlayPayload = null;
+            break;
+          }
+          // Preserve a queued clear frame if a preceding visible frame failed transiently (#202 #2)
+          const queued = this.pendingOverlayPayload as VmAgentOverlayPayload | null;
+          if (!queued?.clear) {
+            this.pendingOverlayPayload = null;
+            break;
+          }
+        }
+      }
+    } finally {
+      this.overlaySyncInFlight = false;
+    }
+  }
+
+  /**
+   * Synchronously handles direct click/wheel takeover through the glass on `VZVirtualMachineView` (#199).
+   * Swift's `NonActivatingVmPanel` already enabled `isHumanControl` + cleared overlay + passed first input through;
+   * here we synchronously revoke Agent FloorArbiter lease, cancel all pending HOLDs, update Glass border to `○ YOU`,
+   * lock external host focus PID in SeatManager, and asynchronously ensure RW APFS baselines.
+   */
+  private handleDirectGlassHumanTakeover(_trigger: 'pointer' | 'wheel'): void {
     if (!this.vmProc || (this.state !== 'running' && this.state !== 'paused')) {
       return;
     }
-    this.vmTakeoverOpBusy = true;
-    try {
-      this.setVmHandoffNotice(null);
-      this.vmHumanTakeover = true;
-      // Synchronously revoke Agent observe/act lease & cancel all pending VM Commit Card HOLDs (#181)
+    const wasHuman = this.vmHumanTakeover;
+    this.setVmHandoffNotice(null);
+    this.vmHumanTakeover = true;
+    // Always bump epoch via beginHumanTakeover when transitioning from !wasHuman (e.g. interrupting in-flight handoffVm, #202 #1)
+    if (!wasHuman || this.agentController.getFloorSnapshot().state !== 'Human') {
       this.agentController.beginHumanTakeover();
-      this.emitStateUpdate();
-      await this.setVmHumanControlRpc(true);
+    } else {
+      this.enqueueAgentOverlay({ visible: false, clear: true, kind: 'clear' });
+    }
+    this.emitStateUpdate();
+    void this.ensureRwTakeoverBaselines();
+  }
 
-      // Ensure every active RW shared folder has an APFS baseline so handoff captures edits cleanly
+  private async ensureRwTakeoverBaselines(): Promise<void> {
+    if (this.rwBaselineInFlight) return;
+    this.rwBaselineInFlight = true;
+    try {
       const rwGrantsMissingBaseline = this.folderStore
         .list()
         .filter((g) => g.enabled && g.mode === 'rw' && !g.lastSnapshotId);
@@ -1563,10 +1634,33 @@ export class VmManager {
           );
         }
       }
-      if (createdBaseline) {
+      if (createdBaseline && !this.shuttingDown) {
         this.syncFolderRadar();
         this.emitStateUpdate();
       }
+    } finally {
+      this.rwBaselineInFlight = false;
+    }
+  }
+
+  /**
+   * Human takes over keyboard/mouse & system shortcut capture on the running/paused virtual macOS (#164).
+   * Automatically creates an APFS millisecond baseline snapshot for any enabled RW shared folder lacking one.
+   */
+  async takeoverVm(): Promise<void> {
+    if (this.vmTakeoverOpBusy) return;
+    if (!this.vmProc || (this.state !== 'running' && this.state !== 'paused')) {
+      return;
+    }
+    this.vmTakeoverOpBusy = true;
+    try {
+      this.setVmHandoffNotice(null);
+      this.vmHumanTakeover = true;
+      // Synchronously revoke Agent observe/act lease, cancel pending VM Commit Card HOLDs & clear overlay (#181/#199)
+      this.agentController.beginHumanTakeover();
+      this.emitStateUpdate();
+      await this.setVmHumanControlRpc(true);
+      await this.ensureRwTakeoverBaselines();
     } finally {
       this.vmTakeoverOpBusy = false;
     }
@@ -1585,9 +1679,11 @@ export class VmManager {
       return;
     }
     this.vmTakeoverOpBusy = true;
+    const handoffStartEpoch = this.agentController.getFloorSnapshot().epoch;
     try {
       this.vmHumanTakeover = false;
       await this.setVmHumanControlRpc(false);
+      if (this.vmHumanTakeover) return;
 
       if (this.state === 'paused') {
         await this.resumeVm({ skipFloorReconcile: true }).catch((err) => {
@@ -1597,22 +1693,30 @@ export class VmManager {
           );
         });
       }
+      if (this.vmHumanTakeover) return;
 
       this.syncFolderRadar();
       this.folderRadar.refreshNow();
       const changed = this.folderRadar.getTotalChangedCount();
       await this.syncHudInfoToRunningVm();
+      if (this.vmHumanTakeover) return;
 
-      // Transition FloorArbiter Human/Paused -> Reconciling and capture VmHumanDelta (#181)
-      const floorStateBefore = this.agentController.getFloorSnapshot().state;
-      if (floorStateBefore === 'Human' || floorStateBefore === 'Paused') {
-        await this.agentController.completeHumanHandoff().catch((err) => {
+      // Transition FloorArbiter Human/Paused -> Reconciling and capture VmHumanDelta (#181/#202 #1)
+      const floorBefore = this.agentController.getFloorSnapshot();
+      if (floorBefore.epoch !== handoffStartEpoch) return;
+      let handoffCommitted = true;
+      if (floorBefore.state === 'Human' || floorBefore.state === 'Paused') {
+        try {
+          await this.agentController.completeHumanHandoff();
+        } catch (err) {
+          handoffCommitted = false;
           console.error(
             '[batonpass:vm] completeHumanHandoff failed:',
             err instanceof Error ? err.message : err,
           );
-        });
+        }
       }
+      if (this.vmHumanTakeover || !handoffCommitted) return;
 
       this.setVmHandoffNotice(
         changed > 0

@@ -15,7 +15,7 @@ BatonPass 为外部 AI Agent（通过标准 MCP 协议）提供一组轻量级�
   - **Open-Web（默认）**：任意公网 HTTP(S) 站点开箱即用；独立 `utilityProcess` L4 代理（强制公网 DNS 443/80，拦截所有 IP 字面量、私网/回环、云元数据、`198.18/15`、本地代理端口与 `deniedHosts`）+ L7 跨站写/WebSocket/高熵 GET 外泄拦截 + **Stage A 通用点击前审批**（覆盖 `click`/`click_selector`/`drag`/`press_key` 与反 TOCTOU 复探针）+ 站点包精细 HOLD（GitHub / Notion / Figma）。
   - **Strict Airlock（严格白名单）**：仅放行白名单站点及经人类在顶部可信栏显式授权的会话域名，可通过菜单栏一键切换并安全重启。
 - **底部 Dock + 顶部菜单栏双入口 & 零配置 MCP 自动发现**：打包为热联版 `/Applications/BatonPass.app`（底部 Dock 图标与顶部菜单栏并存，点 Dock 图标即可唤回玻璃窗，待审批时菜单栏显示 `⛨` 角标）；暴露标准 **15 工具** MCP stdio 桥接（10 个 Web 座席工具 + 5 个隔离 macOS 座席 `vm.*` 工具），自动发现 `~/.batonpass/live.json`（`0600` + 非 symlink/属主/UDS 校验），重启 App 后外部 Agent 无需重连。
-- **隔离虚拟 macOS 座席 + 外部 MCP 接管操控 + 热控共享文件夹 + 原生 APFS 时光机**：基于 Apple 原生 `Virtualization.framework`（零第三方虚拟机软件、本机自动编译 ad-hoc 签名），提供**面向任意 Apple Silicon Mac 的一键自动检测与部署**（自动适配本机芯片/macOS 版本/CPU/内存/本机或外置 APFS 盘，自动断点续传官方匹配 IPSW 并在安装后删除临时镜像）；内置原生 **`AF_VSOCK`（端口 `52910`，零 SSH/零网卡暴露）+ 独立 Swift Guest Agent**（通过只读 VirtioFS `BatonPass Tools` 一键双击安装），让外部 MCP Agent 也能安全截屏、读脱敏 AX 树、操控键鼠、打开应用与执行命令（受 5 态 `FloorArbiter` 隐私致盲 + 高危命令可信 Commit Card 审批卡管控）；支持运行中**零重启热增删共享文件夹与切换只读/可读写**、无损扩容与 UEFI GPT 恢复分区尾迁、以及原生 POSIX `clonefile(2)` 毫秒级快照与交接摘要。
+- **隔离虚拟 macOS 座席 + 可视化 GUI Agent / CUA 协作 + 穿玻璃直接接管 + 原生 APFS 时光机**：基于 Apple 原生 `Virtualization.framework`（零第三方虚拟机软件、本机自动编译 ad-hoc 签名），提供**面向任意 Apple Silicon Mac 的一键自动检测与部署**（自动适配本机芯片/macOS 版本/CPU/内存/本机或外置 APFS 盘，自动断点续传官方匹配 IPSW 并在安装后删除临时镜像）；内置原生 **`AF_VSOCK`（端口 `52910`，零 SSH/零网卡暴露）+ 独立 Swift Guest Agent**（通过只读 VirtioFS `BatonPass Tools` 一键双击安装），让外部 MCP Agent 与 CUA / GUI Agent（OpenAI CUA / Anthropic Computer Use / UI-TARS / Qwen-VL 等）都能安全截屏、读脱敏 AX 树、平滑操控键鼠、打开应用与执行命令（受 5 态 `FloorArbiter` 隐私致盲 + 高危命令可信 Commit Card 审批卡管控）；**宿主机 60fps 鼠标穿透视觉叠加层**实时绘制青色 Agent 光标、缓动拖尾、点击波纹、拖拽虚线与左下角轨迹胶囊（不进入 Guest `ScreenCaptureKit` 截屏，零视觉模型污染），**直接点击或滚动虚拟 macOS 画面即可首击零丢失同步抢权接管**；支持运行中**零重启热增删共享文件夹与切换只读/可读写**、无损扩容与 UEFI GPT 恢复分区尾迁、以及原生 POSIX `clonefile(2)` 毫秒级快照与交接摘要。
 
 ---
 
@@ -41,7 +41,8 @@ External MCP Client (Claude / Cursor / Codex / CLI)
 | `packages/protocol` | MCP 工具契约、Zod schema、状态机与审批事务类型（`@batonpass/protocol`） |
 | `packages/policy` | L7 策略引擎（Open-Web / Strict）、GitHub/Notion/Figma 站点包与 Stage A 点击前风险分类器（`@batonpass/policy`） |
 | `packages/core` | `FloorArbiter`、`ApprovalManager`、表单增量 Diff、独立进程 `L4GateServer`、文件夹沙箱与 APFS 时光机、硬件自适应规划器、`live.json` 与 MCP stdio 桥接（`@batonpass/core`） |
-| `packages/macos-vm` | 原生 Swift Apple `Virtualization.framework` 隔离 macOS 宿主（`batonpass-vmhost`）、原生 C POSIX `clonefile(2)` 助手（`batonpass-clone`）与一键自动部署 CLI（`@batonpass/macos-vm`） |
+| `packages/macos-vm` | 原生 Swift Apple `Virtualization.framework` 隔离 macOS 宿主（`batonpass-vmhost` + 宿主机透明 Agent 视觉叠加层 + 穿玻璃接管）、独立 `AF_VSOCK` Guest Agent（`batonpass-guest-agent`）、原生 C POSIX `clonefile(2)` 助手（`batonpass-clone`）与一键自动部署 CLI（`@batonpass/macos-vm`） |
+| `sdk/python` | 零外部依赖 Python CUA / GUI Agent SDK（`batonpass_cua.py`，自动对接 `~/.batonpass/live.json`、原生处理人类接管等待与 `HumanDelta` 交还续跑）及可视化演示脚本（`examples/demo_visual_cua.py`） |
 | `apps/batonpass` | Electron 宿主壳、玻璃窗 / 审批膜 / 可信审批卡 / Mini-HUD 浮窗 / 隔离 macOS 与文件夹控制台、macOS 菜单栏 Tray、图标生成与热联 `.app` 安装脚本（`@batonpass/app`） |
 | `bench/m0` | M0 架构选型与 Electron 壳层/气闸微基准测试及基线结果 |
 | `docs/engineering` | 工程总方案、Phase 1 评审、M0 实测报告与各模块调研文档 |
@@ -113,6 +114,15 @@ npm run mcp:call -- seat.open '{"url":"https://github.com/trending","title":"Git
 ```
 
 桥接启动后即可立即响应 MCP `initialize` 与 `tools/list`（即便 `BatonPass.app` 尚未打开）；实际调用工具时若宿主未运行，会返回清晰的启动指引提示。
+
+### Python CUA / GUI Agent 直连 SDK（零依赖）
+
+如果你要接入 OpenAI CUA、Anthropic Computer Use、UI-TARS、Qwen-VL 或自研视觉 Agent，直接引入标准库零依赖的 [sdk/python/batonpass_cua.py](sdk/python/batonpass_cua.py) 即可同时享受「实时青色轨迹叠加层 + 穿玻璃一键人类接管 + 交还增量续跑」闭环（完整模板见 [sdk/python/README.md](sdk/python/README.md)）：
+
+```bash
+# 运行可视化 CUA 巡游演示（支持 --interactive-tour 随时点击虚拟屏幕接管并观察自动交还续跑）
+python3 sdk/python/examples/demo_visual_cua.py --interactive-tour
+```
 
 ---
 

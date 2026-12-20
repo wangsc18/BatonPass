@@ -379,6 +379,13 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
         "action": "expand_from_mini",
       ])
 
+    case .humanTakeoverInput(let trigger):
+      JsonEmitter.shared.emit([
+        "event": "ui_action",
+        "action": "human_takeover_input",
+        "trigger": trigger,
+      ])
+
     case .togglePause:
       vmQueue.async { [weak self] in
         guard let self = self,
@@ -394,6 +401,7 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
           vm.pause { result in
             self.pauseToggleInFlight = false
             if case .success = result {
+              self.panel?.clearAgentOverlayAsync()
               self.setState("paused")
               self.emitStateEvent(message: "paused")
             } else if case .failure(let err) = result {
@@ -452,6 +460,7 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
   func guestDidStop(_ virtualMachine: VZVirtualMachine) {
     isHumanControl = false
     panel?.resetHumanControlAsync()
+    panel?.clearAgentOverlayAsync()
     setState("stopped")
     emitStateEvent(message: "guest_stopped")
     finishAndExit(code: 0)
@@ -460,6 +469,7 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
   func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
     isHumanControl = false
     panel?.resetHumanControlAsync()
+    panel?.clearAgentOverlayAsync()
     setState("error")
     JsonEmitter.shared.emit([
       "event": "error",
@@ -535,6 +545,7 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
           self.pauseToggleInFlight = false
           switch result {
           case .success:
+            self.panel?.clearAgentOverlayAsync()
             self.setState("paused")
             self.emitStateEvent(message: "paused")
             done(.success(["ok": true, "state": "paused"]))
@@ -749,6 +760,45 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
       vmQueue.sync { self.isHumanControl = effective }
       return .success(["ok": true, "humanControl": effective])
 
+    case "vm.agent_overlay":
+      let update: AgentOverlayUpdate
+      switch AgentOverlayUpdate.parse(from: params) {
+      case .valid(let parsed):
+        update = parsed
+      case .invalid(let errMsg):
+        return .failure(code: -32602, message: errMsg)
+      }
+      guard let panelCtrl = panel else {
+        return .failure(code: -32001, message: "VM panel not initialized")
+      }
+      if update.clear || !update.visible {
+        _ = panelCtrl.applyAgentOverlay(update)
+        return .success(["ok": true, "displayed": false, "cleared": true])
+      }
+      let gate: (allowed: Bool, reason: String?) = vmQueue.sync {
+        if self.shuttingDown || self.suspendInFlight {
+          return (false, "vm_transitioning")
+        }
+        if self.currentState != "running" {
+          return (false, "vm_not_running")
+        }
+        if self.isHumanControl {
+          return (false, "human_control_active")
+        }
+        return (true, nil)
+      }
+      guard gate.allowed else {
+        _ = panelCtrl.applyAgentOverlay(AgentOverlayUpdate.clearUpdate)
+        return .success([
+          "ok": true,
+          "displayed": false,
+          "suppressed": true,
+          "reason": gate.reason ?? "suppressed",
+        ])
+      }
+      let displayed = panelCtrl.applyAgentOverlay(update)
+      return .success(["ok": true, "displayed": displayed])
+
     case "vm.guest_rpc":
       guard let guestMethod = params["method"] as? String, !guestMethod.isEmpty else {
         return .failure(code: -32602, message: "vm.guest_rpc requires string params.method")
@@ -858,6 +908,7 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
       self.suspendInFlight = true
       self.isHumanControl = false
       self.panel?.resetHumanControlAsync()
+      self.panel?.clearAgentOverlayAsync()
       self.setState("suspending")
       self.emitStateEvent(message: "saving_state")
 
@@ -935,6 +986,7 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
     return performAsyncVmOp { vm, done in
       self.isHumanControl = false
       self.panel?.resetHumanControlAsync()
+      self.panel?.clearAgentOverlayAsync()
       if force {
         guard vm.canStop else {
           self.setState("stopped")

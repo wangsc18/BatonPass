@@ -1,0 +1,751 @@
+"""Unit tests for the zero-dependency BatonPass Python CUA SDK (`batonpass_cua.py`).
+
+Uses strictly `tempfile.TemporaryDirectory()` (never touches `~/.batonpass` or VM bundles).
+"""
+
+from __future__ import annotations
+
+import base64
+import errno
+import json
+import os
+from pathlib import Path
+import socket
+import stat
+import sys
+import tempfile
+import threading
+import unittest
+
+SDK_ROOT = Path(__file__).resolve().parent
+if str(SDK_ROOT) not in sys.path:
+    sys.path.insert(0, str(SDK_ROOT))
+
+from batonpass_cua import (  # noqa: E402
+    ApprovalDeniedError,
+    BatonPassCuaClient,
+    BatonPassError,
+    ExecResult,
+    GuestPermissionError,
+    HostUnavailableError,
+    HumanDelta,
+    HumanTakeoverError,
+    LiveHostEndpoint,
+    LiveStateSecurityError,
+    MAX_LIVE_STATE_BYTES,
+    Screenshot,
+    _exchange_over_socket,
+    read_verified_live_state,
+)
+
+
+def _create_temp_uds_socket(sock_path: Path, mode: int = 0o600) -> socket.socket | None:
+    """Creates a real bound AF_UNIX socket if permitted in this environment, else returns None."""
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        srv.bind(str(sock_path))
+        os.chmod(sock_path, mode)
+        srv.listen(4)
+        return srv
+    except OSError:
+        srv.close()
+        return None
+
+
+class TestLiveStateSecurity(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="bp-py-sec-")
+        self.base = Path(self._tmp.name)
+        self.state_dir = self.base / "state"
+        self.state_dir.mkdir(mode=0o700)
+        os.chmod(self.state_dir, 0o700)
+        self.state_file = self.state_dir / "live.json"
+        self.sock_path = self.state_dir / "ipc.sock"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _write_state(self, payload: dict, mode: int = 0o600) -> None:
+        self.state_file.write_text(json.dumps(payload), encoding="utf-8")
+        os.chmod(self.state_file, mode)
+
+    def test_missing_state_raises_host_unavailable(self) -> None:
+        with self.assertRaises(HostUnavailableError) as ctx:
+            read_verified_live_state(self.state_dir / "missing.json")
+        self.assertEqual(ctx.exception.code, "HOST_UNAVAILABLE")
+        self.assertIn("BatonPass.app", str(ctx.exception))
+
+    def test_rejects_broad_dir_and_symlink_dir(self) -> None:
+        self._write_state({"pid": 123, "socketPath": str(self.sock_path), "token": "secret-tok"})
+        os.chmod(self.state_dir, 0o755)
+        with self.assertRaises(LiveStateSecurityError):
+            read_verified_live_state(self.state_file, verify_socket=False)
+
+        os.chmod(self.state_dir, 0o700)
+        sym_dir = self.base / "sym-dir"
+        os.symlink(self.state_dir, sym_dir)
+        # Symlink parent directory MUST be rejected via lexical abspath + lstat (not resolved away!)
+        with self.assertRaises(LiveStateSecurityError):
+            read_verified_live_state(sym_dir / "live.json", verify_socket=False)
+
+        sym_file = self.state_dir / "sym-live.json"
+        os.symlink(self.state_file, sym_file)
+        with self.assertRaises(LiveStateSecurityError):
+            read_verified_live_state(sym_file, verify_socket=False)
+
+    def test_rejects_broad_file_0644_oversized_and_bad_schema(self) -> None:
+        secret = "tok-super-secret-value-999"
+        self._write_state({"pid": 123, "socketPath": str(self.sock_path), "token": secret}, mode=0o644)
+        with self.assertRaises(LiveStateSecurityError) as ctx:
+            read_verified_live_state(self.state_file, verify_socket=False)
+        self.assertIn("0644", str(ctx.exception))
+        self.assertNotIn(secret, str(ctx.exception))
+
+        # Oversized > 64 KiB
+        self.state_file.write_text(" " * (MAX_LIVE_STATE_BYTES + 16), encoding="utf-8")
+        os.chmod(self.state_file, 0o600)
+        with self.assertRaises(LiveStateSecurityError):
+            read_verified_live_state(self.state_file, verify_socket=False)
+
+        # Invalid schema: relative socketPath, non-positive pid, empty token
+        for bad in [
+            {"pid": 0, "socketPath": str(self.sock_path), "token": "abc"},
+            {"pid": True, "socketPath": str(self.sock_path), "token": "abc"},
+            {"pid": 42, "socketPath": "relative.sock", "token": "abc"},
+            {"pid": 42, "socketPath": str(self.sock_path), "token": "   "},
+        ]:
+            self._write_state(bad, mode=0o600)
+            with self.assertRaises(LiveStateSecurityError):
+                read_verified_live_state(self.state_file, verify_socket=False)
+
+    def test_socket_verification_and_valid_live_state(self) -> None:
+        secret = "tok-real-secret-42"
+        self._write_state(
+            {
+                "pid": os.getpid(),
+                "socketPath": str(self.sock_path),
+                "token": secret,
+                "principalId": "agent-local",
+                "policyMode": "open-web",
+            },
+            mode=0o600,
+        )
+
+        # Regular file at socketPath MUST be rejected
+        self.sock_path.write_text("not a socket", encoding="utf-8")
+        os.chmod(self.sock_path, 0o600)
+        with self.assertRaises(LiveStateSecurityError):
+            read_verified_live_state(self.state_file, verify_socket=True)
+        self.sock_path.unlink()
+
+        # Symlink at socketPath MUST be rejected
+        target_file = self.state_dir / "dummy"
+        target_file.write_text("x", encoding="utf-8")
+        os.symlink(target_file, self.sock_path)
+        with self.assertRaises(LiveStateSecurityError):
+            read_verified_live_state(self.state_file, verify_socket=True)
+        self.sock_path.unlink()
+
+        # Real AF_UNIX socket: 0o666 rejected, 0o600 accepted and token redacted in repr()
+        srv = _create_temp_uds_socket(self.sock_path, mode=0o666)
+        if srv is not None:
+            try:
+                with self.assertRaises(LiveStateSecurityError):
+                    read_verified_live_state(self.state_file, verify_socket=True)
+
+                os.chmod(self.sock_path, 0o600)
+                ep = read_verified_live_state(self.state_file, verify_socket=True)
+                self.assertEqual(ep.pid, os.getpid())
+                self.assertEqual(ep.socket_path, str(self.sock_path))
+                self.assertEqual(ep.token, secret)
+                self.assertEqual(ep.principal_id, "agent-local")
+                self.assertNotIn(secret, repr(ep))
+                self.assertIn("[REDACTED]", repr(ep))
+            finally:
+                srv.close()
+
+
+class TestCuaClientProtocolAndCollaboration(unittest.TestCase):
+    def test_full_human_takeover_wait_ack_delta_and_resume_cycle(self) -> None:
+        calls: list[tuple[str, dict, float]] = []
+        status_polls = 0
+        floor_state = "Agent"
+        epoch = 2
+        acked_version = 0
+        secret_token = "bearer-secret-never-leak-777"
+
+        def mock_transport(ep: LiveHostEndpoint, payload: dict, timeout: float) -> dict:
+            nonlocal status_polls, floor_state, epoch, acked_version
+            self.assertEqual(payload["jsonrpc"], "2.0")
+            self.assertEqual(payload["token"], secret_token)
+            method = payload["method"]
+            params = payload.get("params") or {}
+            calls.append((method, params, timeout))
+
+            if method == "vm.status":
+                status_polls += 1
+                # Simulate: poll 1 -> Human (blinded), poll 2 -> Reconciling with deltaVersion=1
+                if floor_state == "Human" and status_polls >= 2:
+                    floor_state = "Reconciling"
+                    epoch = 3
+                pending_delta = (
+                    {
+                        "deltaVersion": 1,
+                        "seatId": "vm_macos",
+                        "seatInstanceId": "vm-inst-1",
+                        "epoch": epoch,
+                        "capturedAt": 1700000000000,
+                        "summary": "前景应用 Terminal → Safari；共享目录改动 2 处",
+                        "beforeActiveApp": "Terminal",
+                        "afterActiveApp": "Safari",
+                        "changedApps": ["+Safari"],
+                        "changedWindows": ["Safari: Docs"],
+                        "folderChanges": [
+                            {
+                                "mountName": "repo",
+                                "guestPath": "/Volumes/My Shared Files/repo",
+                                "changedCount": 2,
+                                "added": 1,
+                                "modified": 1,
+                                "deleted": 0,
+                                "skippedGit": True,
+                                "updatedAt": 1700000000000,
+                            }
+                        ],
+                        "totalFolderChangedCount": 2,
+                    }
+                    if floor_state == "Reconciling"
+                    else None
+                )
+                return {
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "state": "running",
+                        "guestConnected": True,
+                        "guestPermissions": {"accessibility": True, "screenRecording": True},
+                        "sharedFolders": [
+                            {"mountName": "repo", "guestPath": "/Volumes/My Shared Files/repo", "mode": "rw"}
+                        ],
+                        "floor": {
+                            "seatId": "vm_macos",
+                            "seatInstanceId": "vm-inst-1",
+                            "epoch": epoch,
+                            "globalFocusSeq": 2,
+                            "docGen": 1,
+                            "owner": "HUMAN" if floor_state == "Human" else "AGENT",
+                            "state": floor_state,
+                            "pendingDeltaVersion": 1 if floor_state == "Reconciling" else None,
+                            "ackedDeltaVersion": acked_version,
+                            "canAgentObserve": floor_state in ("Agent", "Reconciling"),
+                            "canAgentAct": floor_state == "Agent",
+                            "updatedAt": 1700000000000,
+                        },
+                        "pendingDelta": pending_delta,
+                    },
+                }
+
+            if method == "vm.act":
+                if floor_state != "Agent":
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": payload["id"],
+                        "result": {
+                            "ok": False,
+                            "seatId": "vm_macos",
+                            "seatInstanceId": "vm-inst-1",
+                            "epoch": epoch,
+                            "idempotencyKey": params["idempotencyKey"],
+                            "code": "FLOOR_PREEMPTED",
+                            "message": "Human holds control of vm_macos",
+                            "snapshot": {"state": floor_state, "epoch": epoch, "seatInstanceId": "vm-inst-1"},
+                        },
+                    }
+                if params["epoch"] != epoch:
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": payload["id"],
+                        "result": {
+                            "ok": False,
+                            "seatId": "vm_macos",
+                            "seatInstanceId": "vm-inst-1",
+                            "epoch": epoch,
+                            "idempotencyKey": params["idempotencyKey"],
+                            "code": "STALE_EPOCH",
+                            "message": "Epoch mismatch",
+                            "snapshot": {"state": floor_state, "epoch": epoch, "seatInstanceId": "vm-inst-1"},
+                        },
+                    }
+                return {
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "ok": True,
+                        "seatId": "vm_macos",
+                        "seatInstanceId": "vm-inst-1",
+                        "epoch": epoch,
+                        "idempotencyKey": params["idempotencyKey"],
+                        "snapshot": {"state": "Agent", "epoch": epoch, "seatInstanceId": "vm-inst-1"},
+                    },
+                }
+
+            if method == "vm.floor.ack_delta":
+                self.assertEqual(params["deltaVersion"], 1)
+                floor_state = "Agent"
+                acked_version = 1
+                return {
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "ok": True,
+                        "floor": {
+                            "seatId": "vm_macos",
+                            "seatInstanceId": "vm-inst-1",
+                            "epoch": epoch,
+                            "state": "Agent",
+                            "pendingDeltaVersion": None,
+                            "ackedDeltaVersion": 1,
+                            "canAgentObserve": True,
+                            "canAgentAct": True,
+                        },
+                    },
+                }
+
+            raise AssertionError(f"Unexpected RPC method: {method}")
+
+        client = BatonPassCuaClient(
+            socket_path="/tmp/mock.sock",
+            token=secret_token,
+            transport=mock_transport,
+        )
+        self.assertNotIn(secret_token, repr(client))
+
+        # Initial click auto-syncs epoch=2 and succeeds
+        res1 = client.click(500, 300)
+        self.assertTrue(res1["ok"])
+        self.assertEqual(client.cached_epoch, 2)
+
+        # Human clicks through the glass -> floor switches to Human -> next click raises HumanTakeoverError
+        floor_state = "Human"
+        status_polls = 0
+        with self.assertRaises(HumanTakeoverError) as ctx:
+            client.click(600, 400)
+        self.assertEqual(ctx.exception.code, "FLOOR_PREEMPTED")
+        self.assertEqual(ctx.exception.floor_state, "Human")
+
+        # wait_until_ready polls through Human -> Reconciling -> auto-calls vm.floor.ack_delta -> returns HumanDelta!
+        delta = client.wait_until_ready(poll_interval=0.05, timeout=2.0, auto_ack_delta=True)
+        self.assertIsInstance(delta, HumanDelta)
+        assert delta is not None
+        self.assertEqual(delta.delta_version, 1)
+        self.assertEqual(delta.epoch, 3)
+        self.assertEqual(delta.after_active_app, "Safari")
+        self.assertEqual(delta.total_folder_changed_count, 2)
+        self.assertEqual(client.cached_epoch, 3)
+
+        # Next click automatically uses updated epoch=3 and succeeds!
+        res2 = client.click(720, 420)
+        self.assertTrue(res2["ok"])
+        act_calls = [p for m, p, _ in calls if m == "vm.act"]
+        self.assertEqual(act_calls[-1]["epoch"], 3)
+
+    def test_all_9_act_actions_screenshot_save_and_exec_decisions(self) -> None:
+        recorded: list[tuple[str, dict, float]] = []
+        fake_jpeg = b"\xff\xd8\xff\xe0fake-jpeg-bytes"
+
+        def mock_transport(_ep: LiveHostEndpoint, payload: dict, timeout: float) -> dict:
+            method = payload["method"]
+            params = payload.get("params") or {}
+            recorded.append((method, params, timeout))
+
+            if method == "vm.status":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "state": "running",
+                        "guestConnected": True,
+                        "guestPermissions": {"accessibility": True, "screenRecording": True},
+                        "sharedFolders": [],
+                        "floor": {"seatId": "vm_macos", "seatInstanceId": "inst-9", "epoch": 5, "state": "Agent"},
+                    },
+                }
+            if method == "vm.observe":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "seatId": "vm_macos",
+                        "seatInstanceId": "inst-9",
+                        "epoch": 5,
+                        "state": "Agent",
+                        "screenshot": {
+                            "mimeType": "image/jpeg",
+                            "base64": base64.b64encode(fake_jpeg).decode("ascii"),
+                            "displayWidth": 1440,
+                            "displayHeight": 900,
+                            "imageWidth": 1280,
+                            "imageHeight": 800,
+                            "scale": 2.0,
+                        },
+                    },
+                }
+            if method == "vm.act":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "ok": True,
+                        "seatId": "vm_macos",
+                        "seatInstanceId": "inst-9",
+                        "epoch": 5,
+                        "idempotencyKey": params["idempotencyKey"],
+                    },
+                }
+            if method == "vm.exec":
+                cmd = params["command"]
+                if "rm -rf /" in cmd:
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": payload["id"],
+                        "result": {
+                            "ok": False,
+                            "seatId": "vm_macos",
+                            "epoch": 5,
+                            "idempotencyKey": params["idempotencyKey"],
+                            "decision": "DENY",
+                            "risk": {"decision": "DENY", "ruleId": "vm-deny-catastrophic-wipe", "riskLevel": "critical", "reason": "denied"},
+                            "code": "COMMAND_DENIED",
+                            "message": "Command denied by policy",
+                        },
+                    }
+                if "sudo" in cmd:
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": payload["id"],
+                        "result": {
+                            "ok": False,
+                            "seatId": "vm_macos",
+                            "epoch": 5,
+                            "idempotencyKey": params["idempotencyKey"],
+                            "decision": "HOLD",
+                            "approvalTxId": "tx-hold-99",
+                            "code": "APPROVAL_REJECTED",
+                            "message": "Human rejected on Commit Card",
+                        },
+                    }
+                return {
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "ok": True,
+                        "seatId": "vm_macos",
+                        "epoch": 5,
+                        "idempotencyKey": params["idempotencyKey"],
+                        "decision": "ALLOW",
+                        "exitCode": 0,
+                        "stdout": "hello-vm\n",
+                        "stderr": "",
+                        "stdoutTruncated": False,
+                        "stderrTruncated": False,
+                        "timedOut": False,
+                        "durationMs": 14,
+                    },
+                }
+            raise AssertionError(f"Unexpected method {method}")
+
+        client = BatonPassCuaClient(socket_path="/tmp/mock.sock", token="tok-1", transport=mock_transport)
+
+        # Screenshot + save + symlink protection
+        with tempfile.TemporaryDirectory(prefix="bp-py-shot-") as tmpdir:
+            out_file = Path(tmpdir) / "shot.jpg"
+            shot = client.screenshot(max_width=1280, save_path=out_file)
+            self.assertIsInstance(shot, Screenshot)
+            self.assertEqual(shot.display_width, 1440)
+            self.assertEqual(shot.display_height, 900)
+            self.assertEqual(out_file.read_bytes(), fake_jpeg)
+
+            sym_out = Path(tmpdir) / "sym.jpg"
+            os.symlink(out_file, sym_out)
+            with self.assertRaises(LiveStateSecurityError):
+                shot.save(sym_out)
+
+        # All 9 vm.act helpers
+        client.click(10, 20, button="right")
+        client.double_click(30, 40)
+        client.move(50, 60)
+        client.drag(10, 10, 200, 200, duration_ms=300)
+        client.scroll(100, 100, delta_x=0, delta_y=-120)
+        client.type_text("hello")
+        client.hotkey(" ", modifiers=("command",))
+        client.open_app("Calculator")
+        client.wait(250)
+
+        act_kinds = [p["action"]["kind"] for m, p, _ in recorded if m == "vm.act"]
+        self.assertEqual(
+            act_kinds,
+            ["click", "double_click", "move", "drag", "scroll", "type", "hotkey", "open_app", "wait"],
+        )
+
+        # exec_command: ALLOW, DENY, HOLD rejected + generous IPC timeout >= 300s
+        ok_exec = client.exec_command("echo hello-vm", cwd="/tmp", timeout_ms=10_000)
+        self.assertIsInstance(ok_exec, ExecResult)
+        self.assertEqual(ok_exec.exit_code, 0)
+        self.assertEqual(ok_exec.stdout, "hello-vm\n")
+        exec_timeouts = [t for m, _, t in recorded if m == "vm.exec"]
+        self.assertGreaterEqual(exec_timeouts[-1], 300.0)
+
+        with self.assertRaises(ApprovalDeniedError) as deny_ctx:
+            client.exec_command("rm -rf /")
+        self.assertEqual(deny_ctx.exception.code, "COMMAND_DENIED")
+        self.assertEqual(deny_ctx.exception.decision, "DENY")
+
+        with self.assertRaises(ApprovalDeniedError) as rej_ctx:
+            client.exec_command("sudo ls")
+        self.assertEqual(rej_ctx.exception.code, "APPROVAL_REJECTED")
+        self.assertEqual(rej_ctx.exception.approval_tx_id, "tx-hold-99")
+
+    def test_auto_reconnect_across_host_restart_and_token_redaction(self) -> None:
+        secret_v1 = "secret-token-host-v1"
+        secret_v2 = "secret-token-host-v2"
+        gen = [1]
+
+        def resolve_ep() -> LiveHostEndpoint:
+            if gen[0] == 1:
+                return LiveHostEndpoint(pid=1001, socket_path="/tmp/host-v1.sock", token=secret_v1)
+            return LiveHostEndpoint(pid=1002, socket_path="/tmp/host-v2.sock", token=secret_v2)
+
+        def flaky_transport(ep: LiveHostEndpoint, payload: dict, _timeout: float) -> dict:
+            if ep.token == secret_v1:
+                # Simulate host v1 just restarted as v2 with rotated token
+                gen[0] = 2
+                return {
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "error": {
+                        "code": -32001,
+                        "message": f"Unauthorized token {secret_v1}",
+                        "data": {"errorCode": "UNAUTHORIZED"},
+                    },
+                }
+            if payload["method"] == "vm.observe":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "error": {
+                        "code": -32010,
+                        "message": f"SCREEN_RECORDING_DENIED leaked={secret_v2}",
+                        "data": {"errorCode": "SCREEN_RECORDING_DENIED"},
+                    },
+                }
+            return {
+                "jsonrpc": "2.0",
+                "id": payload["id"],
+                "result": {"seats": [{"seatId": "seat-1", "floor": {"epoch": 1, "seatInstanceId": "w1", "docGen": 1}}]},
+            }
+
+        client = BatonPassCuaClient(endpoint_resolver=resolve_ep, transport=flaky_transport)
+        # First call hits v1 UNAUTHORIZED -> re-resolves v2 -> transparently succeeds!
+        seats = client.web_list()
+        self.assertEqual(len(seats), 1)
+        self.assertEqual(seats[0]["seatId"], "seat-1")
+
+        # Error from v2 MUST redact secret_v2 AND map SCREEN_RECORDING_DENIED -> GuestPermissionError
+        with self.assertRaises(GuestPermissionError) as ctx:
+            client.observe(want=("screenshot",))
+        self.assertNotIn(secret_v2, str(ctx.exception))
+        self.assertIn("[REDACTED]", str(ctx.exception))
+
+    def test_real_uds_jsonrpc_loopback_when_permitted(self) -> None:
+        """Tests the actual AF_UNIX JSON-RPC wire path end-to-end when OS sandbox permits UDS connect."""
+        with tempfile.TemporaryDirectory(prefix="bp-py-uds-") as tmpdir:
+            state_dir = Path(tmpdir) / "s"
+            state_dir.mkdir(mode=0o700)
+            os.chmod(state_dir, 0o700)
+            sock_path = state_dir / "ipc.sock"
+            state_file = state_dir / "live.json"
+            token = "uds-wire-token-secret-123"
+
+            srv = _create_temp_uds_socket(sock_path, mode=0o600)
+            if srv is None:
+                self.skipTest("AF_UNIX bind not permitted in current environment")
+
+            state_file.write_text(
+                json.dumps({"pid": os.getpid(), "socketPath": str(sock_path), "token": token}),
+                encoding="utf-8",
+            )
+            os.chmod(state_file, 0o600)
+
+            server_err: list[Exception] = []
+
+            def serve_once() -> None:
+                try:
+                    srv.settimeout(3.0)
+                    conn, _ = srv.accept()
+                    with conn:
+                        raw = conn.recv(65536).decode("utf-8").strip()
+                        req = json.loads(raw)
+                        assert req["token"] == token
+                        resp = {
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "result": {
+                                "state": "running",
+                                "guestConnected": True,
+                                "guestPermissions": {"accessibility": True, "screenRecording": True},
+                                "sharedFolders": [],
+                                "floor": {"seatId": "vm_macos", "seatInstanceId": "uds-1", "epoch": 7, "state": "Agent"},
+                            },
+                        }
+                        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                except Exception as exc:
+                    server_err.append(exc)
+                finally:
+                    srv.close()
+
+            t = threading.Thread(target=serve_once, daemon=True)
+            t.start()
+
+            client = BatonPassCuaClient(state_path=state_file)
+            try:
+                st = client.status()
+            except HostUnavailableError as exc:
+                # Inside Standard Sandbox Mode on macOS, AF_UNIX connect() returns EPERM;
+                # skip gracefully while keeping full security & protocol coverage above!
+                if "Operation not permitted" in str(exc) or "EPERM" in str(exc):
+                    srv.close()
+                    self.skipTest("AF_UNIX connect blocked by macOS sandbox (EPERM)")
+                raise
+            finally:
+                t.join(timeout=2.0)
+
+            self.assertEqual(server_err, [])
+            self.assertEqual(st["state"], "running")
+            self.assertEqual(client.cached_epoch, 7)
+
+    def test_af_unix_socketpair_wire_framing_chunking_timeout_and_web_helpers(self) -> None:
+        """Exercises real AF_UNIX socketpair wire framing (sandbox-safe) + Web seat & outbox helpers."""
+        secret = "socketpair-secret-tok-555"
+
+        # 1. Chunked newline-delimited AF_UNIX JSON-RPC response via socketpair
+        c_sock, s_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            def responder() -> None:
+                try:
+                    raw = s_sock.recv(65536).decode("utf-8").strip()
+                    req = json.loads(raw)
+                    assert req["token"] == secret
+                    body = json.dumps(
+                        {"jsonrpc": "2.0", "id": req["id"], "result": {"ok": True, "echo": req["method"]}}
+                    ) + "\n"
+                    # Deliver in fragmented chunks to verify framing reassembly
+                    mid = len(body) // 2
+                    s_sock.sendall(body[:mid].encode("utf-8"))
+                    s_sock.sendall(body[mid:].encode("utf-8"))
+                finally:
+                    s_sock.close()
+
+            t = threading.Thread(target=responder, daemon=True)
+            t.start()
+            resp = _exchange_over_socket(
+                c_sock,
+                {"jsonrpc": "2.0", "id": 11, "token": secret, "method": "vm.status", "params": {}},
+                secret,
+                2.0,
+            )
+            t.join(timeout=2.0)
+            self.assertEqual(resp["id"], 11)
+            self.assertEqual(resp["result"], {"ok": True, "echo": "vm.status"})
+        finally:
+            c_sock.close()
+
+        # 2. Timeout path raises HostUnavailableError(code='IPC_TIMEOUT') without leaking token
+        c_sock2, s_sock2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            with self.assertRaises(HostUnavailableError) as t_ctx:
+                _exchange_over_socket(
+                    c_sock2,
+                    {"jsonrpc": "2.0", "id": 12, "token": secret, "method": "vm.observe", "params": {}},
+                    secret,
+                    0.08,
+                )
+            self.assertEqual(t_ctx.exception.code, "IPC_TIMEOUT")
+            self.assertNotIn(secret, str(t_ctx.exception))
+        finally:
+            c_sock2.close()
+            s_sock2.close()
+
+        # 2b. NaN/Infinity rejected cleanly (allow_nan=False) & write BrokenPipe -> HostUnavailableError(IPC_CLOSED)
+        c_sock3, s_sock3 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            with self.assertRaises(BatonPassError) as nan_ctx:
+                _exchange_over_socket(
+                    c_sock3,
+                    {"jsonrpc": "2.0", "id": 13, "token": secret, "method": "vm.act", "params": {"x": float("nan")}},
+                    secret,
+                    1.0,
+                )
+            self.assertEqual(nan_ctx.exception.code, "INVALID_PARAMS")
+            self.assertNotIn(secret, str(nan_ctx.exception))
+
+            # Peer closes before write -> sendall raises BrokenPipeError -> mapped to HostUnavailableError(IPC_CLOSED)
+            s_sock3.close()
+            with self.assertRaises(HostUnavailableError) as bp_ctx:
+                _exchange_over_socket(
+                    c_sock3,
+                    {"jsonrpc": "2.0", "id": 14, "token": secret, "method": "vm.status", "params": {"pad": "x" * 262144}},
+                    secret,
+                    1.0,
+                )
+            self.assertEqual(bp_ctx.exception.code, "IPC_CLOSED")
+            self.assertNotIn(secret, str(bp_ctx.exception))
+        finally:
+            c_sock3.close()
+
+        # 3. Web seat + outbox convenience wrappers
+        seen: list[tuple[str, dict]] = []
+
+        def web_transport(_ep: LiveHostEndpoint, payload: dict, _timeout: float) -> dict:
+            m = payload["method"]
+            p = payload.get("params") or {}
+            seen.append((m, p))
+            if m == "seat.open":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "seat": {
+                            "seatId": "seat-w1",
+                            "floor": {"epoch": 1, "seatInstanceId": "wi-1", "docGen": 2, "state": "Agent"},
+                        }
+                    },
+                }
+            if m == "observe":
+                return {"jsonrpc": "2.0", "id": payload["id"], "result": {"seatId": "seat-w1", "epoch": 1, "docGen": 3, "url": "https://example.com"}}
+            if m == "act":
+                return {"jsonrpc": "2.0", "id": payload["id"], "result": {"ok": True, "epoch": 1, "docGen": 3}}
+            if m == "outbox.list":
+                return {"jsonrpc": "2.0", "id": payload["id"], "result": {"transactions": [{"txId": "tx-1"}]}}
+            if m == "outbox.get":
+                return {"jsonrpc": "2.0", "id": payload["id"], "result": {"transaction": {"txId": p["txId"], "status": "held"}}}
+            if m == "seat.close":
+                return {"jsonrpc": "2.0", "id": payload["id"], "result": {"closed": True}}
+            raise AssertionError(m)
+
+        wc = BatonPassCuaClient(socket_path="/tmp/mock.sock", token=secret, transport=web_transport)
+        opened = wc.web_open("https://example.com", title="Demo")
+        self.assertEqual(opened["seat"]["seatId"], "seat-w1")
+        obs = wc.web_observe("seat-w1", want=("url", "title"))
+        self.assertEqual(obs["docGen"], 3)
+        act_res = wc.web_act("seat-w1", {"kind": "click", "x": 10, "y": 20})
+        self.assertTrue(act_res["ok"])
+        act_params = [p for m, p in seen if m == "act"][0]
+        self.assertEqual(act_params["epoch"], 1)
+        self.assertEqual(act_params["docGen"], 3)
+        self.assertEqual(len(wc.outbox_list("vm_macos")), 1)
+        self.assertEqual(wc.outbox_get("tx-1")["status"], "held")
+        self.assertTrue(wc.web_close("seat-w1")["closed"])
+
+
+if __name__ == "__main__":
+    unittest.main()

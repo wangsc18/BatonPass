@@ -111,6 +111,7 @@ export interface GlassVmDisplaySnapshot {
   hasSavedState: boolean;
   docked: boolean;
   humanTakeover: boolean;
+  vmHostPid?: number | null;
   floorState?: 'Agent' | 'TakingOver' | 'Human' | 'Reconciling' | 'Paused';
   floorEpoch?: number;
   hasActiveHold?: boolean;
@@ -2432,12 +2433,19 @@ export class SeatManager implements BatonPassBackend {
     }
   }
 
+  private isOwnHostProcessPid(pid: number): boolean {
+    if (pid === process.pid) return true;
+    const vmPid = this.vmDisplay?.vmHostPid;
+    return typeof vmPid === 'number' && vmPid > 0 && pid === vmPid;
+  }
+
   private async captureHostFrontAppIfExternal(): Promise<void> {
     if (process.platform !== 'darwin' || this.frontCaptureInFlight) return;
+    if (this.hasAnyActiveHumanOrHoldSeat()) return;
     this.frontCaptureInFlight = true;
     try {
       const pid = await getFrontmostAppPidAsync();
-      if (pid && pid !== process.pid) {
+      if (pid && !this.isOwnHostProcessPid(pid) && !this.hasAnyActiveHumanOrHoldSeat()) {
         this.lastHostFrontPid = pid;
       }
     } finally {
@@ -2448,11 +2456,11 @@ export class SeatManager implements BatonPassBackend {
   /** Returns OS foreground focus back to the user's prior external host app when idle (zero TCC). */
   async restoreHostFocusIfIdle(): Promise<void> {
     if (process.platform !== 'darwin') return;
-    if (!this.lastHostFrontPid || this.lastHostFrontPid === process.pid) return;
+    if (!this.lastHostFrontPid || this.isOwnHostProcessPid(this.lastHostFrontPid)) return;
     if (this.hasAnyActiveHumanOrHoldSeat()) return;
     const curFrontPid = await getFrontmostAppPidAsync();
-    // Only return focus if BatonPass's own Electron host currently holds frontmost focus
-    if (curFrontPid === process.pid && !this.hasAnyActiveHumanOrHoldSeat()) {
+    // Return focus when either Electron host OR batonpass-vmhost currently holds frontmost focus (#199)
+    if (curFrontPid && this.isOwnHostProcessPid(curFrontPid) && !this.hasAnyActiveHumanOrHoldSeat()) {
       await activateAppByPidAsync(this.lastHostFrontPid);
     }
   }
