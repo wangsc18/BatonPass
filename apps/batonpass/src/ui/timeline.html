@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:;">
+  <title>BatonPass · 操作时间轴与同步倒带</title>
+  <link rel="stylesheet" href="timeline.css">
+</head>
+<body>
+  <div class="tl-shell">
+    <header class="tl-header">
+      <div class="tl-title-group">
+        <span class="tl-icon">🕒</span>
+        <div class="tl-title-stack">
+          <h1 class="tl-title">操作时间轴与同步倒带</h1>
+          <p class="tl-subtitle" id="tl-subtitle">统一语义轨迹（人类示范 · Agent · 黑盒 CUA）与 APFS 毫秒检查点</p>
+        </div>
+      </div>
+      <div class="tl-header-actions">
+        <span class="tl-status-chip" id="tl-vm-chip" data-state="stopped">⏹ 未运行</span>
+        <button class="tl-btn" id="btn-toggle-recording" type="button" aria-pressed="true" title="开关操作轨迹录制（密码框与敏感应用物理零采集）">⏺ 录制中</button>
+        <button class="tl-btn primary" id="btn-create-checkpoint" type="button" title="立即为所有可写共享目录记录 APFS 检查点并保存画面缩略图">📸 立即打点</button>
+        <button class="tl-btn" id="btn-export-jsonl" type="button" title="导出已脱敏的操作轨迹 JSONL（零宿主机路径、零密码、零密钥）">📄 导出 JSONL</button>
+      </div>
+    </header>
+
+    <section class="tl-rewind-banner hidden" id="tl-rewind-banner" role="status">
+      <div class="tl-rewind-banner-main">
+        <span class="tl-rewind-badge">🕒 倒带待确认</span>
+        <span class="tl-rewind-text" id="tl-rewind-text"></span>
+      </div>
+      <span class="tl-rewind-hint" id="tl-rewind-hint">已硬闸锁住 Agent 写入，等待调用 ackRewindId 确认新思路</span>
+    </section>
+
+    <main class="tl-main">
+      <section class="tl-scrubber-card">
+        <div class="tl-section-head">
+          <div class="tl-section-title">
+            <span>检查点时间轴</span>
+            <span class="tl-count-pill" id="tl-cp-count">0 检查点</span>
+          </div>
+          <span class="tl-scrubber-pos" id="tl-cp-pos">拖动滑块预览各检查点状态</span>
+        </div>
+
+        <div class="tl-slider-wrap">
+          <input
+            class="tl-slider"
+            id="tl-cp-slider"
+            type="range"
+            min="0"
+            max="0"
+            step="1"
+            value="0"
+            disabled
+            aria-label="选择检查点"
+          >
+          <div class="tl-cp-track" id="tl-cp-track"></div>
+        </div>
+
+        <div class="tl-cp-detail" id="tl-cp-detail">
+          <div class="tl-thumb-box" id="tl-thumb-box">
+            <img class="tl-thumb-img hidden" id="tl-thumb-img" alt="检查点画面缩略图">
+            <div class="tl-thumb-empty" id="tl-thumb-empty">暂无画面缩略图</div>
+          </div>
+
+          <div class="tl-cp-info">
+            <div class="tl-cp-meta-row">
+              <span class="tl-trigger-pill" id="tl-cp-trigger">检查点</span>
+              <span class="tl-cp-label" id="tl-cp-label">尚无检查点</span>
+              <span class="tl-cp-seq" id="tl-cp-seq"></span>
+            </div>
+            <div class="tl-cp-time" id="tl-cp-time"></div>
+            <div class="tl-cp-snaps" id="tl-cp-snaps"></div>
+
+            <div class="tl-rewind-controls">
+              <input
+                class="tl-instruction-input"
+                id="tl-rewind-instruction"
+                type="text"
+                maxlength="200"
+                spellcheck="false"
+                autocomplete="off"
+                placeholder="给 AI 换一句新思路（可选，例如：保留测试文件，改用方案 B）…"
+              >
+              <button class="tl-btn rewind-btn" id="btn-rewind" type="button" disabled>↺ 回到此处并让 AI 换思路</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="tl-steps-card">
+        <div class="tl-section-head">
+          <div class="tl-section-title">
+            <span>语义操作轨迹</span>
+            <span class="tl-count-pill" id="tl-step-count">0 步</span>
+          </div>
+          <div class="tl-filter-group" id="tl-filter-group" role="tablist" aria-label="按来源筛选轨迹">
+            <button class="tl-filter-btn active" type="button" data-source="all">全部</button>
+            <button class="tl-filter-btn" type="button" data-source="human">👤 人类示范</button>
+            <button class="tl-filter-btn" type="button" data-source="agent">🤖 Agent</button>
+            <button class="tl-filter-btn" type="button" data-source="external_cua">🕵️ 黑盒 CUA</button>
+            <button class="tl-filter-btn" type="button" data-source="system">⚙️ 系统</button>
+          </div>
+        </div>
+
+        <div class="tl-steps-list" id="tl-steps-list"></div>
+      </section>
+    </main>
+
+    <footer class="tl-footer">
+      <span class="tl-toast" id="tl-toast">隐私保护已开启：普通打字不落明文，密码框与敏感应用物理零采集（连密码长度都不记录）。</span>
+    </footer>
+  </div>
+
+  <script src="timeline.js"></script>
+</body>
+</html>

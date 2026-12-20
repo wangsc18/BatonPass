@@ -219,6 +219,98 @@ export interface VmTextChangeItem {
   afterValue: string;
 }
 
+/** Authoritative source of a recorded semantic step inside the isolated macOS VM. */
+export type VmTrajectorySource = 'human' | 'agent' | 'external_cua' | 'system';
+
+/** Semantic action kinds captured by the unified trajectory engine (NEVER raw typing plaintext). */
+export type VmTrajectoryStepKind =
+  | 'click'
+  | 'double_click'
+  | 'right_click'
+  | 'drag'
+  | 'scroll'
+  | 'type_summary'
+  | 'hotkey'
+  | 'app_switch'
+  | 'open_app'
+  | 'exec'
+  | 'file_change'
+  | 'checkpoint'
+  | 'rewind';
+
+/** Sanitized semantic trajectory step (strictly zero hostPath, zero typed plaintext, zero password length). */
+export interface VmRecordedStep {
+  id: string;
+  seq: number;
+  timestamp: number;
+  source: VmTrajectorySource;
+  kind: VmTrajectoryStepKind;
+  appName?: string | null;
+  windowTitle?: string | null;
+  targetRole?: string;
+  targetLabel?: string;
+  point?: { x: number; y: number };
+  toPoint?: { x: number; y: number };
+  hotkey?: string;
+  charCount?: number;
+  commandPreview?: string;
+  summary: string;
+  privacyRedacted?: boolean;
+}
+
+/** Sanitized APFS shared-folder snapshot reference bound to a timeline checkpoint (NEVER exposes hostPath). */
+export interface VmCheckpointFolderSnapshotRef {
+  grantId: string;
+  mountName: string;
+  guestPath: string;
+  snapshotId: string;
+  fileCount: number;
+  method: 'apfs_clonefile' | 'copy_fallback';
+}
+
+export type VmTimelineCheckpointTrigger =
+  | 'baseline'
+  | 'handoff'
+  | 'agent_milestone'
+  | 'manual'
+  | 'pre_rewind';
+
+/** Scrubber timeline checkpoint binding semantic trajectory seq to APFS shared-folder snapshots. */
+export interface VmTimelineCheckpoint {
+  checkpointId: string;
+  seq: number;
+  timestamp: number;
+  label: string;
+  trigger: VmTimelineCheckpointTrigger;
+  stepId?: string;
+  sharedFolderSnapshots: VmCheckpointFolderSnapshotRef[];
+  changedFileCount: number;
+  thumbnailBase64?: string;
+  privacyRedacted?: boolean;
+}
+
+/** Synchronized memory rewind directive issued by the human on the host timeline (read-only to MCP Agents). */
+export interface VmRewindDirective {
+  rewindId: string;
+  targetCheckpointId: string;
+  targetSeq: number;
+  targetLabel: string;
+  restoredMountNames: string[];
+  instruction?: string;
+  status: 'pending' | 'acknowledged';
+  createdAt: number;
+  acknowledgedAt?: number;
+}
+
+/** Read-only timeline summary exposed in `vm.status` / `vm.observe` (strictly omitted in Human/TakingOver states). */
+export interface VmTimelineSummary {
+  recordingEnabled: boolean;
+  totalSteps: number;
+  recentSteps: VmRecordedStep[];
+  checkpoints: VmTimelineCheckpoint[];
+  pendingRewind?: VmRewindDirective | null;
+}
+
 /** Structured summary of what changed while the human held control of the isolated macOS VM. */
 export interface VmHumanDelta {
   deltaVersion: number;
@@ -237,6 +329,8 @@ export interface VmHumanDelta {
   afterFocused?: VmFocusedElementSummary | null;
   textChanges?: VmTextChangeItem[];
   pinnedHumanEdits?: string[];
+  /** Sanitized 1-shot human demonstration recorded during takeover (<= 24 steps; zero passwords). */
+  demonstration?: VmRecordedStep[];
   privacyRedacted?: boolean;
 }
 
@@ -252,6 +346,7 @@ export interface VmAgentStatusResult {
   spatialFences?: VmSpatialFence[];
   activeDirectives?: VmSpatialDirective[];
   membrane?: VmMembraneState;
+  timeline?: VmTimelineSummary;
 }
 
 export type VmObserveChannel = 'screenshot' | 'windows' | 'ax' | 'apps' | 'focused';
@@ -266,6 +361,8 @@ export interface VmObserveParams {
   ackDropIds?: string[];
   /** Optional IDs of pending host co-edit diff events to acknowledge. */
   ackCoEditIds?: string[];
+  /** Optional rewindId acknowledging a pending human timeline rewind directive. */
+  ackRewindId?: string;
 }
 
 export interface VmObserveResult {
@@ -293,6 +390,7 @@ export interface VmObserveResult {
   spatialFences?: VmSpatialFence[];
   activeDirectives?: VmSpatialDirective[];
   membrane?: VmMembraneState;
+  timeline?: VmTimelineSummary;
 }
 
 export type VmKeyModifier = 'command' | 'control' | 'option' | 'shift';
@@ -315,6 +413,8 @@ export interface VmActParams {
   action: VmActAction;
   /** Optional IDs of pending human spatial directives to acknowledge before acting. */
   ackDirectiveIds?: string[];
+  /** Optional rewindId acknowledging a pending human timeline rewind directive. */
+  ackRewindId?: string;
 }
 
 /** Read-only AX hit-test metadata returned by `guest.probe_point(x, y)` before native macOS clicks. */
@@ -353,6 +453,7 @@ export type VmAgentErrorCode =
   | 'ACTION_BLOCKED'
   | 'SPATIAL_FENCE_BLOCKED'
   | 'HUMAN_DIRECTIVE_PENDING'
+  | 'REWIND_DIRECTIVE_PENDING'
   | 'HUMAN_TAKEOVER_ACTIVE'
   | 'VM_UNAVAILABLE'
   | 'GUEST_DISCONNECTED'
@@ -385,6 +486,7 @@ export interface VmActResult {
   message?: string;
   snapshot?: FloorSnapshot;
   pendingDelta?: VmHumanDelta | null;
+  pendingRewind?: VmRewindDirective | null;
 }
 
 export type VmCommandRiskDecision = 'ALLOW' | 'HOLD' | 'DENY';
@@ -404,6 +506,8 @@ export interface VmExecParams {
   command: string;
   cwd?: string;
   timeoutMs?: number;
+  /** Optional rewindId acknowledging a pending human timeline rewind directive. */
+  ackRewindId?: string;
 }
 
 export interface VmExecResult {
@@ -428,6 +532,7 @@ export interface VmExecResult {
   message?: string;
   snapshot?: FloorSnapshot;
   pendingDelta?: VmHumanDelta | null;
+  pendingRewind?: VmRewindDirective | null;
 }
 
 export interface VmFloorAckDeltaParams {

@@ -872,6 +872,10 @@ enum ScreenAndAx {
     "passwords", "securityagent", "authenticator", "authy", "钥匙串", "密码",
   ]
 
+  static func isSensitiveApp(name: String?, bundleId: String?, windowTitle: String? = nil) -> Bool {
+    return isSensitiveAppContext(appName: name, bundleId: bundleId, windowTitle: windowTitle)
+  }
+
   private static func isSensitiveAppContext(appName: String?, bundleId: String?, windowTitle: String?) -> Bool {
     let combined = [appName ?? "", bundleId ?? "", windowTitle ?? ""]
       .joined(separator: " ")

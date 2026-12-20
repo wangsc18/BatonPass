@@ -11,5 +11,6 @@ export * from './folder-watcher.js';
 export * from './folder-handoff.js';
 export * from './file-membrane.js';
 export * from './coedit-membrane.js';
+export * from './trajectory-store.js';
 export * from './mcp-server.js';
 export { parseBridgeArgs, startMcpStdioBridge } from './mcp-stdio-bridge.js';

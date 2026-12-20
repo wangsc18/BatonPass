@@ -40,11 +40,16 @@ from batonpass_cua import (  # noqa: E402
     LiveStateSecurityError,
     MAX_LIVE_STATE_BYTES,
     MembraneDrop,
+    RecordedStep,
+    RewindDirective,
+    RewindDirectiveError,
     Screenshot,
     SpatialDirective,
     SpatialDirectiveError,
     SpatialFence,
     SpatialFenceBlockedError,
+    TimelineCheckpoint,
+    TimelineSummary,
     _exchange_over_socket,
     read_verified_live_state,
 )
@@ -1277,6 +1282,269 @@ class TestCuaClientProtocolAndCollaboration(unittest.TestCase):
         self.assertIn("budget.xlsx", out)
         self.assertIn("drop_1a2b3c4d", acked_drops)
         self.assertIn("coedit_99887766", acked_coedits)
+
+
+class TestWave4TimelineAndDemonstration(unittest.TestCase):
+    def test_demonstration_timeline_and_rewind_recovery(self) -> None:
+        acked_rewinds: list[str] = []
+        rewind_active = {"pending": True}
+        human_blinded = {"active": False}
+
+        demo_step = {
+            "id": "step_11_a1",
+            "seq": 11,
+            "timestamp": 1750000100000,
+            "source": "human",
+            "kind": "click",
+            "appName": "Numbers",
+            "targetRole": "AXButton",
+            "targetLabel": "Export PDF",
+            "point": {"x": 640, "y": 420},
+            "summary": "[Numbers] 点击「Export PDF」",
+        }
+        redacted_step = {
+            "id": "step_12_b2",
+            "seq": 12,
+            "timestamp": 1750000101000,
+            "source": "human",
+            "kind": "type_summary",
+            "appName": "Safari",
+            "targetRole": "AXSecureTextField",
+            "charCount": 0,
+            "summary": "隐私输入已致盲",
+            "privacyRedacted": True,
+        }
+        checkpoint_obj = {
+            "checkpointId": "cp_12_abcd",
+            "seq": 12,
+            "timestamp": 1750000102000,
+            "label": "交还检查点",
+            "trigger": "handoff",
+            "sharedFolderSnapshots": [
+                {
+                    "grantId": "grant-work",
+                    "mountName": "Workspace",
+                    "guestPath": "/Volumes/My Shared Files/Workspace",
+                    "snapshotId": "snap_100",
+                    "fileCount": 9,
+                    "method": "apfs_clonefile",
+                }
+            ],
+            "changedFileCount": 2,
+        }
+        rewind_obj = {
+            "rewindId": "rwd_1750000200_ff11",
+            "targetCheckpointId": "cp_12_abcd",
+            "targetSeq": 12,
+            "targetLabel": "交还检查点",
+            "restoredMountNames": ["Workspace"],
+            "instruction": "改用 CSV 导出而不是覆盖原表",
+            "status": "pending",
+            "createdAt": 1750000200000,
+        }
+
+        def transport(_ep: LiveHostEndpoint, payload: dict, _timeout: float) -> dict:
+            method = payload["method"]
+            params = payload.get("params") or {}
+
+            if method == "vm.status":
+                res: dict = {
+                    "state": "running",
+                    "guestConnected": True,
+                    "guestPermissions": {"accessibility": True, "screenRecording": True},
+                    "sharedFolders": [],
+                    "floor": {
+                        "seatId": "vm_macos",
+                        "seatInstanceId": "vm-w4",
+                        "state": "Human" if human_blinded["active"] else "Agent",
+                        "epoch": 5,
+                        "docGen": 1,
+                        "owner": "human" if human_blinded["active"] else "agent",
+                        "updatedAt": 1750000201000,
+                    },
+                }
+                if not human_blinded["active"]:
+                    res["timeline"] = {
+                        "recordingEnabled": True,
+                        "totalSteps": 12,
+                        "recentSteps": [demo_step, redacted_step],
+                        "checkpoints": [checkpoint_obj],
+                        "pendingRewind": rewind_obj if rewind_active["pending"] else None,
+                    }
+                return {"jsonrpc": "2.0", "id": payload["id"], "result": res}
+
+            if method == "vm.observe":
+                rwd_id = params.get("ackRewindId")
+                if rwd_id == rewind_obj["rewindId"]:
+                    acked_rewinds.append(rwd_id)
+                    rewind_active["pending"] = False
+                return {
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "seatId": "vm_macos",
+                        "seatInstanceId": "vm-w4",
+                        "epoch": 5,
+                        "state": "Agent",
+                        "timeline": {
+                            "recordingEnabled": True,
+                            "totalSteps": 12,
+                            "recentSteps": [demo_step, redacted_step],
+                            "checkpoints": [checkpoint_obj],
+                            "pendingRewind": rewind_obj if rewind_active["pending"] else None,
+                        },
+                    },
+                }
+
+            if method in ("vm.act", "vm.exec"):
+                rwd_id = params.get("ackRewindId")
+                if rewind_active["pending"]:
+                    if rwd_id == rewind_obj["rewindId"]:
+                        acked_rewinds.append(rwd_id)
+                        rewind_active["pending"] = False
+                    else:
+                        return {
+                            "jsonrpc": "2.0",
+                            "id": payload["id"],
+                            "result": {
+                                "ok": False,
+                                "seatId": "vm_macos",
+                                "seatInstanceId": "vm-w4",
+                                "epoch": 5,
+                                "idempotencyKey": params.get("idempotencyKey", "k"),
+                                "code": "REWIND_DIRECTIVE_PENDING",
+                                "message": "Timeline was rewound by human; acknowledge rewindId before acting",
+                                "pendingRewind": rewind_obj,
+                            },
+                        }
+                if method == "vm.exec":
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": payload["id"],
+                        "result": {
+                            "ok": True,
+                            "seatId": "vm_macos",
+                            "seatInstanceId": "vm-w4",
+                            "epoch": 5,
+                            "idempotencyKey": params.get("idempotencyKey", "k"),
+                            "exitCode": 0,
+                            "stdout": "ok\n",
+                            "stderr": "",
+                        },
+                    }
+                return {
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "ok": True,
+                        "seatId": "vm_macos",
+                        "seatInstanceId": "vm-w4",
+                        "epoch": 5,
+                        "idempotencyKey": params.get("idempotencyKey", "k"),
+                    },
+                }
+
+            raise AssertionError(f"Unexpected method {method}")
+
+        client = BatonPassCuaClient(
+            socket_path="/tmp/unused-w4.sock",
+            token="tok-w4",
+            transport=transport,
+        )
+
+        # 1. HumanDelta parses sanitized 1-shot demonstration (including charCount=0 redacted step)
+        delta = HumanDelta.from_dict(
+            {
+                "deltaVersion": 3,
+                "seatId": "vm_macos",
+                "seatInstanceId": "vm-w4",
+                "epoch": 5,
+                "capturedAt": 1750000105000,
+                "summary": "人类示范了导出 PDF 流程",
+                "totalFolderChangedCount": 1,
+                "demonstration": [demo_step, redacted_step],
+                "privacyRedacted": True,
+            }
+        )
+        self.assertEqual(len(delta.demonstration), 2)
+        self.assertIsInstance(delta.demonstration[0], RecordedStep)
+        self.assertEqual(delta.demonstration[0].target_label, "Export PDF")
+        self.assertEqual(delta.demonstration[0].point, {"x": 640.0, "y": 420.0})
+        self.assertTrue(delta.demonstration[1].privacy_redacted)
+        self.assertEqual(delta.demonstration[1].char_count, 0)
+
+        # 2. client.timeline() parses TimelineSummary + TimelineCheckpoint + RewindDirective
+        tl = client.timeline()
+        self.assertIsInstance(tl, TimelineSummary)
+        assert tl is not None
+        self.assertTrue(tl.recording_enabled)
+        self.assertEqual(tl.total_steps, 12)
+        self.assertEqual(len(tl.recent_steps), 2)
+        self.assertIsInstance(tl.checkpoints[0], TimelineCheckpoint)
+        self.assertEqual(tl.checkpoints[0].checkpoint_id, "cp_12_abcd")
+        self.assertIsInstance(tl.pending_rewind, RewindDirective)
+        assert tl.pending_rewind is not None
+        self.assertEqual(tl.pending_rewind.rewind_id, "rwd_1750000200_ff11")
+        self.assertEqual(tl.pending_rewind.restored_mount_names, ("Workspace",))
+        self.assertEqual(client.last_timeline, tl)
+
+        # 3. Privacy-blinded Human state omits timeline -> client.timeline() returns None & clears last_timeline
+        human_blinded["active"] = True
+        self.assertIsNone(client.timeline())
+        self.assertIsNone(client.last_timeline)
+        human_blinded["active"] = False
+        client.status()
+
+        # 4. vm.act & vm.exec raise RewindDirectiveError when rewind is pending
+        with self.assertRaises(RewindDirectiveError) as e_act:
+            client.move(300, 300)
+        self.assertEqual(e_act.exception.code, "REWIND_DIRECTIVE_PENDING")
+        self.assertEqual(e_act.exception.rewind_id, "rwd_1750000200_ff11")
+        self.assertEqual(e_act.exception.target_checkpoint_id, "cp_12_abcd")
+        self.assertEqual(e_act.exception.instruction, "改用 CSV 导出而不是覆盖原表")
+
+        with self.assertRaises(RewindDirectiveError) as e_exec:
+            client.exec_command("echo test")
+        self.assertEqual(e_exec.exception.rewind_id, "rwd_1750000200_ff11")
+
+        # 5. ack_rewind validates input and clears pending rewind
+        with self.assertRaises(ValueError):
+            client.ack_rewind("")
+        with self.assertRaises(ValueError):
+            client.ack_rewind("rwd\x00bad")
+
+        client.ack_rewind("rwd_1750000200_ff11")
+        self.assertEqual(acked_rewinds, ["rwd_1750000200_ff11"])
+        self.assertIsNone(client.last_timeline.pending_rewind if client.last_timeline else None)
+        res = client.exec_command("echo after-ack")
+        self.assertEqual(res.exit_code, 0)
+
+        # 6. Inline ack_rewind_id works directly on act() and exec_command()
+        rewind_active["pending"] = True
+        client.move(320, 320, ack_rewind_id="rwd_1750000200_ff11")
+        self.assertFalse(rewind_active["pending"])
+
+        rewind_active["pending"] = True
+        res2 = client.exec_command("echo inline-ack", ack_rewind_id="rwd_1750000200_ff11")
+        self.assertEqual(res2.exit_code, 0)
+        self.assertFalse(rewind_active["pending"])
+
+        # 7. Demo _safe_step recovers automatically from RewindDirectiveError
+        demo_path = SDK_ROOT / "examples" / "demo_visual_cua.py"
+        spec = importlib.util.spec_from_file_location("demo_visual_cua_w4_testmod", demo_path)
+        assert spec and spec.loader
+        demo_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(demo_mod)
+
+        rewind_active["pending"] = True
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            ok = demo_mod._safe_step(client, "测试倒带恢复", lambda: client.move(400, 400))
+        self.assertTrue(ok)
+        self.assertFalse(rewind_active["pending"])
+        out = buf.getvalue()
+        self.assertIn("倒带指令", out)
+        self.assertIn("改用 CSV 导出", out)
 
 
 if __name__ == "__main__":

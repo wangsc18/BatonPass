@@ -22,6 +22,9 @@ const ALLOWED_FILES: Record<string, string> = {
   '/vm-studio.html': 'text/html; charset=utf-8',
   '/vm-studio.css': 'text/css; charset=utf-8',
   '/vm-studio.js': 'text/javascript; charset=utf-8',
+  '/timeline.html': 'text/html; charset=utf-8',
+  '/timeline.css': 'text/css; charset=utf-8',
+  '/timeline.js': 'text/javascript; charset=utf-8',
 };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));

@@ -222,6 +222,7 @@ const VmObserveParamsSchema = z
     ackDirectiveIds: VmAckIdsSchema.optional(),
     ackDropIds: VmAckIdsSchema.optional(),
     ackCoEditIds: VmAckIdsSchema.optional(),
+    ackRewindId: NoNulString(1, 80).optional(),
   })
   .strict();
 
@@ -304,6 +305,7 @@ const VmActParamsSchema = z
     idempotencyKey: z.string().min(1).max(128),
     action: VmActActionSchema,
     ackDirectiveIds: VmAckIdsSchema.optional(),
+    ackRewindId: NoNulString(1, 80).optional(),
   })
   .strict();
 
@@ -315,6 +317,7 @@ const VmExecParamsSchema = z
     command: NoNulString(1, 8192),
     cwd: NoNulString(1, 1024).optional(),
     timeoutMs: z.number().int().min(1000).max(60_000).optional(),
+    ackRewindId: NoNulString(1, 80).optional(),
   })
   .strict();
 
@@ -1022,7 +1025,7 @@ export function createBatonPassMcpServer(client: BatonPassIpcClient): McpServer 
 
   server.tool(
     'vm.status',
-    'Get isolated macOS VM lifecycle state, guest agent connectivity, permissions, sanitized shared folder mounts (guestPath only), floor state, and any pending VmHumanDelta.',
+    'Get isolated macOS VM lifecycle state, guest agent connectivity, permissions, sanitized shared folder mounts (guestPath only), floor state, any pending VmHumanDelta (with 1-shot human demonstration), and read-only timeline summary (omitted while human holds control).',
     async () => {
       const res = await client.call('vm.status');
       return asToolText(res);
@@ -1031,13 +1034,14 @@ export function createBatonPassMcpServer(client: BatonPassIpcClient): McpServer 
 
   server.tool(
     'vm.observe',
-    'Observe the isolated macOS VM (screenshot, windows, apps, Accessibility tree, focused semantic text snapshot, read-only human spatial fences/directives, and Permeable File Membrane state; privacy-blinded while human holds control; password fields redacted).',
+    'Observe the isolated macOS VM (screenshot, windows, apps, Accessibility tree, focused semantic text snapshot, read-only human spatial fences/directives, Permeable File Membrane state, and read-only timeline summary; privacy-blinded while human holds control; password fields redacted; supports ackRewindId to acknowledge a human timeline rewind).',
     {
       want: z.array(VmObserveChannelSchema).min(0).max(5).optional(),
       maxWidth: z.number().int().min(320).max(1920).optional(),
       ackDirectiveIds: VmAckIdsSchema.optional(),
       ackDropIds: VmAckIdsSchema.optional(),
       ackCoEditIds: VmAckIdsSchema.optional(),
+      ackRewindId: NoNulString(1, 80).optional(),
     },
     async (args) => {
       const res = await client.call('vm.observe', args, { timeoutMs: 45_000 });
@@ -1047,13 +1051,14 @@ export function createBatonPassMcpServer(client: BatonPassIpcClient): McpServer 
 
   server.tool(
     'vm.act',
-    'Perform an idempotent GUI action inside the isolated macOS VM (requires active Agent lease, current epoch, and acknowledged VmHumanDelta; enforces human-drawn visual geofences and pending spatial directives; high-risk clicks pause for Spotlight Commit Card approval).',
+    'Perform an idempotent GUI action inside the isolated macOS VM (requires active Agent lease, current epoch, acknowledged VmHumanDelta, and ackRewindId when a human timeline rewind is pending; enforces human-drawn visual geofences and pending spatial directives; high-risk clicks pause for Spotlight Commit Card approval).',
     {
       seatInstanceId: z.string().min(1).max(128).optional(),
       epoch: z.number().int().min(1),
       idempotencyKey: z.string().min(1).max(128),
       action: VmActActionSchema,
       ackDirectiveIds: VmAckIdsSchema.optional(),
+      ackRewindId: NoNulString(1, 80).optional(),
     },
     async (args) => {
       const res = await client.call('vm.act', args, { timeoutMs: 180_000 });
@@ -1063,7 +1068,7 @@ export function createBatonPassMcpServer(client: BatonPassIpcClient): McpServer 
 
   server.tool(
     'vm.exec',
-    'Execute a shell command inside the isolated macOS VM (risk-classified as ALLOW/HOLD/DENY; high-risk commands pause for human Commit Card approval; catastrophic commands are denied).',
+    'Execute a shell command inside the isolated macOS VM (risk-classified as ALLOW/HOLD/DENY; requires ackRewindId when a human timeline rewind is pending; high-risk commands pause for human Commit Card approval; catastrophic commands are denied).',
     {
       seatInstanceId: z.string().min(1).max(128).optional(),
       epoch: z.number().int().min(1),
@@ -1071,6 +1076,7 @@ export function createBatonPassMcpServer(client: BatonPassIpcClient): McpServer 
       command: NoNulString(1, 8192),
       cwd: NoNulString(1, 1024).optional(),
       timeoutMs: z.number().int().min(1000).max(60_000).optional(),
+      ackRewindId: NoNulString(1, 80).optional(),
     },
     async (args) => {
       const ipcTimeoutMs = Math.max(300_000, (args.timeoutMs ?? 30_000) + 240_000);

@@ -21,12 +21,16 @@ import type {
   FolderHandoffBrief,
   SharedFolderGrant,
   VmAutoPlan,
+  VmCheckpointFolderSnapshotRef,
   VmDiskSnapshotMeta,
   VmHostProfile,
   VmLifecycleState,
   VmProgressInfo,
   VmRestoreImageInfo,
+  VmRewindDirective,
   VmStatusSnapshot,
+  VmTimelineCheckpoint,
+  VmTimelineCheckpointTrigger,
   VmWindowMode,
 } from '@batonpass/protocol';
 import {
@@ -44,6 +48,7 @@ import {
   SharedFolderChangeRadar,
   VmDiskSnapshotManager,
   type FolderHandoffBuildInput,
+  type RawGuestTrajectoryEvent,
 } from '@batonpass/core';
 import { BATONPASS_UI_ORIGIN } from './protocol-scheme.js';
 import type {
@@ -54,6 +59,8 @@ import type {
 } from './seat-manager.js';
 import {
   sanitizeOverlayText,
+  shouldRedactCheckpointThumbnail,
+  VM_GUEST_SHARED_ROOT,
   VmAgentController,
   type VmAgentOverlayPayload,
   type VmSpatialOverlayPayload,
@@ -73,6 +80,7 @@ import {
   getVmDiskWarning,
   GUEST_APFS_RESIZE_COMMAND,
   inspectVmBundleOnDisk,
+  isTimelineSenderAllowed,
   isVmStudioSenderAllowed,
   matchVmConfigPreset,
   MAX_DISK_GB,
@@ -213,6 +221,7 @@ export class VmManager {
   private readonly onRequestRestoreHostFocus?: () => void;
 
   private studioWindow: BrowserWindow | null = null;
+  private timelineWindow: BrowserWindow | null = null;
   private ipcInstalled = false;
 
   private profile: VmHostProfile | null = null;
@@ -264,6 +273,13 @@ export class VmManager {
   private rpcSeq = 1;
   private vmSnapshotBusy = false;
   private folderHandoffBusy = false;
+  private baselineCheckpointRecordedForBoot = false;
+  private lastMilestoneCheckpointAt = 0;
+  private checkpointQueue: Promise<unknown> = Promise.resolve();
+  private rewindBusy = false;
+  private trajectoryPollTimer: ReturnType<typeof setInterval> | null = null;
+  private trajectoryPollInFlight = false;
+  private guestTrajectoryRpcUnsupported = false;
   private lastDiskExpandInfo: VmLastDiskExpandInfo | null = null;
   private shuttingDown = false;
 
@@ -348,6 +364,18 @@ export class VmManager {
       onAckCoEditDiffs: (ids) => {
         this.coEditTracker.ackDiffs(ids);
       },
+      onAgentMilestone: (label) => {
+        if (this.shuttingDown || this.state !== 'running' || this.vmHumanTakeover) return;
+        const now = Date.now();
+        if (now - this.lastMilestoneCheckpointAt < 5_000) return;
+        this.lastMilestoneCheckpointAt = now;
+        void this.captureTimelineCheckpoint('agent_milestone', `Agent: ${label}`).catch((err) => {
+          console.error(
+            '[batonpass:vm] auto agent_milestone checkpoint failed:',
+            err instanceof Error ? err.message : err,
+          );
+        });
+      },
       onStateChange: () => {
         if (!this.shuttingDown) {
           this.emitStateUpdate();
@@ -417,6 +445,35 @@ export class VmManager {
         };
       }
     });
+
+    ipcMain.handle('batonpass:timeline:invoke', async (event: IpcMainInvokeEvent, raw: unknown) => {
+      const allowed = isTimelineSenderAllowed({
+        senderId: event.sender.id,
+        expectedSenderId:
+          this.timelineWindow && !this.timelineWindow.isDestroyed()
+            ? this.timelineWindow.webContents.id
+            : null,
+        isMainFrame: Boolean(
+          this.timelineWindow &&
+            !this.timelineWindow.isDestroyed() &&
+            event.senderFrame === this.timelineWindow.webContents.mainFrame,
+        ),
+        frameUrl: event.senderFrame?.url ?? '',
+        trustedOrigin: BATONPASS_UI_ORIGIN,
+      });
+      if (!allowed) {
+        return { ok: false, error: 'Unauthorized Timeline IPC caller' };
+      }
+
+      try {
+        return await this.handleTimelineInvoke(raw as Record<string, unknown> | null);
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    });
   }
 
   getSummaryForTray(): VmSummaryForTray {
@@ -448,6 +505,7 @@ export class VmManager {
     const floor = this.agentController.getFloorSnapshot();
     const spatial = this.agentController.getSpatialSummary();
     const membrane = this.agentController.getMembraneSummary();
+    const timelineCounts = this.agentController.getTimelineCounts();
     return {
       state: this.state,
       installed: disk.installed,
@@ -463,6 +521,19 @@ export class VmManager {
       membraneDropCount: membrane.pendingDropCount,
       coEditLockCount: membrane.activeLockCount,
       coEditBadge: membrane.coEditBadge,
+      timelineStepCount: timelineCounts.stepCount,
+      timelineCheckpointCount: timelineCounts.checkpointCount,
+      trajectoryRecordingEnabled: timelineCounts.recordingEnabled,
+      pendingRewind: timelineCounts.pendingRewind
+        ? {
+            rewindId: timelineCounts.pendingRewind.rewindId,
+            targetLabel: timelineCounts.pendingRewind.targetLabel,
+            targetSeq: timelineCounts.pendingRewind.targetSeq,
+            ...(timelineCounts.pendingRewind.instruction
+              ? { instruction: timelineCounts.pendingRewind.instruction }
+              : {}),
+          }
+        : null,
       vmHostPid: this.vmProc?.pid ?? null,
       floorState: floor.state,
       floorEpoch: floor.epoch,
@@ -522,6 +593,14 @@ export class VmManager {
     if (this.studioWindow && !this.studioWindow.isDestroyed()) {
       try {
         this.studioWindow.webContents.send('batonpass:vm:state', payload);
+      } catch {}
+    }
+    if (this.timelineWindow && !this.timelineWindow.isDestroyed()) {
+      try {
+        this.timelineWindow.webContents.send(
+          'batonpass:timeline:state',
+          this.buildTimelineWindowPayload(),
+        );
       } catch {}
     }
     try {
@@ -1206,8 +1285,12 @@ export class VmManager {
           this.vmSpatialTool = 'none';
           this.membraneInboxMounted = Boolean(safeInboxDir);
           this.errorMessage = null;
+          this.baselineCheckpointRecordedForBoot = false;
+          this.lastMilestoneCheckpointAt = 0;
+          this.guestTrajectoryRpcUnsupported = false;
           this.coEditTracker.clear();
           this.agentController.onVmStartedFresh();
+          this.startTrajectoryPollLoop();
           this.emitStateUpdate();
           // Immediately hot-sync all authorized shared folders, HUD badges, and docked viewport frame (#154)
           void this.syncFoldersToRunningVm()
@@ -1225,7 +1308,23 @@ export class VmManager {
               );
             });
         } else if (ev.event === 'guest_agent') {
+          const wasConnected = this.agentController.getGuestState().connected;
           this.agentController.handleGuestAgentEvent(ev);
+          if (ev.connected && !wasConnected) {
+            this.guestTrajectoryRpcUnsupported = false;
+            if (!this.agentController.getTimelineCounts().recordingEnabled) {
+              void this.syncRecordingStateToGuest(false);
+            }
+            if (!this.baselineCheckpointRecordedForBoot && !this.shuttingDown) {
+              this.baselineCheckpointRecordedForBoot = true;
+              void this.captureTimelineCheckpoint('baseline', 'VM 启动基线').catch((err) => {
+                console.error(
+                  '[batonpass:vm] baseline checkpoint failed:',
+                  err instanceof Error ? err.message : err,
+                );
+              });
+            }
+          }
         } else if (ev.event === 'ui_action') {
           if (ev.action === 'open_studio') {
             void this.openStudioWindow().catch((err) => {
@@ -1335,6 +1434,7 @@ export class VmManager {
             this.vmMiniLoupe = false;
             this.vmSpatialTool = 'none';
             this.membraneInboxMounted = false;
+            this.stopTrajectoryPollLoop();
             this.coEditTracker.clear();
             this.agentController.onVmStopped(`vm_${ev.state}`);
           }
@@ -1346,6 +1446,7 @@ export class VmManager {
           this.vmMiniLoupe = false;
           this.vmSpatialTool = 'none';
           this.membraneInboxMounted = false;
+          this.stopTrajectoryPollLoop();
           this.coEditTracker.clear();
           this.agentController.onVmStopped('vm_error');
           this.emitStateUpdate();
@@ -1372,6 +1473,7 @@ export class VmManager {
       this.pendingOverlayPayload = null;
       this.pendingSpatialPayload = null;
       this.pendingMembraneHudPayload = null;
+      this.stopTrajectoryPollLoop();
       this.coEditTracker.clear();
       this.cleanupControlSockDir();
       if (!this.shuttingDown && code !== 0 && code !== null && this.state !== 'error') {
@@ -2117,7 +2219,9 @@ export class VmManager {
       let createdBaseline = false;
       for (const g of rwGrantsMissingBaseline) {
         try {
-          const snap = await this.timeMachine.createSnapshot(g, '接管基线');
+          const snap = await this.timeMachine.createSnapshot(g, '接管基线', {
+            protectedSnapshotIds: this.getProtectedSnapshotIdsForGrant(g.id),
+          });
           this.folderStore.recordSnapshot(g.id, snap.snapshotId, snap.createdAt);
           createdBaseline = true;
         } catch (err) {
@@ -2216,6 +2320,15 @@ export class VmManager {
       }
       if (this.vmHumanTakeover || !handoffCommitted) return;
 
+      // Record post-handoff APFS <2ms timeline checkpoint so human demonstration state is rewindable (Wave 4 #271)
+      await this.captureTimelineCheckpoint('handoff', '人类示范交还').catch((err) => {
+        console.error(
+          '[batonpass:vm] handoff checkpoint failed:',
+          err instanceof Error ? err.message : err,
+        );
+      });
+      if (this.vmHumanTakeover) return;
+
       this.setVmHandoffNotice(
         changed > 0
           ? `已交还并生成人类改动摘要（共享目录 ${changed} 处改动）— 等待 Agent 确认 ack_delta 或点【🤝 交接摘要】`
@@ -2237,6 +2350,7 @@ export class VmManager {
     const guest = this.agentController.getGuestState();
     const spatial = this.agentController.getSpatialSummary();
     const membrane = this.agentController.getMembraneSummary();
+    const timelineCounts = this.agentController.getTimelineCounts();
     const activeFolderCount = this.folderStore.list().filter((g) => g.enabled).length;
     const folderChangedCount = this.folderRadar.getTotalChangedCount();
 
@@ -2251,6 +2365,10 @@ export class VmManager {
       membraneDropCount: membrane.pendingDropCount,
       activeFolderCount,
       folderChangedCount,
+      timelineStepCount: timelineCounts.stepCount,
+      timelineCheckpointCount: timelineCounts.checkpointCount,
+      trajectoryRecordingEnabled: timelineCounts.recordingEnabled,
+      hasPendingRewind: Boolean(timelineCounts.pendingRewind),
     });
 
     const template: MenuItemConstructorOptions[] = specs.map((item) => {
@@ -2353,6 +2471,35 @@ export class VmManager {
           await this.openMembraneDropPicker();
           this.forceRaiseDockedVmIfVisible();
           break;
+        case 'open_timeline':
+          await this.openTimelineWindow();
+          break;
+        case 'create_checkpoint': {
+          const cp = await this.captureTimelineCheckpoint('manual', '手动检查点');
+          this.setVmHandoffNotice(`📸 已记录时间轴检查点「${cp.label}」(#${cp.seq})`);
+          this.emitStateUpdate();
+          this.forceRaiseDockedVmIfVisible();
+          break;
+        }
+        case 'toggle_trajectory_recording': {
+          const next = !this.agentController.getTimelineCounts().recordingEnabled;
+          await this.setTrajectoryRecording(next);
+          this.setVmHandoffNotice(
+            next ? '⏺ 已开启操作轨迹录制（人类示范 / CUA）' : '⏸ 已暂停操作轨迹录制',
+          );
+          this.emitStateUpdate();
+          this.forceRaiseDockedVmIfVisible();
+          break;
+        }
+        case 'export_trajectory_jsonl': {
+          const exported = await this.exportTrajectoryJsonlWithDialog();
+          if (exported.ok) {
+            this.setVmHandoffNotice(`📄 已导出脱敏操作轨迹 JSONL（${exported.lineCount} 行）`);
+            this.emitStateUpdate();
+          }
+          this.forceRaiseDockedVmIfVisible();
+          break;
+        }
       }
     } catch (err) {
       this.errorMessage = err instanceof Error ? err.message : String(err);
@@ -2772,7 +2919,9 @@ export class VmManager {
         }
         const grant = this.requireRwGrant(req.id);
         const label = typeof req?.label === 'string' ? req.label.slice(0, 64) : undefined;
-        const snapshot = await this.timeMachine.createSnapshot(grant, label);
+        const snapshot = await this.timeMachine.createSnapshot(grant, label, {
+          protectedSnapshotIds: this.getProtectedSnapshotIdsForGrant(grant.id),
+        });
         this.folderStore.recordSnapshot(grant.id, snapshot.snapshotId, snapshot.createdAt);
         this.syncFolderRadar();
         this.folderRadar.refreshNow(grant.id);
@@ -2803,7 +2952,9 @@ export class VmManager {
           return { ok: false, error: 'Missing grant id or snapshotId' };
         }
         const grant = this.requireRwGrant(req.id);
-        const res = await this.timeMachine.restoreSnapshot(grant, req.snapshotId);
+        const res = await this.timeMachine.restoreSnapshot(grant, req.snapshotId, {
+          protectedSnapshotIds: this.getProtectedSnapshotIdsForGrant(grant.id, [req.snapshotId]),
+        });
         // Point baseline lastSnapshotId to the restored snapshot so SharedFolderChangeRadar clears to 0 immediately
         // (while res.undoSnapshot remains safely persisted in ApfsFolderTimeMachine for optional undo).
         const restoredSnap = this.timeMachine
@@ -2849,7 +3000,9 @@ export class VmManager {
           this.folderHandoffBusy = true;
           try {
             for (const g of grantsToBaseline) {
-              const snap = await this.timeMachine.createSnapshot(g, '交接基线');
+              const snap = await this.timeMachine.createSnapshot(g, '交接基线', {
+                protectedSnapshotIds: this.getProtectedSnapshotIdsForGrant(g.id),
+              });
               this.folderStore.recordSnapshot(g.id, snap.snapshotId, snap.createdAt);
               baselinedCount += 1;
             }
@@ -2917,6 +3070,509 @@ export class VmManager {
     return { brief, grantsToBaseline: items.map((i) => i.grant) };
   }
 
+  // ---- Wave 4: Unified Semantic Trajectory Timeline, APFS Checkpoints & Synchronized Rewind (ZERO MCP write exposure!) ----
+
+  private buildTimelineWindowPayload(): {
+    vmState: VmLifecycleState;
+    humanTakeover: boolean;
+    guestConnected: boolean;
+    recordingEnabled: boolean;
+    totalSteps: number;
+    steps: ReturnType<VmAgentController['getTimelineState']>['recentSteps'];
+    checkpoints: VmTimelineCheckpoint[];
+    pendingRewind: VmRewindDirective | null;
+  } {
+    const timeline = this.agentController.getTimelineState();
+    const guest = this.agentController.getGuestState();
+    return {
+      vmState: this.state,
+      humanTakeover: this.vmHumanTakeover,
+      guestConnected: guest.connected,
+      recordingEnabled: timeline.recordingEnabled,
+      totalSteps: timeline.totalSteps,
+      steps: timeline.recentSteps,
+      checkpoints: timeline.checkpoints,
+      pendingRewind: timeline.pendingRewind ?? null,
+    };
+  }
+
+  /**
+   * Opens or focuses the standalone floating `modal-panel` Operation Timeline & Rewind window
+   * (`NSModalPanelWindowLevel = 8` strictly above docked `GlassPanel` level 4, Wave 4 #271).
+   */
+  async openTimelineWindow(): Promise<void> {
+    this.installIpcHandlers();
+
+    if (this.timelineWindow && !this.timelineWindow.isDestroyed()) {
+      if (this.timelineWindow.isMinimized()) this.timelineWindow.restore();
+      this.timelineWindow.setAlwaysOnTop(true, 'modal-panel');
+      this.timelineWindow.show();
+      this.timelineWindow.focus();
+      this.timelineWindow.moveTop();
+      this.emitStateUpdate();
+      return;
+    }
+
+    let winWidth = 920;
+    let winHeight = 680;
+    let winX: number | undefined;
+    let winY: number | undefined;
+    try {
+      const display =
+        screen.getDisplayNearestPoint(screen.getCursorScreenPoint()) ?? screen.getPrimaryDisplay();
+      const wa = display.workArea;
+      winWidth = Math.min(920, Math.max(720, wa.width - 60));
+      winHeight = Math.min(680, Math.max(520, wa.height - 60));
+      winX = wa.x + Math.round((wa.width - winWidth) / 2);
+      winY = wa.y + Math.round((wa.height - winHeight) / 2);
+    } catch {}
+
+    const win = new BrowserWindow({
+      width: winWidth,
+      height: winHeight,
+      ...(winX !== undefined && winY !== undefined ? { x: winX, y: winY } : {}),
+      minWidth: 720,
+      minHeight: 520,
+      title: 'BatonPass · 操作时间轴与同步倒带',
+      backgroundColor: '#0b1222',
+      show: false,
+      webPreferences: {
+        preload: preloadPath('timeline-preload.cjs'),
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+      },
+    });
+
+    this.timelineWindow = win;
+    win.setAlwaysOnTop(true, 'modal-panel');
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    win.webContents.on('will-navigate', (ev, url) => {
+      if (!url.startsWith(`${BATONPASS_UI_ORIGIN}/timeline.html`)) {
+        ev.preventDefault();
+      }
+    });
+    win.webContents.on('will-redirect', (ev, url) => {
+      if (!url.startsWith(`${BATONPASS_UI_ORIGIN}/timeline.html`)) {
+        ev.preventDefault();
+      }
+    });
+    win.on('closed', () => {
+      if (this.timelineWindow === win) {
+        this.timelineWindow = null;
+      }
+    });
+
+    await win.loadURL(`${BATONPASS_UI_ORIGIN}/timeline.html`);
+    if (!win.isDestroyed()) {
+      win.setAlwaysOnTop(true, 'modal-panel');
+      win.show();
+      win.focus();
+      win.moveTop();
+      try {
+        win.webContents.send('batonpass:timeline:state', this.buildTimelineWindowPayload());
+      } catch {}
+    }
+  }
+
+  private async handleTimelineInvoke(
+    req: Record<string, unknown> | null,
+  ): Promise<Record<string, unknown>> {
+    const action = typeof req?.action === 'string' ? req.action : '';
+    switch (action) {
+      case 'get_state':
+      case 'refresh':
+        return { ok: true, payload: this.buildTimelineWindowPayload() };
+
+      case 'create_checkpoint': {
+        const label =
+          typeof req?.label === 'string' && req.label.trim()
+            ? req.label.trim().slice(0, 64)
+            : '手动检查点';
+        const checkpoint = await this.captureTimelineCheckpoint('manual', label);
+        return { ok: true, checkpoint, payload: this.buildTimelineWindowPayload() };
+      }
+
+      case 'set_recording': {
+        await this.setTrajectoryRecording(Boolean(req?.enabled));
+        return { ok: true, payload: this.buildTimelineWindowPayload() };
+      }
+
+      case 'rewind': {
+        if (typeof req?.checkpointId !== 'string' || !req.checkpointId.trim()) {
+          return { ok: false, error: 'Missing checkpointId' };
+        }
+        const instruction =
+          typeof req?.instruction === 'string' && req.instruction.trim()
+            ? req.instruction.trim().slice(0, 200)
+            : undefined;
+        const res = await this.rewindToCheckpoint(req.checkpointId.trim(), instruction);
+        return {
+          ok: true,
+          directive: res.directive,
+          restoredMountNames: res.restoredMountNames,
+          payload: this.buildTimelineWindowPayload(),
+        };
+      }
+
+      case 'export_jsonl': {
+        return await this.exportTrajectoryJsonlWithDialog(this.timelineWindow ?? undefined);
+      }
+
+      default:
+        return { ok: false, error: `Unknown Timeline action: "${action}"` };
+    }
+  }
+
+  private getProtectedSnapshotIdsForGrant(
+    grantId: string,
+    extraIds: readonly string[] = [],
+  ): string[] {
+    const set = new Set<string>(extraIds.filter(Boolean));
+    const active = this.agentController.listActiveCheckpointSnapshotIdsByGrant().get(grantId);
+    if (active) {
+      for (const id of active) set.add(id);
+    }
+    const lastId = this.folderStore.get(grantId)?.lastSnapshotId;
+    if (lastId) set.add(lastId);
+    return [...set];
+  }
+
+  /**
+   * Captures a serialized APFS `<2ms` timeline checkpoint across all enabled RW shared folders,
+   * protecting all active timeline snapshot IDs from `N=5` pruning, plus an optional `<=320px` JPEG
+   * thumbnail when `canAgentObserve` is true and the foreground is not privacy-redacted (Wave 4 #271).
+   */
+  captureTimelineCheckpoint(
+    trigger: VmTimelineCheckpointTrigger,
+    label: string,
+  ): Promise<VmTimelineCheckpoint> {
+    const run = this.checkpointQueue.then(async () => {
+      const safeLabel = sanitizeOverlayText(label || '时间轴检查点', 80) || '时间轴检查点';
+      const rwGrants = this.folderStore.list().filter((g) => g.enabled && g.mode === 'rw');
+      const folderSnaps: VmCheckpointFolderSnapshotRef[] = [];
+
+      for (const grant of rwGrants) {
+        try {
+          const protectedSnapshotIds = this.getProtectedSnapshotIdsForGrant(grant.id);
+          const snap = await this.timeMachine.createSnapshot(grant, safeLabel, {
+            protectedSnapshotIds,
+          });
+          folderSnaps.push({
+            grantId: grant.id,
+            mountName: grant.mountName,
+            guestPath: `${VM_GUEST_SHARED_ROOT}/${grant.mountName}`,
+            snapshotId: snap.snapshotId,
+            fileCount: snap.fileCount,
+            method: snap.method,
+          });
+        } catch (err) {
+          console.error(
+            `[batonpass:vm] timeline checkpoint APFS snapshot skipped for ${grant.mountName}:`,
+            err instanceof Error ? err.message : err,
+          );
+        }
+      }
+
+      let thumbnailBase64: string | undefined;
+      let privacyRedacted = false;
+      const floorBefore = this.agentController.getFloorSnapshot();
+      const guest = this.agentController.getGuestState();
+      if (
+        !this.shuttingDown &&
+        this.vmProc &&
+        this.state === 'running' &&
+        !this.vmHumanTakeover &&
+        floorBefore.canAgentObserve &&
+        guest.connected &&
+        guest.permissions.screenRecording
+      ) {
+        try {
+          const obs = await this.sendVmRpc(
+            'vm.guest_rpc',
+            {
+              method: 'guest.observe',
+              params: { want: ['screenshot', 'focused'], maxWidth: 320 },
+              timeoutMs: 2_500,
+            },
+            5_000,
+          );
+          const floorAfter = this.agentController.getFloorSnapshot();
+          const redactedByObs = shouldRedactCheckpointThumbnail(
+            obs,
+            this.agentController.getGuestState().activeApp,
+          );
+          if (redactedByObs || this.vmHumanTakeover || !floorAfter.canAgentObserve) {
+            privacyRedacted = redactedByObs;
+          } else if (obs.screenshot && typeof obs.screenshot === 'object') {
+            const shot = obs.screenshot as Record<string, unknown>;
+            const rawB64 = typeof shot.base64 === 'string' ? shot.base64 : undefined;
+            if (rawB64 && rawB64.length <= 65_536) {
+              thumbnailBase64 = rawB64;
+            }
+          }
+        } catch {
+          // Best-effort thumbnail; never fail checkpoint creation if screenshot capture fails
+        }
+      }
+
+      const cp = this.agentController.recordCheckpoint({
+        label: safeLabel,
+        trigger,
+        sharedFolderSnapshots: folderSnaps,
+        changedFileCount: this.folderRadar.getTotalChangedCount(),
+        ...(thumbnailBase64 ? { thumbnailBase64 } : {}),
+        ...(privacyRedacted ? { privacyRedacted: true } : {}),
+        recordAsStep: true,
+      });
+      if (!this.shuttingDown) {
+        this.emitStateUpdate();
+      }
+      return cp;
+    });
+    this.checkpointQueue = run.catch(() => {});
+    return run;
+  }
+
+  /**
+   * Executes a synchronized timeline rewind:
+   * 1. Validates target checkpoint and protects all active timeline APFS snapshots from `N=5` pruning.
+   * 2. Restores each linked RW shared folder via `ApfsFolderTimeMachine.restoreSnapshot` (preserving `.git/` + auto undo backup).
+   * 3. Refreshes folder radar baselines and commits a pending `VmRewindDirective` that hard-gates Agent writes until `ackRewindId`.
+   */
+  async rewindToCheckpoint(
+    checkpointId: string,
+    instruction?: string,
+  ): Promise<{ directive: VmRewindDirective; restoredMountNames: string[] }> {
+    if (this.rewindBusy) {
+      throw new Error('正在执行时间轴倒带，请稍候');
+    }
+    const target = this.agentController.getCheckpoint(checkpointId);
+    if (!target) {
+      throw new Error(`未找到目标检查点 (${checkpointId})`);
+    }
+    this.rewindBusy = true;
+    this.agentController.setRewindInProgress(true);
+    try {
+      // Capture a pre_rewind checkpoint before restoring RW folders so human can jump forward again
+      if (target.sharedFolderSnapshots.length > 0 && target.trigger !== 'pre_rewind') {
+        await this.captureTimelineCheckpoint('pre_rewind', `倒带前状态 (→ ${target.label})`).catch(
+          () => {},
+        );
+      }
+
+      const restoredMountNames: string[] = [];
+      for (const snapRef of target.sharedFolderSnapshots) {
+        const grant = this.folderStore.get(snapRef.grantId);
+        if (!grant || grant.mode !== 'rw') continue;
+        await this.timeMachine.restoreSnapshot(grant, snapRef.snapshotId, {
+          protectedSnapshotIds: this.getProtectedSnapshotIdsForGrant(grant.id, [
+            snapRef.snapshotId,
+          ]),
+        });
+        this.folderStore.recordSnapshot(grant.id, snapRef.snapshotId, target.timestamp);
+        restoredMountNames.push(grant.mountName);
+      }
+
+      if (restoredMountNames.length > 0) {
+        this.syncFolderRadar();
+        this.folderRadar.refreshNow();
+        await this.syncHudInfoToRunningVm();
+      }
+
+      const directive = this.agentController.commitRewind({
+        targetCheckpointId: target.checkpointId,
+        targetSeq: target.seq,
+        targetLabel: target.label,
+        restoredMountNames,
+        ...(instruction && instruction.trim() ? { instruction: instruction.trim() } : {}),
+      });
+
+      const mountSummary =
+        restoredMountNames.length > 0 ? `（已还原目录：${restoredMountNames.join('、')}）` : '';
+      this.setVmHandoffNotice(
+        `↺ 已倒带至「${target.label}」${mountSummary} — 已锁定 Agent 等待确认新思路`,
+      );
+      this.emitStateUpdate();
+      return { directive, restoredMountNames };
+    } finally {
+      this.agentController.setRewindInProgress(false);
+      this.rewindBusy = false;
+    }
+  }
+
+  async setTrajectoryRecording(enabled: boolean): Promise<boolean> {
+    const next = this.agentController.setTrajectoryRecording(enabled);
+    await this.syncRecordingStateToGuest(next);
+    this.emitStateUpdate();
+    return next;
+  }
+
+  private async syncRecordingStateToGuest(enabled: boolean): Promise<void> {
+    if (
+      this.shuttingDown ||
+      !this.vmProc ||
+      (this.state !== 'running' && this.state !== 'paused') ||
+      !this.agentController.getGuestState().connected
+    ) {
+      return;
+    }
+    try {
+      await this.sendVmRpc(
+        'vm.guest_rpc',
+        {
+          method: 'guest.set_trajectory_recording',
+          params: { enabled, clearBuffer: !enabled },
+          timeoutMs: 2_000,
+        },
+        4_000,
+      );
+    } catch {
+      // Gracefully degrade on older Guest Agent binaries
+    }
+  }
+
+  async exportTrajectoryJsonlWithDialog(
+    parentWindow?: BrowserWindow,
+  ): Promise<{ ok: true; lineCount: number } | { ok: false; cancelled?: boolean; error?: string }> {
+    const jsonl = this.agentController.exportTrajectoryJsonl({ includeThumbnails: false });
+    if (!jsonl.trim()) {
+      return { ok: false, error: '当前没有可导出的操作轨迹记录' };
+    }
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const saveOpts = {
+      title: '导出脱敏操作轨迹 JSONL（零宿主机路径、零密码、零密钥）',
+      defaultPath: `batonpass-trajectory-${stamp}.jsonl`,
+      filters: [{ name: 'JSON Lines', extensions: ['jsonl'] }],
+    };
+    const picked =
+      parentWindow && !parentWindow.isDestroyed()
+        ? await dialog.showSaveDialog(parentWindow, saveOpts)
+        : await dialog.showSaveDialog(saveOpts);
+    if (picked.canceled || !picked.filePath) {
+      return { ok: false, cancelled: true };
+    }
+
+    const absPath = path.resolve(picked.filePath);
+    const assertRegularOrAbsent = () => {
+      try {
+        const existing = fs.lstatSync(absPath);
+        if (existing.isSymbolicLink() || !existing.isFile()) {
+          return '拒绝写入符号链接、目录或特殊设备文件';
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          return err instanceof Error ? err.message : String(err);
+        }
+      }
+      return null;
+    };
+    const preErr = assertRegularOrAbsent();
+    if (preErr) {
+      return { ok: false, error: preErr };
+    }
+
+    const parentDir = path.dirname(absPath);
+    const tmpPath = path.join(
+      parentDir,
+      `.batonpass-trace-${process.pid}-${crypto.randomBytes(6).toString('hex')}.tmp`,
+    );
+    const flags =
+      fs.constants.O_WRONLY |
+      fs.constants.O_CREAT |
+      fs.constants.O_EXCL |
+      (fs.constants.O_NOFOLLOW ?? 0);
+    let fd: number | null = null;
+    try {
+      fd = fs.openSync(tmpPath, flags, 0o600);
+      fs.writeFileSync(fd, jsonl, 'utf8');
+      if (typeof process.getuid === 'function') {
+        fs.fchmodSync(fd, 0o600);
+      }
+      fs.fsyncSync(fd);
+      fs.closeSync(fd);
+      fd = null;
+      const preRenameErr = assertRegularOrAbsent();
+      if (preRenameErr) {
+        try { fs.rmSync(tmpPath, { force: true }); } catch {}
+        return { ok: false, error: preRenameErr };
+      }
+      fs.renameSync(tmpPath, absPath);
+    } catch (err) {
+      if (fd !== null) {
+        try { fs.closeSync(fd); } catch {}
+      }
+      try { fs.rmSync(tmpPath, { force: true }); } catch {}
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+
+    const lineCount = jsonl.trim().split('\n').length;
+    return { ok: true, lineCount };
+  }
+
+  private startTrajectoryPollLoop(): void {
+    this.stopTrajectoryPollLoop();
+    this.trajectoryPollTimer = setInterval(() => {
+      void this.pollGuestTrajectoryOnce();
+    }, 3_000);
+    this.trajectoryPollTimer.unref?.();
+  }
+
+  private stopTrajectoryPollLoop(): void {
+    if (this.trajectoryPollTimer) {
+      clearInterval(this.trajectoryPollTimer);
+      this.trajectoryPollTimer = null;
+    }
+    this.trajectoryPollInFlight = false;
+  }
+
+  private async pollGuestTrajectoryOnce(): Promise<void> {
+    if (
+      this.trajectoryPollInFlight ||
+      this.shuttingDown ||
+      this.guestTrajectoryRpcUnsupported ||
+      !this.vmProc ||
+      this.state !== 'running' ||
+      this.vmHumanTakeover ||
+      !this.agentController.getGuestState().connected ||
+      this.agentController.getFloorSnapshot().state !== 'Agent' ||
+      !this.agentController.getTimelineCounts().recordingEnabled
+    ) {
+      return;
+    }
+    this.trajectoryPollInFlight = true;
+    try {
+      const res = await this.sendVmRpc(
+        'vm.guest_rpc',
+        {
+          method: 'guest.drain_trajectory',
+          params: { clear: true },
+          timeoutMs: 2_000,
+        },
+        4_000,
+      );
+      if (
+        this.shuttingDown ||
+        this.vmHumanTakeover ||
+        this.agentController.getFloorSnapshot().state !== 'Agent'
+      ) {
+        return;
+      }
+      if (Array.isArray(res.events) && res.events.length > 0) {
+        this.agentController.ingestGuestTrajectoryEvents(
+          res.events as RawGuestTrajectoryEvent[],
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/unknown method|method not found|unsupported|not implemented|unimplemented/i.test(msg)) {
+        this.guestTrajectoryRpcUnsupported = true;
+      }
+    } finally {
+      this.trajectoryPollInFlight = false;
+    }
+  }
+
   private requireRwGrant(id: string): SharedFolderGrant {
     const grant = this.folderStore.get(id);
     if (!grant) {
@@ -2938,6 +3594,7 @@ export class VmManager {
     this.membraneInboxMounted = false;
     this.pendingSpatialPayload = null;
     this.pendingMembraneHudPayload = null;
+    this.stopTrajectoryPollLoop();
     this.setVmHandoffNotice(null);
     this.agentController.onVmStopped('shutdown');
     this.commitCardHost.destroy();
@@ -2953,6 +3610,13 @@ export class VmManager {
         this.studioWindow.destroy();
       } catch {}
       this.studioWindow = null;
+    }
+
+    if (this.timelineWindow && !this.timelineWindow.isDestroyed()) {
+      try {
+        this.timelineWindow.destroy();
+      } catch {}
+      this.timelineWindow = null;
     }
 
     if (this.installProc && !this.installProc.killed) {

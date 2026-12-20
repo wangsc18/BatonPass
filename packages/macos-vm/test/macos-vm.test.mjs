@@ -1248,3 +1248,196 @@ test('Option B: Persistent local codesign setup, identity resolution, public-onl
     }
   }
 });
+
+test('Wave 4: Passive TrajectoryRecorder (zero-length password blinding, listenOnly CGEventTap, VsockBridge allowlist, and --check-trajectory-sanitize) (#271)', { skip: !isDarwinArm64 }, () => {
+  const trajSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-guest-agent', 'TrajectoryRecorder.swift'), 'utf8');
+  const screenSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-guest-agent', 'ScreenAndAx.swift'), 'utf8');
+  const guestMainSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-guest-agent', 'main.swift'), 'utf8');
+  const vsockSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'VsockBridge.swift'), 'utf8');
+  const buildScriptSrc = fs.readFileSync(path.join(pkgRoot, 'scripts', 'build-vmhost.mjs'), 'utf8');
+
+  // 1. Source invariants: listenOnly CGEventTap, auto-recovery, zero kAXValueAttribute, zero as!, 50ms AX timeout, 160 cap
+  assert.match(trajSrc, /options:\s*\.listenOnly/);
+  assert.match(trajSrc, /\.cgSessionEventTap/);
+  assert.match(trajSrc, /\.tapDisabledByTimeout/);
+  assert.match(trajSrc, /\.tapDisabledByUserInput/);
+  assert.match(trajSrc, /didActivateApplicationNotification/);
+  assert.match(trajSrc, /maxBufferedEvents:\s*Int\s*=\s*160/);
+  assert.match(trajSrc, /typingIdleFlushMs:\s*Int64\s*=\s*700/);
+  assert.match(trajSrc, /scrollAggregateWindowMs:\s*Int64\s*=\s*500/);
+  assert.match(trajSrc, /dragThresholdPt:\s*Double\s*=\s*14\.0/);
+  assert.match(trajSrc, /axMessagingTimeoutSec:\s*Float\s*=\s*0\.05/);
+  assert.match(trajSrc, /maxAxParentClimb:\s*Int\s*=\s*3/);
+  assert.match(trajSrc, /AXUIElementCopyElementAtPosition/);
+  assert.match(trajSrc, /ScreenAndAx\.isSensitiveApp/);
+  assert.match(trajSrc, /ScreenAndAx\.isSensitiveAxElement/);
+  assert.match(trajSrc, /probeCurrentFocusContext\(forceRefresh:\s*stateMachine\.hasPendingTyping\)/);
+  assert.match(trajSrc, /let ttlMs:\s*Int64\s*=\s*cached\.ctx\.isSensitive \? 150 : 60/);
+  assert.match(trajSrc, /flushTyping\(currentlySensitive:\s*sensitive \|\| prevSensitive\)/);
+  const trajCodeOnly = trajSrc.replace(/\/\/[^\n]*/g, '');
+  assert.doesNotMatch(trajCodeOnly, /kAXValueAttribute/, 'TrajectoryRecorder MUST NEVER read kAXValueAttribute');
+  assert.doesNotMatch(trajCodeOnly, /keyboardGetUnicodeString/, 'TrajectoryRecorder MUST NEVER read typed Unicode chars');
+  assert.doesNotMatch(trajCodeOnly, /\bas!\b/, 'TrajectoryRecorder MUST NOT use unchecked force casts');
+  assert.match(screenSrc, /static func isSensitiveApp\(/);
+
+  // 2. Guest RPC & Host VsockBridge allowlist (allowed for trusted UDS vm.guest_rpc, NOT in hostInternalOnlyMethods)
+  assert.match(guestMainSrc, /case\s+"guest\.drain_trajectory":/);
+  assert.match(guestMainSrc, /case\s+"guest\.set_trajectory_recording":/);
+  assert.match(guestMainSrc, /--check-trajectory-sanitize/);
+  assert.match(guestMainSrc, /TrajectoryRecorder\.shared\.startIfPermitted\(\)/);
+  assert.match(vsockSrc, /"guest\.drain_trajectory"/);
+  assert.match(vsockSrc, /"guest\.set_trajectory_recording"/);
+  const hostInternalBlock = vsockSrc.match(/hostInternalOnlyMethods:\s*Set<String>\s*=\s*\[[\s\S]*?\]/)?.[0] ?? '';
+  assert.ok(!hostInternalBlock.includes('guest.drain_trajectory'));
+  assert.ok(!hostInternalBlock.includes('guest.set_trajectory_recording'));
+  assert.match(buildScriptSrc, /TrajectoryRecorder\.swift/);
+
+  // 3. Real compiled `batonpass-guest-agent --check-trajectory-sanitize` tests
+  // 3a. Password field zero-length blinding: 12 keystrokes + Cmd+V + Return MUST collapse to 1 event with charCount=0 & zero plaintext/hotkey
+  const passwordInputs = [];
+  for (let i = 0; i < 12; i += 1) {
+    passwordInputs.push({
+      type: 'key',
+      keyCode: 0,
+      text: 'SuperSecretPassword123!',
+      timestampMs: 1_700_000_000_000 + i * 50,
+      appName: 'Safari',
+      bundleId: 'com.apple.Safari',
+      windowTitle: 'Login Portal',
+      focusedRole: 'AXSecureTextField',
+      focusedLabel: 'Password',
+    });
+  }
+  passwordInputs.push(
+    {
+      type: 'key',
+      keyCode: 9,
+      hasCmd: true,
+      timestampMs: 1_700_000_000_700,
+      appName: 'Safari',
+      focusedRole: 'AXSecureTextField',
+    },
+    {
+      type: 'key',
+      keyCode: 36,
+      timestampMs: 1_700_000_000_800,
+      appName: 'Safari',
+      focusedRole: 'AXSecureTextField',
+    },
+  );
+  const pwRes = spawnSync(
+    guestAgentBin,
+    ['--check-trajectory-sanitize', JSON.stringify({ inputs: passwordInputs })],
+    { encoding: 'utf8' },
+  );
+  assert.equal(pwRes.status, 0, `password sanitize failed: ${pwRes.stdout} ${pwRes.stderr}`);
+  assert.ok(!pwRes.stdout.includes('SuperSecretPassword123!'), 'Plaintext password MUST never appear');
+  assert.ok(!pwRes.stdout.includes('Cmd+V'), 'Hotkey inside password box MUST be blinded');
+  assert.ok(!pwRes.stdout.includes('Return'), 'Return inside password box MUST be blinded');
+  const pwJson = JSON.parse(pwRes.stdout.trim());
+  assert.equal(pwJson.ok, true);
+  assert.equal(pwJson.events.length, 1, 'Consecutive password inputs must coalesce to 1 blinded placeholder (zero length side channel)');
+  assert.equal(pwJson.events[0].kind, 'type_summary');
+  assert.equal(pwJson.events[0].privacyRedacted, true);
+  assert.equal(pwJson.events[0].charCount, 0);
+  assert.equal(pwJson.events[0].summary, '隐私输入已致盲');
+  assert.equal(pwJson.events[0].windowTitle, undefined);
+  assert.equal(pwJson.events[0].targetLabel, undefined);
+  assert.equal(pwJson.events[0].hotkey, undefined);
+
+  // 3b. Sensitive App (1Password / Keychain Access) blinding + SecurityAgent activation race:
+  //     unflushed keystrokes typed right as SecurityAgent/1Password pops up MUST be discarded (charCount=0, never leaked!)
+  const sensAppInputs = [
+    // 3 keystrokes arrive before didActivateApplicationNotification delivers SecurityAgent switch
+    { type: 'key', keyCode: 0, text: 'pw1', appName: 'Safari', timestampMs: 1_700_000_009_940 },
+    { type: 'key', keyCode: 1, text: 'pw2', appName: 'Safari', timestampMs: 1_700_000_009_960 },
+    { type: 'key', keyCode: 2, text: 'pw3', appName: 'Safari', timestampMs: 1_700_000_009_980 },
+    { type: 'app_switch', appName: 'SecurityAgent', bundleId: 'com.apple.SecurityAgent', timestampMs: 1_700_000_010_000 },
+    { type: 'app_switch', appName: '1Password', bundleId: 'com.1password.1password', timestampMs: 1_700_000_010_050 },
+    { type: 'key', keyCode: 8, hasCmd: true, appName: '1Password', bundleId: 'com.1password.1password', timestampMs: 1_700_000_010_100 },
+    { type: 'scroll', x: 200, y: 300, deltaY: -4, appName: '1Password', bundleId: 'com.1password.1password', timestampMs: 1_700_000_010_150 },
+    { type: 'mouse_down', x: 200, y: 300, appName: '1Password', bundleId: 'com.1password.1password', timestampMs: 1_700_000_010_200 },
+    { type: 'mouse_up', x: 200, y: 300, appName: '1Password', bundleId: 'com.1password.1password', targetLabel: 'Reveal Secret', timestampMs: 1_700_000_010_250 },
+  ];
+  const sensRes = spawnSync(
+    guestAgentBin,
+    ['--check-trajectory-sanitize', JSON.stringify({ inputs: sensAppInputs })],
+    { encoding: 'utf8' },
+  );
+  assert.equal(sensRes.status, 0);
+  assert.ok(!sensRes.stdout.includes('1Password'));
+  assert.ok(!sensRes.stdout.includes('SecurityAgent'));
+  assert.ok(!sensRes.stdout.includes('Reveal Secret'));
+  assert.ok(!sensRes.stdout.includes('Cmd+C'));
+  assert.ok(!sensRes.stdout.includes('"charCount":3'), 'Pre-switch typing burst entering SecurityAgent MUST NOT leak charCount');
+  const sensJson = JSON.parse(sensRes.stdout.trim());
+  assert.equal(sensJson.events.length, 1);
+  assert.equal(sensJson.events[0].privacyRedacted, true);
+  assert.equal(sensJson.events[0].charCount, 0);
+
+  // 3c. Normal workflow: typing aggregates charCount (zero plaintext), hotkeys whitelisted, click vs double_click vs right_click vs drag (>=14pt), scroll coalesced
+  const normalInputs = [
+    { type: 'app_switch', appName: 'Notes', bundleId: 'com.apple.Notes', timestampMs: 1_700_000_020_000 },
+    // 5 ordinary keystrokes -> 1 type_summary with charCount=5 and ZERO plaintext text
+    ...Array.from({ length: 5 }, (_, i) => ({
+      type: 'key',
+      keyCode: 11,
+      text: 'plain-typed-secret-never-stored',
+      appName: 'Notes',
+      windowTitle: 'Meeting Notes',
+      focusedRole: 'AXTextArea',
+      timestampMs: 1_700_000_020_100 + i * 40,
+    })),
+    // Cmd+S flushes typing burst first, then records hotkey
+    { type: 'key', keyCode: 1, hasCmd: true, appName: 'Notes', windowTitle: 'Meeting Notes', timestampMs: 1_700_000_020_400 },
+    // Structural nav key Return -> hotkey
+    { type: 'key', keyCode: 36, appName: 'Notes', timestampMs: 1_700_000_020_500 },
+    // Click (dist = 4pt < 14pt)
+    { type: 'mouse_down', x: 100, y: 100, clickState: 1, appName: 'Notes', timestampMs: 1_700_000_021_000 },
+    { type: 'mouse_up', x: 104, y: 100, clickState: 1, appName: 'Notes', targetRole: 'AXButton', targetLabel: '保存', timestampMs: 1_700_000_021_050 },
+    // Drag (dist = 20pt >= 14pt)
+    { type: 'mouse_down', x: 200, y: 200, clickState: 1, appName: 'Notes', timestampMs: 1_700_000_022_000 },
+    { type: 'mouse_up', x: 220, y: 200, clickState: 1, appName: 'Notes', targetRole: 'AXImage', targetLabel: '图1', timestampMs: 1_700_000_022_200 },
+    // Double-click (clickState=2)
+    { type: 'mouse_down', x: 300, y: 300, clickState: 1, appName: 'Notes', timestampMs: 1_700_000_023_000 },
+    { type: 'mouse_up', x: 300, y: 300, clickState: 1, appName: 'Notes', targetRole: 'AXCell', targetLabel: '报告.pdf', timestampMs: 1_700_000_023_030 },
+    { type: 'mouse_down', x: 301, y: 300, clickState: 2, appName: 'Notes', timestampMs: 1_700_000_023_120 },
+    { type: 'mouse_up', x: 301, y: 300, clickState: 2, appName: 'Notes', targetRole: 'AXCell', targetLabel: '报告.pdf', timestampMs: 1_700_000_023_150 },
+    // Right-click
+    { type: 'mouse_down', button: 'right', x: 400, y: 400, appName: 'Notes', targetLabel: '文件夹', timestampMs: 1_700_000_024_000 },
+    // 4 scroll events within 200ms -> coalesce into 1 scroll
+    { type: 'scroll', x: 500, y: 500, deltaY: -4, appName: 'Notes', timestampMs: 1_700_000_025_000 },
+    { type: 'scroll', x: 500, y: 500, deltaY: -5, appName: 'Notes', timestampMs: 1_700_000_025_060 },
+    { type: 'scroll', x: 500, y: 500, deltaY: -6, appName: 'Notes', timestampMs: 1_700_000_025_120 },
+    { type: 'scroll', x: 500, y: 500, deltaY: -3, appName: 'Notes', timestampMs: 1_700_000_025_180 },
+  ];
+  const normRes = spawnSync(
+    guestAgentBin,
+    ['--check-trajectory-sanitize', JSON.stringify({ inputs: normalInputs })],
+    { encoding: 'utf8' },
+  );
+  assert.equal(normRes.status, 0, `normal sanitize failed: ${normRes.stdout} ${normRes.stderr}`);
+  assert.ok(!normRes.stdout.includes('plain-typed-secret-never-stored'), 'Ordinary typed plaintext MUST NEVER appear');
+  const normJson = JSON.parse(normRes.stdout.trim());
+  const kinds = normJson.events.map((e) => e.kind);
+  assert.deepEqual(kinds, [
+    'app_switch',
+    'type_summary',
+    'hotkey',
+    'hotkey',
+    'click',
+    'drag',
+    'double_click',
+    'right_click',
+    'scroll',
+  ]);
+  assert.equal(normJson.events[1].charCount, 5);
+  assert.equal(normJson.events[1].summary, '输入 5 个字符');
+  assert.equal(normJson.events[2].hotkey, 'Cmd+S');
+  assert.equal(normJson.events[3].hotkey, 'Return');
+  assert.equal(normJson.events[4].targetLabel, '保存');
+  assert.deepEqual(normJson.events[5].point, { x: 200, y: 200 });
+  assert.deepEqual(normJson.events[5].toPoint, { x: 220, y: 200 });
+  assert.equal(normJson.events[6].targetLabel, '报告.pdf');
+  assert.equal(normJson.events[7].targetLabel, '文件夹');
+});

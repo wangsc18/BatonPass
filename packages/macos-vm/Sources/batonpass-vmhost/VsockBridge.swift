@@ -35,6 +35,8 @@ final class VsockBridge: NSObject, VZVirtioSocketListenerDelegate {
     "guest.ping",
     "guest.get_selected_files",
     "guest.read_file_chunk",
+    "guest.drain_trajectory",
+    "guest.set_trajectory_recording",
   ]
 
   /// Strictly restricted to host-internal human drag-out gestures inside `batonpass-vmhost`.

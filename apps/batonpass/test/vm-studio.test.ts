@@ -23,6 +23,7 @@ import {
   getVmDiskWarning,
   GUEST_APFS_RESIZE_COMMAND,
   inspectVmBundleOnDisk,
+  isTimelineSenderAllowed,
   isVmStudioSenderAllowed,
   MAX_DISK_GB,
   MIN_DISK_GB,
@@ -33,7 +34,12 @@ import {
   updateVmBundleConfigOnDisk,
   validateVmCustomConfig,
 } from '../src/main/vm-studio-state.js';
-import { computeVmAutoPlan, DEFAULT_VM_STORAGE_ROOT } from '@batonpass/core';
+import {
+  ApfsFolderTimeMachine,
+  computeVmAutoPlan,
+  DEFAULT_VM_STORAGE_ROOT,
+  TrajectoryStore,
+} from '@batonpass/core';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const appRoot = path.resolve(__dirname, '..');
@@ -829,7 +835,7 @@ test('VM Studio opens strictly above Glass/Mini-HUD (modal-panel) and exposes ad
   assert.match(vmMgrSrc, /case 'vm\.folder_handoff_brief':/);
   assert.match(vmMgrSrc, /case 'vm\.folder_handoff_copy':/);
   assert.match(vmMgrSrc, /clipboard\.writeText\(brief\.promptText\)/);
-  assert.match(vmMgrSrc, /createSnapshot\(g,\s*'交接基线'\)/);
+  assert.match(vmMgrSrc, /createSnapshot\(g,\s*'交接基线'/);
   assert.match(vmMgrSrc, /private folderHandoffBusy = false;/);
 
   const studioPreload = fs.readFileSync(
@@ -1067,7 +1073,7 @@ test('macOS tab Takeover / Handoff state machine, vm.set_human_control RPC, APFS
   assert.match(vmMgrSrc, /sendVmRpc\('vm\.set_human_control',\s*\{\s*active\s*\}/);
   assert.match(vmMgrSrc, /async takeoverVm\(\)/);
   assert.match(vmMgrSrc, /async handoffVm\(\)/);
-  assert.match(vmMgrSrc, /createSnapshot\(g,\s*'接管基线'\)/);
+  assert.match(vmMgrSrc, /createSnapshot\(g,\s*'接管基线'/);
   assert.match(vmMgrSrc, /this\.folderRadar\.refreshNow\(\)/);
   assert.match(vmMgrSrc, /this\.onRequestRestoreHostFocus\?\.\(\)/);
   assert.match(vmMgrSrc, /case 'takeover':/);
@@ -1318,7 +1324,7 @@ test('Wave 3.5 boot --folders-json builder, slimmed 4-button macOS toolbar, and 
     folderChangedCount: 4,
   });
   const headers = runningMenu.filter((i) => i.type === 'header').map((i) => i.label);
-  assert.deepEqual(headers, ['空间电子围栏', '文件与剪贴板', '虚拟机控制']);
+  assert.deepEqual(headers, ['时间轴与示范', '空间电子围栏', '文件与剪贴板', '虚拟机控制']);
   const byAction = (act: string) =>
     runningMenu.find((i) => (i.type === 'normal' || i.type === 'checkbox') && i.action === act);
 
@@ -1381,4 +1387,225 @@ test('Wave 3.5 boot --folders-json builder, slimmed 4-button macOS toolbar, and 
   assert.match(seatMgrSrc, /if \(action === 'open_vm_more_menu'\)/);
   assert.match(seatMgrSrc, /if \(this\.activeSurface !== 'macos'\) return;/);
   assert.match(indexSrc, /onOpenVmMoreMenu:\s*\(win,\s*anchor\)\s*=>\s*vmManager\?\.popupVmMoreMenu\(win,\s*anchor\)/);
+});
+
+test('Wave 4 Timeline modal-panel, protocol-scheme whitelist, ⋯ menu group, 4-button topbar + rewind pill, and APFS protectedSnapshotIds rewind preserving .git/ (#271)', async () => {
+  // 1. protocol-scheme.ts registers /timeline.html, /timeline.css, /timeline.js
+  const schemeSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'protocol-scheme.ts'), 'utf8');
+  assert.match(schemeSrc, /'\/timeline\.html':\s*'text\/html; charset=utf-8'/);
+  assert.match(schemeSrc, /'\/timeline\.css':\s*'text\/css; charset=utf-8'/);
+  assert.match(schemeSrc, /'\/timeline\.js':\s*'text\/javascript; charset=utf-8'/);
+
+  // 2. isTimelineSenderAllowed enforces exact webContents id, mainFrame, and batonpass://ui/timeline.html
+  assert.equal(
+    isTimelineSenderAllowed({
+      senderId: 42,
+      expectedSenderId: 42,
+      isMainFrame: true,
+      frameUrl: 'batonpass://ui/timeline.html',
+    }),
+    true,
+  );
+  assert.equal(
+    isTimelineSenderAllowed({
+      senderId: 99,
+      expectedSenderId: 42,
+      isMainFrame: true,
+      frameUrl: 'batonpass://ui/timeline.html',
+    }),
+    false,
+  );
+  assert.equal(
+    isTimelineSenderAllowed({
+      senderId: 42,
+      expectedSenderId: 42,
+      isMainFrame: false,
+      frameUrl: 'batonpass://ui/timeline.html',
+    }),
+    false,
+  );
+  assert.equal(
+    isTimelineSenderAllowed({
+      senderId: 42,
+      expectedSenderId: 42,
+      isMainFrame: true,
+      frameUrl: 'batonpass://ui/vm-studio.html',
+    }),
+    false,
+  );
+
+  // 3. buildVmMoreMenuItems exposes 时间轴与示范 group with accurate counts, recording checkbox & pendingRewind label
+  const activeMenu = buildVmMoreMenuItems({
+    state: 'running',
+    docked: true,
+    guestConnected: true,
+    guestPermsReady: true,
+    spatialTool: 'none',
+    spatialFenceCount: 0,
+    spatialDirectiveCount: 0,
+    membraneDropCount: 0,
+    activeFolderCount: 1,
+    folderChangedCount: 0,
+    timelineStepCount: 14,
+    timelineCheckpointCount: 3,
+    trajectoryRecordingEnabled: true,
+    hasPendingRewind: false,
+  });
+  const findAct = (menu: ReturnType<typeof buildVmMoreMenuItems>, act: string) =>
+    menu.find((i) => (i.type === 'normal' || i.type === 'checkbox') && i.action === act);
+
+  const openTl = findAct(activeMenu, 'open_timeline');
+  const cpItem = findAct(activeMenu, 'create_checkpoint');
+  const recItem = findAct(activeMenu, 'toggle_trajectory_recording');
+  const expItem = findAct(activeMenu, 'export_trajectory_jsonl');
+  assert.ok(openTl && openTl.type === 'normal' && openTl.enabled && openTl.label.includes('14 步 · 3 检查点'));
+  assert.ok(cpItem && cpItem.type === 'normal' && cpItem.enabled);
+  assert.ok(recItem && recItem.type === 'checkbox' && recItem.enabled && recItem.checked === true);
+  assert.ok(expItem && expItem.type === 'normal' && expItem.enabled);
+
+  const pendingRewindMenu = buildVmMoreMenuItems({
+    state: 'stopped',
+    docked: true,
+    guestConnected: false,
+    guestPermsReady: false,
+    spatialTool: 'none',
+    spatialFenceCount: 0,
+    spatialDirectiveCount: 0,
+    membraneDropCount: 0,
+    activeFolderCount: 0,
+    folderChangedCount: 0,
+    timelineStepCount: 0,
+    timelineCheckpointCount: 0,
+    trajectoryRecordingEnabled: false,
+    hasPendingRewind: true,
+  });
+  const openTlRewind = findAct(pendingRewindMenu, 'open_timeline');
+  const cpStopped = findAct(pendingRewindMenu, 'create_checkpoint');
+  const recOff = findAct(pendingRewindMenu, 'toggle_trajectory_recording');
+  const expEmpty = findAct(pendingRewindMenu, 'export_trajectory_jsonl');
+  assert.ok(openTlRewind && openTlRewind.type === 'normal' && openTlRewind.label.includes('待确认'));
+  assert.equal(cpStopped?.enabled, false);
+  assert.ok(recOff && recOff.type === 'checkbox' && recOff.checked === false);
+  assert.equal(expEmpty?.enabled, false);
+
+  // 4. Glass UI keeps 4-button topbar invariant & adds conditional purple rewind pill; Timeline UI enforces CSP + zero innerHTML/window.blur
+  const glassHtml = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.html'), 'utf8');
+  const glassJs = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.js'), 'utf8');
+  const tlHtml = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'timeline.html'), 'utf8');
+  const tlJs = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'timeline.js'), 'utf8');
+  const tlPreload = fs.readFileSync(
+    path.join(appRoot, 'src', 'main', 'preload', 'timeline-preload.cts'),
+    'utf8',
+  );
+  const vmMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'vm-manager.ts'), 'utf8');
+
+  assert.match(glassHtml, /id="btn-macos-rewind-pill"/);
+  assert.match(glassJs, /vmAction\('open_timeline'\)/);
+  assert.ok(!/innerHTML|outerHTML|insertAdjacentHTML|window\.blur/i.test(tlJs));
+  assert.match(tlHtml, /Content-Security-Policy/);
+  assert.match(tlHtml, /default-src 'none'/);
+  assert.match(tlJs, /SAFE_BASE64_RE/);
+  assert.match(tlPreload, /batonpass:timeline:invoke/);
+  assert.match(vmMgrSrc, /preloadPath\('timeline-preload\.cjs'\)/);
+  assert.match(vmMgrSrc, /win\.setAlwaysOnTop\(true,\s*'modal-panel'\)/);
+  assert.match(vmMgrSrc, /isTimelineSenderAllowed/);
+  assert.match(vmMgrSrc, /listActiveCheckpointSnapshotIdsByGrant/);
+  assert.match(vmMgrSrc, /want:\s*\['screenshot',\s*'focused'\]/);
+  assert.match(vmMgrSrc, /shouldRedactCheckpointThumbnail/);
+  assert.match(vmMgrSrc, /setRewindInProgress\(true\)/);
+  assert.match(vmMgrSrc, /setRewindInProgress\(false\)/);
+  assert.match(vmMgrSrc, /!existing\.isFile\(\)/);
+  assert.match(vmMgrSrc, /preRenameErr/);
+  assert.match(vmMgrSrc, /guest\.drain_trajectory/);
+  assert.match(vmMgrSrc, /guest\.set_trajectory_recording/);
+  assert.match(vmMgrSrc, /0o600/);
+
+  // 5. Real APFS TimeMachine + TrajectoryStore rewind test: >5 checkpoints protected from N=5 pruning, .git/ untouched!
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-w4-rewind-'));
+  fs.chmodSync(tmpRoot, 0o700);
+  try {
+    const fakeHome = path.join(tmpRoot, 'home');
+    const workDir = path.join(fakeHome, 'Projects', 'demo-app');
+    const snapsDir = path.join(tmpRoot, 'snaps');
+    fs.mkdirSync(path.join(workDir, '.git'), { recursive: true });
+    fs.writeFileSync(path.join(workDir, '.git', 'HEAD'), 'ref: refs/heads/main\n', 'utf8');
+    fs.writeFileSync(path.join(workDir, 'notes.txt'), 'v0-initial', 'utf8');
+
+    const grant = {
+      id: 'grant_w4_1',
+      hostPath: workDir,
+      mountName: 'demo-app',
+      mode: 'rw' as const,
+      enabled: true,
+      addedAt: Date.now(),
+    };
+    const tm = new ApfsFolderTimeMachine({
+      snapshotsDir: snapsDir,
+      maxSnapshotsPerGrant: 5,
+      homeDir: fakeHome,
+    });
+    const store = new TrajectoryStore();
+
+    // Create 7 checkpoints (> N=5 default prune limit!) protecting all active timeline snapshots
+    const checkpoints = [];
+    for (let i = 1; i <= 7; i += 1) {
+      fs.writeFileSync(path.join(workDir, 'notes.txt'), `version-${i}`, 'utf8');
+      if (i === 5) {
+        fs.writeFileSync(path.join(workDir, 'extra-after-cp1.txt'), 'created-later', 'utf8');
+      }
+      const protectedIds = store.listActiveSnapshotIdsByGrant().get(grant.id) ?? [];
+      const snap = await tm.createSnapshot(grant, `cp-${i}`, { protectedSnapshotIds: protectedIds });
+      const cp = store.recordCheckpoint({
+        label: `Checkpoint ${i}`,
+        trigger: i === 1 ? 'baseline' : 'manual',
+        sharedFolderSnapshots: [
+          {
+            grantId: grant.id,
+            mountName: grant.mountName,
+            guestPath: `/Volumes/My Shared Files/${grant.mountName}`,
+            snapshotId: snap.snapshotId,
+            fileCount: snap.fileCount,
+            method: snap.method,
+          },
+        ],
+        recordAsStep: true,
+      });
+      checkpoints.push(cp);
+    }
+
+    // All 7 active checkpoint snapshots MUST survive N=5 pruning!
+    const onDiskBeforeRewind = new Set(tm.listSnapshots(grant.id).map((s) => s.snapshotId));
+    for (const cp of checkpoints) {
+      const snapId = cp.sharedFolderSnapshots[0]!.snapshotId;
+      assert.ok(onDiskBeforeRewind.has(snapId), `Active timeline snapshot ${snapId} must not be pruned by N=5`);
+    }
+
+    // Mutate .git/HEAD after cp1 to prove rewind NEVER touches .git/
+    fs.writeFileSync(path.join(workDir, '.git', 'HEAD'), 'ref: refs/heads/feature-keep-me\n', 'utf8');
+
+    // Rewind back to Checkpoint #1 while protecting all active timeline snapshots
+    const cp1 = checkpoints[0]!;
+    const cp1SnapId = cp1.sharedFolderSnapshots[0]!.snapshotId;
+    const allProtected = store.listActiveSnapshotIdsByGrant().get(grant.id) ?? [];
+    await tm.restoreSnapshot(grant, cp1SnapId, { protectedSnapshotIds: allProtected });
+
+    assert.equal(fs.readFileSync(path.join(workDir, 'notes.txt'), 'utf8'), 'version-1');
+    assert.equal(fs.existsSync(path.join(workDir, 'extra-after-cp1.txt')), false);
+    assert.equal(
+      fs.readFileSync(path.join(workDir, '.git', 'HEAD'), 'utf8'),
+      'ref: refs/heads/feature-keep-me\n',
+      'Rewind MUST preserve .git/ untouched',
+    );
+    // Sibling checkpoints #1..#7 MUST still survive restoreSnapshot's internal pre-restore snapshot creation!
+    const onDiskAfterRewind = new Set(tm.listSnapshots(grant.id).map((s) => s.snapshotId));
+    for (const cp of checkpoints) {
+      const snapId = cp.sharedFolderSnapshots[0]!.snapshotId;
+      assert.ok(
+        onDiskAfterRewind.has(snapId),
+        `Sibling timeline snapshot ${snapId} must survive restoreSnapshot pruning`,
+      );
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });

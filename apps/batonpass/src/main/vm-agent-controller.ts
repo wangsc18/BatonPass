@@ -34,6 +34,8 @@ import type {
   VmObserveChannel,
   VmObserveParams,
   VmObserveResult,
+  VmRecordedStep,
+  VmRewindDirective,
   VmScreenshotInfo,
   VmSharedFolderPublicView,
   VmSpatialDirective,
@@ -43,6 +45,8 @@ import type {
   VmSpatialRegionControl,
   VmTextChangeItem,
   VmTextSnapshotItem,
+  VmTimelineCheckpoint,
+  VmTimelineSummary,
   VmWindowInfo,
 } from '@batonpass/protocol';
 import {
@@ -53,7 +57,12 @@ import {
   FloorArbiter,
   MEMBRANE_INBOX_GUEST_ROOT,
   MEMBRANE_INBOX_MOUNT_NAME,
+  TrajectoryStore,
   type HoldReleaseOutcome,
+  type RawGuestTrajectoryEvent,
+  type RecentAgentActionWindowEntry,
+  type RecordCheckpointInput,
+  type SetPendingRewindInput,
 } from '@batonpass/core';
 import {
   assessVmCommandRisk,
@@ -206,6 +215,7 @@ export interface VmAgentControllerOptions {
   onSpatialStateChange?: (payload: VmSpatialOverlayPayload) => void;
   onAgentExecStateChange?: (active: boolean) => void;
   onAckCoEditDiffs?: (ids: string[]) => void;
+  onAgentMilestone?: (label: string) => void;
   onStateChange?: () => void;
 }
 
@@ -476,6 +486,50 @@ export function normalizeOverlayRect(
 const SENSITIVE_TEXT_CONTROL_RE =
   /password|passwd|pwd|secret|token|otp|totp|passcode|pin\b|cvv|card.?number|verification|api.?key|private.?key|验证码|密码|密钥|口令|卡号/i;
 
+/**
+ * Fail-closed privacy redaction check for timeline checkpoint screenshot thumbnails (#280):
+ * rejects thumbnails whenever Guest reports `privacyRedacted`, focused control is a password/sensitive
+ * field, or the foreground app is a sensitive app (Keychain / 1Password / Passwords / etc.).
+ */
+export function shouldRedactCheckpointThumbnail(
+  obs: Record<string, unknown> | null | undefined,
+  knownActiveApp?: string | null,
+): boolean {
+  if (!obs || typeof obs !== 'object') return false;
+  if (obs.privacyRedacted === true) return true;
+  const candidateApps: string[] = [];
+  if (typeof knownActiveApp === 'string' && knownActiveApp.trim()) {
+    candidateApps.push(knownActiveApp.trim());
+  }
+  if (typeof obs.activeApp === 'string' && obs.activeApp.trim()) {
+    candidateApps.push(obs.activeApp.trim());
+  }
+  if (Array.isArray(obs.apps)) {
+    for (const a of obs.apps) {
+      if (a && typeof a === 'object' && (a as { active?: unknown }).active === true) {
+        const name = (a as { name?: unknown }).name;
+        if (typeof name === 'string' && name.trim()) candidateApps.push(name.trim());
+      }
+    }
+  }
+  for (const app of candidateApps) {
+    if (SENSITIVE_WINDOW_APP_RE.test(app)) return true;
+  }
+  const focused = obs.focusedElement;
+  if (focused && typeof focused === 'object' && !Array.isArray(focused)) {
+    const f = focused as Record<string, unknown>;
+    if (f.redacted === true) return true;
+    if (typeof f.role === 'string' && /AXSecureTextField/i.test(f.role)) return true;
+    if (typeof f.subrole === 'string' && /AXSecureTextField/i.test(f.subrole)) return true;
+    if (typeof f.appName === 'string' && SENSITIVE_WINDOW_APP_RE.test(f.appName)) return true;
+    if (typeof f.bundleId === 'string' && SENSITIVE_WINDOW_APP_RE.test(f.bundleId)) return true;
+    if (typeof f.windowTitle === 'string' && SENSITIVE_TEXT_CONTROL_RE.test(f.windowTitle)) return true;
+    if (typeof f.label === 'string' && SENSITIVE_TEXT_CONTROL_RE.test(f.label)) return true;
+    if (typeof f.title === 'string' && SENSITIVE_TEXT_CONTROL_RE.test(f.title)) return true;
+  }
+  return false;
+}
+
 function isSensitiveTextItem(item: VmTextSnapshotItem): boolean {
   if (item.redacted) return true;
   if (/AXSecureTextField/i.test(item.role)) return true;
@@ -718,6 +772,26 @@ export function sanitizeFolderChangesForAgent(
  * - Per-(principal, seat, idempotencyKey) atomic deduplication across `vm.act` and `vm.exec`.
  * - Zero host-path leakage (`sharedFolders` and `pendingDelta.folderChanges` expose ONLY guest `/Volumes/My Shared Files/...`).
  */
+const READ_ONLY_EXEC_PREFIX_RE =
+  /^\s*(?:ls|ll|pwd|cat|head|tail|wc|stat|file|which|type|uname|whoami|id|date|ps|env|printenv|find|grep|rg|diff|echo|printf|git\s+(?:status|diff|log|branch|show|rev-parse|ls-files))\b/i;
+
+const SHELL_WRITE_OPERATOR_RE = /(?:^|[^0-9])>>?\s*\S|\|\s*tee\b|&&\s*(?:rm|mv|cp|mkdir|touch|sed|perl|python|node|npm|git\s+(?:add|commit|checkout|reset|rm|mv))\b/i;
+
+/**
+ * Classifies whether a `vm.exec` command is potentially state-mutating so `VmManager`
+ * can record debounced APFS `agent_milestone` timeline checkpoints without checkpointing pure reads.
+ */
+export function isMutatingVmCommand(command: string, risk?: VmCommandRiskAssessment): boolean {
+  const trimmed = command.trim();
+  if (!trimmed) return false;
+  if (risk && risk.riskLevel !== 'low') return true;
+  if (SHELL_WRITE_OPERATOR_RE.test(trimmed)) return true;
+  if (READ_ONLY_EXEC_PREFIX_RE.test(trimmed) && !/[;\n]/.test(trimmed)) {
+    return false;
+  }
+  return true;
+}
+
 export class VmAgentController {
   readonly arbiter: FloorArbiter;
   readonly approvalManager: ApprovalManager;
@@ -736,10 +810,17 @@ export class VmAgentController {
   private readonly onSpatialStateChange?: (payload: VmSpatialOverlayPayload) => void;
   private readonly onAgentExecStateChange?: (active: boolean) => void;
   private readonly onAckCoEditDiffs?: (ids: string[]) => void;
+  private readonly onAgentMilestone?: (label: string) => void;
   private readonly onStateChange?: () => void;
 
   private readonly actIdem = new VmIdempotencyStore<VmActResult>();
   private readonly execIdem = new VmIdempotencyStore<VmExecResult>();
+  private readonly trajectoryStore = new TrajectoryStore();
+  private recentAgentActions: RecentAgentActionWindowEntry[] = [];
+  private takeoverStartedAt = 0;
+  private lastHandoffCompletedAt = 0;
+  private preTakeoverDrainPromise: Promise<void> | null = null;
+  private rewindInProgress = false;
 
   private guestConnected = false;
   private guestPermissions: VmGuestPermissions = { accessibility: false, screenRecording: false };
@@ -785,6 +866,7 @@ export class VmAgentController {
     this.onSpatialStateChange = opts.onSpatialStateChange;
     this.onAgentExecStateChange = opts.onAgentExecStateChange;
     this.onAckCoEditDiffs = opts.onAckCoEditDiffs;
+    this.onAgentMilestone = opts.onAgentMilestone;
     this.onStateChange = opts.onStateChange;
 
     this.approvalManager = new ApprovalManager({
@@ -1158,6 +1240,109 @@ export class VmAgentController {
     };
   }
 
+  // ---- Host-Only Unified Semantic Trajectory & Synchronized Rewind Control Plane (#271 Wave 4; ZERO MCP write exposure!) ----
+
+  getTimelineState(): VmTimelineSummary {
+    return this.trajectoryStore.getHostTimelineState();
+  }
+
+  getTimelineCounts(): {
+    stepCount: number;
+    checkpointCount: number;
+    recordingEnabled: boolean;
+    pendingRewind: VmRewindDirective | null;
+  } {
+    return {
+      stepCount: this.trajectoryStore.getTotalSteps(),
+      checkpointCount: this.trajectoryStore.listCheckpoints({ includeThumbnails: false }).length,
+      recordingEnabled: this.trajectoryStore.isRecordingEnabled(),
+      pendingRewind: this.trajectoryStore.getPendingRewind(),
+    };
+  }
+
+  ingestGuestTrajectoryEvents(
+    rawEvents: readonly RawGuestTrajectoryEvent[],
+    opts?: { handoffDrain?: boolean; force?: boolean; floorStateOverride?: string },
+  ): VmRecordedStep[] {
+    if (!Array.isArray(rawEvents) || rawEvents.length === 0) return [];
+    this.pruneRecentAgentActions();
+    const recorded = this.trajectoryStore.recordGuestEvents(rawEvents, {
+      floorState: opts?.floorStateOverride ?? this.getFloorSnapshot().state,
+      handoffDrain: opts?.handoffDrain === true,
+      takeoverStartedAt: opts?.handoffDrain ? this.takeoverStartedAt : undefined,
+      recentAgentActions: this.recentAgentActions,
+      force: opts?.force === true,
+    });
+    if (recorded.length > 0) {
+      this.notifyStateChange();
+    }
+    return recorded;
+  }
+
+  setTrajectoryRecording(enabled: boolean): boolean {
+    const next = this.trajectoryStore.setRecordingEnabled(enabled);
+    this.notifyStateChange();
+    return next;
+  }
+
+  recordCheckpoint(input: RecordCheckpointInput): VmTimelineCheckpoint {
+    const cp = this.trajectoryStore.recordCheckpoint(input);
+    this.notifyStateChange();
+    return cp;
+  }
+
+  getCheckpoint(checkpointId: string): VmTimelineCheckpoint | null {
+    return this.trajectoryStore.getCheckpoint(checkpointId);
+  }
+
+  /**
+   * Host-only anti-TOCTOU lock held during `rewindToCheckpoint()` (`pre_rewind` checkpoint +
+   * APFS `restoreSnapshot`) so Agent writes and in-flight HOLDs cannot mutate folders mid-rewind (#280).
+   */
+  setRewindInProgress(active: boolean): void {
+    const next = Boolean(active);
+    if (next === this.rewindInProgress) return;
+    this.rewindInProgress = next;
+    if (next) {
+      this.approvalManager.cancelForSeat(VM_MACOS_SEAT_ID, 'policy_revoked');
+      this.emitVisibleOverlay({
+        kind: 'observe',
+        badge: '↺ 正在执行时间轴倒带，已暂停 Agent 写入…',
+      });
+    }
+    this.notifyStateChange();
+  }
+
+  isRewindInProgress(): boolean {
+    return this.rewindInProgress;
+  }
+
+  /**
+   * Host-only mutator: commits a synchronized memory rewind directive, clears stale idempotency caches,
+   * cancels pre-rewind pending HOLD cards, and hard-gates Agent writes until `ackRewindId` is acknowledged.
+   */
+  commitRewind(input: SetPendingRewindInput): VmRewindDirective {
+    const directive = this.trajectoryStore.setPendingRewind(input);
+    this.actIdem.clear();
+    this.execIdem.clear();
+    this.approvalManager.cancelForSeat(VM_MACOS_SEAT_ID, 'policy_revoked');
+    this.pushActivity('active', `↺ 已倒带至「${directive.targetLabel}」`);
+    this.emitVisibleOverlay({
+      kind: 'observe',
+      badge: `↺ 已倒带至「${directive.targetLabel}」· 等待 AI 确认新思路`,
+    });
+    this.notifyStateChange();
+    return directive;
+  }
+
+  exportTrajectoryJsonl(opts?: { includeThumbnails?: boolean }): string {
+    return this.trajectoryStore.exportJsonl(opts);
+  }
+
+  listActiveCheckpointSnapshotIdsByGrant(): Map<string, string[]> {
+    return this.trajectoryStore.listActiveSnapshotIdsByGrant();
+  }
+
   handleGuestAgentEvent(ev: {
     connected: boolean;
     permissions: VmGuestPermissions;
@@ -1208,6 +1393,12 @@ export class VmAgentController {
     this.membraneDrops = [];
     this.coEditLocks = [];
     this.coEditDiffs = [];
+    this.recentAgentActions = [];
+    this.takeoverStartedAt = 0;
+    this.lastHandoffCompletedAt = 0;
+    this.preTakeoverDrainPromise = null;
+    this.rewindInProgress = false;
+    this.trajectoryStore.clear();
     this.arbiter.unregisterSeat(VM_MACOS_SEAT_ID);
     this.arbiter.registerSeat({
       seatId: VM_MACOS_SEAT_ID,
@@ -1287,6 +1478,7 @@ export class VmAgentController {
     this.membraneDrops = [];
     this.coEditLocks = [];
     this.coEditDiffs = [];
+    this.rewindInProgress = false;
     this.arbiter.pauseSeat(VM_MACOS_SEAT_ID, reason, 'seat_closed');
     this.clearOverlay(true);
     this.emitSpatialState();
@@ -1304,6 +1496,7 @@ export class VmAgentController {
     this.preTakeoverFocusedElement = this.lastFocusedElement ? { ...this.lastFocusedElement } : null;
     this.preTakeoverTextSnapshot = this.lastTextSnapshot.map((item) => ({ ...item }));
     this.preTakeoverPrivacyRedacted = this.lastPrivacyRedacted;
+    this.takeoverStartedAt = Date.now();
     this.hoverBrakeActive = false;
     this.pendingVmDelta = null;
     this.agentActionText = null;
@@ -1317,6 +1510,11 @@ export class VmAgentController {
     this.wakeHoverBrakeWaiters('takeover');
     this.wakePreviewWaiters('takeover');
     this.clearOverlay(true);
+    this.preTakeoverDrainPromise = this.drainPreTakeoverTrajectorySafe(
+      confirmed.snapshot.epoch,
+      confirmed.snapshot.seatInstanceId,
+      this.takeoverStartedAt,
+    );
     this.notifyStateChange();
     return confirmed.snapshot;
   }
@@ -1357,6 +1555,18 @@ export class VmAgentController {
     let afterTextSnapshot: VmTextSnapshotItem[] = [];
     let privacyRedacted = this.preTakeoverPrivacyRedacted;
     let postPrivacyRedacted = false;
+
+    // Best-effort wait for any in-flight takeover pre-drain so pre-takeover & handoff drains do not race (capped at 400ms)
+    if (this.preTakeoverDrainPromise) {
+      const pendingPreDrain = this.preTakeoverDrainPromise;
+      await Promise.race([
+        pendingPreDrain.catch(() => {}),
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, 400);
+          t.unref?.();
+        }),
+      ]);
+    }
 
     // Best-effort post-handoff snapshot (ONLY after human explicitly clicked Handoff!)
     if (this.guestConnected && this.getVmState() === 'running') {
@@ -1427,6 +1637,30 @@ export class VmAgentController {
         }
         // Never fail human handoff if guest agent is offline or slow
       }
+
+      // Best-effort drain of Guest CGEventTap trajectory recorded during human takeover (Wave 4 #271).
+      // Older Guest Agent binaries lacking `guest.drain_trajectory` degrade silently without blocking handoff.
+      const drainedEvents = await this.drainGuestTrajectorySafe(2_000);
+      const midDrain = this.getFloorSnapshot();
+      if (
+        midDrain.epoch !== startEpoch ||
+        midDrain.seatInstanceId !== startInstanceId ||
+        (midDrain.state !== 'Human' && midDrain.state !== 'Paused')
+      ) {
+        throw new Error(
+          `Handoff superseded while capturing human demonstration (state=${midDrain.state}, epoch=${midDrain.epoch})`,
+        );
+      }
+      if (drainedEvents.length > 0 && this.trajectoryStore.isRecordingEnabled()) {
+        const recordedDemoSteps = this.trajectoryStore.recordGuestEvents(drainedEvents, {
+          floorState: 'Human',
+          handoffDrain: true,
+          takeoverStartedAt: this.takeoverStartedAt > 0 ? this.takeoverStartedAt : undefined,
+        });
+        if (recordedDemoSteps.some((s) => s.privacyRedacted)) {
+          privacyRedacted = true;
+        }
+      }
     }
 
     // Re-check floor epoch/instance/state after await before committing handoffToReconciling (#192 #2)
@@ -1462,6 +1696,15 @@ export class VmAgentController {
       privacyRedacted = true;
     }
 
+    const demoSince =
+      this.takeoverStartedAt > 0
+        ? Math.max(this.lastHandoffCompletedAt, this.takeoverStartedAt - 1_000)
+        : this.lastHandoffCompletedAt;
+    const demonstration = this.trajectoryStore.buildHumanDemonstration(demoSince, 24);
+    if (demonstration.some((s) => s.privacyRedacted)) {
+      privacyRedacted = true;
+    }
+
     const summaryParts: string[] = [];
     if (afterActiveApp && afterActiveApp !== this.preTakeoverActiveApp) {
       summaryParts.push(
@@ -1469,6 +1712,9 @@ export class VmAgentController {
           ? `前景应用 ${this.preTakeoverActiveApp} → ${afterActiveApp}`
           : `当前应用 ${afterActiveApp}`,
       );
+    }
+    if (demonstration.length > 0) {
+      summaryParts.push(`人类示范 ${demonstration.length} 步`);
     }
     if (textDiff.textChanges.length > 0) {
       summaryParts.push(`界面文本改动 ${textDiff.textChanges.length} 处`);
@@ -1482,6 +1728,7 @@ export class VmAgentController {
     const summary = summaryParts.length > 0 ? summaryParts.join('；') : '人类已完成接管并交还控制权';
 
     const capturedAt = Date.now();
+    this.lastHandoffCompletedAt = capturedAt;
     const { snapshot } = this.arbiter.handoffToReconciling(VM_MACOS_SEAT_ID, {
       coverage: 'complete',
       changed: [],
@@ -1511,6 +1758,7 @@ export class VmAgentController {
       afterFocused,
       textChanges: textDiff.textChanges,
       pinnedHumanEdits: textDiff.pinnedHumanEdits,
+      ...(demonstration.length > 0 ? { demonstration } : {}),
       privacyRedacted,
     };
     this.pendingVmDelta = delta;
@@ -1536,6 +1784,7 @@ export class VmAgentController {
       spatialFences: this.getSpatialFences(),
       activeDirectives: canObserve ? this.getSpatialDirectives() : [],
       membrane: this.getMembraneState(canObserve),
+      ...(canObserve ? { timeline: this.trajectoryStore.getPublicSummary() } : {}),
     };
   }
 
@@ -1576,8 +1825,11 @@ export class VmAgentController {
     if (Array.isArray(params.ackCoEditIds) && params.ackCoEditIds.length > 0) {
       this.ackCoEditDiffsById(params.ackCoEditIds);
     }
+    if (typeof params.ackRewindId === 'string' && params.ackRewindId.trim().length > 0) {
+      this.ackRewindById(params.ackRewindId);
+    }
 
-    // Support ack-only observe (`want: []`) without forcing a redundant screenshot round-trip (#225/#237)
+    // Support ack-only observe (`want: []`) without forcing a redundant screenshot round-trip (#225/#237/#271)
     if (Array.isArray(params.want) && params.want.length === 0) {
       return {
         seatId: VM_MACOS_SEAT_ID,
@@ -1589,6 +1841,7 @@ export class VmAgentController {
         spatialFences: this.getSpatialFences(),
         activeDirectives: this.getSpatialDirectives(),
         membrane: this.getMembraneState(true),
+        timeline: this.trajectoryStore.getPublicSummary(),
       };
     }
 
@@ -1713,6 +1966,7 @@ export class VmAgentController {
       spatialFences: this.getSpatialFences(),
       activeDirectives: this.getSpatialDirectives(),
       membrane: this.getMembraneState(true),
+      timeline: this.trajectoryStore.getPublicSummary(),
     };
     return result;
   }
@@ -1777,6 +2031,44 @@ export class VmAgentController {
       };
     }
 
+    // Wave 4 Synchronized Memory Rewind hard gate BEFORE reserveInFlight / hover / preview / AF_VSOCK (#271/#280)
+    if (this.rewindInProgress) {
+      const snap = this.getFloorSnapshot();
+      return {
+        ok: false,
+        seatId: VM_MACOS_SEAT_ID,
+        seatInstanceId: snap.seatInstanceId,
+        epoch: snap.epoch,
+        idempotencyKey: params.idempotencyKey,
+        code: 'REWIND_DIRECTIVE_PENDING',
+        message: 'Timeline rewind is currently in progress; wait until rewind completes and acknowledge pendingRewind.rewindId',
+        pendingRewind: this.trajectoryStore.getPendingRewind(),
+        snapshot: snap,
+        pendingDelta: snap.canAgentObserve ? this.pendingVmDelta : null,
+      };
+    }
+    if (typeof params.ackRewindId === 'string' && params.ackRewindId.trim().length > 0) {
+      this.ackRewindById(params.ackRewindId);
+    }
+    const initialPendingRewind = this.trajectoryStore.getPendingRewind();
+    if (initialPendingRewind) {
+      const snap = this.getFloorSnapshot();
+      return {
+        ok: false,
+        seatId: VM_MACOS_SEAT_ID,
+        seatInstanceId: snap.seatInstanceId,
+        epoch: snap.epoch,
+        idempotencyKey: params.idempotencyKey,
+        code: 'REWIND_DIRECTIVE_PENDING',
+        message: initialPendingRewind.instruction
+          ? `Timeline rewound to "${initialPendingRewind.targetLabel}": ${initialPendingRewind.instruction} (acknowledge via ackRewindId="${initialPendingRewind.rewindId}")`
+          : `Timeline rewound to "${initialPendingRewind.targetLabel}" (acknowledge via ackRewindId="${initialPendingRewind.rewindId}")`,
+        pendingRewind: initialPendingRewind,
+        snapshot: snap,
+        pendingDelta: snap.canAgentObserve ? this.pendingVmDelta : null,
+      };
+    }
+
     const seatInstanceId = lease.snapshot.seatInstanceId;
     const idem = this.actIdem.reserveInFlight(
       principalId,
@@ -1814,6 +2106,12 @@ export class VmAgentController {
     let guiDecision: 'ALLOW' | 'HOLD' | undefined;
     let guiRisk: VmGuiRiskAssessment | undefined;
     let approvalTxId: string | undefined;
+    let probedClickMeta: {
+      appName?: string | null;
+      role?: string;
+      label?: string;
+      privacyRedacted?: boolean;
+    } | null = null;
     const clearGhostPreviewIfShown = (badgeText: string) => {
       if (!previewShown) return;
       previewShown = false;
@@ -2047,6 +2345,18 @@ export class VmAgentController {
         }
 
         if (probe && (probe.found || probe.isPasswordField === true)) {
+          const probeSensitive =
+            probe.isPasswordField === true ||
+            /AXSecureTextField/i.test(probe.role || '') ||
+            Boolean(probe.appName && SENSITIVE_WINDOW_APP_RE.test(probe.appName)) ||
+            Boolean(probe.label && SENSITIVE_TEXT_CONTROL_RE.test(probe.label)) ||
+            Boolean(probe.title && SENSITIVE_TEXT_CONTROL_RE.test(probe.title));
+          probedClickMeta = {
+            appName: probe.appName,
+            role: probe.role,
+            label: probeSensitive ? undefined : (probe.label || probe.title || undefined),
+            privacyRedacted: probeSensitive,
+          };
           guiRisk = this.assessGuiClickRisk(probe);
           guiDecision = guiRisk.decision;
           if (guiRisk.decision === 'HOLD') {
@@ -2253,7 +2563,40 @@ export class VmAgentController {
         };
       }
 
-      // 4b. Anti-TOCTOU pre-dispatch re-check: catch any Steer directive or Red/Green fence drawn during preview/brake/HOLD (#225)
+      // 4b. Anti-TOCTOU pre-dispatch re-check: catch any Rewind, Steer directive, or Red/Green fence added during preview/brake/HOLD (#225/#271/#280)
+      const preDispatchRewind = this.trajectoryStore.getPendingRewind();
+      if (this.rewindInProgress || preDispatchRewind) {
+        if (approvalTxId) {
+          this.approvalManager.markDeliveryOutcome(approvalTxId, 'failed');
+        }
+        clearGhostPreviewIfShown('↺ 时间轴已倒带，请确认新思路');
+        this.actIdem.abortInFlight(
+          principalId,
+          VM_MACOS_SEAT_ID,
+          seatInstanceId,
+          params.idempotencyKey,
+          payloadHash,
+        );
+        return {
+          ok: false,
+          seatId: VM_MACOS_SEAT_ID,
+          seatInstanceId: pre.snapshot.seatInstanceId,
+          epoch: pre.snapshot.epoch,
+          idempotencyKey: params.idempotencyKey,
+          ...(guiDecision ? { decision: guiDecision } : {}),
+          ...(guiRisk ? { risk: guiRisk } : {}),
+          ...(approvalTxId ? { approvalTxId } : {}),
+          code: 'REWIND_DIRECTIVE_PENDING',
+          message: preDispatchRewind
+            ? preDispatchRewind.instruction
+              ? `Timeline rewound to "${preDispatchRewind.targetLabel}": ${preDispatchRewind.instruction} (acknowledge via ackRewindId="${preDispatchRewind.rewindId}")`
+              : `Timeline rewound to "${preDispatchRewind.targetLabel}" (acknowledge via ackRewindId="${preDispatchRewind.rewindId}")`
+            : 'Timeline rewind is currently in progress; wait until rewind completes and acknowledge pendingRewind.rewindId',
+          pendingRewind: preDispatchRewind,
+          snapshot: pre.snapshot,
+          pendingDelta: pre.snapshot.canAgentObserve ? this.pendingVmDelta : null,
+        };
+      }
       const preDispatchDirectives = this.getPendingSpatialDirectives();
       if (preDispatchDirectives.length > 0) {
         if (approvalTxId) {
@@ -2341,7 +2684,10 @@ export class VmAgentController {
             ? Math.min(5_000, params.action.durationMs ?? 500) + 10_000
             : 15_000;
 
+      this.recordRecentAgentAction(params.action);
       await this.callGuest('guest.act', { action: params.action }, rpcTimeout);
+      this.recordRecentAgentAction(params.action);
+      this.recordAgentActStep(params.action, probedClickMeta);
       if (approvalTxId) {
         this.approvalManager.markDeliveryOutcome(approvalTxId, 'delivered');
       }
@@ -2487,6 +2833,44 @@ export class VmAgentController {
       typeof params.timeoutMs === 'number' && Number.isFinite(params.timeoutMs)
         ? Math.max(MIN_EXEC_TIMEOUT_MS, Math.min(MAX_EXEC_TIMEOUT_MS, Math.round(params.timeoutMs)))
         : DEFAULT_EXEC_TIMEOUT_MS;
+
+    // Wave 4 Synchronized Memory Rewind hard gate BEFORE reserveInFlight / HOLD / AF_VSOCK (#271/#280)
+    if (this.rewindInProgress) {
+      const snap = this.getFloorSnapshot();
+      return {
+        ok: false,
+        seatId: VM_MACOS_SEAT_ID,
+        seatInstanceId: snap.seatInstanceId,
+        epoch: snap.epoch,
+        idempotencyKey: params.idempotencyKey,
+        code: 'REWIND_DIRECTIVE_PENDING',
+        message: 'Timeline rewind is currently in progress; wait until rewind completes and acknowledge pendingRewind.rewindId',
+        pendingRewind: this.trajectoryStore.getPendingRewind(),
+        snapshot: snap,
+        pendingDelta: snap.canAgentObserve ? this.pendingVmDelta : null,
+      };
+    }
+    if (typeof params.ackRewindId === 'string' && params.ackRewindId.trim().length > 0) {
+      this.ackRewindById(params.ackRewindId);
+    }
+    const initialExecRewind = this.trajectoryStore.getPendingRewind();
+    if (initialExecRewind) {
+      const snap = this.getFloorSnapshot();
+      return {
+        ok: false,
+        seatId: VM_MACOS_SEAT_ID,
+        seatInstanceId: snap.seatInstanceId,
+        epoch: snap.epoch,
+        idempotencyKey: params.idempotencyKey,
+        code: 'REWIND_DIRECTIVE_PENDING',
+        message: initialExecRewind.instruction
+          ? `Timeline rewound to "${initialExecRewind.targetLabel}": ${initialExecRewind.instruction} (acknowledge via ackRewindId="${initialExecRewind.rewindId}")`
+          : `Timeline rewound to "${initialExecRewind.targetLabel}" (acknowledge via ackRewindId="${initialExecRewind.rewindId}")`,
+        pendingRewind: initialExecRewind,
+        snapshot: snap,
+        pendingDelta: snap.canAgentObserve ? this.pendingVmDelta : null,
+      };
+    }
 
     const seatInstanceId = lease.snapshot.seatInstanceId;
     const idem = this.execIdem.reserveInFlight(
@@ -2769,6 +3153,41 @@ export class VmAgentController {
       }
     }
 
+    // 2c. Anti-TOCTOU pre-VSOCK Rewind check (catches rewind started or committed while waiting in HOLD approval or pre-exec, #271/#280)
+    const preExecRewind = this.trajectoryStore.getPendingRewind();
+    if (this.rewindInProgress || preExecRewind) {
+      if (approvalTxId) {
+        this.approvalManager.markDeliveryOutcome(approvalTxId, 'failed');
+      }
+      this.execIdem.abortInFlight(
+        principalId,
+        VM_MACOS_SEAT_ID,
+        seatInstanceId,
+        params.idempotencyKey,
+        payloadHash,
+      );
+      const snap = this.getFloorSnapshot();
+      return {
+        ok: false,
+        seatId: VM_MACOS_SEAT_ID,
+        seatInstanceId: snap.seatInstanceId,
+        epoch: snap.epoch,
+        idempotencyKey: params.idempotencyKey,
+        decision: risk.decision,
+        risk,
+        ...(approvalTxId ? { approvalTxId } : {}),
+        code: 'REWIND_DIRECTIVE_PENDING',
+        message: preExecRewind
+          ? preExecRewind.instruction
+            ? `Timeline rewound to "${preExecRewind.targetLabel}": ${preExecRewind.instruction} (acknowledge via ackRewindId="${preExecRewind.rewindId}")`
+            : `Timeline rewound to "${preExecRewind.targetLabel}" (acknowledge via ackRewindId="${preExecRewind.rewindId}")`
+          : 'Timeline rewind is currently in progress; wait until rewind completes and acknowledge pendingRewind.rewindId',
+        pendingRewind: preExecRewind,
+        snapshot: snap,
+        pendingDelta: snap.canAgentObserve ? this.pendingVmDelta : null,
+      };
+    }
+
     // 3. Execute via VSOCK guest.exec
     this.setAgentActionText(`执行命令: ${safeCmdPreview}`);
     if (execEntryId !== null) {
@@ -2829,6 +3248,21 @@ export class VmAgentController {
       }
 
       const postSnap = this.getFloorSnapshot();
+      if (this.trajectoryStore.isRecordingEnabled()) {
+        this.trajectoryStore.recordStep({
+          source: 'agent',
+          kind: 'exec',
+          appName: this.activeApp,
+          commandPreview: params.command,
+          summary: `执行命令：${safeCmdPreview}`,
+        });
+        this.notifyStateChange();
+      }
+      if (!timedOut && isMutatingVmCommand(params.command, risk)) {
+        try {
+          this.onAgentMilestone?.(safeCmdPreview);
+        } catch {}
+      }
       const result: VmExecResult = {
         ok: true,
         seatId: VM_MACOS_SEAT_ID,
@@ -3238,6 +3672,229 @@ export class VmAgentController {
     if (changed) {
       this.notifyStateChange();
     }
+  }
+
+  private ackRewindById(rewindId: string): boolean {
+    const res = this.trajectoryStore.acknowledgeRewind(rewindId);
+    if (res.acknowledged) {
+      this.actIdem.clear();
+      this.execIdem.clear();
+      this.notifyStateChange();
+    }
+    return res.acknowledged;
+  }
+
+  private async drainGuestTrajectorySafe(timeoutMs = 2_000): Promise<RawGuestTrajectoryEvent[]> {
+    try {
+      const raw = await this.callGuest('guest.drain_trajectory', { clear: true }, timeoutMs);
+      if (!raw || typeof raw !== 'object' || !Array.isArray(raw.events)) {
+        return [];
+      }
+      return raw.events as RawGuestTrajectoryEvent[];
+    } catch {
+      // Gracefully degrade on older Guest Agent binaries lacking guest.drain_trajectory or transient disconnects (#271)
+      return [];
+    }
+  }
+
+  private async drainPreTakeoverTrajectorySafe(
+    expectedEpoch: number,
+    expectedInstanceId: string,
+    takeoverStartedAt: number,
+  ): Promise<void> {
+    if (!this.guestConnected || this.getVmState() !== 'running') return;
+    const events = await this.drainGuestTrajectorySafe(1_500);
+    if (events.length === 0 || !this.trajectoryStore.isRecordingEnabled()) return;
+    const snap = this.getFloorSnapshot();
+    if (snap.epoch !== expectedEpoch || snap.seatInstanceId !== expectedInstanceId) {
+      return;
+    }
+    const preEvents: RawGuestTrajectoryEvent[] = [];
+    const postEvents: RawGuestTrajectoryEvent[] = [];
+    for (const ev of events) {
+      if (!ev || typeof ev !== 'object') continue;
+      if (typeof ev.timestamp === 'number' && Number.isFinite(ev.timestamp) && ev.timestamp >= takeoverStartedAt) {
+        postEvents.push(ev);
+      } else {
+        preEvents.push(ev);
+      }
+    }
+    let changed = false;
+    if (preEvents.length > 0) {
+      this.pruneRecentAgentActions();
+      const rec = this.trajectoryStore.recordGuestEvents(preEvents, {
+        floorState: 'Agent',
+        handoffDrain: false,
+        recentAgentActions: this.recentAgentActions,
+      });
+      if (rec.length > 0) changed = true;
+    }
+    if (postEvents.length > 0) {
+      const rec = this.trajectoryStore.recordGuestEvents(postEvents, {
+        floorState: 'Human',
+        handoffDrain: true,
+        takeoverStartedAt,
+      });
+      if (rec.length > 0) changed = true;
+    }
+    if (changed) {
+      this.notifyStateChange();
+    }
+  }
+
+  private pruneRecentAgentActions(now = Date.now()): void {
+    const cutoff = now - 5_000;
+    if (this.recentAgentActions.length > 0) {
+      this.recentAgentActions = this.recentAgentActions
+        .filter((a) => a.timestamp >= cutoff)
+        .slice(-32);
+    }
+  }
+
+  private recordRecentAgentAction(action: VmActAction): void {
+    const now = Date.now();
+    this.pruneRecentAgentActions(now);
+    switch (action.kind) {
+      case 'click':
+        this.recentAgentActions.push({
+          kind: action.button === 'right' ? 'right_click' : 'click',
+          timestamp: now,
+          point: { x: Math.round(action.x), y: Math.round(action.y) },
+        });
+        break;
+      case 'double_click':
+        this.recentAgentActions.push({
+          kind: 'double_click',
+          timestamp: now,
+          point: { x: Math.round(action.x), y: Math.round(action.y) },
+        });
+        break;
+      case 'drag':
+        this.recentAgentActions.push({
+          kind: 'drag',
+          timestamp: now,
+          point: { x: Math.round(action.fromX), y: Math.round(action.fromY) },
+          toPoint: { x: Math.round(action.toX), y: Math.round(action.toY) },
+        });
+        break;
+      case 'scroll':
+        this.recentAgentActions.push({
+          kind: 'scroll',
+          timestamp: now,
+          point: { x: Math.round(action.x), y: Math.round(action.y) },
+        });
+        break;
+      case 'type':
+        this.recentAgentActions.push({ kind: 'type', timestamp: now });
+        break;
+      case 'hotkey': {
+        const mods = Array.isArray(action.modifiers) && action.modifiers.length > 0
+          ? `${action.modifiers.join('+')}+`
+          : '';
+        this.recentAgentActions.push({
+          kind: 'hotkey',
+          timestamp: now,
+          hotkey: `${mods}${action.key}`,
+        });
+        break;
+      }
+      case 'open_app':
+        this.recentAgentActions.push({
+          kind: 'open_app',
+          timestamp: now,
+          appName: action.app,
+        });
+        break;
+      default:
+        break;
+    }
+  }
+
+  private recordAgentActStep(
+    action: VmActAction,
+    probedMeta: {
+      appName?: string | null;
+      role?: string;
+      label?: string;
+      privacyRedacted?: boolean;
+    } | null,
+  ): void {
+    if (!this.trajectoryStore.isRecordingEnabled()) return;
+    if (action.kind === 'wait' || action.kind === 'move') return;
+
+    const appName = probedMeta?.appName ?? this.activeApp;
+    switch (action.kind) {
+      case 'click':
+        this.trajectoryStore.recordStep({
+          source: 'agent',
+          kind: action.button === 'right' ? 'right_click' : 'click',
+          appName,
+          targetRole: probedMeta?.role,
+          targetLabel: probedMeta?.label,
+          point: { x: Math.round(action.x), y: Math.round(action.y) },
+          privacyRedacted: probedMeta?.privacyRedacted === true,
+        });
+        break;
+      case 'double_click':
+        this.trajectoryStore.recordStep({
+          source: 'agent',
+          kind: 'double_click',
+          appName,
+          targetRole: probedMeta?.role,
+          targetLabel: probedMeta?.label,
+          point: { x: Math.round(action.x), y: Math.round(action.y) },
+          privacyRedacted: probedMeta?.privacyRedacted === true,
+        });
+        break;
+      case 'drag':
+        this.trajectoryStore.recordStep({
+          source: 'agent',
+          kind: 'drag',
+          appName,
+          point: { x: Math.round(action.fromX), y: Math.round(action.fromY) },
+          toPoint: { x: Math.round(action.toX), y: Math.round(action.toY) },
+        });
+        break;
+      case 'scroll':
+        this.trajectoryStore.recordStep({
+          source: 'agent',
+          kind: 'scroll',
+          appName,
+          point: { x: Math.round(action.x), y: Math.round(action.y) },
+        });
+        break;
+      case 'type':
+        // NEVER record raw typed text; zero-length redaction when last focus was sensitive (#271)
+        this.trajectoryStore.recordStep({
+          source: 'agent',
+          kind: 'type_summary',
+          appName,
+          charCount: this.lastPrivacyRedacted ? 0 : action.text.length,
+          privacyRedacted: this.lastPrivacyRedacted,
+        });
+        break;
+      case 'hotkey': {
+        const mods = Array.isArray(action.modifiers) && action.modifiers.length > 0
+          ? `${action.modifiers.join('+')}+`
+          : '';
+        this.trajectoryStore.recordStep({
+          source: 'agent',
+          kind: 'hotkey',
+          appName,
+          hotkey: this.lastPrivacyRedacted ? undefined : `${mods}${action.key}`,
+          privacyRedacted: this.lastPrivacyRedacted,
+        });
+        break;
+      }
+      case 'open_app':
+        this.trajectoryStore.recordStep({
+          source: 'agent',
+          kind: 'open_app',
+          appName: action.app,
+        });
+        break;
+    }
+    this.notifyStateChange();
   }
 
   private ackCoEditDiffsById(ids: string[]): void {

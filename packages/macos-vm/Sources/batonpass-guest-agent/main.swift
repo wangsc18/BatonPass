@@ -69,6 +69,10 @@ func dispatchGuestRpc(method: String, params: [String: Any]) -> Result<[String: 
     return FileExportBridge.handleGetSelectedFiles(params: params)
   case "guest.read_file_chunk":
     return FileExportBridge.handleReadFileChunk(params: params)
+  case "guest.drain_trajectory":
+    return TrajectoryRecorder.shared.handleDrainTrajectory(params: params)
+  case "guest.set_trajectory_recording":
+    return TrajectoryRecorder.shared.handleSetTrajectoryRecording(params: params)
   default:
     return .failure(.invalidArguments("Unknown guest RPC method: \(method)"))
   }
@@ -125,6 +129,35 @@ if let idx = cliArgs.firstIndex(of: "--check-export-chunk"), idx + 1 < cliArgs.c
   }
 }
 
+if let idx = cliArgs.firstIndex(of: "--check-trajectory-sanitize"), idx + 1 < cliArgs.count {
+  let rawJson = cliArgs[idx + 1]
+  guard rawJson.utf8.count <= 65_536,
+        let data = rawJson.data(using: .utf8),
+        let params = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+  else {
+    print("{\"ok\":false,\"error\":\"Invalid JSON for --check-trajectory-sanitize\"}")
+    exit(1)
+  }
+  switch TrajectoryRecorder.evaluateSanitizeCheck(params: params) {
+  case .success(let res):
+    if let outData = try? JSONSerialization.data(withJSONObject: res, options: [.sortedKeys]),
+       let line = String(data: outData, encoding: .utf8)
+    {
+      print(line)
+      exit(0)
+    }
+    exit(1)
+  case .failure(let err):
+    let errObj: [String: Any] = ["ok": false, "error": err.localizedDescription]
+    if let outData = try? JSONSerialization.data(withJSONObject: errObj, options: [.sortedKeys]),
+       let line = String(data: outData, encoding: .utf8)
+    {
+      print(line)
+    }
+    exit(1)
+  }
+}
+
 var vsockPort = VsockClient.defaultPort
 if let portIdx = cliArgs.firstIndex(of: "--port"), portIdx + 1 < cliArgs.count,
    let parsedPort = UInt32(cliArgs[portIdx + 1]), parsedPort > 0
@@ -148,6 +181,7 @@ let sigQueue = DispatchQueue(label: "dev.batonpass.guest.signals")
 let sigintSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: sigQueue)
 sigintSrc.setEventHandler {
   guestLog("Received SIGINT, shutting down")
+  TrajectoryRecorder.shared.stop()
   client.stop()
   DispatchQueue.main.async { NSApplication.shared.terminate(nil); exit(0) }
 }
@@ -156,10 +190,13 @@ sigintSrc.resume()
 let sigtermSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: sigQueue)
 sigtermSrc.setEventHandler {
   guestLog("Received SIGTERM, shutting down")
+  TrajectoryRecorder.shared.stop()
   client.stop()
   DispatchQueue.main.async { NSApplication.shared.terminate(nil); exit(0) }
 }
 sigtermSrc.resume()
+
+TrajectoryRecorder.shared.startIfPermitted()
 
 let vsockThread = Thread {
   client.runForever()

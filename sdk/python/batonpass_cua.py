@@ -42,11 +42,16 @@ __all__ = [
     "LiveHostEndpoint",
     "LiveStateSecurityError",
     "MembraneDrop",
+    "RecordedStep",
+    "RewindDirective",
+    "RewindDirectiveError",
     "Screenshot",
     "SpatialDirective",
     "SpatialDirectiveError",
     "SpatialFence",
     "SpatialFenceBlockedError",
+    "TimelineCheckpoint",
+    "TimelineSummary",
     "read_verified_live_state",
 ]
 
@@ -497,6 +502,199 @@ class CoEditConflictError(BatonPassError):
 
 
 @dataclass(frozen=True)
+class RecordedStep:
+    """Sanitized semantic trajectory step recorded from human demonstration, agent, or external CUA."""
+
+    id: str
+    seq: int
+    timestamp: int
+    source: str
+    kind: str
+    summary: str
+    app_name: str | None = None
+    window_title: str | None = None
+    target_role: str | None = None
+    target_label: str | None = None
+    point: dict[str, float] | None = None
+    to_point: dict[str, float] | None = None
+    hotkey: str | None = None
+    char_count: int | None = None
+    command_preview: str | None = None
+    privacy_redacted: bool = False
+    raw: dict[str, Any] = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> RecordedStep:
+        def _pt(val: Any) -> dict[str, float] | None:
+            if (
+                isinstance(val, dict)
+                and isinstance(val.get("x"), (int, float))
+                and isinstance(val.get("y"), (int, float))
+            ):
+                return {"x": float(val["x"]), "y": float(val["y"])}
+            return None
+
+        raw_chars = raw.get("charCount")
+        char_count = int(raw_chars) if isinstance(raw_chars, int) and not isinstance(raw_chars, bool) else None
+        return cls(
+            id=str(raw.get("id") or ""),
+            seq=int(raw.get("seq") or 0),
+            timestamp=int(raw.get("timestamp") or 0),
+            source=str(raw.get("source") or "system"),
+            kind=str(raw.get("kind") or "click"),
+            summary=str(raw.get("summary") or ""),
+            app_name=str(raw["appName"]) if isinstance(raw.get("appName"), str) else None,
+            window_title=str(raw["windowTitle"]) if isinstance(raw.get("windowTitle"), str) else None,
+            target_role=str(raw["targetRole"]) if isinstance(raw.get("targetRole"), str) else None,
+            target_label=str(raw["targetLabel"]) if isinstance(raw.get("targetLabel"), str) else None,
+            point=_pt(raw.get("point")),
+            to_point=_pt(raw.get("toPoint")),
+            hotkey=str(raw["hotkey"]) if isinstance(raw.get("hotkey"), str) else None,
+            char_count=char_count,
+            command_preview=str(raw["commandPreview"]) if isinstance(raw.get("commandPreview"), str) else None,
+            privacy_redacted=bool(raw.get("privacyRedacted", False)),
+            raw=dict(raw),
+        )
+
+
+@dataclass(frozen=True)
+class TimelineCheckpoint:
+    """Read-only view of an APFS-backed timeline checkpoint (strictly guest paths, zero hostPath)."""
+
+    checkpoint_id: str
+    seq: int
+    timestamp: int
+    label: str
+    trigger: str
+    step_id: str | None = None
+    shared_folder_snapshots: tuple[dict[str, Any], ...] = ()
+    changed_file_count: int = 0
+    thumbnail_base64: str | None = field(default=None, repr=False)
+    privacy_redacted: bool = False
+    raw: dict[str, Any] = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> TimelineCheckpoint:
+        raw_snaps = raw.get("sharedFolderSnapshots")
+        snaps = tuple(dict(s) for s in (raw_snaps or ()) if isinstance(s, dict))
+        raw_thumb = raw.get("thumbnailBase64")
+        return cls(
+            checkpoint_id=str(raw.get("checkpointId") or ""),
+            seq=int(raw.get("seq") or 0),
+            timestamp=int(raw.get("timestamp") or 0),
+            label=str(raw.get("label") or ""),
+            trigger=str(raw.get("trigger") or "manual"),
+            step_id=str(raw["stepId"]) if isinstance(raw.get("stepId"), str) else None,
+            shared_folder_snapshots=snaps,
+            changed_file_count=int(raw.get("changedFileCount") or 0),
+            thumbnail_base64=str(raw_thumb) if isinstance(raw_thumb, str) and raw_thumb else None,
+            privacy_redacted=bool(raw.get("privacyRedacted", False)),
+            raw=dict(raw),
+        )
+
+
+@dataclass(frozen=True)
+class RewindDirective:
+    """Read-only view of a human-triggered timeline rewind directive requiring agent acknowledgment."""
+
+    rewind_id: str
+    target_checkpoint_id: str
+    target_seq: int
+    target_label: str
+    restored_mount_names: tuple[str, ...] = ()
+    instruction: str | None = None
+    status: str = "pending"
+    created_at: int = 0
+    acknowledged_at: int | None = None
+    raw: dict[str, Any] = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> RewindDirective:
+        raw_mounts = raw.get("restoredMountNames")
+        raw_ack = raw.get("acknowledgedAt")
+        ack_at = int(raw_ack) if isinstance(raw_ack, int) and not isinstance(raw_ack, bool) else None
+        raw_instr = raw.get("instruction")
+        return cls(
+            rewind_id=str(raw.get("rewindId") or ""),
+            target_checkpoint_id=str(raw.get("targetCheckpointId") or ""),
+            target_seq=int(raw.get("targetSeq") or 0),
+            target_label=str(raw.get("targetLabel") or ""),
+            restored_mount_names=tuple(str(m) for m in (raw_mounts or ()) if isinstance(m, str)),
+            instruction=str(raw_instr) if isinstance(raw_instr, str) and raw_instr else None,
+            status=str(raw.get("status") or "pending"),
+            created_at=int(raw.get("createdAt") or 0),
+            acknowledged_at=ack_at,
+            raw=dict(raw),
+        )
+
+
+@dataclass(frozen=True)
+class TimelineSummary:
+    """Read-only semantic timeline summary exposed in `vm.status` / `vm.observe` (omitted during Human takeover)."""
+
+    recording_enabled: bool
+    total_steps: int
+    recent_steps: tuple[RecordedStep, ...] = ()
+    checkpoints: tuple[TimelineCheckpoint, ...] = ()
+    pending_rewind: RewindDirective | None = None
+    raw: dict[str, Any] = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> TimelineSummary:
+        raw_steps = raw.get("recentSteps")
+        raw_cps = raw.get("checkpoints")
+        raw_rewind = raw.get("pendingRewind")
+        return cls(
+            recording_enabled=bool(raw.get("recordingEnabled", True)),
+            total_steps=int(raw.get("totalSteps") or 0),
+            recent_steps=tuple(RecordedStep.from_dict(s) for s in (raw_steps or ()) if isinstance(s, dict)),
+            checkpoints=tuple(TimelineCheckpoint.from_dict(c) for c in (raw_cps or ()) if isinstance(c, dict)),
+            pending_rewind=RewindDirective.from_dict(raw_rewind) if isinstance(raw_rewind, dict) else None,
+            raw=dict(raw),
+        )
+
+
+class RewindDirectiveError(BatonPassError):
+    """Raised when the human rewound the VM timeline and the agent must acknowledge `rewind_id` before acting."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        directive: RewindDirective | dict[str, Any] | None = None,
+        code: str | None = "REWIND_DIRECTIVE_PENDING",
+        rpc_code: int | None = None,
+        data: dict[str, Any] | None = None,
+        snapshot: dict[str, Any] | None = None,
+        pending_delta: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            code=code,
+            rpc_code=rpc_code,
+            data=data,
+            snapshot=snapshot,
+            pending_delta=pending_delta,
+        )
+        raw_dir = directive
+        if raw_dir is None and isinstance(data, dict) and isinstance(data.get("pendingRewind"), dict):
+            raw_dir = data["pendingRewind"]
+        if isinstance(raw_dir, RewindDirective):
+            self.directive: RewindDirective | None = raw_dir
+        elif isinstance(raw_dir, dict):
+            self.directive = RewindDirective.from_dict(raw_dir)
+        else:
+            self.directive = None
+        self.rewind_id: str | None = self.directive.rewind_id if self.directive else None
+        self.target_checkpoint_id: str | None = self.directive.target_checkpoint_id if self.directive else None
+        self.target_label: str | None = self.directive.target_label if self.directive else None
+        self.instruction: str | None = self.directive.instruction if self.directive else None
+        self.restored_mount_names: tuple[str, ...] = (
+            self.directive.restored_mount_names if self.directive else ()
+        )
+
+
+@dataclass(frozen=True)
 class LiveHostEndpoint:
     """Verified local BatonPass host endpoint loaded from `~/.batonpass/live.json`."""
 
@@ -587,6 +785,7 @@ class HumanDelta:
     after_focused: dict[str, Any] | None = None
     text_changes: tuple[dict[str, Any], ...] = ()
     pinned_human_edits: tuple[str, ...] = ()
+    demonstration: tuple[RecordedStep, ...] = ()
     privacy_redacted: bool = False
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
 
@@ -596,6 +795,7 @@ class HumanDelta:
         raw_after_focused = raw.get("afterFocused")
         raw_text_changes = raw.get("textChanges")
         raw_pinned_edits = raw.get("pinnedHumanEdits")
+        raw_demo = raw.get("demonstration")
         return cls(
             delta_version=int(raw.get("deltaVersion") or 0),
             seat_id=str(raw.get("seatId") or "vm_macos"),
@@ -613,6 +813,9 @@ class HumanDelta:
             after_focused=dict(raw_after_focused) if isinstance(raw_after_focused, dict) else None,
             text_changes=tuple(item for item in (raw_text_changes or ()) if isinstance(item, dict)),
             pinned_human_edits=tuple(str(item) for item in (raw_pinned_edits or ())),
+            demonstration=tuple(
+                RecordedStep.from_dict(item) for item in (raw_demo or ()) if isinstance(item, dict)
+            ),
             privacy_redacted=bool(raw.get("privacyRedacted", False)),
             raw=dict(raw),
         )
@@ -1002,6 +1205,7 @@ class BatonPassCuaClient:
         self._next_id = 1
         self._cached_epoch: int | None = None
         self._cached_seat_instance_id: str | None = None
+        self._last_timeline: TimelineSummary | None = None
         self._cached_web_floors: dict[str, tuple[int, str | None, int | None]] = {}
 
     def __repr__(self) -> str:
@@ -1019,6 +1223,10 @@ class BatonPassCuaClient:
     @property
     def cached_seat_instance_id(self) -> str | None:
         return self._cached_seat_instance_id
+
+    @property
+    def last_timeline(self) -> TimelineSummary | None:
+        return self._last_timeline
 
     def _resolve_endpoint(self) -> LiveHostEndpoint:
         if self._endpoint_resolver is not None:
@@ -1113,10 +1321,21 @@ class BatonPassCuaClient:
         geofence: dict[str, Any] | None = None,
         directives: Sequence[dict[str, Any]] | None = None,
         co_edit_lock: dict[str, Any] | None = None,
+        pending_rewind: dict[str, Any] | None = None,
     ) -> None:
         if isinstance(snapshot, dict):
             self._update_vm_floor_cache(snapshot)
 
+        if code == "REWIND_DIRECTIVE_PENDING":
+            raise RewindDirectiveError(
+                message,
+                directive=pending_rewind,
+                code=code,
+                rpc_code=rpc_code,
+                data=data,
+                snapshot=snapshot,
+                pending_delta=pending_delta,
+            )
         if code == "COEDIT_CONFLICT":
             raise CoEditConflictError(
                 message,
@@ -1245,7 +1464,28 @@ class BatonPassCuaClient:
         res = self.call_rpc("vm.status", {})
         if isinstance(res, dict):
             self._update_vm_floor_cache(res.get("floor"))
+            raw_tl = res.get("timeline")
+            self._last_timeline = TimelineSummary.from_dict(raw_tl) if isinstance(raw_tl, dict) else None
         return res
+
+    def timeline(self) -> TimelineSummary | None:
+        """Returns read-only semantic timeline summary (recent steps, APFS checkpoints, pending rewind).
+
+        Returns `None` when the human currently holds control (privacy-blinded) or timeline is unavailable.
+        """
+        st = self.status()
+        raw_tl = st.get("timeline") if isinstance(st, dict) else None
+        if not isinstance(raw_tl, dict):
+            return None
+        parsed = TimelineSummary.from_dict(raw_tl)
+        self._last_timeline = parsed
+        return parsed
+
+    def ack_rewind(self, rewind_id: str) -> dict[str, Any]:
+        """Acknowledges a pending human timeline rewind directive without re-capturing screenshot."""
+        if not isinstance(rewind_id, str) or not rewind_id.strip() or "\0" in rewind_id:
+            raise ValueError("rewind_id must be a non-empty string without NUL bytes")
+        return self.observe(want=(), ack_rewind_id=rewind_id.strip())
 
     def spatial_fences(self) -> list[SpatialFence]:
         """Returns read-only list of active host-drawn Visual Geofences (`allow` / `deny`)."""
@@ -1403,8 +1643,9 @@ class BatonPassCuaClient:
         ack_directive_ids: Sequence[str] | None = None,
         ack_drop_ids: Sequence[str] | None = None,
         ack_coedit_ids: Sequence[str] | None = None,
+        ack_rewind_id: str | None = None,
     ) -> dict[str, Any]:
-        """Captures screenshot, visible windows, running apps, focused snapshot, and/or acknowledges directives/membrane."""
+        """Captures screenshot, visible windows, running apps, focused snapshot, and/or acknowledges directives/membrane/rewind."""
         params: dict[str, Any] = {}
         if want is not None:
             want_list = list(want)
@@ -1425,6 +1666,10 @@ class BatonPassCuaClient:
             clean_coedits = [str(c).strip() for c in ack_coedit_ids if isinstance(c, str) and c.strip()]
             if clean_coedits:
                 params["ackCoEditIds"] = clean_coedits
+        if ack_rewind_id is not None:
+            clean_rwd = str(ack_rewind_id).strip()
+            if clean_rwd:
+                params["ackRewindId"] = clean_rwd
         res = self.call_rpc("vm.observe", params, timeout=45.0)
         if isinstance(res, dict):
             ep = res.get("epoch")
@@ -1433,6 +1678,8 @@ class BatonPassCuaClient:
                 self._cached_epoch = ep
             if isinstance(inst, str) and inst:
                 self._cached_seat_instance_id = inst
+            raw_tl = res.get("timeline")
+            self._last_timeline = TimelineSummary.from_dict(raw_tl) if isinstance(raw_tl, dict) else None
         return res
 
     def screenshot(
@@ -1459,6 +1706,7 @@ class BatonPassCuaClient:
         seat_instance_id: str | None = None,
         idempotency_key: str | None = None,
         ack_directive_ids: Sequence[str] | None = None,
+        ack_rewind_id: str | None = None,
     ) -> dict[str, Any]:
         """Executes one idempotent GUI action (`vm.act`) on the isolated macOS VM."""
         eff_epoch, eff_instance = self._ensure_vm_write_lease(epoch, seat_instance_id)
@@ -1473,6 +1721,10 @@ class BatonPassCuaClient:
             clean_ids = [str(d).strip() for d in ack_directive_ids if isinstance(d, str) and d.strip()]
             if clean_ids:
                 params["ackDirectiveIds"] = clean_ids
+        if ack_rewind_id is not None:
+            clean_rwd = str(ack_rewind_id).strip()
+            if clean_rwd:
+                params["ackRewindId"] = clean_rwd
 
         # Generous timeout for clicks/double_clicks so Stage A Spotlight Commit Card HOLD never times out early
         kind = action.get("kind")
@@ -1496,6 +1748,7 @@ class BatonPassCuaClient:
                     approval_tx_id=res.get("approvalTxId"),
                     geofence=res.get("geofence") if isinstance(res.get("geofence"), dict) else None,
                     directives=res.get("directives") if isinstance(res.get("directives"), list) else None,
+                    pending_rewind=res.get("pendingRewind") if isinstance(res.get("pendingRewind"), dict) else None,
                 )
         return res
 
@@ -1506,10 +1759,12 @@ class BatonPassCuaClient:
         *,
         button: str = "left",
         ack_directive_ids: Sequence[str] | None = None,
+        ack_rewind_id: str | None = None,
     ) -> dict[str, Any]:
         return self.act(
             {"kind": "click", "x": float(x), "y": float(y), "button": button},
             ack_directive_ids=ack_directive_ids,
+            ack_rewind_id=ack_rewind_id,
         )
 
     def double_click(
@@ -1519,10 +1774,12 @@ class BatonPassCuaClient:
         *,
         button: str = "left",
         ack_directive_ids: Sequence[str] | None = None,
+        ack_rewind_id: str | None = None,
     ) -> dict[str, Any]:
         return self.act(
             {"kind": "double_click", "x": float(x), "y": float(y), "button": button},
             ack_directive_ids=ack_directive_ids,
+            ack_rewind_id=ack_rewind_id,
         )
 
     def move(
@@ -1531,10 +1788,12 @@ class BatonPassCuaClient:
         y: float,
         *,
         ack_directive_ids: Sequence[str] | None = None,
+        ack_rewind_id: str | None = None,
     ) -> dict[str, Any]:
         return self.act(
             {"kind": "move", "x": float(x), "y": float(y)},
             ack_directive_ids=ack_directive_ids,
+            ack_rewind_id=ack_rewind_id,
         )
 
     def drag(
@@ -1546,6 +1805,7 @@ class BatonPassCuaClient:
         *,
         duration_ms: int | None = None,
         ack_directive_ids: Sequence[str] | None = None,
+        ack_rewind_id: str | None = None,
     ) -> dict[str, Any]:
         action: dict[str, Any] = {
             "kind": "drag",
@@ -1556,7 +1816,7 @@ class BatonPassCuaClient:
         }
         if duration_ms is not None:
             action["durationMs"] = int(duration_ms)
-        return self.act(action, ack_directive_ids=ack_directive_ids)
+        return self.act(action, ack_directive_ids=ack_directive_ids, ack_rewind_id=ack_rewind_id)
 
     def scroll(
         self,
@@ -1566,6 +1826,7 @@ class BatonPassCuaClient:
         delta_x: float = 0.0,
         delta_y: float = 0.0,
         ack_directive_ids: Sequence[str] | None = None,
+        ack_rewind_id: str | None = None,
     ) -> dict[str, Any]:
         return self.act(
             {
@@ -1576,6 +1837,7 @@ class BatonPassCuaClient:
                 "deltaY": float(delta_y),
             },
             ack_directive_ids=ack_directive_ids,
+            ack_rewind_id=ack_rewind_id,
         )
 
     def type_text(
@@ -1583,8 +1845,13 @@ class BatonPassCuaClient:
         text: str,
         *,
         ack_directive_ids: Sequence[str] | None = None,
+        ack_rewind_id: str | None = None,
     ) -> dict[str, Any]:
-        return self.act({"kind": "type", "text": text}, ack_directive_ids=ack_directive_ids)
+        return self.act(
+            {"kind": "type", "text": text},
+            ack_directive_ids=ack_directive_ids,
+            ack_rewind_id=ack_rewind_id,
+        )
 
     def hotkey(
         self,
@@ -1592,28 +1859,39 @@ class BatonPassCuaClient:
         modifiers: Sequence[str] = (),
         *,
         ack_directive_ids: Sequence[str] | None = None,
+        ack_rewind_id: str | None = None,
     ) -> dict[str, Any]:
         action: dict[str, Any] = {"kind": "hotkey", "key": key}
         mods = list(modifiers)
         if mods:
             action["modifiers"] = mods
-        return self.act(action, ack_directive_ids=ack_directive_ids)
+        return self.act(action, ack_directive_ids=ack_directive_ids, ack_rewind_id=ack_rewind_id)
 
     def open_app(
         self,
         name: str,
         *,
         ack_directive_ids: Sequence[str] | None = None,
+        ack_rewind_id: str | None = None,
     ) -> dict[str, Any]:
-        return self.act({"kind": "open_app", "app": name}, ack_directive_ids=ack_directive_ids)
+        return self.act(
+            {"kind": "open_app", "app": name},
+            ack_directive_ids=ack_directive_ids,
+            ack_rewind_id=ack_rewind_id,
+        )
 
     def wait(
         self,
         ms: int,
         *,
         ack_directive_ids: Sequence[str] | None = None,
+        ack_rewind_id: str | None = None,
     ) -> dict[str, Any]:
-        return self.act({"kind": "wait", "ms": int(ms)}, ack_directive_ids=ack_directive_ids)
+        return self.act(
+            {"kind": "wait", "ms": int(ms)},
+            ack_directive_ids=ack_directive_ids,
+            ack_rewind_id=ack_rewind_id,
+        )
 
     def exec_command(
         self,
@@ -1624,6 +1902,7 @@ class BatonPassCuaClient:
         epoch: int | None = None,
         seat_instance_id: str | None = None,
         idempotency_key: str | None = None,
+        ack_rewind_id: str | None = None,
         ipc_timeout: float | None = None,
     ) -> ExecResult:
         """Executes a shell command inside the isolated macOS VM (`vm.exec`).
@@ -1643,6 +1922,10 @@ class BatonPassCuaClient:
             params["seatInstanceId"] = eff_instance
         if cwd is not None:
             params["cwd"] = cwd
+        if ack_rewind_id is not None:
+            clean_rwd = str(ack_rewind_id).strip()
+            if clean_rwd:
+                params["ackRewindId"] = clean_rwd
 
         # Generous IPC timeout so human Commit Card HOLD review never prematurely times out
         eff_ipc_timeout = float(
@@ -1665,6 +1948,7 @@ class BatonPassCuaClient:
                 risk=res.get("risk") if isinstance(res.get("risk"), dict) else None,
                 approval_tx_id=res.get("approvalTxId"),
                 co_edit_lock=res.get("coEditLock") if isinstance(res.get("coEditLock"), dict) else None,
+                pending_rewind=res.get("pendingRewind") if isinstance(res.get("pendingRewind"), dict) else None,
             )
         return ExecResult.from_dict(res)
 

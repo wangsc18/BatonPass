@@ -37,6 +37,7 @@ from batonpass_cua import (  # noqa: E402
     GuestPermissionError,
     HostUnavailableError,
     HumanTakeoverError,
+    RewindDirectiveError,
     SpatialDirective,
     SpatialDirectiveError,
     SpatialFenceBlockedError,
@@ -68,6 +69,13 @@ def _wait_ready_verbose(client: BatonPassCuaClient, *, label: str = "等待虚�
             print(f"            应用变化: {', '.join(delta.changed_apps)}")
         if delta.pinned_human_edits:
             print(f"            人类关键改动: {' ; '.join(delta.pinned_human_edits[:4])}")
+        if delta.demonstration:
+            print(f"            🎬 人类单次示范轨迹 ({len(delta.demonstration)} 步):")
+            for step in delta.demonstration[:6]:
+                redacted = " [隐私已致盲]" if step.privacy_redacted else ""
+                print(f"              #{step.seq} [{step.kind}] {step.summary}{redacted}")
+            if len(delta.demonstration) > 6:
+                print(f"              … (+{len(delta.demonstration) - 6} 步)")
         if delta.total_folder_changed_count > 0:
             print(f"            共享目录改动: {delta.total_folder_changed_count} 处")
 
@@ -196,6 +204,19 @@ def _safe_step(
             _handle_spatial_directives(client, directives, disp_w, disp_h)
             if directive_hops >= 4:
                 return True
+        except RewindDirectiveError as exc:
+            mounts = ", ".join(exc.restored_mount_names) if exc.restored_mount_names else "无共享卷变更"
+            print(
+                f"\n  🕒 收到人类时间轴倒带指令 [{exc.rewind_id or 'pending'}] -> "
+                f"「{exc.target_label or exc.target_checkpoint_id}」（已恢复：{mounts}）"
+            )
+            if exc.instruction:
+                print(f"            新思路指引: {exc.instruction}")
+            if exc.rewind_id:
+                client.ack_rewind(exc.rewind_id)
+                print(f"  ▶ 已确认倒带 [{exc.rewind_id}] 并按新思路续跑：{description}")
+            else:
+                return False
         except SpatialFenceBlockedError as exc:
             fence_tag = exc.fence_label or exc.fence_kind or exc.blocked_by or "geofence"
             pt = exc.attempted_point
@@ -272,10 +293,14 @@ def run_demo(args: argparse.Namespace) -> int:
     seen_locks: set[str] = set()
     if args.interactive_tour:
         print("\n✨ 交互式玻璃层协同演示已开启（共 %d 轮）！" % rounds)
-        print("   👉 [接管] 随时直接点击虚拟 macOS 画面，青色光标立刻消失、边框变琥珀色 ○ YOU；点【交还】后自动续跑；")
+        print("   👉 [接管与示范] 随时直接点击虚拟 macOS 画面操作一遍，点【交还】后自动打印脱敏 1-shot 人类示范轨迹并续跑；")
+        print("   👉 [时间轴倒带] 点顶栏 ⋯ → 🕒 打开操作时间轴与倒带，拖动检查点并输入新思路倒带，脚本会自动捕获 RewindDirectiveError 并确认换思路；")
         print("   👉 [指引] 按住 Option (⌥) + 拖拽/点击画面（或点顶栏 🎯 指引）画框输入批注，脚本会自动读取框内控件并转向；")
-        print("   👉 [围栏] 点顶栏 🚧 绿区 / ⛔ 红区 画电子围栏，路径点触碰围栏时将被宿主物理拦截并安全绕开；")
-        print("   👉 [半透膜] 直接把宿主机文件拖进虚拟 macOS 画面（或点 📥 投喂），或在宿主机保存共享文件，脚本实时播报。\n")
+        print("   👉 [围栏] 点顶栏 ⋯ → 🚧 绿区 / ⛔ 红区 画电子围栏，路径点触碰围栏时将被宿主物理拦截并安全绕开；")
+        print("   👉 [半透膜] 直接把宿主机文件拖进虚拟 macOS 画面（或拖出到桌面），或在宿主机保存共享文件，脚本实时播报。\n")
+        tl = client.timeline()
+        if tl is not None:
+            print(f"  [timeline] 录制={'开启' if tl.recording_enabled else '暂停'}，累计步骤={tl.total_steps}，检查点={len(tl.checkpoints)}")
         _poll_and_ack_membrane(client, seen_locks)
 
     for r in range(1, rounds + 1):

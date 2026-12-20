@@ -13,6 +13,7 @@
   const btnMacosGuestAgent = document.getElementById('btn-macos-guest-agent');
   const macosCoEditPill = document.getElementById('macos-coedit-pill');
   const macosFencePill = document.getElementById('macos-fence-pill');
+  const btnMacosRewindPill = document.getElementById('btn-macos-rewind-pill');
   const macosSpecLabel = document.getElementById('macos-spec-label');
   const btnMacosSpatialSteer = document.getElementById('btn-macos-spatial-steer');
   const btnMacosMore = document.getElementById('btn-macos-more');
@@ -91,6 +92,10 @@
     if (!vm) return '隔离 macOS 虚拟桌面 — 点击按钮一键部署或管理共享文件夹';
     if (vm.hasActiveHold) {
       return '⛔ 虚拟 macOS 高危操作已被聚光灯气闸拦截 — 请核对审批卡，点【批准】/【拒绝】或【✋ 我来操作】接管';
+    }
+    if (vm.pendingRewind && vm.pendingRewind.targetLabel) {
+      const instr = vm.pendingRewind.instruction ? `（新思路：${vm.pendingRewind.instruction}）` : '';
+      return `🕒 已倒带至「${vm.pendingRewind.targetLabel}」${instr} — 已锁住 Agent 写入，等待 AI 确认 ackRewindId 后换思路继续`;
     }
     if (vm.handoffNotice) {
       return vm.handoffNotice;
@@ -274,10 +279,19 @@
         macosFencePill.title = `当前活跃电子围栏 ${fenceCount} 个、空间指引 ${directiveCount} 条（点击右侧 ⋯ 绘制或清除）`;
       }
     }
+    const hasPendingRewind = Boolean(vm.pendingRewind && vm.pendingRewind.rewindId);
+    if (btnMacosRewindPill) {
+      btnMacosRewindPill.classList.toggle('hidden', !hasPendingRewind);
+      if (hasPendingRewind) {
+        btnMacosRewindPill.textContent = '🕒 倒带待确认';
+        btnMacosRewindPill.title = `已倒带至「${vm.pendingRewind.targetLabel}」(#${vm.pendingRewind.targetSeq})，等待 AI 确认新思路 — 点击打开操作时间轴`;
+      }
+    }
     if (btnMacosMore) {
       const hasAlertBadge =
         changed > 0 ||
         membraneDropCount > 0 ||
+        hasPendingRewind ||
         spatialTool === 'allowFence' ||
         spatialTool === 'denyFence';
       btnMacosMore.classList.toggle('has-badge', hasAlertBadge);
@@ -611,6 +625,7 @@
     });
   });
   btnMacosGuestAgent?.addEventListener('click', () => window.__batonpassGlass?.vmAction('show_guest_agent_guide'));
+  btnMacosRewindPill?.addEventListener('click', () => window.__batonpassGlass?.vmAction('open_timeline'));
   btnVmTakeover?.addEventListener('click', () => window.__batonpassGlass?.vmAction('takeover'));
   btnVmHandoff?.addEventListener('click', () => window.__batonpassGlass?.vmAction('handoff'));
   btnStagePrimary?.addEventListener('click', () => {

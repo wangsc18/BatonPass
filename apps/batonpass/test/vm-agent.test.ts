@@ -17,12 +17,14 @@ import { BatonPassIpcClient, BatonPassIpcServer } from '@batonpass/core';
 import {
   diffVmTextSnapshots,
   formatVmActionSubtitle,
+  isMutatingVmCommand,
   normalizeOverlayCoord,
   normalizeOverlayRect,
   normalizeSpatialRect,
   sanitizeFolderChangesForAgent,
   sanitizeOverlayText,
   sanitizeSpatialText,
+  shouldRedactCheckpointThumbnail,
   toSanitizedSharedFolderViews,
   VmAgentController,
   type VmAgentOverlayPayload,
@@ -43,6 +45,7 @@ function makeTestHarness(opts?: {
   onSpatialStateChange?: (payload: VmSpatialOverlayPayload) => void;
   onAgentExecStateChange?: (active: boolean) => void;
   onAckCoEditDiffs?: (ids: string[]) => void;
+  onAgentMilestone?: (label: string) => void;
 }) {
   let vmState: VmLifecycleState = opts?.initialVmState ?? 'stopped';
   const folders: SharedFolderGrant[] = [
@@ -154,6 +157,7 @@ function makeTestHarness(opts?: {
     ...(opts?.onSpatialStateChange ? { onSpatialStateChange: opts.onSpatialStateChange } : {}),
     ...(opts?.onAgentExecStateChange ? { onAgentExecStateChange: opts.onAgentExecStateChange } : {}),
     ...(opts?.onAckCoEditDiffs ? { onAckCoEditDiffs: opts.onAckCoEditDiffs } : {}),
+    ...(opts?.onAgentMilestone ? { onAgentMilestone: opts.onAgentMilestone } : {}),
   });
 
   return {
@@ -590,7 +594,7 @@ test('VmAgentController enforces vm.exec ALLOW / DENY / HOLD Commit Card approva
   assert.equal(h.guestCalls.length, callsBeforeReject);
 
   // 5. HOLD -> Human clicks Takeover while held -> synchronously cancelled (APPROVAL_CANCELLED_TAKEOVER)
-  const callsBeforeCancel = h.guestCalls.length;
+  const execCallsBeforeCancel = h.guestCalls.filter((c) => c.method === 'guest.exec').length;
   const cancelPromise = h.controller.vmExec('agent-main', {
     epoch: ep,
     idempotencyKey: 'exec-hold-takeover',
@@ -602,7 +606,11 @@ test('VmAgentController enforces vm.exec ALLOW / DENY / HOLD Commit Card approva
   const cancelledRes = await cancelPromise;
   assert.equal(cancelledRes.ok, false);
   assert.equal(cancelledRes.code, 'APPROVAL_CANCELLED_TAKEOVER');
-  assert.equal(h.guestCalls.length, callsBeforeCancel);
+  assert.equal(
+    h.guestCalls.filter((c) => c.method === 'guest.exec').length,
+    execCallsBeforeCancel,
+    'Cancelled HOLD must NEVER dispatch guest.exec',
+  );
 
   // 6. HOLD -> Timeout
   const shortHarness = makeTestHarness({ initialVmState: 'running', holdTimeoutMs: 50 });
@@ -2647,4 +2655,389 @@ test('Wave 3 Permeable File Membrane enforces COEDIT_CONFLICT pre-VSOCK + post-H
   assert.match(vmMgrSrc, /openMembraneDropPicker/);
   assert.match(vmMgrSrc, /setAgentExecActive/);
   assert.match(vmMgrSrc, /MEMBRANE_INBOX_MOUNT_NAME/);
+});
+
+test('Wave 4 Unified Semantic Trajectory, 1-shot Human demonstration, black-box CUA attribution, Human blinding & REWIND_DIRECTIVE_PENDING anti-TOCTOU (#271)', async () => {
+  let actCalls = 0;
+  let execCalls = 0;
+  let observeCalls = 0;
+  let drainQueue: Array<Record<string, unknown>> = [];
+  let legacyDrainUnsupported = false;
+  const milestones: string[] = [];
+
+  const h = makeTestHarness({
+    initialVmState: 'running',
+    holdTimeoutMs: 5_000,
+    ghostPreviewMs: 0,
+    onAgentMilestone: (label) => milestones.push(label),
+    callGuest: async (method, params) => {
+      if (method === 'guest.observe') {
+        observeCalls += 1;
+        return {
+          displaySize: { width: 1440, height: 900, scale: 2 },
+          apps: [{ name: 'Notes', pid: 601, active: true, hidden: false }],
+          windows: [{ windowId: 11, ownerName: 'Notes', ownerPid: 601, title: 'Spec', bounds: { x: 0, y: 0, width: 800, height: 600 }, isOnScreen: true, layer: 0 }],
+        };
+      }
+      if (method === 'guest.probe_point') {
+        return {
+          found: true,
+          role: 'AXButton',
+          label: 'Run',
+          appName: 'Notes',
+          bounds: { x: 90, y: 90, width: 40, height: 24 },
+          enabled: true,
+        };
+      }
+      if (method === 'guest.act') {
+        actCalls += 1;
+        return { ok: true };
+      }
+      if (method === 'guest.exec') {
+        execCalls += 1;
+        return {
+          exitCode: 0,
+          stdout: `done:${String(params.command ?? '')}`,
+          stderr: '',
+          stdoutTruncated: false,
+          stderrTruncated: false,
+          timedOut: false,
+          durationMs: 4,
+        };
+      }
+      if (method === 'guest.drain_trajectory') {
+        if (legacyDrainUnsupported) {
+          throw new Error('Unknown method: guest.drain_trajectory');
+        }
+        const batch = drainQueue;
+        drainQueue = [];
+        return { recordingEnabled: true, tapActive: true, accessibility: true, events: batch, droppedCount: 0 };
+      }
+      return { ok: true };
+    },
+  });
+
+  h.controller.onVmStartedFresh();
+  h.controller.handleGuestAgentEvent({
+    connected: true,
+    permissions: { accessibility: true, screenRecording: true },
+    displaySize: { width: 1440, height: 900, scale: 2 },
+  });
+  let ep = h.controller.getFloorSnapshot().epoch;
+
+  // 1. Agent actions record semantic steps without raw plaintext; mutating exec fires onAgentMilestone
+  assert.equal(isMutatingVmCommand('ls -la'), false);
+  assert.equal(isMutatingVmCommand('git status'), false);
+  assert.equal(isMutatingVmCommand('echo hi > /tmp/out.txt'), true);
+  assert.equal(isMutatingVmCommand('touch /Volumes/My\\ Shared\\ Files/demo-repo/a.txt'), true);
+
+  const act1 = await h.controller.vmAct('agent-main', {
+    epoch: ep,
+    idempotencyKey: 'w4-act-click-1',
+    action: { kind: 'click', x: 100, y: 100 },
+  });
+  assert.equal(act1.ok, true);
+  assert.equal(actCalls, 1);
+
+  const actType = await h.controller.vmAct('agent-main', {
+    epoch: ep,
+    idempotencyKey: 'w4-act-type-1',
+    action: { kind: 'type', text: 'super-secret-inline-text-never-stored' },
+  });
+  assert.equal(actType.ok, true);
+
+  const execRo = await h.controller.vmExec('agent-main', {
+    epoch: ep,
+    idempotencyKey: 'w4-exec-ro',
+    command: 'git status',
+  });
+  assert.equal(execRo.ok, true);
+  assert.equal(milestones.length, 0, 'Read-only command must not fire agent_milestone');
+
+  const execMut = await h.controller.vmExec('agent-main', {
+    epoch: ep,
+    idempotencyKey: 'w4-exec-mut',
+    command: 'touch /Volumes/My Shared Files/demo-repo/draft.md',
+  });
+  assert.equal(execMut.ok, true);
+  assert.equal(milestones.length, 1, 'Mutating command must fire onAgentMilestone');
+
+  // 2. Guest event attribution: OS echo matching recent Agent click deduplicates, unrelated action -> external_cua
+  const nowTs = Date.now();
+  const ingested = h.controller.ingestGuestTrajectoryEvents([
+    { timestamp: nowTs, kind: 'click', point: { x: 102, y: 99 }, appName: 'Notes', targetLabel: 'Run' },
+    { timestamp: nowTs, kind: 'click', point: { x: 740, y: 420 }, appName: 'Safari', targetLabel: 'Compose' },
+  ]);
+  assert.equal(ingested.length, 1, 'OS echo of BatonPass vm.act must be deduplicated');
+  assert.equal(ingested[0]?.source, 'external_cua');
+  assert.equal(ingested[0]?.appName, 'Safari');
+
+  const hostTimeline = h.controller.getTimelineState();
+  const jsonl = h.controller.exportTrajectoryJsonl();
+  assert.ok(!jsonl.includes('super-secret-inline-text-never-stored'), 'type_summary must NEVER store raw typed plaintext');
+  assert.ok(!jsonl.includes('secret-host-user'), 'JSONL export must NEVER expose hostPath');
+  assert.ok(hostTimeline.recentSteps.some((s) => s.source === 'agent' && s.kind === 'type_summary' && s.charCount === 37));
+
+  // 3. Human takeover strictly blinds timeline in vm.status; completeHumanHandoff injects 1-shot demonstration
+  h.controller.beginHumanTakeover();
+  const stHuman = await h.controller.vmStatus('agent-main');
+  assert.equal(stHuman.timeline, undefined, 'vm.status MUST omit timeline during Human takeover');
+
+  const demoTs = Date.now() + 20;
+  drainQueue = [
+    { timestamp: demoTs, kind: 'click', appName: 'Notes', targetRole: 'AXButton', targetLabel: 'New Note', point: { x: 220, y: 140 } },
+    { timestamp: demoTs + 10, kind: 'type_summary', appName: 'Notes', charCount: 15, summary: '输入 15 个字符' },
+    { timestamp: demoTs + 20, kind: 'type_summary', appName: '1Password', targetRole: 'AXSecureTextField', charCount: 18, privacyRedacted: true },
+  ];
+  const { delta } = await h.controller.completeHumanHandoff();
+  assert.ok(Array.isArray(delta.demonstration) && delta.demonstration.length === 3);
+  assert.match(delta.summary, /人类示范 3 步/);
+  assert.equal(delta.privacyRedacted, true);
+  assert.equal(delta.demonstration![2]!.charCount, 0, 'Privacy-redacted password step MUST force charCount=0');
+  assert.equal(delta.demonstration![2]!.privacyRedacted, true);
+
+  // After handoff (Reconciling -> canAgentObserve=true), vm.status exposes read-only timeline & pendingDelta.demonstration
+  const stRecon = await h.controller.vmStatus('agent-main');
+  assert.ok(stRecon.timeline && stRecon.timeline.totalSteps > 0);
+  assert.equal(stRecon.pendingDelta?.demonstration?.length, 3);
+
+  // Acknowledge human delta to return to Agent floor
+  const ackD = await h.controller.vmFloorAckDelta('agent-main', { deltaVersion: delta.deltaVersion });
+  assert.equal(ackD.ok, true);
+  ep = h.controller.getFloorSnapshot().epoch;
+
+  // Legacy Guest Agent graceful degradation on handoff (guest.drain_trajectory unknown method must NOT block handoff)
+  legacyDrainUnsupported = true;
+  h.controller.beginHumanTakeover();
+  const legacyHandoff = await h.controller.completeHumanHandoff();
+  assert.ok(legacyHandoff.delta.deltaVersion > delta.deltaVersion);
+  await h.controller.vmFloorAckDelta('agent-main', { deltaVersion: legacyHandoff.delta.deltaVersion });
+  legacyDrainUnsupported = false;
+  ep = h.controller.getFloorSnapshot().epoch;
+
+  // 4. Synchronized Memory Rewind hard gate (REWIND_DIRECTIVE_PENDING): blocks vm.act & vm.exec BEFORE AF_VSOCK!
+  const cp = h.controller.recordCheckpoint({
+    label: '干净测试基线',
+    trigger: 'manual',
+    sharedFolderSnapshots: [
+      {
+        grantId: 'grant-1',
+        mountName: 'demo-repo',
+        guestPath: '/Volumes/My Shared Files/demo-repo',
+        snapshotId: 'snap_1234',
+        fileCount: 5,
+        method: 'apfs_clonefile',
+      },
+    ],
+  });
+  const rewindDir = h.controller.commitRewind({
+    targetCheckpointId: cp.checkpointId,
+    targetSeq: cp.seq,
+    targetLabel: cp.label,
+    restoredMountNames: ['demo-repo'],
+    instruction: '不要改 API 签名，请改用方案 B',
+  });
+  assert.equal(rewindDir.status, 'pending');
+
+  const actCallsBeforeRewindGate = actCalls;
+  const execCallsBeforeRewindGate = execCalls;
+
+  const blockedAct = await h.controller.vmAct('agent-main', {
+    epoch: ep,
+    idempotencyKey: 'w4-blocked-act',
+    action: { kind: 'click', x: 200, y: 200 },
+  });
+  assert.equal(blockedAct.ok, false);
+  assert.equal(blockedAct.code, 'REWIND_DIRECTIVE_PENDING');
+  assert.equal(blockedAct.pendingRewind?.rewindId, rewindDir.rewindId);
+  assert.equal(actCalls, actCallsBeforeRewindGate, 'REWIND_DIRECTIVE_PENDING must send 0 bytes to guest.act');
+
+  const wrongAckExec = await h.controller.vmExec('agent-main', {
+    epoch: ep,
+    idempotencyKey: 'w4-wrong-ack-exec',
+    command: 'ls',
+    ackRewindId: 'wrong-rewind-id',
+  });
+  assert.equal(wrongAckExec.ok, false);
+  assert.equal(wrongAckExec.code, 'REWIND_DIRECTIVE_PENDING');
+  assert.equal(execCalls, execCallsBeforeRewindGate, 'Wrong ackRewindId must stay blocked with 0 guest.exec');
+
+  // Matching ackRewindId via ack-only vmObserve unlocks immediately and clears idempotency cache
+  const obsBeforeAck = observeCalls;
+  const ackObs = await h.controller.vmObserve('agent-main', {
+    want: [],
+    ackRewindId: rewindDir.rewindId,
+  });
+  assert.equal(observeCalls, obsBeforeAck, 'want: [] observe must not call guest.observe');
+  assert.equal(ackObs.timeline?.pendingRewind, null);
+
+  // Reusing a pre-rewind idempotencyKey now executes fresh (idempotency cache was cleared on rewind/ack!)
+  const retryAct = await h.controller.vmAct('agent-main', {
+    epoch: ep,
+    idempotencyKey: 'w4-act-click-1',
+    action: { kind: 'click', x: 100, y: 100 },
+  });
+  assert.equal(retryAct.ok, true);
+  assert.notEqual(retryAct.replayedFromCache, true);
+  assert.equal(actCalls, actCallsBeforeRewindGate + 1);
+
+  // Direct ackRewindId on vm.exec also unlocks and executes in one round-trip
+  const rewindDir2 = h.controller.commitRewind({
+    targetCheckpointId: cp.checkpointId,
+    targetSeq: cp.seq,
+    targetLabel: cp.label,
+    restoredMountNames: ['demo-repo'],
+  });
+  const unlockExec = await h.controller.vmExec('agent-main', {
+    epoch: ep,
+    idempotencyKey: 'w4-unlock-exec',
+    command: 'pwd',
+    ackRewindId: rewindDir2.rewindId,
+  });
+  assert.equal(unlockExec.ok, true);
+  assert.equal(execCalls, execCallsBeforeRewindGate + 1);
+
+  // 5. Anti-TOCTOU: rewind committed while vm.exec is waiting in HOLD approval cancels/blocks BEFORE guest.exec
+  const execCallsBeforeToctou = execCalls;
+  const holdExecP = h.controller.vmExec('agent-main', {
+    epoch: ep,
+    idempotencyKey: 'w4-toctou-exec-hold',
+    command: 'sudo ls /tmp',
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.holdsCreated.length, 1);
+  // Human rewinds timeline while HOLD card is open -> cancels pending HOLD & sets pendingRewind
+  h.controller.commitRewind({
+    targetCheckpointId: cp.checkpointId,
+    targetSeq: cp.seq,
+    targetLabel: cp.label,
+    restoredMountNames: ['demo-repo'],
+    instruction: '取消 sudo，改读只读目录',
+  });
+  const toctouRes = await holdExecP;
+  assert.equal(toctouRes.ok, false);
+  assert.equal(execCalls, execCallsBeforeToctou, 'Rewind during HOLD must dispatch 0 bytes to guest.exec');
+
+  // 5b. Anti-TOCTOU rewindInProgress lock (#280): blocks vm.act & vm.exec (even with ackRewindId) + cancels in-flight HOLDs while APFS restore runs
+  const actBeforeRip = actCalls;
+  const execBeforeRip = execCalls;
+  h.controller.setRewindInProgress(true);
+  assert.equal(h.controller.isRewindInProgress(), true);
+
+  const ripAct = await h.controller.vmAct('agent-main', {
+    epoch: ep,
+    idempotencyKey: 'w4-rip-act',
+    action: { kind: 'click', x: 100, y: 100 },
+    ackRewindId: h.controller.getTimelineCounts().pendingRewind?.rewindId,
+  });
+  assert.equal(ripAct.ok, false);
+  assert.equal(ripAct.code, 'REWIND_DIRECTIVE_PENDING');
+  assert.equal(actCalls, actBeforeRip, 'rewindInProgress MUST block vm.act with 0 guest.act calls');
+
+  const ripExec = await h.controller.vmExec('agent-main', {
+    epoch: ep,
+    idempotencyKey: 'w4-rip-exec',
+    command: 'echo hi',
+    ackRewindId: h.controller.getTimelineCounts().pendingRewind?.rewindId,
+  });
+  assert.equal(ripExec.ok, false);
+  assert.equal(ripExec.code, 'REWIND_DIRECTIVE_PENDING');
+  assert.equal(execCalls, execBeforeRip, 'rewindInProgress MUST block vm.exec with 0 guest.exec calls');
+
+  // Verify pendingRewind was NOT prematurely acknowledged while rewindInProgress was true!
+  assert.equal(h.controller.getTimelineCounts().pendingRewind?.status, 'pending');
+  h.controller.setRewindInProgress(false);
+  assert.equal(h.controller.isRewindInProgress(), false);
+
+  // 5c. Checkpoint thumbnail privacy redaction helper (#280)
+  assert.equal(shouldRedactCheckpointThumbnail({ privacyRedacted: true }), true);
+  assert.equal(shouldRedactCheckpointThumbnail({ focusedElement: { redacted: true, role: 'AXTextField' } }), true);
+  assert.equal(shouldRedactCheckpointThumbnail({ focusedElement: { role: 'AXSecureTextField' } }), true);
+  assert.equal(shouldRedactCheckpointThumbnail({ focusedElement: { role: 'AXTextField', appName: '1Password' } }), true);
+  assert.equal(shouldRedactCheckpointThumbnail({ activeApp: '钥匙串访问' }), true);
+  assert.equal(shouldRedactCheckpointThumbnail({}, 'Passwords'), true);
+  assert.equal(shouldRedactCheckpointThumbnail({ focusedElement: { role: 'AXTextField', label: '登录密码' } }), true);
+  assert.equal(
+    shouldRedactCheckpointThumbnail(
+      { activeApp: 'Notes', focusedElement: { role: 'AXTextArea', appName: 'Notes', label: 'Note body' } },
+      'Notes',
+    ),
+    false,
+  );
+
+  // 6. End-to-end MCP IPC schema: allows ackRewindId on vm.observe/vm.act/vm.exec, keeps strict 15 tools, rejects any rewind/checkpoint write RPC
+  const pending3 = h.controller.getTimelineCounts().pendingRewind!;
+  assert.ok(pending3 && pending3.status === 'pending');
+
+  const backend: BatonPassBackend = {
+    seatList: async () => ({ seats: [] }),
+    seatOpen: async () => { throw new Error('unused'); },
+    seatClose: async () => { throw new Error('unused'); },
+    observe: async () => { throw new Error('unused'); },
+    act: async () => { throw new Error('unused'); },
+    floorStatus: async () => { throw new Error('unused'); },
+    floorWait: async () => { throw new Error('unused'); },
+    floorAckDelta: async () => { throw new Error('unused'); },
+    outboxList: async (p) => ({ transactions: h.controller.listOutbox(p) }),
+    outboxGet: async (p, a) => ({ transaction: h.controller.getOutbox(a.txId, p) }),
+    vmStatus: (p) => h.controller.vmStatus(p),
+    vmObserve: (p, a) => h.controller.vmObserve(p, a),
+    vmAct: (p, a) => h.controller.vmAct(p, a),
+    vmExec: (p, a) => h.controller.vmExec(p, a),
+    vmFloorAckDelta: (p, a) => h.controller.vmFloorAckDelta(p, a),
+  };
+  const server = new BatonPassIpcServer({
+    socketPath: path.join(os.tmpdir(), 'unused-in-memory-w4-ipc.sock'),
+    backend,
+  });
+  const token = server.issuePrincipalToken('agent-main');
+  const client = new BatonPassIpcClient({
+    socketPath: '/in-memory/w4-ipc.sock',
+    token,
+    createConnection: () => {
+      let buf = '';
+      const stream = new Duplex({
+        read() {},
+        write(chunk, _enc, cb) {
+          buf += Buffer.from(chunk).toString('utf8');
+          const nl = buf.indexOf('\n');
+          if (nl !== -1) {
+            const raw = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            const req = JSON.parse(raw) as BatonPassIpcRequest;
+            void server.processRequest(req).then((resp) => {
+              stream.push(JSON.stringify(resp) + '\n');
+              stream.push(null);
+            });
+          }
+          cb();
+        },
+      });
+      queueMicrotask(() => stream.emit('connect'));
+      return stream;
+    },
+  });
+
+  const ipcUnlockAct = (await client.call('vm.act', {
+    epoch: ep,
+    idempotencyKey: 'w4-ipc-unlock-act',
+    action: { kind: 'click', x: 110, y: 110 },
+    ackRewindId: pending3.rewindId,
+  })) as { ok: boolean };
+  assert.equal(ipcUnlockAct.ok, true);
+
+  for (const forbidden of [
+    'vm.rewind',
+    'vm.timeline.rewind',
+    'vm.checkpoint.create',
+    'vm.trajectory.export',
+    'vm.trajectory.set_recording',
+    'guest.drain_trajectory',
+    'guest.set_trajectory_recording',
+  ]) {
+    await assert.rejects(
+      () => client.call(forbidden, {}),
+      (err: unknown) => (err as { errorCode?: string }).errorCode === 'METHOD_NOT_ALLOWED',
+    );
+  }
 });

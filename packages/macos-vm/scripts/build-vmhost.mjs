@@ -387,11 +387,18 @@ export function buildMacosVmBinaries({
   const vmhostOut = path.join(targetDir, 'batonpass-vmhost');
 
   const guestSwiftDir = path.join(pkgRoot, 'Sources', 'batonpass-guest-agent');
-  const guestSwiftFiles = fs
+  const guestAgentSources = fs
     .readdirSync(guestSwiftDir)
     .filter((f) => f.endsWith('.swift'))
     .sort()
     .map((f) => path.join(guestSwiftDir, f));
+  for (const requiredFile of ['FileExportBridge.swift', 'TrajectoryRecorder.swift']) {
+    const expectedPath = path.join(guestSwiftDir, requiredFile);
+    if (!guestAgentSources.includes(expectedPath)) {
+      throw new Error(`Missing required guest-agent source file: ${expectedPath}`);
+    }
+  }
+  const guestSwiftFiles = guestAgentSources;
   if (guestSwiftFiles.length === 0) {
     throw new Error(`No Swift source files found in ${guestSwiftDir}`);
   }

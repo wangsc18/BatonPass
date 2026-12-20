@@ -671,6 +671,25 @@ export function isVmStudioSenderAllowed(params: {
 }
 
 /**
+ * Pure IPC sender verification for the trusted Operation Timeline & Rewind `modal-panel` window (Wave 4 #271):
+ * strictly requires matching Timeline WebContents ID, exact mainFrame, and `batonpass://ui/timeline.html`.
+ */
+export function isTimelineSenderAllowed(params: {
+  senderId: number;
+  expectedSenderId: number | null;
+  isMainFrame: boolean;
+  frameUrl: string;
+  trustedOrigin?: string;
+}): boolean {
+  const origin = params.trustedOrigin ?? 'batonpass://ui';
+  if (params.expectedSenderId === null || params.senderId !== params.expectedSenderId) {
+    return false;
+  }
+  if (!params.isMainFrame) return false;
+  return params.frameUrl.startsWith(`${origin}/timeline.html`);
+}
+
+/**
  * Pure UI action-availability state machine preventing invalid concurrent VM operations.
  */
 export function computeVmActionAvailability(ctx: {
@@ -1593,6 +1612,10 @@ export function buildInitialVmFolders(
 }
 
 export type VmMoreMenuActionId =
+  | 'open_timeline'
+  | 'create_checkpoint'
+  | 'toggle_trajectory_recording'
+  | 'export_trajectory_jsonl'
   | 'spatial_tool_allow'
   | 'spatial_tool_deny'
   | 'spatial_clear'
@@ -1632,10 +1655,14 @@ export interface VmMoreMenuBuildContext {
   membraneDropCount: number;
   activeFolderCount: number;
   folderChangedCount: number;
+  timelineStepCount?: number;
+  timelineCheckpointCount?: number;
+  trajectoryRecordingEnabled?: boolean;
+  hasPendingRewind?: boolean;
 }
 
 /**
- * Pure declarative menu builder for the native macOS `⋯` Glass toolbar popup menu (#249).
+ * Pure declarative menu builder for the native macOS `⋯` Glass toolbar popup menu (#249 / #271).
  * Renders at `NSPopUpMenuWindowLevel` (101) strictly above the docked native VM `GlassPanel` (level 4).
  */
 export function buildVmMoreMenuItems(ctx: VmMoreMenuBuildContext): VmMoreMenuItemSpec[] {
@@ -1646,6 +1673,16 @@ export function buildVmMoreMenuItems(ctx: VmMoreMenuBuildContext): VmMoreMenuIte
   const folderCount = Math.max(0, Math.floor(ctx.activeFolderCount));
   const changedCount = Math.max(0, Math.floor(ctx.folderChangedCount));
   const dropCount = Math.max(0, Math.floor(ctx.membraneDropCount));
+  const stepCount = Math.max(0, Math.floor(ctx.timelineStepCount ?? 0));
+  const checkpointCount = Math.max(0, Math.floor(ctx.timelineCheckpointCount ?? 0));
+  const recordingEnabled = ctx.trajectoryRecordingEnabled !== false;
+  const hasPendingRewind = Boolean(ctx.hasPendingRewind);
+
+  const timelineStats =
+    stepCount > 0 || checkpointCount > 0 ? ` (${stepCount} 步 · ${checkpointCount} 检查点)` : '';
+  const timelineOpenLabel = hasPendingRewind
+    ? `🕒 打开操作时间轴与倒带…（待确认）`
+    : `🕒 打开操作时间轴与倒带…${timelineStats}`;
 
   const guestGuideLabel = !ctx.guestConnected
     ? '⚪ 安装 Guest Agent 指引…'
@@ -1654,6 +1691,35 @@ export function buildVmMoreMenuItems(ctx: VmMoreMenuBuildContext): VmMoreMenuIte
       : '🟡 补齐 Guest Agent 权限指引…';
 
   const items: VmMoreMenuItemSpec[] = [
+    // Group 0: Operation Timeline, 1-Shot Demonstration & Synchronized Rewind (Wave 4 #271)
+    { type: 'header', label: '时间轴与示范' },
+    {
+      type: 'normal',
+      label: timelineOpenLabel,
+      action: 'open_timeline',
+      enabled: true,
+    },
+    {
+      type: 'normal',
+      label: '📸 立即记录检查点',
+      action: 'create_checkpoint',
+      enabled: isRunningOrPaused,
+    },
+    {
+      type: 'checkbox',
+      label: '⏺ 录制操作轨迹（人类示范 / CUA）',
+      action: 'toggle_trajectory_recording',
+      enabled: true,
+      checked: recordingEnabled,
+    },
+    {
+      type: 'normal',
+      label: '📄 导出轨迹 JSONL…',
+      action: 'export_trajectory_jsonl',
+      enabled: stepCount > 0 || checkpointCount > 0,
+    },
+    { type: 'separator' },
+
     // Group 1: Visual Geofence & Spatial Steering
     { type: 'header', label: '空间电子围栏' },
     {

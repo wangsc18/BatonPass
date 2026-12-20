@@ -10,6 +10,7 @@
 - **高危终端与原生点击气闸审批闭环**：`exec_command()` 与 `click()`/`double_click()` 自动分级（`ALLOW` / `HOLD` / `DENY`），高危操作在宿主机弹出聚光灯 Commit Card 等待批准或一键 `✋ 我来操作`；被拒绝/取消/禁止时抛出 `ApprovalDeniedError`（接管则抛出 `HumanTakeoverError`）。
 - **玻璃层空间圈画指挥（Sketch-to-Steer）与可视化电子围栏（Visual Geofence）**：人类在宿主机玻璃层按 `Option (⌥) + 拖拽` 下发空间指引或画 `🚧 绿区` / `⛔ 红区` 围栏（100% 宿主机独占、零 MCP 写暴露）；SDK 通过 `spatial_fences()`、`pending_directives()`、`ack_directives(ids)` 读取与确认，并在 `act()` 遇未确认指引时抛出 `SpatialDirectiveError`（含 `.directives` 与框内脱敏 AX 控件）、遇围栏阻断时抛出 `SpatialFenceBlockedError`。
 - **可渗透半透膜文件投喂与跨宿主机协编防撞（Permeable File Membrane）**：人类把宿主机文件拖到虚拟 macOS 画面（或点 `📥 投喂`）即经 APFS 写时复制安全投入 `/Volumes/My Shared Files/BatonPass Inbox`（宿主机原件 0 修改、0 `hostPath` 泄露）；SDK 通过 `membrane_state()` 与 `ack_membrane(drop_ids=..., coedit_ids=...)` 读取投喂清单（`MembraneDrop`）、活文件协编锁（`CoEditLock`）及脱敏 Diff（`CoEditDiffEvent`），若 `exec_command()` 企图覆写宿主机人类正编辑的文件将抛出 `CoEditConflictError`。
+- **统一语义轨迹（1-Shot 示范 + 黑盒 CUA 捕获）与操作时间轴倒带（Wave 4）**：人类接管操作并点击【交还】后，`HumanDelta.demonstration` 自动携带脱敏后的 1-shot 语义示范（零明文密码、零密码长度侧信道）；SDK 通过 `timeline()`（返回 `TimelineSummary`、`RecordedStep`、`TimelineCheckpoint`、`RewindDirective`）读取只读轨迹与检查点，当人类在宿主机时间轴执行倒带并换思路时，`act()` / `exec_command()` 会抛出 `RewindDirectiveError`，调用 `ack_rewind(exc.rewind_id)` 或传入 `ack_rewind_id` 即可同步记忆并按新思路续跑。
 
 ## 快速运行可视化演示
 

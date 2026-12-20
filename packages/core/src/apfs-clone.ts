@@ -505,6 +505,7 @@ export class ApfsFolderTimeMachine {
   async restoreSnapshot(
     grant: SharedFolderGrant,
     snapshotId: string,
+    opts?: { protectedSnapshotIds?: string[] },
   ): Promise<RestoreSnapshotResult> {
     assertSafeId(grant.id, 'grantId');
     assertSafeId(snapshotId, 'snapshotId');
@@ -528,9 +529,9 @@ export class ApfsFolderTimeMachine {
     // 1. Preview exact diff prior to mutating disk
     const diff = this.previewDiff(canonicalHost, expectedDataDir);
 
-    // 2. Auto pre-restore safety backup (protect target snapshotId from N=5 pruning!)
+    // 2. Auto pre-restore safety backup (protect target snapshotId + active timeline checkpoints from N=5 pruning!)
     const undoSnapshot = await this.createSnapshot(grant, `pre-restore-${snapshotId}`, {
-      protectedSnapshotIds: [snapshotId],
+      protectedSnapshotIds: [snapshotId, ...(opts?.protectedSnapshotIds ?? [])],
     });
 
     // 3. Remove newly added files (never inside .git, never traversing symlink parents)
