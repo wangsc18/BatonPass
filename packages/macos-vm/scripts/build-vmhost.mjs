@@ -5,7 +5,7 @@
  * - `bin/batonpass-vmhost` (Swift Apple `Virtualization.framework` host)
  *
  * Usage:
- *   node packages/macos-vm/scripts/build-vmhost.mjs [--no-sign] [--force] [--out-dir <path>]
+ *   node packages/macos-vm/scripts/build-vmhost.mjs [--no-sign] [--force] [--out-dir <path>] [--sign-identity <name|->]
  *
  * On non-macOS or non-arm64 hosts, prints an informational skip message and exits 0.
  */
@@ -15,16 +15,26 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  exportPublicCertificatePem,
+  listAvailableCodeSignIdentities,
+  resolveSigningIdentity,
+  validatePublicCertPem,
+} from './setup-codesign.mjs';
+
+export const GUEST_CERT_FILENAME = 'BatonPassLocalDev.cer';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = path.resolve(__dirname, '..');
 const defaultBinDir = path.join(pkgRoot, 'bin');
 const entitlementsPath = path.join(pkgRoot, 'entitlements.plist');
+const setupCodesignPath = path.join(__dirname, 'setup-codesign.mjs');
 
 export function parseCli(argv) {
   let sign = true;
   let force = false;
   let outDir = defaultBinDir;
+  let signIdentity = null;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--no-sign') sign = false;
@@ -41,9 +51,21 @@ export function parseCli(argv) {
         throw new Error('--out-dir requires a non-empty directory path');
       }
       outDir = path.resolve(val);
+    } else if (arg === '--sign-identity') {
+      const next = argv[++i];
+      if (!next || next.startsWith('--')) {
+        throw new Error('--sign-identity requires a non-empty identity name, SHA-1, or "-"');
+      }
+      signIdentity = next.trim();
+    } else if (arg.startsWith('--sign-identity=')) {
+      const val = arg.slice('--sign-identity='.length).trim();
+      if (!val) {
+        throw new Error('--sign-identity requires a non-empty identity name, SHA-1, or "-"');
+      }
+      signIdentity = val;
     }
   }
-  return { sign, force, outDir };
+  return { sign, force, outDir, signIdentity };
 }
 
 function isBinaryUpToDate(binPath, inputFiles) {
@@ -65,12 +87,13 @@ function commandExists(bin) {
   }
 }
 
-function buildInstallGuestAgentScript() {
+export function buildInstallGuestAgentScript() {
   return `#!/bin/zsh
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SRC_BIN="\${SCRIPT_DIR}/batonpass-guest-agent"
+CERT_SRC="\${SCRIPT_DIR}/${GUEST_CERT_FILENAME}"
 INSTALL_DIR="\${HOME}/Library/Application Support/BatonPassGuest"
 INSTALL_BIN="\${INSTALL_DIR}/batonpass-guest-agent"
 AGENTS_DIR="\${HOME}/Library/LaunchAgents"
@@ -85,8 +108,8 @@ echo "  ⬡  BatonPass Guest Agent — 隔离虚拟 macOS 一键安装器"
 echo "======================================================================"
 echo ""
 
-if [ ! -f "\${SRC_BIN}" ]; then
-  echo "❌ 未找到 batonpass-guest-agent 二进制：\${SRC_BIN}"
+if [ ! -f "\${SRC_BIN}" ] || [ -L "\${SRC_BIN}" ]; then
+  echo "❌ 未找到合法的 batonpass-guest-agent 二进制：\${SRC_BIN}"
   exit 1
 fi
 
@@ -95,6 +118,79 @@ if [ -L "\${INSTALL_DIR}" ] || [ -L "\${INSTALL_BIN}" ] || [ -L "\${INSTALL_BIN}
   exit 1
 fi
 
+# 1. If host exported a public persistent codesign certificate, validate (public-only!) and trust for codeSign
+LOGIN_KC="\${HOME}/Library/Keychains/login.keychain-db"
+if [ ! -f "\${LOGIN_KC}" ]; then
+  LOGIN_KC="\${HOME}/Library/Keychains/login.keychain"
+fi
+
+if [ -e "\${CERT_SRC}" ] || [ -L "\${CERT_SRC}" ]; then
+  if [ -L "\${CERT_SRC}" ] || [ ! -f "\${CERT_SRC}" ]; then
+    echo "❌ 检测到不安全的证书文件（符号链接或非常规文件），已拒绝导入：\${CERT_SRC}"
+    exit 1
+  fi
+  if /usr/bin/grep -Eqi "PRIVATE KEY|BEGIN PKCS|ENCRYPTED" "\${CERT_SRC}"; then
+    echo "❌ 安全拦截：\${CERT_SRC} 包含私钥标记，已拒绝导入！"
+    exit 1
+  fi
+  CERT_BLOCK_COUNT="$(/usr/bin/grep -c -- '-----BEGIN CERTIFICATE-----' "\${CERT_SRC}" || true)"
+  CERT_END_COUNT="$(/usr/bin/grep -c -- '-----END CERTIFICATE-----' "\${CERT_SRC}" || true)"
+  ANY_BEGIN_COUNT="$(/usr/bin/grep -c -- '-----BEGIN ' "\${CERT_SRC}" || true)"
+  if [ "\${CERT_BLOCK_COUNT}" -ne 1 ] || [ "\${CERT_END_COUNT}" -ne 1 ] || [ "\${ANY_BEGIN_COUNT}" -ne 1 ]; then
+    echo "❌ 证书格式校验失败（必须仅包含单个 X.509 公钥证书块）：\${CERT_SRC}"
+    exit 1
+  fi
+  if ! /usr/bin/openssl x509 -in "\${CERT_SRC}" -noout >/dev/null 2>&1; then
+    echo "❌ 证书格式校验失败（非有效 X.509 公钥证书）：\${CERT_SRC}"
+    exit 1
+  fi
+  CERT_SHA1="$(/usr/bin/openssl x509 -in "\${CERT_SRC}" -noout -fingerprint -sha1 2>/dev/null | /usr/bin/sed 's/^.*=//; s/://g' | /usr/bin/tr '[:lower:]' '[:upper:]' || true)"
+  KC_CERTS="$(/usr/bin/security find-certificate -a -Z "\${LOGIN_KC}" 2>/dev/null || true)"
+  CERT_ALREADY_TRUSTED=0
+  if [ "\${#CERT_SHA1}" -eq 40 ] && printf '%s\\n' "\${KC_CERTS}" | /usr/bin/grep -Fi "SHA-1 hash: \${CERT_SHA1}" >/dev/null 2>&1; then
+    if /usr/bin/security verify-cert -L -q -p codeSign -c "\${CERT_SRC}" >/dev/null 2>&1; then
+      CERT_ALREADY_TRUSTED=1
+    fi
+  fi
+  if [ "\${CERT_ALREADY_TRUSTED}" -eq 1 ]; then
+    echo "🔐 持久代码签名公钥证书已在钥匙串中受信任（SHA-1: \${CERT_SHA1}），跳过重复导入。"
+  else
+    echo "🔐 正在导入并信任本地代码签名公钥证书（仅公钥，首次可能需要输入虚拟 macOS 登录密码）..."
+    /usr/bin/security add-trusted-cert -p codeSign -r trustRoot -k "\${LOGIN_KC}" "\${CERT_SRC}"
+    echo "✅ 公钥证书已受信任（SHA-1: \${CERT_SHA1}）。"
+  fi
+fi
+
+# 2. Inspect existing vs incoming Designated Requirement BEFORE replacing the binary
+extract_designated_req() {
+  local target="$1"
+  if [ ! -f "\${target}" ] || [ -L "\${target}" ]; then
+    return 0
+  fi
+  local raw
+  raw="$(/usr/bin/codesign -d -r- -- "\${target}" 2>/dev/null || true)"
+  if [ -z "\${raw}" ]; then
+    return 0
+  fi
+  printf '%s\\n' "\${raw}" | /usr/bin/awk '/^(#[[:space:]]*)?designated => /{if (!found) { sub(/^(#[[:space:]]*)?designated => /,""); print; found=1 }}' || true
+}
+
+OLD_REQ="$(extract_designated_req "\${INSTALL_BIN}")"
+NEW_REQ="$(extract_designated_req "\${SRC_BIN}")"
+
+OLD_IS_PERSISTENT=0
+OLD_IS_ADHOC=0
+NEW_IS_PERSISTENT=0
+case "\${OLD_REQ}" in
+  *"certificate leaf"*) OLD_IS_PERSISTENT=1 ;;
+esac
+case "\${OLD_REQ}" in
+  *"cdhash"*) OLD_IS_ADHOC=1 ;;
+esac
+case "\${NEW_REQ}" in
+  *"certificate leaf"*) NEW_IS_PERSISTENT=1 ;;
+esac
+
 mkdir -p "\${INSTALL_DIR}" "\${AGENTS_DIR}" "\${LOGS_DIR}"
 chmod 700 "\${INSTALL_DIR}"
 
@@ -102,9 +198,13 @@ cp -f "\${SRC_BIN}" "\${INSTALL_BIN}.tmp"
 chmod 755 "\${INSTALL_BIN}.tmp"
 mv -f "\${INSTALL_BIN}.tmp" "\${INSTALL_BIN}"
 
-# Re-sign locally if codesign is available so macOS TCC permissions bind cleanly
-if command -v codesign >/dev/null 2>&1; then
-  codesign --force --sign - --identifier "\${LABEL}" "\${INSTALL_BIN}" >/dev/null 2>&1 || true
+# Preserve persistent certificate signature intact; only apply local ad-hoc re-sign when binary is ad-hoc/unsigned
+if [ "\${NEW_IS_PERSISTENT}" -eq 1 ]; then
+  if ! /usr/bin/codesign --verify --strict -- "\${INSTALL_BIN}" >/dev/null 2>&1; then
+    echo "⚠️ 警告：持久代码签名校验未通过（可能尚未信任 \${CERT_SRC}），TCC 权限可能无法跨更新保留。"
+  fi
+elif command -v codesign >/dev/null 2>&1; then
+  /usr/bin/codesign --force --sign - --identifier "\${LABEL}" -- "\${INSTALL_BIN}" >/dev/null 2>&1 || true
 fi
 
 cat > "\${PLIST_PATH}" <<EOF
@@ -139,19 +239,52 @@ launchctl kickstart -k "gui/\${UID_NUM}/\${LABEL}" >/dev/null 2>&1 || true
 
 echo "✅ BatonPass Guest Agent 已安装并启动（开机自启，通过 Apple AF_VSOCK 端口 52910 连接宿主机，零 TCP/SSH 暴露）！"
 echo ""
-echo "接下来请完成最后 2 步系统权限勾选（已为你自动打开系统设置与访达）："
-echo "  1. 在「隐私与安全性 → 辅助功能」点击 + 号，添加并勾选："
-echo "       \${INSTALL_BIN}"
-echo "  2. 在「隐私与安全性 → 录屏与系统录音」点击 + 号，添加并勾选同一文件。"
-echo ""
-echo "勾选完成后无需重启，宿主机 BatonPass 顶栏将在 5 秒内自动变为 🟢 MCP 就绪！"
-echo "======================================================================"
-echo ""
 
-open -R "\${INSTALL_BIN}" >/dev/null 2>&1 || true
-open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility" >/dev/null 2>&1 || true
-sleep 1
-open "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture" >/dev/null 2>&1 || true
+if [ "\${NEW_IS_PERSISTENT}" -eq 1 ] && [ "\${OLD_IS_PERSISTENT}" -eq 1 ] && [ "\${OLD_REQ}" = "\${NEW_REQ}" ]; then
+  echo "✅ 持久证书匹配，辅助功能与录屏权限已自动保留，无需重勾！"
+  echo "   宿主机 BatonPass 顶栏将在数秒内自动重连为 🟢 MCP 就绪。"
+  echo "======================================================================"
+  echo ""
+elif [ "\${NEW_IS_PERSISTENT}" -eq 1 ]; then
+  if [ "\${OLD_IS_ADHOC}" -eq 1 ] || [ "\${OLD_IS_PERSISTENT}" -eq 1 ]; then
+    /usr/bin/tccutil reset Accessibility "\${LABEL}" >/dev/null 2>&1 || true
+    /usr/bin/tccutil reset ScreenCapture "\${LABEL}" >/dev/null 2>&1 || true
+    if [ "\${OLD_IS_ADHOC}" -eq 1 ]; then
+      echo "🎉 已切换持久证书签名！这是最后一次勾选权限，以后升级不再掉权！"
+    else
+      echo "🔄 检测到持久签名证书已更换，已清理旧证书 TCC 授权。重新勾选本次权限后，后续升级不再掉权！"
+    fi
+  else
+    echo "🎉 已启用持久证书签名！完成本次勾选后，以后升级不再掉权！"
+  fi
+  echo ""
+  echo "请完成以下 2 步系统权限勾选（已为你自动打开系统设置与访达）："
+  echo "  1. 在「隐私与安全性 → 辅助功能」点击 + 号，添加并勾选："
+  echo "       \${INSTALL_BIN}"
+  echo "  2. 在「隐私与安全性 → 录屏与系统录音」点击 + 号，添加并勾选同一文件。"
+  echo ""
+  echo "勾选完成后无需重启，宿主机 BatonPass 顶栏将在 5 秒内自动变为 🟢 MCP 就绪！"
+  echo "======================================================================"
+  echo ""
+  open -R "\${INSTALL_BIN}" >/dev/null 2>&1 || true
+  open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility" >/dev/null 2>&1 || true
+  sleep 1
+  open "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture" >/dev/null 2>&1 || true
+else
+  echo "接下来请完成最后 2 步系统权限勾选（已为你自动打开系统设置与访达）："
+  echo "  1. 在「隐私与安全性 → 辅助功能」点击 + 号，添加并勾选："
+  echo "       \${INSTALL_BIN}"
+  echo "  2. 在「隐私与安全性 → 录屏与系统录音」点击 + 号，添加并勾选同一文件。"
+  echo ""
+  echo "💡 提示：在宿主机运行一次 \"npm run setup:codesign\" 创建本地持久签名证书，以后升级可自动保留权限免重勾。"
+  echo "勾选完成后无需重启，宿主机 BatonPass 顶栏将在 5 秒内自动变为 🟢 MCP 就绪！"
+  echo "======================================================================"
+  echo ""
+  open -R "\${INSTALL_BIN}" >/dev/null 2>&1 || true
+  open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility" >/dev/null 2>&1 || true
+  sleep 1
+  open "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture" >/dev/null 2>&1 || true
+fi
 `;
 }
 
@@ -196,7 +329,12 @@ function ensurePrivateModuleCacheDir() {
   return moduleCacheDir;
 }
 
-export function buildMacosVmBinaries({ sign = true, force = false, outDir = defaultBinDir } = {}) {
+export function buildMacosVmBinaries({
+  sign = true,
+  force = false,
+  outDir = defaultBinDir,
+  signIdentity = null,
+} = {}) {
   if (process.platform !== 'darwin' || process.arch !== 'arm64') {
     console.log(
       `[macos-vm] Skipping native Apple Virtualization build on ${process.platform}/${process.arch} (requires darwin/arm64).`,
@@ -259,9 +397,9 @@ export function buildMacosVmBinaries({ sign = true, force = false, outDir = defa
   }
   const guestAgentOut = path.join(guestToolsDir, 'batonpass-guest-agent');
 
-  const cloneUpToDate = !force && isBinaryUpToDate(cloneOut, [cloneSrc, buildScriptPath]);
-  const vmhostUpToDate = !force && isBinaryUpToDate(vmhostOut, [...swiftFiles, entitlementsPath, buildScriptPath]);
-  const guestAgentUpToDate = !force && isBinaryUpToDate(guestAgentOut, [...guestSwiftFiles, buildScriptPath]);
+  const cloneUpToDate = !force && isBinaryUpToDate(cloneOut, [cloneSrc, buildScriptPath, setupCodesignPath]);
+  const vmhostUpToDate = !force && isBinaryUpToDate(vmhostOut, [...swiftFiles, entitlementsPath, buildScriptPath, setupCodesignPath]);
+  const guestAgentUpToDate = !force && isBinaryUpToDate(guestAgentOut, [...guestSwiftFiles, buildScriptPath, setupCodesignPath]);
 
   // 1. Compile C APFS clonefile helper (`batonpass-clone`)
   if (!cloneUpToDate) {
@@ -349,31 +487,97 @@ export function buildMacosVmBinaries({ sign = true, force = false, outDir = defa
   fs.chmodSync(installerPath, 0o755);
   fs.writeFileSync(readmePath, buildGuestToolsReadme(), { encoding: 'utf8', mode: 0o644 });
 
-  // 5. Ad-hoc codesign all 3 native binaries (unless `--no-sign`)
+  // 5. Codesign all 3 native binaries with stable identifiers (persistent local cert if available, else ad-hoc `-`)
   let signed = false;
+  let signing = { mode: 'unsigned', identity: null, name: null, sha1: null, source: 'no-sign' };
+  const guestCertPath = path.join(guestToolsDir, GUEST_CERT_FILENAME);
+
+  // Guard against symlink at guestCertPath before writing or removing
+  try {
+    const certSt = fs.lstatSync(guestCertPath);
+    if (certSt.isSymbolicLink() || !certSt.isFile()) {
+      throw new Error(`Refusing unsafe symlink or non-regular file at ${guestCertPath}`);
+    }
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') throw err;
+  }
+
   if (sign) {
+    const availableIdentities = listAvailableCodeSignIdentities();
+    signing = resolveSigningIdentity({
+      cliIdentity: signIdentity,
+      envIdentity: process.env.BATONPASS_CODESIGN_IDENTITY ?? null,
+      availableIdentities,
+    });
+    const baseSignArgs =
+      signing.mode === 'persistent'
+        ? ['--force', '--sign', signing.identity, '--timestamp=none']
+        : ['--force', '--sign', '-'];
+
     execFileSync('plutil', ['-lint', entitlementsPath], { stdio: 'inherit' });
-    execFileSync('codesign', ['--force', '--sign', '-', cloneOut], { stdio: 'inherit' });
     execFileSync(
-      'codesign',
-      ['--force', '--sign', '-', '--entitlements', entitlementsPath, vmhostOut],
+      '/usr/bin/codesign',
+      [...baseSignArgs, '--identifier', 'dev.batonpass.clone', '--', cloneOut],
       { stdio: 'inherit' },
     );
     execFileSync(
-      'codesign',
-      ['--force', '--sign', '-', '--identifier', 'dev.batonpass.guest-agent', guestAgentOut],
+      '/usr/bin/codesign',
+      [
+        ...baseSignArgs,
+        '--identifier',
+        'dev.batonpass.vmhost',
+        '--entitlements',
+        entitlementsPath,
+        '--',
+        vmhostOut,
+      ],
+      { stdio: 'inherit' },
+    );
+    execFileSync(
+      '/usr/bin/codesign',
+      [...baseSignArgs, '--identifier', 'dev.batonpass.guest-agent', '--', guestAgentOut],
       { stdio: 'inherit' },
     );
     signed = true;
+
+    if (signing.mode === 'persistent') {
+      // Export ONLY the public X.509 certificate (0 private keys!) for Guest VM trust
+      const exported = exportPublicCertificatePem(signing.name, signing.sha1);
+      const verified = validatePublicCertPem(exported.pem);
+      fs.writeFileSync(guestCertPath, verified.pem, { encoding: 'utf8', mode: 0o644 });
+      fs.chmodSync(guestCertPath, 0o644);
+    } else if (fs.existsSync(guestCertPath)) {
+      fs.unlinkSync(guestCertPath);
+    }
+  } else if (fs.existsSync(guestCertPath)) {
+    fs.unlinkSync(guestCertPath);
   }
 
+  const signModeLabel =
+    !signed
+      ? 'no (--no-sign)'
+      : signing.mode === 'persistent'
+        ? `persistent:${signing.name}`
+        : 'ad-hoc';
+
   console.log(
-    `[macos-vm] Native binaries ready:\n` +
+    `[macos-vm] Native binaries ready (signing=${signModeLabel}):\n` +
       `  - ${cloneOut}${cloneUpToDate ? ' (cached)' : ''}\n` +
-      `  - ${vmhostOut}${vmhostUpToDate ? ' (cached)' : ''} (signed=${signed ? 'ad-hoc+virtualization' : 'no (--no-sign)'})\n` +
-      `  - ${guestAgentOut}${guestAgentUpToDate ? ' (cached)' : ''} (guest-tools ready)`,
+      `  - ${vmhostOut}${vmhostUpToDate ? ' (cached)' : ''} (signed=${signModeLabel}+virtualization)\n` +
+      `  - ${guestAgentOut}${guestAgentUpToDate ? ' (cached)' : ''} (guest-tools ready${signing.mode === 'persistent' ? `, cert=${GUEST_CERT_FILENAME}` : ''})`,
   );
-  return { skipped: false, cloneOut, vmhostOut, guestAgentOut, guestToolsDir, signed };
+  return {
+    skipped: false,
+    cloneOut,
+    vmhostOut,
+    guestAgentOut,
+    guestToolsDir,
+    guestCertPath: signing.mode === 'persistent' ? guestCertPath : null,
+    signed,
+    signingMode: signing.mode,
+    signingIdentityName: signing.name,
+    signingSha1: signing.sha1,
+  };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

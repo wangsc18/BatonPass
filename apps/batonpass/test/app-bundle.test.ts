@@ -306,3 +306,155 @@ test('Generated icons exist and macOS bundle plist/launcher/uninstaller helpers 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('install-macos-app.mjs resolves persistent local codesign identity, enforces option-injection guards, and falls back gracefully to ad-hoc (#261)', async () => {
+  const installer = (await import('../scripts/install-macos-app.mjs')) as {
+    DEFAULT_CODESIGN_IDENTITY: string;
+    validateSigningIdentity: (raw: string) => string;
+    parseCodeSignIdentities: (stdout: string) => Array<{ sha1: string; name: string }>;
+    resolveAppSigningIdentity: (opts?: {
+      cliIdentity?: string;
+      envIdentity?: string;
+      availableIdentities?: Array<{ sha1: string; name: string }>;
+      defaultIdentity?: string;
+    }) => { mode: string; identity: string; displayName: string; sha1: string | null };
+    buildAppCodesignArgs: (opts: {
+      appPath: string;
+      signing: { identity: string };
+    }) => string[];
+    parseCli: (argv: string[]) => { targetApp: string; sign: boolean; signIdentity?: string };
+  };
+
+  assert.equal(installer.DEFAULT_CODESIGN_IDENTITY, 'BatonPass Local Dev');
+
+  // 1. parseCodeSignIdentities extracts valid identities and drops revoked/CSSMERR lines
+  const sampleFindIdentity = [
+    '  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "BatonPass Local Dev"',
+    '  2) BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB "Apple Development: Dev User (TEAM123456)"',
+    '  3) CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC "Expired Cert" (CSSMERR_TP_CERT_EXPIRED)',
+    '  4) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "BatonPass Local Dev"',
+    '     3 valid identities found',
+  ].join('\n');
+  const parsed = installer.parseCodeSignIdentities(sampleFindIdentity);
+  assert.deepEqual(parsed, [
+    { sha1: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', name: 'BatonPass Local Dev' },
+    {
+      sha1: 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB',
+      name: 'Apple Development: Dev User (TEAM123456)',
+    },
+  ]);
+
+  // 2. Auto-detect picks "BatonPass Local Dev" -> unambiguous SHA-1; falls back cleanly to ad-hoc when absent
+  const autoPersistent = installer.resolveAppSigningIdentity({ availableIdentities: parsed });
+  assert.deepEqual(autoPersistent, {
+    mode: 'persistent',
+    identity: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+    displayName: 'BatonPass Local Dev',
+    sha1: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+  });
+
+  const autoFallback = installer.resolveAppSigningIdentity({ availableIdentities: [] });
+  assert.deepEqual(autoFallback, {
+    mode: 'ad-hoc',
+    identity: '-',
+    displayName: 'ad-hoc (-)',
+    sha1: null,
+  });
+
+  // 3. Precedence: CLI > BATONPASS_CODESIGN_IDENTITY env > auto-detect; "-" forces ad-hoc even when cert exists
+  const envSelected = installer.resolveAppSigningIdentity({
+    envIdentity: 'Apple Development: Dev User (TEAM123456)',
+    availableIdentities: parsed,
+  });
+  assert.equal(envSelected.mode, 'persistent');
+  assert.equal(envSelected.identity, 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB');
+
+  const cliOverridesEnv = installer.resolveAppSigningIdentity({
+    cliIdentity: '-',
+    envIdentity: 'Apple Development: Dev User (TEAM123456)',
+    availableIdentities: parsed,
+  });
+  assert.equal(cliOverridesEnv.mode, 'ad-hoc');
+  assert.equal(cliOverridesEnv.identity, '-');
+
+  const shaSelected = installer.resolveAppSigningIdentity({
+    cliIdentity: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    availableIdentities: parsed,
+  });
+  assert.equal(shaSelected.mode, 'persistent');
+  assert.equal(shaSelected.displayName, 'BatonPass Local Dev');
+
+  // Explicit missing identity MUST fail closed (never silently downgrade to ad-hoc)
+  assert.throws(
+    () =>
+      installer.resolveAppSigningIdentity({
+        cliIdentity: 'NonExistent Cert',
+        availableIdentities: parsed,
+      }),
+    /was not found/i,
+  );
+  assert.throws(
+    () =>
+      installer.resolveAppSigningIdentity({
+        envIdentity: 'NonExistent Cert',
+        availableIdentities: parsed,
+      }),
+    /was not found/i,
+  );
+
+  // 4. validateSigningIdentity strictly rejects option smuggling, NUL, newlines, shell metachars & oversize
+  for (const bad of [
+    '',
+    '   ',
+    '--options=runtime',
+    '-s',
+    'Cert;rm -rf /',
+    'Cert$(whoami)',
+    'Cert`id`',
+    'Cert\nEvil',
+    'Cert\0Null',
+    'A'.repeat(129),
+  ]) {
+    assert.throws(
+      () => installer.validateSigningIdentity(bad),
+      /identity/i,
+      `Unsafe signing identity must be rejected: ${JSON.stringify(bad)}`,
+    );
+  }
+
+  // 5. buildAppCodesignArgs uses "--" option terminator, "--timestamp=none" (offline-safe),
+  // and preserves nested framework identifiers (no --identifier with --deep)
+  const args = installer.buildAppCodesignArgs({
+    appPath: '/tmp/BatonPass.app',
+    signing: autoPersistent,
+  });
+  assert.deepEqual(args, [
+    '--force',
+    '--deep',
+    '--timestamp=none',
+    '--sign',
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+    '--',
+    '/tmp/BatonPass.app',
+  ]);
+  assert.throws(
+    () => installer.buildAppCodesignArgs({ appPath: '/tmp/bad\0.app', signing: autoPersistent }),
+    /Invalid appPath/i,
+  );
+
+  // Malformed availableIdentities records (non-SHA1) are ignored fail-closed
+  const malformedIgnored = installer.resolveAppSigningIdentity({
+    availableIdentities: [{ sha1: '--evil', name: 'BatonPass Local Dev' }],
+  });
+  assert.equal(malformedIgnored.mode, 'ad-hoc');
+  assert.equal(malformedIgnored.identity, '-');
+
+  // 6. parseCli parses --sign-identity cleanly and rejects missing/flag-smuggled values
+  const cli1 = installer.parseCli(['--sign-identity', 'BatonPass Local Dev']);
+  assert.equal(cli1.signIdentity, 'BatonPass Local Dev');
+  const cli2 = installer.parseCli(['--sign-identity=-']);
+  assert.equal(cli2.signIdentity, '-');
+  assert.throws(() => installer.parseCli(['--sign-identity']), /requires an identity/i);
+  assert.throws(() => installer.parseCli(['--sign-identity', '--no-sign']), /requires an identity/i);
+  assert.throws(() => installer.parseCli(['--sign-identity', '-s']), /starting with "-"/i);
+});

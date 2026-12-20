@@ -136,16 +136,19 @@ python3 sdk/python/examples/demo_visual_cua.py --interactive-tour
 `/Applications/BatonPass.app` 内部仅包含极薄的 `Contents/Resources/app/launcher.mjs`，直接动态导入本仓库的 `apps/batonpass/dist/main/index.js`：
 
 ```bash
-# 1. 修改代码后重新编译（不改动 .app 包体，ad-hoc 签名永久有效）
+# 1. 可选（推荐开发者一次配置）：在本机登录钥匙串创建持久代码签名证书，今后重编 Guest Agent 不再掉虚拟 macOS 的辅助功能/录屏权限
+npm run setup:codesign
+
+# 2. 修改代码后重新编译（不改动 .app 包体，持久或 ad-hoc 签名自动生效）
 npm run build
 
-# 2. 在顶部菜单栏点击「重启 BatonPass（加载最新编译）」即可 1 秒生效
+# 3. 在顶部菜单栏点击「重启 BatonPass（加载最新编译）」即可 1 秒生效
 
-# 3. 运行全仓类型检查与单元测试
+# 4. 运行全仓类型检查与单元测试
 npm run typecheck
 npm test
 
-# 4. 在宿主机运行真实 UDS / L4 Socket 集成测试
+# 5. 在宿主机运行真实 UDS / L4 Socket 集成测试
 npm run test:sockets
 ```
 

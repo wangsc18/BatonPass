@@ -5,7 +5,22 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { buildMacosVmBinaries, parseCli } from '../scripts/build-vmhost.mjs';
+import {
+  GUEST_CERT_FILENAME,
+  buildInstallGuestAgentScript,
+  buildMacosVmBinaries,
+  parseCli,
+} from '../scripts/build-vmhost.mjs';
+import {
+  DEFAULT_CODESIGN_IDENTITY,
+  buildCodeSignOpenSslConfig,
+  extractMatchingCertPem,
+  parseCodeSignIdentities,
+  parseSetupCli,
+  resolveSigningIdentity,
+  validateCommonName,
+  validatePublicCertPem,
+} from '../scripts/setup-codesign.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = path.resolve(__dirname, '..');
@@ -1027,4 +1042,209 @@ test('Wave 3.5: Drag-Out-Through-Glass (FileExportBridge, host-internal VSOCK ga
   const longAsciiJson = JSON.parse(longAsciiRes.stdout.trim());
   assert.ok(longAsciiJson.utf8Bytes <= 160 && longAsciiJson.sanitized.length <= 160);
   assert.ok(longAsciiJson.sanitized.endsWith('.pdf'));
+});
+
+test('Option B: Persistent local codesign setup, identity resolution, public-only .cer guard, and guest installer migration (#261)', () => {
+  // 1. parseCodeSignIdentities parses valid entries, filters expired/revoked, deduplicates SHA-1
+  const sampleFindIdentityOut = [
+    '  1) a1b2c3d4e5f60123456789abcdef0123456789ab "BatonPass Local Dev"',
+    '  2) 0123456789ABCDEF0123456789ABCDEF01234567 "Apple Development: Dev (TEAM1)" (CSSMERR_TP_CERT_EXPIRED)',
+    '  3) 1111222233334444555566667777888899990000 "Custom Team Signer"',
+    '  4) A1B2C3D4E5F60123456789ABCDEF0123456789AB "BatonPass Local Dev"',
+    '     2 valid identities found',
+  ].join('\n');
+  const parsedIds = parseCodeSignIdentities(sampleFindIdentityOut);
+  assert.equal(parsedIds.length, 2);
+  assert.deepEqual(parsedIds[0], {
+    sha1: 'A1B2C3D4E5F60123456789ABCDEF0123456789AB',
+    name: DEFAULT_CODESIGN_IDENTITY,
+  });
+  assert.deepEqual(parsedIds[1], {
+    sha1: '1111222233334444555566667777888899990000',
+    name: 'Custom Team Signer',
+  });
+  assert.deepEqual(parseCodeSignIdentities('     0 valid identities found\n'), []);
+
+  // 2. resolveSigningIdentity priority: CLI > env > auto-detect BatonPass Local Dev > ad-hoc `-` fallback
+  const autoRes = resolveSigningIdentity({ availableIdentities: parsedIds });
+  assert.equal(autoRes.mode, 'persistent');
+  assert.equal(autoRes.name, DEFAULT_CODESIGN_IDENTITY);
+  assert.equal(autoRes.identity, 'A1B2C3D4E5F60123456789ABCDEF0123456789AB');
+  assert.equal(autoRes.source, 'auto');
+
+  const fallbackRes = resolveSigningIdentity({ availableIdentities: [] });
+  assert.equal(fallbackRes.mode, 'ad-hoc');
+  assert.equal(fallbackRes.identity, '-');
+  assert.equal(fallbackRes.source, 'fallback');
+
+  const envRes = resolveSigningIdentity({
+    envIdentity: 'Custom Team Signer',
+    availableIdentities: parsedIds,
+  });
+  assert.equal(envRes.mode, 'persistent');
+  assert.equal(envRes.name, 'Custom Team Signer');
+  assert.equal(envRes.source, 'env');
+
+  const cliOverridesEnv = resolveSigningIdentity({
+    cliIdentity: 'a1b2c3d4e5f60123456789abcdef0123456789ab',
+    envIdentity: 'Custom Team Signer',
+    availableIdentities: parsedIds,
+  });
+  assert.equal(cliOverridesEnv.mode, 'persistent');
+  assert.equal(cliOverridesEnv.name, DEFAULT_CODESIGN_IDENTITY);
+  assert.equal(cliOverridesEnv.source, 'cli');
+
+  const explicitAdHoc = resolveSigningIdentity({
+    cliIdentity: '-',
+    envIdentity: 'Custom Team Signer',
+    availableIdentities: parsedIds,
+  });
+  assert.equal(explicitAdHoc.mode, 'ad-hoc');
+  assert.equal(explicitAdHoc.identity, '-');
+  assert.equal(explicitAdHoc.source, 'cli');
+
+  // Unknown explicit identity fails closed instead of silently degrading
+  assert.throws(
+    () => resolveSigningIdentity({ cliIdentity: 'Missing Cert', availableIdentities: parsedIds }),
+    /not found/i,
+  );
+  assert.throws(
+    () => resolveSigningIdentity({ envIdentity: '--bad-flag', availableIdentities: parsedIds }),
+    /Invalid env signing identity/i,
+  );
+
+  // 3. validateCommonName & buildCodeSignOpenSslConfig reject injection and embed required codeSigning extensions
+  assert.equal(validateCommonName('BatonPass Local Dev'), 'BatonPass Local Dev');
+  const cnf = buildCodeSignOpenSslConfig('BatonPass Local Dev');
+  assert.match(cnf, /^CN = BatonPass Local Dev$/m);
+  assert.match(cnf, /^basicConstraints = critical, CA:false$/m);
+  assert.match(cnf, /^keyUsage = critical, digitalSignature$/m);
+  assert.match(cnf, /^extendedKeyUsage = codeSigning$/m);
+  for (const badCn of ['', '-', 'a\nCN=evil', 'bad[sec]', 'x=y', 'a;rm -rf /', '$HOME', 'x'.repeat(65)]) {
+    assert.throws(() => validateCommonName(badCn), `Expected invalid CN rejected: ${JSON.stringify(badCn)}`);
+    assert.throws(() => buildCodeSignOpenSslConfig(badCn));
+  }
+
+  // 4. CLI parsers: setup-codesign.mjs & build-vmhost.mjs --sign-identity
+  assert.deepEqual(parseSetupCli(['--check', '--json', '--name', 'BatonPass Test']), {
+    checkOnly: true,
+    json: true,
+    help: false,
+    commonName: 'BatonPass Test',
+  });
+  assert.throws(() => parseSetupCli(['--name']), /--name requires/);
+  assert.equal(parseCli(['--sign-identity', 'BatonPass Local Dev']).signIdentity, 'BatonPass Local Dev');
+  assert.equal(parseCli(['--sign-identity=-']).signIdentity, '-');
+  assert.throws(() => parseCli(['--sign-identity']), /--sign-identity requires/);
+  assert.throws(() => parseCli(['--sign-identity=']), /--sign-identity requires/);
+
+  // 5. Public-only `.cer` guard (`validatePublicCertPem` / `extractMatchingCertPem`) tested on real LibreSSL output
+  if (isDarwinArm64) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-cer-guard-test-'));
+    try {
+      fs.chmodSync(tmpDir, 0o700);
+      const cnfPath = path.join(tmpDir, 'codesign.cnf');
+      const keyPath = path.join(tmpDir, 'private.key');
+      const cerPath = path.join(tmpDir, 'public.cer');
+      fs.writeFileSync(cnfPath, buildCodeSignOpenSslConfig('BatonPass Unit Test'), { mode: 0o600 });
+      fs.writeFileSync(keyPath, '', { mode: 0o600, flag: 'wx' });
+      execFileSync(
+        '/usr/bin/openssl',
+        [
+          'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-sha256', '-days', '30',
+          '-config', cnfPath, '-keyout', keyPath, '-out', cerPath,
+        ],
+        { stdio: 'pipe' },
+      );
+      const publicPem = fs.readFileSync(cerPath, 'utf8');
+      const privateKeyPem = fs.readFileSync(keyPath, 'utf8');
+
+      const okCert = validatePublicCertPem(publicPem);
+      assert.match(okCert.sha1, /^[0-9A-F]{40}$/);
+      assert.equal(extractMatchingCertPem(publicPem, okCert.sha1).sha1, okCert.sha1);
+
+      // Must reject private keys, cert+key bundles, multi-cert bundles, and wrong SHA-1
+      assert.throws(() => validatePublicCertPem(privateKeyPem), /PRIVATE KEY/i);
+      assert.throws(() => validatePublicCertPem(`${publicPem}\n${privateKeyPem}`), /PRIVATE KEY/i);
+      assert.throws(() => validatePublicCertPem(`${publicPem}\n${publicPem}`), /single public X\.509/i);
+      assert.throws(() => extractMatchingCertPem(publicPem, '0'.repeat(40)), /No exported public certificate matched/i);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // 6. Real read-only `setup-codesign.mjs --check --json` CLI check (0 keychain mutations)
+    const setupScript = path.join(pkgRoot, 'scripts', 'setup-codesign.mjs');
+    const checkOut = execFileSync(process.execPath, [setupScript, '--check', '--json'], { encoding: 'utf8' }).trim();
+    const checkJson = JSON.parse(checkOut);
+    assert.equal(checkJson.ok, true);
+    assert.equal(checkJson.name, DEFAULT_CODESIGN_IDENTITY);
+    assert.equal(typeof checkJson.exists, 'boolean');
+    assert.equal(checkJson.created, false);
+
+    // 7. Verify root package.json exposes `setup:codesign` & setup-codesign.mjs never leaks passphrase to argv
+    const rootPkg = JSON.parse(fs.readFileSync(path.resolve(pkgRoot, '..', '..', 'package.json'), 'utf8'));
+    assert.equal(rootPkg.scripts['setup:codesign'], 'node packages/macos-vm/scripts/setup-codesign.mjs');
+    const setupSrc = fs.readFileSync(setupScript, 'utf8');
+    assert.match(setupSrc, /crypto\.randomBytes\(24\)\.toString\('hex'\)/);
+    assert.match(setupSrc, /env:BATONPASS_P12_PASS/);
+    assert.match(setupSrc, /SECURITY_BIN,\s*\['-i'\]/);
+    assert.match(setupSrc, /zeroizeAndUnlinkFile/);
+
+    // 8. Verify generated Install BatonPass Agent.command syntax (`zsh -n`) & persistent cert migration logic
+    const installerSrc = buildInstallGuestAgentScript();
+    assert.match(installerSrc, new RegExp(GUEST_CERT_FILENAME.replace('.', '\\.')));
+    assert.match(installerSrc, /PRIVATE KEY\|BEGIN PKCS\|ENCRYPTED/);
+    assert.match(installerSrc, /ANY_BEGIN_COUNT/);
+    assert.match(installerSrc, /add-trusted-cert -p codeSign -r trustRoot/);
+    assert.doesNotMatch(installerSrc, /grep -Fiq/, 'Must avoid grep -q in pipefail pipeline to prevent SIGPIPE (141)');
+    assert.match(installerSrc, /KC_CERTS="\$\(\/usr\/bin\/security find-certificate/);
+    assert.match(installerSrc, /\^\(#\[\[:space:\]\]\*\)\?designated => /);
+    assert.match(installerSrc, /持久证书匹配，辅助功能与录屏权限已自动保留，无需重勾/);
+    assert.match(installerSrc, /\[ "\$\{OLD_IS_ADHOC\}" -eq 1 \] \|\| \[ "\$\{OLD_IS_PERSISTENT\}" -eq 1 \]/);
+    assert.match(installerSrc, /tccutil reset Accessibility/);
+    assert.match(installerSrc, /tccutil reset ScreenCapture/);
+    assert.match(installerSrc, /已切换持久证书签名！这是最后一次勾选权限/);
+    assert.match(installerSrc, /警告：持久代码签名校验未通过/);
+    assert.match(installerSrc, /if \[ "\$\{NEW_IS_PERSISTENT\}" -eq 1 \]; then/);
+
+    const installerFile = path.join(guestToolsDir, 'Install BatonPass Agent.command');
+    assert.ok(fs.existsSync(installerFile));
+    execFileSync('/bin/zsh', ['-n', installerFile], { stdio: 'pipe' });
+
+    // 8b. Regression test under `zsh -euo pipefail`: extract_designated_req MUST NOT crash on unsigned files
+    //     and MUST extract cdhash from signed binary with zero SIGPIPE (141)
+    const fnMatch = installerSrc.match(/extract_designated_req\(\)\s*\{[\s\S]*?\n\}/);
+    assert.ok(fnMatch, 'Expected extract_designated_req function in Install BatonPass Agent.command');
+    const zshTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-zsh-pipefail-'));
+    try {
+      const unsignedFile = path.join(zshTmp, 'unsigned-bin');
+      fs.writeFileSync(unsignedFile, 'not-a-macho-binary', 'utf8');
+      const harness = [
+        'set -euo pipefail',
+        fnMatch[0],
+        `OUT_UNSIGNED="$(extract_designated_req "${unsignedFile}")"`,
+        `OUT_SIGNED="$(extract_designated_req "${guestAgentBin}")"`,
+        'BIG_LIST="$(printf "SHA-1 hash: AAAA000000000000000000000000000000000000\\n"; for i in {1..3000}; do printf "SHA-1 hash: BBBB000000000000000000000000000000000000\\n"; done)"',
+        'printf "%s\\n" "${BIG_LIST}" | /usr/bin/grep -Fi "SHA-1 hash: AAAA000000000000000000000000000000000000" >/dev/null 2>&1',
+        'printf "UNSIGNED=[%s]\\nSIGNED=[%s]\\n" "${OUT_UNSIGNED}" "${OUT_SIGNED}"',
+      ].join('\n');
+      const zshRes = spawnSync('/bin/zsh', ['-c', harness], { encoding: 'utf8' });
+      assert.equal(zshRes.status, 0, `zsh -euo pipefail regression failed: status=${zshRes.status} stderr=${zshRes.stderr}`);
+      assert.match(zshRes.stdout, /UNSIGNED=\[\]/);
+      assert.match(zshRes.stdout, /SIGNED=\[.*(?:cdhash|certificate leaf).*\]/);
+    } finally {
+      fs.rmSync(zshTmp, { recursive: true, force: true });
+    }
+
+    // 9. Verify compiled binaries carry stable identifiers (`dev.batonpass.{clone,vmhost,guest-agent}`)
+    for (const [binPath, expectedId] of [
+      [cloneBin, 'dev.batonpass.clone'],
+      [vmhostBin, 'dev.batonpass.vmhost'],
+      [guestAgentBin, 'dev.batonpass.guest-agent'],
+    ]) {
+      const info = spawnSync('/usr/bin/codesign', ['-dv', binPath], { encoding: 'utf8' });
+      assert.equal(info.status, 0, `codesign -dv failed for ${binPath}: ${info.stderr}`);
+      assert.match(info.stderr + info.stdout, new RegExp(`Identifier=${expectedId.replace(/\./g, '\\.')}`));
+    }
+  }
 });

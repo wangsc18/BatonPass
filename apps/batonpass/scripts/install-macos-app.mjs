@@ -8,7 +8,7 @@
  * so subsequent `npm run build` runs never invalidate the `.app` code signature.
  *
  * Usage:
- *   node apps/batonpass/scripts/install-macos-app.mjs [--target /Applications/BatonPass.app] [--no-sign]
+ *   node apps/batonpass/scripts/install-macos-app.mjs [--target /Applications/BatonPass.app] [--sign-identity <name|->] [--no-sign]
  */
 
 import { execFileSync } from 'node:child_process';
@@ -25,6 +25,164 @@ const repoRoot = path.resolve(appRoot, '..', '..');
 
 export const BATONPASS_BUNDLE_ID = 'dev.batonpass.app';
 export const DEFAULT_APP_TARGET = '/Applications/BatonPass.app';
+export const DEFAULT_CODESIGN_IDENTITY = 'BatonPass Local Dev';
+
+const SHA1_HEX_RE = /^[0-9A-Fa-f]{40}$/;
+const SAFE_IDENTITY_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9 .:_()/@+-]{0,127}$/;
+
+/**
+ * Validates a macOS `codesign --sign` identity string fail-closed against option smuggling,
+ * control characters, NUL bytes, and shell metacharacters.
+ * Accepts exact `'-'` (ad-hoc), a 40-hex SHA-1 fingerprint, or a safe X.509 Common Name.
+ */
+export function validateSigningIdentity(raw) {
+  if (typeof raw !== 'string') {
+    throw new Error('Code-signing identity must be a non-empty string');
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error('Code-signing identity must not be empty');
+  }
+  if (trimmed === '-') {
+    return '-';
+  }
+  if (trimmed.includes('\0') || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new Error('Code-signing identity contains forbidden control characters');
+  }
+  if (trimmed.startsWith('-')) {
+    throw new Error(`Refusing code-signing identity starting with "-": "${trimmed}"`);
+  }
+  if (SHA1_HEX_RE.test(trimmed)) {
+    return trimmed.toUpperCase();
+  }
+  if (!SAFE_IDENTITY_NAME_RE.test(trimmed)) {
+    throw new Error(`Code-signing identity contains unsupported characters or exceeds 128 chars: "${trimmed}"`);
+  }
+  return trimmed;
+}
+
+/**
+ * Parses `security find-identity -v -p codesigning` output into valid `{ sha1, name }` records,
+ * skipping any revoked/untrusted entries marked with `(CSSMERR_...)`.
+ */
+export function parseCodeSignIdentities(stdout) {
+  if (typeof stdout !== 'string' || !stdout.trim()) return [];
+  const out = [];
+  const seenSha = new Set();
+  for (const line of stdout.split(/\r?\n/)) {
+    const m = /^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"([^"\r\n]+)"(.*)$/.exec(line);
+    if (!m) continue;
+    const sha1 = m[1].toUpperCase();
+    const name = m[2].trim();
+    const trailing = m[3] ?? '';
+    if (!name || /CSSMERR_/i.test(trailing) || /REVOKED|EXPIRED/i.test(trailing)) {
+      continue;
+    }
+    if (seenSha.has(sha1)) continue;
+    seenSha.add(sha1);
+    out.push({ sha1, name });
+  }
+  return out;
+}
+
+/**
+ * Resolves the code-signing identity for `BatonPass.app`:
+ * 1. Explicit `--sign-identity` CLI flag (`'-'` forces ad-hoc; missing/invalid cert fails closed).
+ * 2. Explicit `BATONPASS_CODESIGN_IDENTITY` env var (same strict validation).
+ * 3. Auto-detect local `"BatonPass Local Dev"` persistent cert in login Keychain (resolves to unambiguous SHA-1).
+ * 4. Graceful fallback to ad-hoc `'-'` for contributors without a local cert.
+ */
+export function resolveAppSigningIdentity({
+  cliIdentity,
+  envIdentity,
+  availableIdentities = [],
+  defaultIdentity = DEFAULT_CODESIGN_IDENTITY,
+} = {}) {
+  const available = Array.isArray(availableIdentities)
+    ? availableIdentities
+        .filter(
+          (item) =>
+            item &&
+            typeof item.sha1 === 'string' &&
+            SHA1_HEX_RE.test(item.sha1.trim()) &&
+            typeof item.name === 'string' &&
+            item.name.trim().length > 0,
+        )
+        .map((item) => ({
+          sha1: item.sha1.trim().toUpperCase(),
+          name: item.name.trim(),
+        }))
+    : [];
+  const explicitRaw =
+    typeof cliIdentity === 'string' && cliIdentity.trim()
+      ? cliIdentity
+      : typeof envIdentity === 'string' && envIdentity.trim()
+        ? envIdentity
+        : null;
+
+  if (explicitRaw !== null) {
+    const validated = validateSigningIdentity(explicitRaw);
+    if (validated === '-') {
+      return { mode: 'ad-hoc', identity: '-', displayName: 'ad-hoc (-)', sha1: null };
+    }
+    const matched = available.find(
+      (item) =>
+        item &&
+        (item.sha1.toUpperCase() === validated.toUpperCase() || item.name === validated),
+    );
+    if (!matched) {
+      throw new Error(
+        `Requested code-signing identity "${validated}" was not found in valid Keychain codesigning identities. ` +
+          'Run `npm run setup:codesign` or pass `--sign-identity -` for ad-hoc signing.',
+      );
+    }
+    return {
+      mode: 'persistent',
+      identity: matched.sha1.toUpperCase(),
+      displayName: matched.name,
+      sha1: matched.sha1.toUpperCase(),
+    };
+  }
+
+  const autoMatch = available.find((item) => item && item.name === defaultIdentity);
+  if (autoMatch) {
+    return {
+      mode: 'persistent',
+      identity: autoMatch.sha1.toUpperCase(),
+      displayName: autoMatch.name,
+      sha1: autoMatch.sha1.toUpperCase(),
+    };
+  }
+
+  return { mode: 'ad-hoc', identity: '-', displayName: 'ad-hoc (-)', sha1: null };
+}
+
+/**
+ * Builds injection-safe `execFileSync('codesign', ...)` argv for signing a staged `.app` bundle.
+ * Uses `--` option terminator and omits `--identifier` with `--deep` so nested Electron Frameworks/Helpers
+ * keep their own `Info.plist` bundle identifiers while the main bundle uses `dev.batonpass.app`.
+ */
+export function buildAppCodesignArgs({ appPath, signing }) {
+  if (typeof appPath !== 'string' || !appPath.trim() || appPath.includes('\0')) {
+    throw new Error('Invalid appPath for codesign');
+  }
+  const safeIdentity = validateSigningIdentity(signing?.identity);
+  return ['--force', '--deep', '--timestamp=none', '--sign', safeIdentity, '--', appPath];
+}
+
+function findAvailableCodeSignIdentities() {
+  if (process.platform !== 'darwin') return [];
+  try {
+    const stdout = execFileSync('security', ['find-identity', '-v', '-p', 'codesigning'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 8_000,
+    });
+    return parseCodeSignIdentities(stdout);
+  } catch {
+    return [];
+  }
+}
 
 export const BATONPASS_PLIST_ENTRIES = Object.freeze({
   CFBundleName: 'BatonPass',
@@ -150,9 +308,10 @@ function resolveElectronAppBundle() {
   return candidate;
 }
 
-function parseCli(argv) {
+export function parseCli(argv) {
   let targetApp = DEFAULT_APP_TARGET;
   let sign = true;
+  let signIdentity;
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -160,19 +319,32 @@ function parseCli(argv) {
       targetApp = path.resolve(argv[++i]);
     } else if (a.startsWith('--target=')) {
       targetApp = path.resolve(a.slice('--target='.length));
+    } else if (a === '--sign-identity') {
+      const next = argv[++i];
+      if (!next || (next.startsWith('--') && next !== '-')) {
+        throw new Error('--sign-identity requires an identity name, SHA-1 hash, or "-"');
+      }
+      signIdentity = validateSigningIdentity(next);
+    } else if (a.startsWith('--sign-identity=')) {
+      signIdentity = validateSigningIdentity(a.slice('--sign-identity='.length));
     } else if (a === '--no-sign') {
       sign = false;
     } else if (a === '--help' || a === '-h') {
       console.log(
-        'Usage: node apps/batonpass/scripts/install-macos-app.mjs [--target /Applications/BatonPass.app] [--no-sign]',
+        'Usage: node apps/batonpass/scripts/install-macos-app.mjs [--target /Applications/BatonPass.app] [--sign-identity <name|->] [--no-sign]',
       );
       process.exit(0);
     }
   }
-  return { targetApp, sign };
+  return { targetApp, sign, ...(signIdentity !== undefined ? { signIdentity } : {}) };
 }
 
-export function installMacosApp({ targetApp = DEFAULT_APP_TARGET, sign = true } = {}) {
+export function installMacosApp({
+  targetApp = DEFAULT_APP_TARGET,
+  sign = true,
+  signIdentity,
+  availableIdentities,
+} = {}) {
   if (process.platform !== 'darwin') {
     throw new Error('install-macos-app.mjs is only supported on macOS (darwin)');
   }
@@ -180,6 +352,15 @@ export function installMacosApp({ targetApp = DEFAULT_APP_TARGET, sign = true } 
   if (!absTarget.endsWith('.app')) {
     throw new Error(`Target path must end with ".app" (got "${absTarget}")`);
   }
+
+  // Resolve and strictly validate signing identity up-front before cloning Electron.app
+  const signing = sign
+    ? resolveAppSigningIdentity({
+        cliIdentity: signIdentity,
+        envIdentity: process.env.BATONPASS_CODESIGN_IDENTITY,
+        availableIdentities: availableIdentities ?? findAvailableCodeSignIdentities(),
+      })
+    : { mode: 'none', identity: null, displayName: 'none', sha1: null };
 
   const parentDir = path.dirname(absTarget);
   if (!fs.existsSync(parentDir)) {
@@ -243,7 +424,8 @@ export function installMacosApp({ targetApp = DEFAULT_APP_TARGET, sign = true } 
     execFileSync('plutil', ['-lint', plistPath], { stdio: 'inherit' });
 
     if (sign) {
-      execFileSync('codesign', ['--force', '--deep', '--sign', '-', stagedApp], { stdio: 'inherit' });
+      const codesignArgs = buildAppCodesignArgs({ appPath: stagedApp, signing });
+      execFileSync('codesign', codesignArgs, { stdio: 'inherit' });
     }
 
     // Atomic swap into place (preserve rollback safety if target exists)
@@ -268,6 +450,9 @@ export function installMacosApp({ targetApp = DEFAULT_APP_TARGET, sign = true } 
       targetApp: absTarget,
       resolvedTarget,
       signed: sign,
+      signMode: signing.mode,
+      signingIdentity: sign ? signing.displayName : null,
+      signingSha1: sign ? signing.sha1 : null,
       workspaceRoot: repoRoot,
     };
   } catch (err) {
@@ -281,11 +466,16 @@ export function installMacosApp({ targetApp = DEFAULT_APP_TARGET, sign = true } 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const cli = parseCli(process.argv.slice(2));
   const res = installMacosApp(cli);
+  const signedSummary = !res.signed
+    ? 'no (--no-sign)'
+    : res.signMode === 'persistent'
+      ? `persistent:${res.signingIdentity} (${res.signingSha1?.slice(0, 12)}…)`
+      : 'ad-hoc (-)';
   console.log(
     `[app:install] Installed hot-linked BatonPass.app:\n` +
       `  Target:    ${res.targetApp}\n` +
       `  Workspace: ${res.workspaceRoot}\n` +
-      `  Signed:    ${res.signed ? 'ad-hoc (-)' : 'no (--no-sign)'}\n` +
+      `  Signed:    ${signedSummary}\n` +
       `  Launch:    open -a "${res.targetApp}"`,
   );
 }

@@ -13,6 +13,7 @@
   "scripts": {
     "setup": "npm run setup:electron && npm run build && npm run app:install",
     "setup:electron": "node node_modules/electron/install.js",
+    "setup:codesign": "node packages/macos-vm/scripts/setup-codesign.mjs",
     "setup:vm": "node packages/macos-vm/scripts/build-vmhost.mjs",
     "vm:setup": "node packages/macos-vm/scripts/vm-setup-cli.mjs",
     "build": "npm run build --workspaces --if-present",
