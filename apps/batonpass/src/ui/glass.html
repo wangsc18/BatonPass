@@ -59,25 +59,14 @@
     <div class="toolbar macos-toolbar hidden" id="macos-toolbar">
       <div class="macos-tb-left">
         <span class="status-pill macos-pill" id="macos-status-pill" data-vm-state="stopped">⏹ 已关机</span>
+        <span class="macos-spec-label" id="macos-spec-label">隔离 macOS</span>
         <button class="ctrl-btn macos-guest-badge hidden" id="btn-macos-guest-agent" type="button" data-guest-state="disconnected" title="点击查看 Guest Agent 2 步安装与授权指引">⚪ 安装 Guest Agent</button>
         <span class="macos-coedit-pill hidden" id="macos-coedit-pill" title="宿主机正在编辑共享文件，Agent 写入该文件时将自动避让"></span>
-        <span class="macos-spec-label" id="macos-spec-label">隔离 macOS</span>
+        <span class="macos-fence-pill hidden" id="macos-fence-pill" title="当前已启用的电子围栏与空间指引数量（点击右侧 ⋯ 管理）"></span>
       </div>
       <div class="macos-tb-actions">
         <button class="ctrl-btn macos-tb-btn spatial-btn hidden" id="btn-macos-spatial-steer" type="button" aria-pressed="false" title="在玻璃层圈选目标并写一句指引让 Agent 立即转向（也可按住 Option ⌥ + 鼠标左键直接画框）">🎯 指引</button>
-        <button class="ctrl-btn macos-tb-btn spatial-btn hidden" id="btn-macos-spatial-allow" type="button" aria-pressed="false" title="在玻璃层框选绿色允许工作区（Agent 指针仅允许在绿区内操作）">🚧 绿区</button>
-        <button class="ctrl-btn macos-tb-btn spatial-btn hidden" id="btn-macos-spatial-deny" type="button" aria-pressed="false" title="在玻璃层框选红色禁触区（AF_VSOCK 发送前物理阻断，视觉模型无法绕过）">⛔ 红区</button>
-        <button class="ctrl-btn macos-tb-btn spatial-clear-btn hidden" id="btn-macos-spatial-clear" type="button" title="清除全部电子围栏与空间指引">✕ 清围栏</button>
-        <button class="ctrl-btn macos-tb-btn membrane-btn hidden" id="btn-macos-membrane-drop" type="button" title="仅限人类：选择宿主机文件/文件夹以 APFS 写时复制投喂到沙盒（宿主机原件 0 风险；也可直接拖拽文件到虚拟桌面）">📥 投喂</button>
-        <button class="ctrl-btn macos-tb-btn hidden" id="btn-macos-clipboard" type="button" title="仅限人类：一键将宿主机剪贴板文本发送到虚拟 macOS 粘贴板（0 MCP 暴露）" disabled>📋 传剪贴板</button>
-        <button class="ctrl-btn macos-tb-btn" id="btn-macos-folders" type="button" title="管理共享文件夹与实时 APFS 快照">📁 文件夹 (0)</button>
-        <button class="ctrl-btn macos-tb-btn accent-amber hidden" id="btn-macos-handoff" type="button" title="生成脱敏交接摘要粘贴给虚拟 macOS 内的 Agent">🤝 交接摘要</button>
-        <button class="ctrl-btn macos-tb-btn hidden" id="btn-macos-pause" type="button" title="冻结隔离 macOS CPU">⏸ 冻结</button>
-        <button class="ctrl-btn macos-tb-btn accent-sky hidden" id="btn-macos-resume" type="button" title="恢复运行隔离 macOS">▶ 恢复</button>
-        <button class="ctrl-btn macos-tb-btn hidden" id="btn-macos-suspend" type="button" title="挂起到磁盘并释放内存（下次秒恢复）">💤 挂起</button>
-        <button class="ctrl-btn macos-tb-btn hidden" id="btn-macos-detach" type="button" title="独立弹出虚拟 macOS 为自由窗口">↗ 独立弹出</button>
-        <button class="ctrl-btn macos-tb-btn accent-sky hidden" id="btn-macos-redock" type="button" title="将虚拟 macOS 贴回主玻璃窗标签页">↙ 贴回主窗</button>
-        <button class="ctrl-btn macos-tb-btn" id="btn-macos-settings" type="button" title="打开隔离 macOS 配置、母盘快照与共享目录控制台">⚙️ 设置</button>
+        <button class="ctrl-btn macos-tb-btn more-btn" id="btn-macos-more" type="button" aria-haspopup="menu" title="更多虚拟 macOS 控制：电子围栏、投喂文件、传剪贴板、共享文件夹、冻结/挂起与设置">⋯</button>
         <span class="tb-divider" aria-hidden="true"></span>
         <button class="ctrl-btn primary" id="btn-vm-takeover" type="button" title="接管隔离 macOS 键鼠与系统快捷键" disabled>接管</button>
         <button class="ctrl-btn" id="btn-vm-handoff" type="button" title="交还控制权给虚拟 macOS 内的 Agent 并还回宿主机焦点" disabled>交还</button>

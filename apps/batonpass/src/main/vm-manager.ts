@@ -5,7 +5,16 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BrowserWindow, clipboard, dialog, ipcMain, screen, type IpcMainInvokeEvent } from 'electron';
+import {
+  BrowserWindow,
+  clipboard,
+  dialog,
+  ipcMain,
+  Menu,
+  screen,
+  type IpcMainInvokeEvent,
+  type MenuItemConstructorOptions,
+} from 'electron';
 import type {
   FolderAccessMode,
   FolderChangeWatchItem,
@@ -27,9 +36,11 @@ import {
   CoEditMembraneTracker,
   computeVmAutoPlan,
   DEFAULT_VM_STORAGE_ROOT,
+  ensureMembraneInboxDir,
   FolderGrantStore,
   ingestHostPathsIntoMembraneInbox,
   MEMBRANE_INBOX_MOUNT_NAME,
+  resolveMembraneInboxDir,
   SharedFolderChangeRadar,
   VmDiskSnapshotManager,
   type FolderHandoffBuildInput,
@@ -49,8 +60,10 @@ import {
 } from './vm-agent-controller.js';
 import { VmCommitCardHost } from './vm-commit-card.js';
 import {
+  buildInitialVmFolders,
   buildVmConfigOptions,
   buildVmDockFramePayload,
+  buildVmMoreMenuItems,
   buildVmRpcRequestLine,
   computeAllowedVmStorageDirs,
   computeDiskExpandOptions,
@@ -529,22 +542,17 @@ export class VmManager {
    * keeps VM disks/config 100% sealed while remaining on the same Macintosh HD APFS volume for `<2ms` `clonefile(2)`.
    */
   private getMembraneInboxDir(): string {
-    return path.join(os.homedir(), 'Library', 'Caches', 'BatonPass', 'membrane-inbox', DEFAULT_VM_ID);
+    return resolveMembraneInboxDir(DEFAULT_VM_ID);
   }
 
   private ensureMembraneInboxDirSafe(): string | null {
-    const inboxDir = this.getMembraneInboxDir();
     try {
-      fs.mkdirSync(inboxDir, { recursive: true, mode: 0o700 });
-      const st = fs.lstatSync(inboxDir);
-      if (st.isSymbolicLink() || !st.isDirectory()) {
-        return null;
-      }
-      if ((st.mode & 0o077) !== 0) {
-        fs.chmodSync(inboxDir, 0o700);
-      }
-      return inboxDir;
-    } catch {
+      return ensureMembraneInboxDir(this.getMembraneInboxDir());
+    } catch (err) {
+      console.error(
+        '[batonpass:vm] ensureMembraneInboxDir failed:',
+        err instanceof Error ? err.message : err,
+      );
       return null;
     }
   }
@@ -1153,6 +1161,17 @@ export class VmManager {
 
     // Pass BATONPASS_VM_TOKEN strictly via env (NEVER CLI argv!)
     const runArgs = ['run', '--vm-dir', vmDir, '--control-sock', sockPath];
+    // Mount enabled user shares + private RW `BatonPass Inbox` at boot via `--folders-json`
+    // so macOS Guest mounts `/Volumes/My Shared Files` RW from boot second 0 (#249 Wave 3.5)
+    const safeInboxDir = this.ensureMembraneInboxDirSafe();
+    const initialFolders = buildInitialVmFolders(
+      this.folderStore.toActiveVmShares(),
+      safeInboxDir,
+      MEMBRANE_INBOX_MOUNT_NAME,
+    );
+    if (initialFolders.length > 0) {
+      runArgs.push('--folders-json', JSON.stringify(initialFolders));
+    }
     // Mount read-only `BatonPass Tools` VirtioFS share when verified non-symlink guest-tools dir exists (#181)
     try {
       const toolsSt = fs.lstatSync(this.binaries.guestToolsDir);
@@ -1185,7 +1204,7 @@ export class VmManager {
           if (typeof ev.miniLoupe === 'boolean') this.vmMiniLoupe = ev.miniLoupe;
           this.vmHoverBrake = false;
           this.vmSpatialTool = 'none';
-          this.membraneInboxMounted = false;
+          this.membraneInboxMounted = Boolean(safeInboxDir);
           this.errorMessage = null;
           this.coEditTracker.clear();
           this.agentController.onVmStartedFresh();
@@ -1283,6 +1302,15 @@ export class VmManager {
                 err instanceof Error ? err.message : err,
               );
             });
+          } else if (ev.action === 'membrane_file_dragout') {
+            // Human-initiated through-glass file extraction confirmation (#249 Wave 3.5)
+            const first = sanitizeOverlayText(ev.fileNames[0] ?? 'file', 64);
+            this.setVmHandoffNotice(
+              ev.fileNames.length === 1
+                ? `📤 已穿玻璃提取「${first}」至宿主机`
+                : `📤 已穿玻璃提取「${first}」等 ${ev.fileNames.length} 个文件至宿主机`,
+            );
+            this.emitStateUpdate();
           }
         } else if (ev.event === 'state') {
           const prevState = this.state;
@@ -1461,21 +1489,15 @@ export class VmManager {
     if (!this.vmProc || (this.state !== 'running' && this.state !== 'paused')) {
       return;
     }
-    const folders = this.folderStore.toActiveVmShares();
     const inboxDir = this.ensureMembraneInboxDirSafe();
     if (inboxDir) {
       this.membraneInboxMounted = true;
     }
-    if (
-      inboxDir &&
-      !folders.some((f) => f.mountName.toLowerCase() === MEMBRANE_INBOX_MOUNT_NAME.toLowerCase())
-    ) {
-      folders.push({
-        mountName: MEMBRANE_INBOX_MOUNT_NAME,
-        hostPath: inboxDir,
-        readOnly: false,
-      });
-    }
+    const folders = buildInitialVmFolders(
+      this.folderStore.toActiveVmShares(),
+      inboxDir,
+      MEMBRANE_INBOX_MOUNT_NAME,
+    );
     await this.sendVmRpc('vm.set_folders', { folders });
   }
 
@@ -2204,6 +2226,59 @@ export class VmManager {
     } finally {
       this.vmTakeoverOpBusy = false;
     }
+  }
+
+  /**
+   * Pops the native macOS `⋯` secondary menu (`NSPopUpMenuWindowLevel = 101`, strictly above docked
+   * `GlassPanel` level 4) for the slimmed-down 4-button macOS toolbar (#249 Wave 3.5; 0 MCP exposure).
+   */
+  popupVmMoreMenu(win: BrowserWindow, anchor?: { x: number; y: number }): void {
+    if (!win || win.isDestroyed()) return;
+    const guest = this.agentController.getGuestState();
+    const spatial = this.agentController.getSpatialSummary();
+    const membrane = this.agentController.getMembraneSummary();
+    const activeFolderCount = this.folderStore.list().filter((g) => g.enabled).length;
+    const folderChangedCount = this.folderRadar.getTotalChangedCount();
+
+    const specs = buildVmMoreMenuItems({
+      state: this.state,
+      docked: this.vmDocked,
+      guestConnected: guest.connected,
+      guestPermsReady: Boolean(guest.permissions.accessibility && guest.permissions.screenRecording),
+      spatialTool: this.vmSpatialTool,
+      spatialFenceCount: spatial.fenceCount,
+      spatialDirectiveCount: spatial.directiveCount,
+      membraneDropCount: membrane.pendingDropCount,
+      activeFolderCount,
+      folderChangedCount,
+    });
+
+    const template: MenuItemConstructorOptions[] = specs.map((item) => {
+      if (item.type === 'separator') {
+        return { type: 'separator' };
+      }
+      if (item.type === 'header') {
+        return { label: item.label, enabled: false };
+      }
+      return {
+        type: item.type,
+        label: item.label,
+        enabled: item.enabled,
+        ...(item.type === 'checkbox' ? { checked: Boolean(item.checked) } : {}),
+        click: () => {
+          void this.handleGlassVmAction(item.action);
+        },
+      };
+    });
+
+    const menu = Menu.buildFromTemplate(template);
+    menu.popup({
+      window: win,
+      ...(anchor ? { x: anchor.x, y: anchor.y } : {}),
+      callback: () => {
+        this.forceRaiseDockedVmIfVisible();
+      },
+    });
   }
 
   /** Handles human-only toolbar/card actions dispatched from the main Glass window's 🖥 macOS tab (#154 / #164). */

@@ -31,7 +31,39 @@ export const MAX_MEMBRANE_DROPS_PER_BATCH = 12;
 export const MAX_MEMBRANE_FALLBACK_COPY_BYTES = 256 * 1024 * 1024; // 256 MiB
 const MAX_SCRUB_AND_MEASURE_ENTRIES = 8_000;
 const MAX_SAFE_FILENAME_CHARS = 96;
+const SAFE_VM_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const IS_CASE_INSENSITIVE_FS = process.platform === 'darwin';
+
+/**
+ * Resolves the private `0o700` host Permeable Membrane Inbox directory outside
+ * `~/Library/Application Support/BatonPass` (which `HostFolderPolicy` & `folder-sandbox`
+ * intentionally hard-block as a sensitive directory!).
+ *
+ * Lives on the internal APFS volume (`~/Library/Caches/BatonPass/membrane-inbox/<vmId>`) so:
+ * 1. `HostFolderPolicy.validateFolders` (`--folders-json` & `vm.set_folders`) accepts it without
+ *    weakening the `Library/Application Support/BatonPass` redline;
+ * 2. Dropping files from `~/Desktop`/`~/Documents`/`~/Downloads` uses zero-disk APFS `clonefile(2)`.
+ */
+export function resolveMembraneInboxDir(
+  vmId = 'default',
+  homeDir: string = os.homedir(),
+): string {
+  const safeId = SAFE_VM_ID_RE.test(vmId) ? vmId : 'default';
+  return path.join(homeDir, 'Library', 'Caches', 'BatonPass', 'membrane-inbox', safeId);
+}
+
+/**
+ * Ensures the host Permeable Membrane Inbox directory exists with strict `0o700` user-only
+ * permissions and fails closed if it (or an immediate parent) is a symlink or has broad mode.
+ */
+export function ensureMembraneInboxDir(inboxDir: string): string {
+  return ensurePrivateUserDir(inboxDir);
+}
+
+function normalizeSandboxFileMode(origMode: number): number {
+  // Strip group/other bits (0o077) for host privacy, guarantee u+rw so Guest VirtioFS can edit sandbox copies freely.
+  return (origMode & 0o100) !== 0 ? 0o700 : 0o600;
+}
 
 /** System trees hard-blocked for both files and directories outside `$HOME` (parity with `folder-sandbox`). */
 const BLOCKED_SYSTEM_TREES = [
@@ -314,7 +346,8 @@ function copyRegularFileSafeBounded(
       fs.constants.O_CREAT |
       fs.constants.O_EXCL |
       (fs.constants.O_NOFOLLOW ?? 0);
-    const dstFd = fs.openSync(dstFile, dstFlags, (st.mode & 0o777) || 0o600);
+    const sandboxMode = normalizeSandboxFileMode(st.mode);
+    const dstFd = fs.openSync(dstFile, dstFlags, sandboxMode);
     try {
       const buf = Buffer.allocUnsafe(64 * 1024);
       let copied = 0;
@@ -327,6 +360,9 @@ function copyRegularFileSafeBounded(
           });
         }
         fs.writeSync(dstFd, buf, 0, n);
+      }
+      if (typeof process.getuid === 'function') {
+        fs.fchmodSync(dstFd, sandboxMode);
       }
       budget.remaining -= copied;
       return copied;
@@ -354,7 +390,10 @@ function copyDirectorySafeBounded(
       membraneCode: 'SYMLINK_FORBIDDEN',
     });
   }
-  fs.mkdirSync(dstDir, { recursive: false, mode: (srcStat.mode & 0o777) || 0o700 });
+  fs.mkdirSync(dstDir, { recursive: false, mode: 0o700 });
+  if (typeof process.getuid === 'function') {
+    fs.chmodSync(dstDir, 0o700);
+  }
   let totalCopied = 0;
 
   const entries = fs.readdirSync(srcDir);
@@ -404,6 +443,16 @@ function scrubClonedDirAndMeasure(rootCopyDir: string, maxEntries = MAX_SCRUB_AN
   let totalBytes = 0;
   let visited = 0;
 
+  // Ensure cloned directory root is user-only 0o700 (writable by Guest VirtioFS, private on host; never mutates source inode)
+  if (typeof process.getuid === 'function') {
+    try {
+      const rootSt = fs.lstatSync(rootCopyDir);
+      if (!rootSt.isSymbolicLink() && rootSt.isDirectory()) {
+        fs.chmodSync(rootCopyDir, 0o700);
+      }
+    } catch {}
+  }
+
   const walk = (absDir: string, relPrefix: string) => {
     let entries: string[];
     try {
@@ -441,6 +490,11 @@ function scrubClonedDirAndMeasure(rootCopyDir: string, maxEntries = MAX_SCRUB_AN
           } catch {}
           continue;
         }
+        if (typeof process.getuid === 'function') {
+          try {
+            fs.chmodSync(absChild, 0o700);
+          } catch {}
+        }
         walk(absChild, relChild);
       } else if (st.isFile()) {
         if (isSensitiveHandoffFilename(relChild)) {
@@ -448,6 +502,11 @@ function scrubClonedDirAndMeasure(rootCopyDir: string, maxEntries = MAX_SCRUB_AN
             fs.unlinkSync(absChild);
           } catch {}
           continue;
+        }
+        if (typeof process.getuid === 'function') {
+          try {
+            fs.chmodSync(absChild, normalizeSandboxFileMode(st.mode));
+          } catch {}
         }
         totalBytes += st.size;
       }
@@ -653,6 +712,9 @@ export async function ingestHostPathsIntoMembraneInbox(
           sizeBytes = scrubClonedDirAndMeasure(dstPath, maxDirectoryEntries);
         } else {
           const dstSt = fs.lstatSync(dstPath);
+          if (!dstSt.isSymbolicLink() && dstSt.isFile() && typeof process.getuid === 'function') {
+            fs.chmodSync(dstPath, normalizeSandboxFileMode(dstSt.mode));
+          }
           sizeBytes = dstSt.size;
         }
       } catch (err) {

@@ -246,6 +246,7 @@ async function main(): Promise<void> {
           vmBridge: vmManager.getAgentBridge(),
           onOpenVmStudio: () => void vmManager?.openStudioWindow(),
           onVmUiAction: (action) => void vmManager?.handleGlassVmAction(action),
+          onOpenVmMoreMenu: (win, anchor) => vmManager?.popupVmMoreMenu(win, anchor),
           onDockViewportChange: (ev) => vmManager?.syncDockFrameFromHost(ev),
         }
       : {}),

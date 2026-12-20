@@ -1,5 +1,7 @@
 import AppKit
+import Darwin
 import Foundation
+import UniformTypeIdentifiers
 import Virtualization
 
 enum VmWindowMode: String {
@@ -21,6 +23,7 @@ enum VmHudAction {
   case spatialClearSpatial
   case spatialToolChanged(SpatialToolMode)
   case membraneFileDrop([String])
+  case membraneFileDragOut([String])
 }
 
 struct DockFrameState {
@@ -45,6 +48,7 @@ final class NonActivatingVmPanel: NSPanel {
   var allowKey: Bool = true
   var onDirectMouseInput: ((NSEvent) -> Void)?
   var onInterceptSpatialEvent: ((NSEvent) -> Bool)?
+  var onInterceptDragOutEvent: ((NSEvent) -> Bool)?
   override var canBecomeKey: Bool { allowKey }
   override var canBecomeMain: Bool { false }
 
@@ -57,6 +61,9 @@ final class NonActivatingVmPanel: NSPanel {
       onDirectMouseInput?(event)
     default:
       break
+    }
+    if let interceptDragOut = onInterceptDragOutEvent, interceptDragOut(event) {
+      return
     }
     super.sendEvent(event)
   }
@@ -330,12 +337,44 @@ private final class HudPillButton: NSButton {
   }
 }
 
-final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
+final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegate, NSDraggingSource, NSFilePromiseProviderDelegate {
+  struct GuestExportableFile {
+    let guestPath: String
+    let safeFileName: String
+    let sizeBytes: Int64
+    let uti: String
+  }
+
   private struct SpatialDragState {
     let tool: SpatialToolMode
     let startPt: CGPoint
     var currentPt: CGPoint
     let triggeredByOption: Bool
+  }
+
+  private struct DragOutCandidate {
+    let startWindowPoint: NSPoint
+    var queried: Bool
+  }
+
+  private struct DragOutPromiseContext {
+    let sessionId: UInt64
+    let file: GuestExportableFile
+  }
+
+  private final class DragOutSessionTracker {
+    let sessionId: UInt64
+    let expectedCount: Int
+    var inFlightWrites: Int = 0
+    var completedFileNames: [String] = []
+    var failedCount: Int = 0
+    var emitted: Bool = false
+    var quietFlushWork: DispatchWorkItem?
+
+    init(sessionId: UInt64, expectedCount: Int) {
+      self.sessionId = sessionId
+      self.expectedCount = expectedCount
+    }
   }
 
   private let panel: NonActivatingVmPanel
@@ -394,6 +433,23 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
   private var pendingChangeCount: Int = 0
   private var savedFullFrame: NSRect
 
+  // Wave 3.5: Drag-out-through-glass (`NSFilePromiseProvider` + background `OperationQueue`)
+  var onQuerySelectedFiles: ((_ timeoutMs: Int) -> RpcResponse)?
+  var onReadFileChunk: ((_ path: String, _ offset: Int64, _ length: Int, _ timeoutMs: Int) -> RpcResponse)?
+  private var dragOutCandidate: DragOutCandidate?
+  private var isDragOutSessionActive: Bool = false
+  private var nextDragOutSessionId: UInt64 = 1
+  private var activeDragOutSessionId: UInt64?
+  private let dragOutTrackerLock = NSLock()
+  private var dragOutSessionTrackers: [UInt64: DragOutSessionTracker] = [:]
+  private let dragOutExportQueue: OperationQueue = {
+    let q = OperationQueue()
+    q.name = "dev.batonpass.vmhost.dragout-export"
+    q.maxConcurrentOperationCount = 2
+    q.qualityOfService = .userInitiated
+    return q
+  }()
+
   private let onWindowModeChanged: (VmWindowMode, Bool) -> Void
   private let onPinChanged: (Bool) -> Void
   private let onHumanControlChanged: (Bool) -> Void
@@ -409,6 +465,17 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
   private static let hoverExitDebounceSeconds: TimeInterval = 0.50
   private static let loupePanDuration: TimeInterval = 0.18
   private static let maxMembraneDropPaths = 12
+  static let dragOutExitThresholdPt: CGFloat = 12.0
+  static let dragOutQueryBudgetMs: Int = 180
+  static let maxDragOutFiles: Int = 8
+  static let maxDragOutFileBytes: Int64 = 128 * 1024 * 1024
+  static let dragOutChunkBytes: Int = 2 * 1024 * 1024
+  static let dragOutMaxChunkResponseBytes: Int = 4 * 1024 * 1024
+  static let dragOutChunkTimeoutMs: Int = 15_000
+  static let dragOutMaxIterations: Int = 256
+  private static let dragOutForbiddenSystemRoots: [String] = [
+    "/System", "/Library", "/private", "/usr", "/bin", "/sbin", "/dev", "/etc", "/var", "/cores",
+  ]
 
   static let minDockWidth: Double = 160
   static let minDockHeight: Double = 120
@@ -510,6 +577,9 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
     }
     panel.onDirectMouseInput = { [weak self] event in
       self?.handleDirectMouseInput(event)
+    }
+    panel.onInterceptDragOutEvent = { [weak self] event in
+      self?.interceptDragOutEvent(event) ?? false
     }
 
     vmView.translatesAutoresizingMaskIntoConstraints = true
@@ -932,6 +1002,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
       && mode != .mini
       && vmState == "running"
       && !isSpotlightHold
+      && !isDragOutSessionActive
       && panel.alphaValue > 0.01
       && !panel.ignoresMouseEvents
   }
@@ -967,7 +1038,8 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
   }
 
   private func handleMembraneDragEnteredOrUpdated(_ draggingInfo: NSDraggingInfo) -> NSDragOperation {
-    guard canAcceptMembraneDrop() else {
+    // Reject self-drop when dragging files OUT of the VM via NSFilePromiseProvider
+    guard draggingInfo.draggingSource == nil, canAcceptMembraneDrop() else {
       viewportHudOverlay.setDropZoneHighlight(active: false, itemCount: 0)
       return []
     }
@@ -983,7 +1055,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
 
   private func handleMembranePerformDrop(_ draggingInfo: NSDraggingInfo) -> Bool {
     viewportHudOverlay.setDropZoneHighlight(active: false, itemCount: 0)
-    guard canAcceptMembraneDrop() else {
+    guard draggingInfo.draggingSource == nil, canAcceptMembraneDrop() else {
       return false
     }
     let paths = extractValidLocalFilePaths(from: draggingInfo)
@@ -993,6 +1065,700 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
     viewportHudOverlay.triggerDropConfirmPulse()
     onHudAction(.membraneFileDrop(paths))
     return true
+  }
+
+  // MARK: - Wave 3.5: Drag-Out-Through-Glass (`NSFilePromiseProvider` + Background `OperationQueue`)
+
+  /// Strict single-segment basename sanitizer (defeats `../`, `/`, `\`, `:`, NUL, BiDi overrides, dotfiles, >160B).
+  static func sanitizeExportFileName(_ raw: String) -> String {
+    var cleaned = ""
+    cleaned.reserveCapacity(min(160, raw.count))
+    for scalar in raw.unicodeScalars {
+      let v = scalar.value
+      if v == 0 || v < 0x20 || v == 0x7F
+        || (v >= 0x202A && v <= 0x202E)
+        || (v >= 0x2066 && v <= 0x2069)
+        || v == 0x200E || v == 0x200F
+      {
+        continue
+      }
+      cleaned.unicodeScalars.append(scalar)
+    }
+
+    let segments = cleaned
+      .split(whereSeparator: { $0 == "/" || $0 == "\\" })
+      .map(String.init)
+      .filter { !$0.isEmpty }
+    var base = segments.last ?? ""
+    base = base.replacingOccurrences(of: ":", with: "_")
+    while true {
+      let prev = base
+      base = base.trimmingCharacters(in: .whitespacesAndNewlines)
+      while base.hasPrefix(".") {
+        base.removeFirst()
+      }
+      base = base.trimmingCharacters(in: .whitespacesAndNewlines)
+      if base == prev { break }
+    }
+
+    if base.isEmpty || base == "." || base == ".." {
+      return "exported-file"
+    }
+
+    if base.utf8.count > 160 {
+      let ns = base as NSString
+      let ext = ns.pathExtension
+      if !ext.isEmpty && ext.utf8.count <= 16 {
+        let suffix = "." + ext
+        let stemBudget = max(16, 160 - suffix.utf8.count)
+        let stem = truncateUtf8(ns.deletingPathExtension, maxBytes: stemBudget)
+        base = (stem.isEmpty ? "file" : stem) + suffix
+      } else {
+        base = truncateUtf8(base, maxBytes: 160)
+      }
+    }
+
+    return base.isEmpty ? "exported-file" : base
+  }
+
+  private static func truncateUtf8(_ s: String, maxBytes: Int) -> String {
+    var out = ""
+    var bytes = 0
+    for scalar in s.unicodeScalars {
+      let len = scalar.utf8.count
+      if bytes + len > maxBytes { break }
+      out.unicodeScalars.append(scalar)
+      bytes += len
+    }
+    return out
+  }
+
+  private static func isForbiddenGuestExportPath(_ rawPath: String) -> Bool {
+    guard !rawPath.isEmpty,
+          rawPath.hasPrefix("/"),
+          !rawPath.contains("\0"),
+          rawPath.utf8.count <= 4096
+    else {
+      return true
+    }
+    let parts = rawPath.split(separator: "/")
+    if parts.contains("..") {
+      return true
+    }
+    let standardized = URL(fileURLWithPath: rawPath).standardizedFileURL.path.lowercased()
+    if standardized == "/" {
+      return true
+    }
+    for root in dragOutForbiddenSystemRoots {
+      let r = root.lowercased()
+      if standardized == r || standardized.hasPrefix(r + "/") {
+        return true
+      }
+    }
+    return false
+  }
+
+  private static func resolveSafeExportUti(hint: String?, fileName: String) -> String {
+    if let rawHint = hint?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !rawHint.isEmpty,
+       let ut = UTType(rawHint),
+       ut.conforms(to: .data)
+    {
+      return ut.identifier
+    }
+    let ext = (fileName as NSString).pathExtension
+    if !ext.isEmpty, let ut = UTType(filenameExtension: ext), ut.conforms(to: .data) {
+      return ut.identifier
+    }
+    return UTType.data.identifier
+  }
+
+  private static func deduplicateFileName(_ baseName: String, usedLower: inout Set<String>) -> String {
+    if !usedLower.contains(baseName.lowercased()) {
+      usedLower.insert(baseName.lowercased())
+      return baseName
+    }
+    let ns = baseName as NSString
+    let ext = ns.pathExtension
+    let stem = ext.isEmpty ? baseName : ns.deletingPathExtension
+    for idx in 2...99 {
+      let suffix = ext.isEmpty ? " (\(idx))" : " (\(idx)).\(ext)"
+      let stemBudget = max(8, 160 - suffix.utf8.count)
+      let candidate = sanitizeExportFileName(truncateUtf8(stem, maxBytes: stemBudget) + suffix)
+      if !usedLower.contains(candidate.lowercased()) {
+        usedLower.insert(candidate.lowercased())
+        return candidate
+      }
+    }
+    let fallback = sanitizeExportFileName("exported-\(UUID().uuidString.prefix(6))")
+    usedLower.insert(fallback.lowercased())
+    return fallback
+  }
+
+  private static func parseStrictJsonInt64(_ value: Any?, minValue: Int64, maxValue: Int64) -> Int64? {
+    guard let num = value as? NSNumber else { return nil }
+    guard CFGetTypeID(num) != CFBooleanGetTypeID() else { return nil }
+    let d = num.doubleValue
+    guard d.isFinite, d == floor(d), d >= Double(minValue), d <= Double(maxValue) else {
+      return nil
+    }
+    return Int64(d)
+  }
+
+  static func parseGuestSelectedFiles(from resp: RpcResponse) -> [GuestExportableFile] {
+    guard case .success(let payload) = resp,
+          let rawList = payload["files"] as? [[String: Any]],
+          !rawList.isEmpty
+    else {
+      return []
+    }
+    var out: [GuestExportableFile] = []
+    var seenPaths = Set<String>()
+    var usedNames = Set<String>()
+    out.reserveCapacity(min(maxDragOutFiles, rawList.count))
+
+    for item in rawList {
+      if out.count >= maxDragOutFiles {
+        break
+      }
+      guard let guestPath = item["guestPath"] as? String,
+            !isForbiddenGuestExportPath(guestPath)
+      else {
+        continue
+      }
+      let pathKey = guestPath.lowercased()
+      if seenPaths.contains(pathKey) {
+        continue
+      }
+      guard let sizeBytes = parseStrictJsonInt64(item["sizeBytes"], minValue: 0, maxValue: maxDragOutFileBytes) else {
+        continue
+      }
+      let rawName = (item["fileName"] as? String) ?? URL(fileURLWithPath: guestPath).lastPathComponent
+      let cleanBase = sanitizeExportFileName(rawName)
+      let uniqueName = deduplicateFileName(cleanBase, usedLower: &usedNames)
+      let uti = resolveSafeExportUti(hint: item["utiHint"] as? String, fileName: uniqueName)
+
+      seenPaths.insert(pathKey)
+      out.append(GuestExportableFile(
+        guestPath: guestPath,
+        safeFileName: uniqueName,
+        sizeBytes: sizeBytes,
+        uti: uti
+      ))
+    }
+    return out
+  }
+
+  private func canInitiateDragOut() -> Bool {
+    let currentlyVisible = isDocked ? isDockVisible : (mode != .hidden)
+    return currentlyVisible
+      && isHumanControl
+      && vmState == "running"
+      && mode != .mini
+      && activeSpatialTool == .none
+      && spatialDragState == nil
+      && !isSteerComposerOpen
+      && !isSpotlightHold
+      && !isDragOutSessionActive
+      && panel.alphaValue > 0.01
+      && !panel.ignoresMouseEvents
+  }
+
+  private func interceptDragOutEvent(_ event: NSEvent) -> Bool {
+    switch event.type {
+    case .leftMouseUp, .rightMouseDown:
+      dragOutCandidate = nil
+      return false
+    case .keyDown where event.keyCode == 53: // Escape
+      dragOutCandidate = nil
+      return false
+    default:
+      break
+    }
+
+    guard canInitiateDragOut() else {
+      dragOutCandidate = nil
+      return false
+    }
+
+    if event.type == .leftMouseDown {
+      if !hudBar.isHidden {
+        let hudPt = hudBar.convert(event.locationInWindow, from: nil)
+        if hudBar.bounds.contains(hudPt) {
+          dragOutCandidate = nil
+          return false
+        }
+      }
+      let viewportPt = vmViewportContainer.convert(event.locationInWindow, from: nil)
+      let vmPt = vmView.convert(event.locationInWindow, from: nil)
+      if vmViewportContainer.bounds.contains(viewportPt) && vmView.bounds.contains(vmPt) {
+        dragOutCandidate = DragOutCandidate(startWindowPoint: event.locationInWindow, queried: false)
+      } else {
+        dragOutCandidate = nil
+      }
+      return false
+    }
+
+    guard event.type == .leftMouseDragged,
+          var candidate = dragOutCandidate,
+          !candidate.queried
+    else {
+      return false
+    }
+
+    let pt = vmViewportContainer.convert(event.locationInWindow, from: nil)
+    let b = vmViewportContainer.bounds
+    let dx: CGFloat = pt.x < b.minX ? (b.minX - pt.x) : (pt.x > b.maxX ? (pt.x - b.maxX) : 0)
+    let dy: CGFloat = pt.y < b.minY ? (b.minY - pt.y) : (pt.y > b.maxY ? (pt.y - b.maxY) : 0)
+    let outsideDist = hypot(dx, dy)
+    guard outsideDist >= Self.dragOutExitThresholdPt else {
+      return false
+    }
+
+    // Query Guest Finder selection ONCE per drag gesture within <= 180ms budget.
+    candidate.queried = true
+    dragOutCandidate = candidate
+
+    guard let queryFn = onQuerySelectedFiles else {
+      return false
+    }
+    let resp = queryFn(Self.dragOutQueryBudgetMs)
+    let files = Self.parseGuestSelectedFiles(from: resp)
+    guard !files.isEmpty else {
+      // Plain window drag / text selection -> silent pass-through with zero visual distraction
+      return false
+    }
+
+    dragOutCandidate = nil
+    beginNativeDragOutSession(
+      files: files,
+      triggerEvent: event,
+      originalDownPoint: candidate.startWindowPoint
+    )
+    return true
+  }
+
+  private func beginNativeDragOutSession(
+    files: [GuestExportableFile],
+    triggerEvent: NSEvent,
+    originalDownPoint: NSPoint
+  ) {
+    // Release Guest Finder's internal left-button drag in-place so Guest icons never stick or shift
+    if let syntheticUp = NSEvent.mouseEvent(
+      with: .leftMouseUp,
+      location: originalDownPoint,
+      modifierFlags: [],
+      timestamp: ProcessInfo.processInfo.systemUptime,
+      windowNumber: panel.windowNumber,
+      context: nil,
+      eventNumber: 0,
+      clickCount: 1,
+      pressure: 0.0
+    ) {
+      vmView.mouseUp(with: syntheticUp)
+    }
+
+    let sessionId = nextDragOutSessionId
+    nextDragOutSessionId &+= 1
+    let tracker = DragOutSessionTracker(sessionId: sessionId, expectedCount: files.count)
+    dragOutTrackerLock.lock()
+    dragOutSessionTrackers[sessionId] = tracker
+    dragOutTrackerLock.unlock()
+
+    isDragOutSessionActive = true
+    activeDragOutSessionId = sessionId
+    clearHoverBrakeOnMain(emitIfChanged: true)
+    viewportHudOverlay.setDragOutHighlight(active: true, fileNames: files.map { $0.safeFileName })
+
+    let anchor = vmViewportContainer.convert(triggerEvent.locationInWindow, from: nil)
+    var draggingItems: [NSDraggingItem] = []
+    draggingItems.reserveCapacity(files.count)
+
+    for (idx, file) in files.enumerated() {
+      let provider = NSFilePromiseProvider(fileType: file.uti, delegate: self)
+      provider.userInfo = DragOutPromiseContext(sessionId: sessionId, file: file)
+      let item = NSDraggingItem(pasteboardWriter: provider)
+
+      let badgeCount: Int? = (idx == 0 && files.count > 1) ? files.count : nil
+      let cardImage = Self.makeDragOutPreviewCard(
+        fileName: file.safeFileName,
+        sizeBytes: file.sizeBytes,
+        uti: file.uti,
+        multiCountBadge: badgeCount
+      )
+      let sz = cardImage.size
+      let step = CGFloat(idx) * 5.0
+      let frame = NSRect(
+        x: round(anchor.x - sz.width * 0.5 + step),
+        y: round(anchor.y - sz.height * 0.5 - step),
+        width: sz.width,
+        height: sz.height
+      )
+      item.setDraggingFrame(frame, contents: cardImage)
+      draggingItems.append(item)
+    }
+
+    let session = vmViewportContainer.beginDraggingSession(
+      with: draggingItems,
+      event: triggerEvent,
+      source: self
+    )
+    session.animatesToStartingPositionsOnCancelOrFail = false
+    session.draggingFormation = .pile
+  }
+
+  private static func formatCompactBytes(_ bytes: Int64) -> String {
+    if bytes < 1024 { return "\(bytes) B" }
+    let kb = Double(bytes) / 1024.0
+    if kb < 1024.0 { return String(format: "%.1f KB", kb) }
+    let mb = kb / 1024.0
+    return String(format: "%.1f MB", mb)
+  }
+
+  private static func makeDragOutPreviewCard(
+    fileName: String,
+    sizeBytes: Int64,
+    uti: String,
+    multiCountBadge: Int?
+  ) -> NSImage {
+    let width: CGFloat = 228
+    let height: CGFloat = 46
+    let img = NSImage(size: NSSize(width: width, height: height))
+    img.lockFocus()
+    defer { img.unlockFocus() }
+
+    let cardRect = NSRect(x: 2, y: 2, width: width - 4, height: height - 4)
+    let bgPath = NSBezierPath(roundedRect: cardRect, xRadius: 10, yRadius: 10)
+    NSColor(calibratedRed: 0.031, green: 0.145, blue: 0.106, alpha: 0.94).setFill()
+    bgPath.fill()
+    NSColor(calibratedRed: 0.204, green: 0.827, blue: 0.600, alpha: 0.92).setStroke()
+    bgPath.lineWidth = 1.4
+    bgPath.stroke()
+
+    let ut = UTType(uti) ?? .data
+    let icon = NSWorkspace.shared.icon(for: ut)
+    icon.draw(in: NSRect(x: 10, y: 9, width: 28, height: 28))
+
+    let namePara = NSMutableParagraphStyle()
+    namePara.lineBreakMode = .byTruncatingMiddle
+    let nameAttrs: [NSAttributedString.Key: Any] = [
+      .font: NSFont.systemFont(ofSize: 12.0, weight: .semibold),
+      .foregroundColor: NSColor(calibratedRed: 0.90, green: 0.99, blue: 0.95, alpha: 0.99),
+      .paragraphStyle: namePara,
+    ]
+    let subAttrs: [NSAttributedString.Key: Any] = [
+      .font: NSFont.systemFont(ofSize: 10.0, weight: .medium),
+      .foregroundColor: NSColor(calibratedRed: 0.65, green: 0.92, blue: 0.80, alpha: 0.90),
+    ]
+
+    let textRightPad: CGFloat = (multiCountBadge != nil) ? 34 : 10
+    let textW = max(60, width - 44 - textRightPad)
+    NSString(string: fileName).draw(
+      in: NSRect(x: 44, y: 22, width: textW, height: 16),
+      withAttributes: nameAttrs
+    )
+    let subText = "⬡ 穿玻璃提取 · \(formatCompactBytes(sizeBytes))"
+    NSString(string: subText).draw(
+      in: NSRect(x: 44, y: 7, width: textW, height: 14),
+      withAttributes: subAttrs
+    )
+
+    if let count = multiCountBadge {
+      let pillRect = NSRect(x: width - 30, y: 14, width: 22, height: 18)
+      let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: 9, yRadius: 9)
+      NSColor(calibratedRed: 0.063, green: 0.725, blue: 0.506, alpha: 0.95).setFill()
+      pillPath.fill()
+      let badgePara = NSMutableParagraphStyle()
+      badgePara.alignment = .center
+      let badgeAttrs: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: 10.5, weight: .bold),
+        .foregroundColor: NSColor.white,
+        .paragraphStyle: badgePara,
+      ]
+      NSString(string: "\(count)").draw(
+        in: NSRect(x: pillRect.minX, y: pillRect.minY + 2, width: pillRect.width, height: 14),
+        withAttributes: badgeAttrs
+      )
+    }
+
+    return img
+  }
+
+  // MARK: - NSDraggingSource
+
+  func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+    return context == .outsideApplication ? .copy : []
+  }
+
+  func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+    isDragOutSessionActive = false
+    viewportHudOverlay.setDragOutHighlight(active: false, fileNames: [])
+    if let sid = activeDragOutSessionId {
+      activeDragOutSessionId = nil
+      if operation == [] {
+        dragOutTrackerLock.lock()
+        if let tracker = dragOutSessionTrackers.removeValue(forKey: sid) {
+          tracker.quietFlushWork?.cancel()
+          tracker.emitted = true
+        }
+        dragOutTrackerLock.unlock()
+      } else {
+        // Safety TTL cleanup in case a receiver accepts the drop but never invokes writePromiseTo;
+        // never evicts an active tracker while any chunk stream is still in flight.
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 120.0) { [weak self] in
+          guard let self = self else { return }
+          var pendingToEmit: [String]?
+          self.dragOutTrackerLock.lock()
+          if let tracker = self.dragOutSessionTrackers[sid], tracker.inFlightWrites == 0 {
+            self.dragOutSessionTrackers.removeValue(forKey: sid)
+            tracker.quietFlushWork?.cancel()
+            tracker.quietFlushWork = nil
+            if !tracker.emitted {
+              tracker.emitted = true
+              if !tracker.completedFileNames.isEmpty {
+                pendingToEmit = tracker.completedFileNames
+              }
+            }
+          }
+          self.dragOutTrackerLock.unlock()
+          if let names = pendingToEmit, !names.isEmpty {
+            DispatchQueue.main.async { [weak self] in
+              self?.emitDragOutCompletedOnMain(names)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // MARK: - NSFilePromiseProviderDelegate
+
+  func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue {
+    return dragOutExportQueue
+  }
+
+  func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, fileNameForType fileType: String) -> String {
+    guard let ctx = filePromiseProvider.userInfo as? DragOutPromiseContext else {
+      return "exported-file"
+    }
+    return Self.sanitizeExportFileName(ctx.file.safeFileName)
+  }
+
+  func filePromiseProvider(
+    _ filePromiseProvider: NSFilePromiseProvider,
+    writePromiseTo url: URL,
+    completionHandler: @escaping (Error?) -> Void
+  ) {
+    guard let ctx = filePromiseProvider.userInfo as? DragOutPromiseContext else {
+      completionHandler(VmHostError.invalidArguments("Missing drag-out file promise context"))
+      return
+    }
+    markDragOutWriteStarted(sessionId: ctx.sessionId)
+    guard url.isFileURL, !url.path.isEmpty, !url.path.contains("\0") else {
+      recordDragOutFileResult(sessionId: ctx.sessionId, fileName: ctx.file.safeFileName, succeeded: false)
+      completionHandler(VmHostError.securityViolation("Invalid destination URL for drag-out file promise"))
+      return
+    }
+    guard let readChunkFn = onReadFileChunk else {
+      recordDragOutFileResult(sessionId: ctx.sessionId, fileName: ctx.file.safeFileName, succeeded: false)
+      completionHandler(VmHostError.vmError("VSOCK file reader is unavailable"))
+      return
+    }
+
+    do {
+      try streamGuestFileAtomically(file: ctx.file, to: url, readChunk: readChunkFn)
+      recordDragOutFileResult(sessionId: ctx.sessionId, fileName: ctx.file.safeFileName, succeeded: true)
+      completionHandler(nil)
+    } catch {
+      recordDragOutFileResult(sessionId: ctx.sessionId, fileName: ctx.file.safeFileName, succeeded: false)
+      completionHandler(error)
+    }
+  }
+
+  private func markDragOutWriteStarted(sessionId: UInt64) {
+    dragOutTrackerLock.lock()
+    if let tracker = dragOutSessionTrackers[sessionId], !tracker.emitted {
+      tracker.inFlightWrites += 1
+      tracker.quietFlushWork?.cancel()
+      tracker.quietFlushWork = nil
+    }
+    dragOutTrackerLock.unlock()
+  }
+
+  private func streamGuestFileAtomically(
+    file: GuestExportableFile,
+    to destinationURL: URL,
+    readChunk: (_ path: String, _ offset: Int64, _ length: Int, _ timeoutMs: Int) -> RpcResponse
+  ) throws {
+    let dstPath = destinationURL.path
+    var existingDst = stat()
+    if lstat(dstPath, &existingDst) == 0 {
+      let existingType = existingDst.st_mode & S_IFMT
+      if existingType != S_IFREG {
+        throw VmHostError.securityViolation("Refusing to overwrite non-regular destination: \(dstPath)")
+      }
+    }
+
+    let parentDir = destinationURL.deletingLastPathComponent().path
+    let tmpName = ".batonpass-dragout.\(getpid()).\(UUID().uuidString.prefix(8)).tmp"
+    let tmpPath = URL(fileURLWithPath: parentDir).appendingPathComponent(tmpName).path
+
+    let fd = open(tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    guard fd >= 0 else {
+      let err = errno
+      throw VmHostError.ioError("Failed to create temp file for drag-out: \(String(cString: strerror(err)))")
+    }
+    var closed = false
+    var finalized = false
+    defer {
+      if !closed { close(fd) }
+      if !finalized { unlink(tmpPath) }
+    }
+
+    var offset: Int64 = 0
+    var totalWritten: Int64 = 0
+    var iterations = 0
+    var reachedEof = false
+
+    while iterations < Self.dragOutMaxIterations {
+      iterations += 1
+      let resp = readChunk(file.guestPath, offset, Self.dragOutChunkBytes, Self.dragOutChunkTimeoutMs)
+      guard case .success(let dict) = resp else {
+        if case .failure(_, let msg) = resp {
+          throw VmHostError.ioError("Guest file chunk read failed: \(msg)")
+        }
+        throw VmHostError.ioError("Guest file chunk read failed")
+      }
+
+      guard let b64 = dict["dataBase64"] as? String,
+            let bytesRead64 = Self.parseStrictJsonInt64(dict["bytesRead"], minValue: 0, maxValue: Int64(Self.dragOutMaxChunkResponseBytes)),
+            let totalSize = Self.parseStrictJsonInt64(dict["totalSize"], minValue: 0, maxValue: Self.maxDragOutFileBytes),
+            let eof = ControlServer.parseJsonBool(dict["eof"])
+      else {
+        throw VmHostError.ioError("Malformed guest.read_file_chunk response")
+      }
+
+      guard totalSize <= Self.maxDragOutFileBytes else {
+        throw VmHostError.securityViolation("Guest file exceeds 128 MiB drag-out limit")
+      }
+      guard let chunkData = Data(base64Encoded: b64), Int64(chunkData.count) == bytesRead64 else {
+        throw VmHostError.ioError("Corrupted base64 payload in guest.read_file_chunk response")
+      }
+      guard totalWritten + Int64(chunkData.count) <= Self.maxDragOutFileBytes else {
+        throw VmHostError.securityViolation("Cumulative drag-out payload exceeds 128 MiB limit")
+      }
+
+      if !chunkData.isEmpty {
+        let writeErr: Int32? = chunkData.withUnsafeBytes { rawBuf in
+          guard let base = rawBuf.baseAddress else { return nil }
+          var written = 0
+          while written < rawBuf.count {
+            let n = write(fd, base.advanced(by: written), rawBuf.count - written)
+            if n < 0 {
+              if errno == EINTR { continue }
+              return errno
+            }
+            if n == 0 { return EIO }
+            written += n
+          }
+          return nil
+        }
+        if let err = writeErr {
+          throw VmHostError.ioError("Failed writing drag-out chunk: \(String(cString: strerror(err)))")
+        }
+        offset += Int64(chunkData.count)
+        totalWritten += Int64(chunkData.count)
+      }
+
+      if eof {
+        reachedEof = true
+        break
+      }
+      if chunkData.isEmpty {
+        throw VmHostError.ioError("Stalled guest.read_file_chunk stream (0 bytes without eof)")
+      }
+    }
+
+    guard reachedEof else {
+      throw VmHostError.securityViolation("Drag-out exceeded maximum chunk iteration count")
+    }
+
+    _ = fchmod(fd, 0o600)
+    _ = fsync(fd)
+    close(fd)
+    closed = true
+
+    var preRename = stat()
+    if lstat(dstPath, &preRename) == 0 {
+      let t = preRename.st_mode & S_IFMT
+      if t != S_IFREG {
+        throw VmHostError.securityViolation("Refusing to replace non-regular destination: \(dstPath)")
+      }
+    }
+    guard rename(tmpPath, dstPath) == 0 else {
+      let err = errno
+      throw VmHostError.ioError("Atomic rename failed for drag-out file: \(String(cString: strerror(err)))")
+    }
+    finalized = true
+  }
+
+  private func recordDragOutFileResult(sessionId: UInt64, fileName: String, succeeded: Bool) {
+    let cleanName = Self.sanitizeExportFileName(fileName)
+    var namesToEmitNow: [String]?
+
+    dragOutTrackerLock.lock()
+    if let tracker = dragOutSessionTrackers[sessionId], !tracker.emitted {
+      tracker.inFlightWrites = max(0, tracker.inFlightWrites - 1)
+      if succeeded {
+        tracker.completedFileNames.append(cleanName)
+      } else {
+        tracker.failedCount += 1
+      }
+      tracker.quietFlushWork?.cancel()
+      tracker.quietFlushWork = nil
+
+      if tracker.completedFileNames.count + tracker.failedCount >= tracker.expectedCount
+        && tracker.inFlightWrites == 0
+      {
+        tracker.emitted = true
+        namesToEmitNow = tracker.completedFileNames
+        dragOutSessionTrackers.removeValue(forKey: sessionId)
+      } else if tracker.inFlightWrites == 0 && !tracker.completedFileNames.isEmpty {
+        let flushWork = DispatchWorkItem { [weak self] in
+          guard let self = self else { return }
+          var pendingNames: [String]?
+          self.dragOutTrackerLock.lock()
+          if let t = self.dragOutSessionTrackers[sessionId], !t.emitted, t.inFlightWrites == 0 {
+            t.emitted = true
+            pendingNames = t.completedFileNames
+            self.dragOutSessionTrackers.removeValue(forKey: sessionId)
+          }
+          self.dragOutTrackerLock.unlock()
+          if let names = pendingNames, !names.isEmpty {
+            self.emitDragOutCompletedOnMain(names)
+          }
+        }
+        tracker.quietFlushWork = flushWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.80, execute: flushWork)
+      }
+    } else if succeeded {
+      // Late-arriving promise write after an earlier quiet flush/TTL: still emit instead of silently dropping
+      namesToEmitNow = [cleanName]
+    }
+    dragOutTrackerLock.unlock()
+
+    if let names = namesToEmitNow, !names.isEmpty {
+      DispatchQueue.main.async { [weak self] in
+        self?.emitDragOutCompletedOnMain(names)
+      }
+    }
+  }
+
+  private func emitDragOutCompletedOnMain(_ fileNames: [String]) {
+    let cleaned = Array(fileNames.prefix(Self.maxDragOutFiles)).map { Self.sanitizeExportFileName($0) }
+    guard !cleaned.isEmpty else { return }
+    viewportHudOverlay.showDragOutConfirm(fileNames: cleaned)
+    onHudAction(.membraneFileDragOut(cleaned))
   }
 
   private func applySpatialToolOnMain(_ tool: SpatialToolMode, notify: Bool) {
@@ -1558,6 +2324,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
       self.panel.makeKey()
       self.panel.makeFirstResponder(self.vmView)
     } else {
+      self.dragOutCandidate = nil
       self.vmView.capturesSystemKeys = false
       self.panel.allowKey = false
       self.panel.resignKey()
@@ -1645,6 +2412,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
     DispatchQueue.main.async {
       self.vmState = nextState
       if nextState != "running" {
+        self.dragOutCandidate = nil
         self.isSpotlightHold = false
         self.cancelSpatialInteractionOnMain(resetTool: true)
         self.clearHoverBrakeOnMain(emitIfChanged: true)
@@ -1665,7 +2433,19 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
   }
 
   func closePanel() {
+    dragOutExportQueue.cancelAllOperations()
+    dragOutTrackerLock.lock()
+    for (_, tracker) in dragOutSessionTrackers {
+      tracker.quietFlushWork?.cancel()
+      tracker.emitted = true
+    }
+    dragOutSessionTrackers.removeAll()
+    dragOutTrackerLock.unlock()
+
     runOnMainSync {
+      self.dragOutCandidate = nil
+      self.isDragOutSessionActive = false
+      self.activeDragOutSessionId = nil
       self.isSpotlightHold = false
       self.cancelSpatialInteractionOnMain(resetTool: false)
       self.clearHoverBrakeOnMain(emitIfChanged: false)
@@ -1756,6 +2536,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
       // keeps macOS guest rendering & executing with zero freeze and zero click/focus interference.
       isDockVisible = false
       mode = .hidden
+      dragOutCandidate = nil
       isSpotlightHold = false
       cancelSpatialInteractionOnMain(resetTool: true)
       clearHoverBrakeOnMain(emitIfChanged: true)
@@ -1831,6 +2612,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
         vmView.automaticallyReconfiguresDisplay = false
       }
       mode = .mini
+      dragOutCandidate = nil
       cancelSpatialInteractionOnMain(resetTool: true)
       clearHoverBrakeOnMain(emitIfChanged: true)
       viewportHudOverlay.clearDropSeamImmediate()
@@ -1859,6 +2641,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
       } else {
         // Invisible background parking: keeps VM display active & unthrottled without stealing clicks or focus
         mode = .hidden
+        dragOutCandidate = nil
         isSpotlightHold = false
         cancelSpatialInteractionOnMain(resetTool: true)
         clearHoverBrakeOnMain(emitIfChanged: true)

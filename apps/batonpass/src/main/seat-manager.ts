@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { app, ipcMain, screen, type IpcMainEvent } from 'electron';
+import { app, ipcMain, screen, type BrowserWindow, type IpcMainEvent } from 'electron';
 import type {
   ActParams,
   ActResult,
@@ -215,6 +215,7 @@ export interface SeatManagerOptions {
   onTraySummaryChange?: (summary: TraySeatSummary) => void;
   onOpenVmStudio?: () => void;
   onVmUiAction?: (action: GlassVmUiActionKind) => void;
+  onOpenVmMoreMenu?: (win: BrowserWindow, anchor?: { x: number; y: number }) => void;
   onDockViewportChange?: (ev: GlassDockViewportEvent) => void;
 }
 
@@ -275,6 +276,7 @@ export class SeatManager implements BatonPassBackend {
   private readonly onTraySummaryChange?: (summary: TraySeatSummary) => void;
   private readonly onOpenVmStudio?: () => void;
   private readonly onVmUiAction?: (action: GlassVmUiActionKind) => void;
+  private readonly onOpenVmMoreMenu?: (win: BrowserWindow, anchor?: { x: number; y: number }) => void;
   private readonly onDockViewportChange?: (ev: GlassDockViewportEvent) => void;
 
   private primaryHost: GlassWindowHost | null = null;
@@ -314,6 +316,7 @@ export class SeatManager implements BatonPassBackend {
     this.onTraySummaryChange = opts.onTraySummaryChange;
     this.onOpenVmStudio = opts.onOpenVmStudio;
     this.onVmUiAction = opts.onVmUiAction;
+    this.onOpenVmMoreMenu = opts.onOpenVmMoreMenu;
     this.onDockViewportChange = opts.onDockViewportChange;
 
     this.approvalManager = new ApprovalManager({
@@ -487,6 +490,7 @@ export class SeatManager implements BatonPassBackend {
         host?: string;
         surface?: string;
         vmAction?: string;
+        anchor?: { x?: unknown; y?: unknown };
       } | null;
       const action = payload?.action;
 
@@ -524,6 +528,25 @@ export class SeatManager implements BatonPassBackend {
         } else {
           this.onVmUiAction?.(vmAct);
         }
+        return;
+      }
+      if (action === 'open_vm_more_menu') {
+        if (this.activeSurface !== 'macos') return;
+        let anchor: { x: number; y: number } | undefined;
+        if (
+          payload?.anchor &&
+          typeof payload.anchor === 'object' &&
+          typeof payload.anchor.x === 'number' &&
+          typeof payload.anchor.y === 'number' &&
+          Number.isFinite(payload.anchor.x) &&
+          Number.isFinite(payload.anchor.y)
+        ) {
+          anchor = {
+            x: Math.max(0, Math.min(4096, Math.round(payload.anchor.x))),
+            y: Math.max(0, Math.min(4096, Math.round(payload.anchor.y))),
+          };
+        }
+        this.onOpenVmMoreMenu?.(host.window, anchor);
         return;
       }
       if (action === 'toggle_pin') {

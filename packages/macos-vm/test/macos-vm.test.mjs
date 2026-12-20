@@ -806,3 +806,225 @@ test('Wave 3: Permeable File Membrane drop seam, vm.set_membrane_hud, co-edit HU
     assert.notEqual(res.status, 0, `Expected invalid membrane HUD rejected: ${JSON.stringify(bad)}`);
   }
 });
+
+test('Wave 3.5: Drag-Out-Through-Glass (FileExportBridge, host-internal VSOCK gate, NSFilePromiseProvider, and real binary checks) (#249)', { skip: !isDarwinArm64 }, () => {
+  const exportBridgeSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-guest-agent', 'FileExportBridge.swift'), 'utf8');
+  const guestMainSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-guest-agent', 'main.swift'), 'utf8');
+  const vsockSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'VsockBridge.swift'), 'utf8');
+  const runnerSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'VmRunner.swift'), 'utf8');
+  const glassSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'GlassPanel.swift'), 'utf8');
+  const overlaySrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'AgentOverlayView.swift'), 'utf8');
+  const buildScriptSrc = fs.readFileSync(path.join(pkgRoot, 'scripts', 'build-vmhost.mjs'), 'utf8');
+
+  // 1. Guest FileExportBridge security & timeout invariants
+  assert.match(exportBridgeSrc, /com\.apple\.finder/);
+  assert.match(exportBridgeSrc, /finderQueryTimeoutMs:\s*Int\s*=\s*250/);
+  assert.match(exportBridgeSrc, /maxSelectedFiles:\s*Int\s*=\s*8/);
+  assert.match(exportBridgeSrc, /maxFileSizeBytes:\s*Int64\s*=\s*128\s*\*\s*1024\s*\*\s*1024/);
+  assert.match(exportBridgeSrc, /maxChunkBytes:\s*Int\s*=\s*4\s*\*\s*1024\s*\*\s*1024/);
+  assert.match(exportBridgeSrc, /O_RDONLY\s*\|\s*O_NOFOLLOW\s*\|\s*O_NONBLOCK\s*\|\s*O_CLOEXEC/);
+  assert.match(exportBridgeSrc, /F_GETPATH/);
+  assert.match(exportBridgeSrc, /S_IFREG/);
+  assert.match(exportBridgeSrc, /POSIX_SPAWN_SETPGROUP\s*\|\s*POSIX_SPAWN_CLOEXEC_DEFAULT/);
+  assert.match(exportBridgeSrc, /AXUIElementGetTypeID\(\)/);
+  assert.match(exportBridgeSrc, /AXUIElementSetMessagingTimeout\(elem,\s*axMessagingTimeoutSec\)/);
+  assert.doesNotMatch(exportBridgeSrc, /\bas!\b/);
+  assert.match(exportBridgeSrc, /kill\(-childPid,\s*SIGKILL\)/);
+  assert.match(exportBridgeSrc, /pread\(/);
+  assert.match(exportBridgeSrc, /"skippedDirectories"/);
+  for (const sysRoot of ['/System', '/Library', '/private', '/usr', '/bin', '/sbin', '/dev']) {
+    assert.ok(exportBridgeSrc.includes(`"${sysRoot}"`), `Expected forbidden system root ${sysRoot} in FileExportBridge.swift`);
+  }
+  assert.match(guestMainSrc, /case\s+"guest\.get_selected_files":/);
+  assert.match(guestMainSrc, /case\s+"guest\.read_file_chunk":/);
+
+  // 2. Host VsockBridge & VmRunner strict host-internal isolation (zero external UDS/MCP exposure)
+  assert.match(vsockSrc, /"guest\.get_selected_files"/);
+  assert.match(vsockSrc, /"guest\.read_file_chunk"/);
+  assert.match(vsockSrc, /hostInternalOnlyMethods:\s*Set<String>/);
+  assert.match(vsockSrc, /func callGuestHostInternal\(/);
+  assert.match(vsockSrc, /Disallowed external call to host-internal method/);
+  assert.match(runnerSrc, /VsockBridge\.hostInternalOnlyMethods\.contains\(guestMethod\)/);
+  assert.match(runnerSrc, /"action":\s*"membrane_file_dragout"/);
+  assert.match(runnerSrc, /"fileNames":\s*fileNames/);
+  assert.match(buildScriptSrc, /UniformTypeIdentifiers/);
+
+  // 3. Host GlassPanel NSFilePromiseProvider + background OperationQueue + Overlay visuals
+  assert.match(glassSrc, /NSFilePromiseProviderDelegate/);
+  assert.match(glassSrc, /NSDraggingSource/);
+  assert.match(glassSrc, /dragOutExitThresholdPt:\s*CGFloat\s*=\s*12\.0/);
+  assert.match(glassSrc, /dragOutQueryBudgetMs:\s*Int\s*=\s*180/);
+  assert.match(glassSrc, /dragOutChunkBytes:\s*Int\s*=\s*2\s*\*\s*1024\s*\*\s*1024/);
+  assert.match(glassSrc, /func operationQueue\(for filePromiseProvider:\s*NSFilePromiseProvider\)\s*->\s*OperationQueue/);
+  assert.match(glassSrc, /beginDraggingSession\(/);
+  assert.match(glassSrc, /draggingInfo\.draggingSource\s*==\s*nil/);
+  assert.match(glassSrc, /inFlightWrites:\s*Int\s*=\s*0/);
+  assert.match(glassSrc, /O_WRONLY\s*\|\s*O_CREAT\s*\|\s*O_EXCL\s*\|\s*O_NOFOLLOW\s*\|\s*O_CLOEXEC/);
+  assert.match(glassSrc, /existingType\s*!=\s*S_IFREG/);
+  assert.match(glassSrc, /onHudAction\(\.membraneFileDragOut\(cleaned\)\)/);
+  assert.match(overlaySrc, /func setDragOutHighlight\(/);
+  assert.match(overlaySrc, /func showDragOutConfirm\(/);
+  assert.match(overlaySrc, /⬡ 穿玻璃提取：/);
+  assert.match(overlaySrc, /📤 已穿玻璃提取/);
+
+  // 4. Real compiled `batonpass-guest-agent` binary tests via `--check-export-chunk`
+  const testDir = fs.mkdtempSync(path.join(pkgRoot, '.bp-dragout-test-'));
+  try {
+    const sampleFile = path.join(testDir, 'payload.bin');
+    const sampleBuf = Buffer.alloc(10_000);
+    for (let i = 0; i < sampleBuf.length; i += 1) {
+      sampleBuf[i] = (i * 31 + 7) & 0xff;
+    }
+    fs.writeFileSync(sampleFile, sampleBuf);
+
+    // 4a. Multi-chunk pread + base64 reassembly matches byte-for-byte
+    const c1 = spawnSync(
+      guestAgentBin,
+      ['--check-export-chunk', JSON.stringify({ path: sampleFile, offset: 0, length: 4096 })],
+      { encoding: 'utf8' },
+    );
+    assert.equal(c1.status, 0, `Chunk 1 failed: ${c1.stdout} ${c1.stderr}`);
+    const j1 = JSON.parse(c1.stdout.trim());
+    assert.equal(j1.ok, true);
+    assert.equal(j1.bytesRead, 4096);
+    assert.equal(j1.totalSize, 10_000);
+    assert.equal(j1.eof, false);
+
+    const c2 = spawnSync(
+      guestAgentBin,
+      ['--check-export-chunk', JSON.stringify({ path: sampleFile, offset: 4096, length: 8192 })],
+      { encoding: 'utf8' },
+    );
+    assert.equal(c2.status, 0, `Chunk 2 failed: ${c2.stdout} ${c2.stderr}`);
+    const j2 = JSON.parse(c2.stdout.trim());
+    assert.equal(j2.ok, true);
+    assert.equal(j2.bytesRead, 5904);
+    assert.equal(j2.totalSize, 10_000);
+    assert.equal(j2.eof, true);
+
+    const reconstructed = Buffer.concat([
+      Buffer.from(j1.dataBase64, 'base64'),
+      Buffer.from(j2.dataBase64, 'base64'),
+    ]);
+    assert.deepEqual(reconstructed, sampleBuf);
+
+    // 4b. Empty 0-byte regular file succeeds with eof=true
+    const emptyFile = path.join(testDir, 'empty.txt');
+    fs.writeFileSync(emptyFile, '');
+    const cEmpty = spawnSync(
+      guestAgentBin,
+      ['--check-export-chunk', JSON.stringify({ path: emptyFile, offset: 0, length: 1024 })],
+      { encoding: 'utf8' },
+    );
+    assert.equal(cEmpty.status, 0);
+    const jEmpty = JSON.parse(cEmpty.stdout.trim());
+    assert.equal(jEmpty.bytesRead, 0);
+    assert.equal(jEmpty.totalSize, 0);
+    assert.equal(jEmpty.eof, true);
+
+    // 4c. Symlink target MUST be rejected via O_NOFOLLOW
+    const symFile = path.join(testDir, 'link.bin');
+    fs.symlinkSync(sampleFile, symFile);
+    const symRes = spawnSync(
+      guestAgentBin,
+      ['--check-export-chunk', JSON.stringify({ path: symFile, offset: 0, length: 1024 })],
+      { encoding: 'utf8' },
+    );
+    assert.notEqual(symRes.status, 0);
+    assert.match(symRes.stdout, /SYMLINK_FORBIDDEN/);
+
+    // 4d. Directory target MUST be rejected via S_IFREG
+    const dirRes = spawnSync(
+      guestAgentBin,
+      ['--check-export-chunk', JSON.stringify({ path: testDir, offset: 0, length: 1024 })],
+      { encoding: 'utf8' },
+    );
+    assert.notEqual(dirRes.status, 0);
+    assert.match(dirRes.stdout, /NON_REGULAR_FILE/);
+
+    // 4e. FIFO (named pipe) MUST fail immediately without hanging (O_NONBLOCK + S_IFREG)
+    const fifoPath = path.join(testDir, 'pipe.fifo');
+    execFileSync('/usr/bin/mkfifo', [fifoPath]);
+    const fifoRes = spawnSync(
+      guestAgentBin,
+      ['--check-export-chunk', JSON.stringify({ path: fifoPath, offset: 0, length: 1024 })],
+      { encoding: 'utf8', timeout: 3000 },
+    );
+    assert.notEqual(fifoRes.status, 0);
+    assert.match(fifoRes.stdout, /NON_REGULAR_FILE/);
+
+    // 4f. System roots & intermediate symlink directory escape to /etc MUST be rejected (F_GETPATH)
+    const etcDirLink = path.join(testDir, 'sneaky-etc');
+    fs.symlinkSync('/etc', etcDirLink);
+    for (const forbidden of [
+      '/etc/hosts',
+      '/private/etc/hosts',
+      '/System/Library/CoreServices/SystemVersion.plist',
+      path.join(etcDirLink, 'hosts'),
+    ]) {
+      const fRes = spawnSync(
+        guestAgentBin,
+        ['--check-export-chunk', JSON.stringify({ path: forbidden, offset: 0, length: 1024 })],
+        { encoding: 'utf8' },
+      );
+      assert.notEqual(fRes.status, 0, `Expected forbidden path rejected: ${forbidden}`);
+      assert.match(fRes.stdout, /FORBIDDEN_SYSTEM_PATH/);
+    }
+
+    // 4g. Oversized chunk length (> 4 MiB), zero length, boolean length, and `..` traversal MUST be rejected
+    for (const badReq of [
+      { path: sampleFile, offset: 0, length: 4 * 1024 * 1024 + 1 },
+      { path: sampleFile, offset: 0, length: 0 },
+      { path: sampleFile, offset: 0, length: true },
+      { path: sampleFile, offset: -1, length: 1024 },
+      { path: `${testDir}/../test/macos-vm.test.mjs`, offset: 0, length: 1024 },
+    ]) {
+      const bRes = spawnSync(
+        guestAgentBin,
+        ['--check-export-chunk', JSON.stringify(badReq)],
+        { encoding: 'utf8' },
+      );
+      assert.notEqual(bRes.status, 0, `Expected invalid chunk request rejected: ${JSON.stringify(badReq)}`);
+    }
+  } finally {
+    fs.rmSync(testDir, { recursive: true, force: true });
+  }
+
+  // 5. Real compiled `batonpass-vmhost` binary tests via `check-dragout-name`
+  const nameCases = [
+    ['../../etc/passwd', 'passwd'],
+    ['..\\..\\evil.sh', 'evil.sh'],
+    ['.zshrc', 'zshrc'],
+    ['. .env', 'env'],
+    [' . .. .zshrc ', 'zshrc'],
+    ['. . . ', 'exported-file'],
+    ['..', 'exported-file'],
+    ['.', 'exported-file'],
+    ['foo:bar/baz:qux.txt', 'baz_qux.txt'],
+    ['evil\u202Efdp.exe', 'evilfdp.exe'],
+    ['季度报告 2026.pdf', '季度报告 2026.pdf'],
+  ];
+  for (const [rawName, expected] of nameCases) {
+    const res = spawnSync(vmhostBin, ['check-dragout-name', rawName], { encoding: 'utf8' });
+    assert.equal(res.status, 0, `check-dragout-name failed for ${JSON.stringify(rawName)}: ${res.stdout} ${res.stderr}`);
+    const json = JSON.parse(res.stdout.trim());
+    assert.equal(json.ok, true);
+    assert.equal(json.sanitized, expected, `Unexpected sanitized name for ${JSON.stringify(rawName)}`);
+    assert.ok(!json.sanitized.includes('/') && !json.sanitized.includes('\\') && !json.sanitized.includes(':'));
+  }
+
+  // Long filename > 160 bytes truncates cleanly (aligned with Electron <=160 char contract) while preserving extension
+  const longName = `${'文档'.repeat(90)}.xlsx`;
+  const longRes = spawnSync(vmhostBin, ['check-dragout-name', longName], { encoding: 'utf8' });
+  assert.equal(longRes.status, 0);
+  const longJson = JSON.parse(longRes.stdout.trim());
+  assert.ok(longJson.utf8Bytes <= 160, `Expected <= 160 UTF-8 bytes, got ${longJson.utf8Bytes}`);
+  assert.ok(longJson.sanitized.length <= 160, `Expected <= 160 chars, got ${longJson.sanitized.length}`);
+  assert.ok(longJson.sanitized.endsWith('.xlsx'), `Expected .xlsx extension preserved, got ${longJson.sanitized}`);
+  const longAscii = `${'a'.repeat(210)}.pdf`;
+  const longAsciiRes = spawnSync(vmhostBin, ['check-dragout-name', longAscii], { encoding: 'utf8' });
+  assert.equal(longAsciiRes.status, 0);
+  const longAsciiJson = JSON.parse(longAsciiRes.stdout.trim());
+  assert.ok(longAsciiJson.utf8Bytes <= 160 && longAsciiJson.sanitized.length <= 160);
+  assert.ok(longAsciiJson.sanitized.endsWith('.pdf'));
+});

@@ -65,6 +65,10 @@ func dispatchGuestRpc(method: String, params: [String: Any]) -> Result<[String: 
     return ShellRunner.handleExec(params: params)
   case "guest.set_clipboard":
     return ClipboardBridge.handleSetClipboard(params: params)
+  case "guest.get_selected_files":
+    return FileExportBridge.handleGetSelectedFiles(params: params)
+  case "guest.read_file_chunk":
+    return FileExportBridge.handleReadFileChunk(params: params)
   default:
     return .failure(.invalidArguments("Unknown guest RPC method: \(method)"))
   }
@@ -88,6 +92,37 @@ if cliArgs.contains("--check-permissions") {
     exit(0)
   }
   exit(1)
+}
+
+if let idx = cliArgs.firstIndex(of: "--check-export-chunk"), idx + 1 < cliArgs.count {
+  let rawJson = cliArgs[idx + 1]
+  guard rawJson.utf8.count <= 16_384,
+        let data = rawJson.data(using: .utf8),
+        let params = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+  else {
+    print("{\"ok\":false,\"error\":\"Invalid JSON for --check-export-chunk\"}")
+    exit(1)
+  }
+  switch FileExportBridge.handleReadFileChunk(params: params) {
+  case .success(let res):
+    var out = res
+    out["ok"] = true
+    if let outData = try? JSONSerialization.data(withJSONObject: out, options: [.sortedKeys]),
+       let line = String(data: outData, encoding: .utf8)
+    {
+      print(line)
+      exit(0)
+    }
+    exit(1)
+  case .failure(let err):
+    let errObj: [String: Any] = ["ok": false, "error": err.localizedDescription]
+    if let outData = try? JSONSerialization.data(withJSONObject: errObj, options: [.sortedKeys]),
+       let line = String(data: outData, encoding: .utf8)
+    {
+      print(line)
+    }
+    exit(1)
+  }
 }
 
 var vsockPort = VsockClient.defaultPort

@@ -33,6 +33,15 @@ final class VsockBridge: NSObject, VZVirtioSocketListenerDelegate {
     "guest.exec",
     "guest.set_clipboard",
     "guest.ping",
+    "guest.get_selected_files",
+    "guest.read_file_chunk",
+  ]
+
+  /// Strictly restricted to host-internal human drag-out gestures inside `batonpass-vmhost`.
+  /// NEVER callable through external UDS `vm.guest_rpc`, Electron IPC, or MCP tools.
+  static let hostInternalOnlyMethods: Set<String> = [
+    "guest.get_selected_files",
+    "guest.read_file_chunk",
   ]
 
   /// Holds strong ownership of `VZVirtioSocketConnection` and guarantees `close()` is called
@@ -171,11 +180,29 @@ final class VsockBridge: NSObject, VZVirtioSocketListenerDelegate {
 
   // MARK: - Framed RPC Call
 
+  /// External UDS RPC entry point (`vm.guest_rpc`). Strictly blocks `hostInternalOnlyMethods`.
   func callGuest(method: String, params: [String: Any], timeoutMs: Int) -> RpcResponse {
+    if Self.hostInternalOnlyMethods.contains(method) {
+      return .failure(code: -32601, message: "Disallowed external call to host-internal method: \(method)")
+    }
     guard Self.allowedMethods.contains(method) else {
       return .failure(code: -32601, message: "Disallowed guest RPC method: \(method)")
     }
     let clampedTimeout = max(1_000, min(90_000, timeoutMs))
+    return performGuestCall(method: method, params: params, clampedTimeout: clampedTimeout)
+  }
+
+  /// Host-internal human-gesture-only RPC entry point (never exposed over UDS/MCP, never touches `vmQueue`).
+  /// Supports tight budgets down to 50ms (e.g., 180ms Finder drag-out probe) and up to 30s for 2 MiB chunks.
+  func callGuestHostInternal(method: String, params: [String: Any], timeoutMs: Int) -> RpcResponse {
+    guard Self.hostInternalOnlyMethods.contains(method), Self.allowedMethods.contains(method) else {
+      return .failure(code: -32601, message: "Method is not registered as host-internal: \(method)")
+    }
+    let clampedTimeout = max(50, min(30_000, timeoutMs))
+    return performGuestCall(method: method, params: params, clampedTimeout: clampedTimeout)
+  }
+
+  private func performGuestCall(method: String, params: [String: Any], clampedTimeout: Int) -> RpcResponse {
 
     var targetHandle: ConnectionHandle?
     var reqId = 0

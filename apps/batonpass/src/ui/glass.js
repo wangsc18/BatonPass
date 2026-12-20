@@ -12,21 +12,10 @@
   const macosStatusPill = document.getElementById('macos-status-pill');
   const btnMacosGuestAgent = document.getElementById('btn-macos-guest-agent');
   const macosCoEditPill = document.getElementById('macos-coedit-pill');
+  const macosFencePill = document.getElementById('macos-fence-pill');
   const macosSpecLabel = document.getElementById('macos-spec-label');
   const btnMacosSpatialSteer = document.getElementById('btn-macos-spatial-steer');
-  const btnMacosSpatialAllow = document.getElementById('btn-macos-spatial-allow');
-  const btnMacosSpatialDeny = document.getElementById('btn-macos-spatial-deny');
-  const btnMacosSpatialClear = document.getElementById('btn-macos-spatial-clear');
-  const btnMacosMembraneDrop = document.getElementById('btn-macos-membrane-drop');
-  const btnMacosClipboard = document.getElementById('btn-macos-clipboard');
-  const btnMacosFolders = document.getElementById('btn-macos-folders');
-  const btnMacosHandoff = document.getElementById('btn-macos-handoff');
-  const btnMacosPause = document.getElementById('btn-macos-pause');
-  const btnMacosResume = document.getElementById('btn-macos-resume');
-  const btnMacosSuspend = document.getElementById('btn-macos-suspend');
-  const btnMacosDetach = document.getElementById('btn-macos-detach');
-  const btnMacosRedock = document.getElementById('btn-macos-redock');
-  const btnMacosSettings = document.getElementById('btn-macos-settings');
+  const btnMacosMore = document.getElementById('btn-macos-more');
   const btnVmTakeover = document.getElementById('btn-vm-takeover');
   const btnVmHandoff = document.getElementById('btn-vm-handoff');
   const macosStage = document.getElementById('macos-stage');
@@ -189,7 +178,6 @@
     const changed = typeof vm.folderChangedCount === 'number' && vm.folderChangedCount > 0
       ? Math.floor(vm.folderChangedCount)
       : 0;
-    const folderCount = typeof vm.activeFolderCount === 'number' ? Math.max(0, Math.floor(vm.activeFolderCount)) : 0;
 
     // Unify glass glowing frame border with Web tab semantics: cyan (Agent) / warm amber (Human) / violet (Reconciling) / orange (Paused/Hold) (#164/#181)
     document.body.dataset.state = isHuman ? 'Human' : (isReconciling ? 'Reconciling' : (vst === 'paused' ? 'Paused' : 'Agent'));
@@ -211,11 +199,13 @@
       }
     }
     if (btnMacosGuestAgent) {
-      btnMacosGuestAgent.classList.toggle('hidden', !isRunningOrPaused);
+      // On-demand micro-chip (#249): hide when healthy & MCP ready; show only when disconnected or missing TCC permissions
+      const showGuestAlert = isRunningOrPaused && !(guestConnected && guestPermsReady);
+      btnMacosGuestAgent.classList.toggle('hidden', !showGuestAlert);
       if (guestConnected && guestPermsReady) {
         btnMacosGuestAgent.dataset.guestState = 'ready';
         btnMacosGuestAgent.textContent = '🟢 MCP 就绪';
-        btnMacosGuestAgent.title = 'Guest Agent 已通过 AF_VSOCK 52910 连接，辅助功能与录屏权限均已就绪（点击查看详情）';
+        btnMacosGuestAgent.title = 'Guest Agent 已通过 AF_VSOCK 52910 连接，辅助功能与录屏权限均已就绪';
       } else if (guestConnected) {
         const missing = [];
         if (!guestPerms.accessibility) missing.push('辅助功能');
@@ -256,23 +246,6 @@
             ? `🎯 指引 (${directiveCount})`
             : '🎯 指引';
     }
-    if (btnMacosSpatialAllow) {
-      btnMacosSpatialAllow.classList.toggle('hidden', !showSpatialTools);
-      const active = spatialTool === 'allowFence';
-      btnMacosSpatialAllow.classList.toggle('active-allow', active);
-      btnMacosSpatialAllow.setAttribute('aria-pressed', active ? 'true' : 'false');
-    }
-    if (btnMacosSpatialDeny) {
-      btnMacosSpatialDeny.classList.toggle('hidden', !showSpatialTools);
-      const active = spatialTool === 'denyFence';
-      btnMacosSpatialDeny.classList.toggle('active-deny', active);
-      btnMacosSpatialDeny.setAttribute('aria-pressed', active ? 'true' : 'false');
-    }
-    if (btnMacosSpatialClear) {
-      btnMacosSpatialClear.classList.toggle('hidden', !(showSpatialTools && totalSpatialCount > 0));
-      btnMacosSpatialClear.textContent =
-        totalSpatialCount > 0 ? `✕ 清围栏 (${totalSpatialCount})` : '✕ 清围栏';
-    }
     const membraneDropCount =
       typeof vm.membraneDropCount === 'number' && vm.membraneDropCount > 0
         ? Math.floor(vm.membraneDropCount)
@@ -284,27 +257,31 @@
     const coEditBadge = typeof vm.coEditBadge === 'string' && vm.coEditBadge.trim()
       ? vm.coEditBadge.trim()
       : null;
-    if (btnMacosMembraneDrop) {
-      btnMacosMembraneDrop.classList.toggle('hidden', !showSpatialTools);
-      btnMacosMembraneDrop.classList.toggle('has-drops', membraneDropCount > 0);
-      btnMacosMembraneDrop.textContent =
-        membraneDropCount > 0 ? `📥 投喂 (${membraneDropCount})` : '📥 投喂';
-    }
     if (macosCoEditPill) {
       const showCoEdit = showSpatialTools && (coEditLockCount > 0 || Boolean(coEditBadge));
       macosCoEditPill.classList.toggle('hidden', !showCoEdit);
       if (showCoEdit) {
-        const label = coEditBadge || `✏️ 协编避让 (${coEditLockCount})`;
+        const label = coEditBadge || `✏️ 协编 (${coEditLockCount})`;
         macosCoEditPill.textContent = label;
         macosCoEditPill.title = `${label} — 宿主机正在编辑共享文件，Agent 写入该文件时将自动避让`;
       }
     }
-    if (btnMacosClipboard) {
-      btnMacosClipboard.classList.toggle('hidden', !isRunningOrPaused);
-      btnMacosClipboard.disabled = !guestConnected;
-      btnMacosClipboard.title = guestConnected
-        ? '仅限人类：一键把宿主机剪贴板文本发送到虚拟 macOS 粘贴板（0 MCP 暴露）'
-        : '请先在虚拟 macOS 中安装并连接 Guest Agent';
+    if (macosFencePill) {
+      const showFencePill = showSpatialTools && totalSpatialCount > 0;
+      macosFencePill.classList.toggle('hidden', !showFencePill);
+      if (showFencePill) {
+        macosFencePill.textContent = `🚧 ${totalSpatialCount}`;
+        macosFencePill.title = `当前活跃电子围栏 ${fenceCount} 个、空间指引 ${directiveCount} 条（点击右侧 ⋯ 绘制或清除）`;
+      }
+    }
+    if (btnMacosMore) {
+      const hasAlertBadge =
+        changed > 0 ||
+        membraneDropCount > 0 ||
+        spatialTool === 'allowFence' ||
+        spatialTool === 'denyFence';
+      btnMacosMore.classList.toggle('has-badge', hasAlertBadge);
+      btnMacosMore.textContent = changed > 0 ? `⋯ · ${changed}` : '⋯';
     }
     if (btnVmTakeover) {
       btnVmTakeover.disabled = !isRunningOrPaused || isHuman;
@@ -322,19 +299,6 @@
       if (ramStr) parts.push(ramStr);
       macosSpecLabel.textContent = parts.length > 0 ? parts.join(' · ') : '隔离 macOS';
     }
-    if (btnMacosFolders) {
-      btnMacosFolders.textContent = changed > 0 ? `📁 文件夹 (${folderCount}) · ${changed} 改动` : `📁 文件夹 (${folderCount})`;
-      btnMacosFolders.classList.toggle('accent-amber', changed > 0);
-    }
-    if (btnMacosHandoff) {
-      btnMacosHandoff.classList.toggle('hidden', changed === 0);
-      btnMacosHandoff.textContent = `🤝 交接摘要 (${changed})`;
-    }
-    btnMacosPause?.classList.toggle('hidden', vst !== 'running');
-    btnMacosResume?.classList.toggle('hidden', vst !== 'paused');
-    btnMacosSuspend?.classList.toggle('hidden', !isRunningOrPaused);
-    btnMacosDetach?.classList.toggle('hidden', !(isRunningOrPaused && vm.docked));
-    btnMacosRedock?.classList.toggle('hidden', !(isRunningOrPaused && !vm.docked));
 
     // When running/paused AND docked, clear the stage so the docked native VZVirtualMachineView sits seamlessly on top
     if (isDockedLive) {
@@ -639,20 +603,14 @@
     }
   });
   btnMacosSpatialSteer?.addEventListener('click', () => window.__batonpassGlass?.vmAction('spatial_tool_steer'));
-  btnMacosSpatialAllow?.addEventListener('click', () => window.__batonpassGlass?.vmAction('spatial_tool_allow'));
-  btnMacosSpatialDeny?.addEventListener('click', () => window.__batonpassGlass?.vmAction('spatial_tool_deny'));
-  btnMacosSpatialClear?.addEventListener('click', () => window.__batonpassGlass?.vmAction('spatial_clear'));
-  btnMacosMembraneDrop?.addEventListener('click', () => window.__batonpassGlass?.vmAction('membrane_drop_picker'));
+  btnMacosMore?.addEventListener('click', () => {
+    const rect = btnMacosMore.getBoundingClientRect();
+    window.__batonpassGlass?.openVmMoreMenu({
+      x: Math.round(rect.left),
+      y: Math.round(rect.bottom + 4),
+    });
+  });
   btnMacosGuestAgent?.addEventListener('click', () => window.__batonpassGlass?.vmAction('show_guest_agent_guide'));
-  btnMacosClipboard?.addEventListener('click', () => window.__batonpassGlass?.vmAction('send_clipboard'));
-  btnMacosFolders?.addEventListener('click', () => window.__batonpassGlass?.vmAction('open_studio'));
-  btnMacosHandoff?.addEventListener('click', () => window.__batonpassGlass?.vmAction('open_handoff'));
-  btnMacosPause?.addEventListener('click', () => window.__batonpassGlass?.vmAction('pause_vm'));
-  btnMacosResume?.addEventListener('click', () => window.__batonpassGlass?.vmAction('resume_vm'));
-  btnMacosSuspend?.addEventListener('click', () => window.__batonpassGlass?.vmAction('suspend_vm'));
-  btnMacosDetach?.addEventListener('click', () => window.__batonpassGlass?.vmAction('detach_vm'));
-  btnMacosRedock?.addEventListener('click', () => window.__batonpassGlass?.vmAction('redock_vm'));
-  btnMacosSettings?.addEventListener('click', () => window.__batonpassGlass?.vmAction('open_studio'));
   btnVmTakeover?.addEventListener('click', () => window.__batonpassGlass?.vmAction('takeover'));
   btnVmHandoff?.addEventListener('click', () => window.__batonpassGlass?.vmAction('handoff'));
   btnStagePrimary?.addEventListener('click', () => {

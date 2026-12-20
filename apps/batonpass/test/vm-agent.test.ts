@@ -799,7 +799,7 @@ test('Guest Agent NDJSON parser, tools-dir resolver, Commit Card host, UI badges
   const commitJs = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'commit-card.js'), 'utf8');
 
   assert.match(glassHtml, /id="btn-macos-guest-agent"/);
-  assert.match(glassHtml, /id="btn-macos-clipboard"/);
+  assert.match(glassHtml, /id="btn-macos-more"/);
   assert.match(glassJs, /🟢 MCP 就绪/);
   assert.match(glassJs, /⚪ 安装 Guest Agent/);
   assert.match(glassJs, /vm\.agentActionText/);
@@ -2298,16 +2298,14 @@ test('Wave 2 Sketch-to-Steer directives probe region safely, blind Human state, 
   const vmMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'vm-manager.ts'), 'utf8');
 
   assert.match(glassHtml, /id="btn-macos-spatial-steer"/);
-  assert.match(glassHtml, /id="btn-macos-spatial-allow"/);
-  assert.match(glassHtml, /id="btn-macos-spatial-deny"/);
-  assert.match(glassHtml, /id="btn-macos-spatial-clear"/);
+  assert.match(glassHtml, /id="btn-macos-more"/);
+  assert.match(glassHtml, /id="macos-fence-pill"/);
   assert.match(glassJs, /spatial_tool_steer/);
-  assert.match(glassJs, /spatial_tool_allow/);
-  assert.match(glassJs, /spatial_tool_deny/);
-  assert.match(glassJs, /spatial_clear/);
+  assert.match(glassJs, /openVmMoreMenu/);
   assert.ok(!/innerHTML/i.test(glassJs));
   assert.match(glassPreload, /'spatial_tool_steer'/);
   assert.match(glassPreload, /'spatial_clear'/);
+  assert.match(glassPreload, /openVmMoreMenu/);
   assert.match(vmMgrSrc, /'vm\.set_spatial_state'/);
   assert.match(vmMgrSrc, /'vm\.set_spatial_tool'/);
   assert.match(vmMgrSrc, /ev\.action === 'spatial_directive'/);
@@ -2608,6 +2606,9 @@ test('Wave 3 Permeable File Membrane enforces COEDIT_CONFLICT pre-VSOCK + post-H
     'vm.drop_files',
     'vm.clear_coedit_locks',
     'membrane.ingest',
+    'guest.get_selected_files',
+    'guest.read_file_chunk',
+    'vm.open_more_menu',
   ]) {
     await assert.rejects(
       () => client.call(forbidden, {}),
@@ -2615,7 +2616,7 @@ test('Wave 3 Permeable File Membrane enforces COEDIT_CONFLICT pre-VSOCK + post-H
     );
   }
 
-  // 7. Structural Glass UI & host wiring checks (zero innerHTML, membrane button + co-edit pill)
+  // 7. Structural Glass UI & host wiring checks (slimmed 4-button toolbar + native ⋯ menu + boot --folders-json + dragout, zero innerHTML)
   const glassHtml = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.html'), 'utf8');
   const glassJs = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.js'), 'utf8');
   const glassPreload = fs.readFileSync(
@@ -2624,17 +2625,25 @@ test('Wave 3 Permeable File Membrane enforces COEDIT_CONFLICT pre-VSOCK + post-H
   );
   const vmMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'vm-manager.ts'), 'utf8');
 
-  assert.match(glassHtml, /id="btn-macos-membrane-drop"/);
+  assert.match(glassHtml, /id="btn-macos-more"/);
   assert.match(glassHtml, /id="macos-coedit-pill"/);
-  assert.match(glassJs, /membrane_drop_picker/);
+  assert.match(glassHtml, /id="macos-fence-pill"/);
+  assert.match(glassJs, /openVmMoreMenu/);
   assert.match(glassJs, /coEditBadge/);
   assert.ok(!/innerHTML/i.test(glassJs));
   assert.match(glassPreload, /'membrane_drop_picker'/);
+  assert.match(glassPreload, /open_vm_more_menu/);
   assert.match(vmMgrSrc, /ingestHostPathsIntoMembraneInbox/);
+  assert.match(vmMgrSrc, /resolveMembraneInboxDir/);
+  assert.match(vmMgrSrc, /ensureMembraneInboxDir/);
+  assert.match(vmMgrSrc, /'--folders-json'/);
   assert.match(vmMgrSrc, /CoEditMembraneTracker/);
   assert.match(vmMgrSrc, /onRawFsEvent/);
   assert.match(vmMgrSrc, /'vm\.set_membrane_hud'/);
   assert.match(vmMgrSrc, /ev\.action === 'membrane_file_drop'/);
+  assert.match(vmMgrSrc, /ev\.action === 'membrane_file_dragout'/);
+  assert.match(vmMgrSrc, /Menu\.buildFromTemplate/);
+  assert.match(vmMgrSrc, /popupVmMoreMenu/);
   assert.match(vmMgrSrc, /openMembraneDropPicker/);
   assert.match(vmMgrSrc, /setAgentExecActive/);
   assert.match(vmMgrSrc, /MEMBRANE_INBOX_MOUNT_NAME/);

@@ -4,11 +4,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  ensureMembraneInboxDir,
   ingestHostPathsIntoMembraneInbox,
   MEMBRANE_INBOX_GUEST_ROOT,
   MEMBRANE_INBOX_MOUNT_NAME,
+  resolveMembraneInboxDir,
   sanitizeMembraneFileName,
 } from '../src/file-membrane.js';
+import { validateHostFolderForGrant } from '../src/folder-sandbox.js';
 
 function withTempSandbox(fn: (ctx: { root: string; homeDir: string; inboxDir: string }) => Promise<void> | void) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-membrane-test-'));
@@ -226,5 +229,56 @@ test('ingestHostPathsIntoMembraneInbox: refuses symlink inboxDir and self-inbox 
     assert.equal(entryLimitRes.drops.length, 0, 'Oversized cloned dir must fail-closed instead of leaving unscrubbed files');
     assert.equal(entryLimitRes.rejected[0]!.code, 'SIZE_LIMIT_EXCEEDED');
     assert.equal(fs.existsSync(path.join(inboxDir, 'big-tree')), false, 'Rejected cloned dir must be cleaned up');
+  });
+});
+
+test('resolveMembraneInboxDir passes folder-sandbox redlines and sandbox copies normalize read-only host files to 0o600/0o700 without touching originals', async () => {
+  await withTempSandbox(async ({ homeDir }) => {
+    // 1. Default inbox path lives under ~/Library/Caches/BatonPass/membrane-inbox/<vmId>,
+    //    passing folder-sandbox / HostFolderPolicy without poking a hole in ~/Library/Application Support/BatonPass!
+    const cacheInbox = resolveMembraneInboxDir('default', homeDir);
+    const verified = ensureMembraneInboxDir(cacheInbox);
+    assert.equal(fs.lstatSync(verified).mode & 0o777, 0o700);
+    const grantCheck = validateHostFolderForGrant(verified, { homeDir });
+    assert.equal(grantCheck.ok, true, `Expected membrane inbox to pass HostFolderPolicy/folder-sandbox: ${JSON.stringify(grantCheck)}`);
+
+    // 2. Read-only 0o444 host file & 0o555 host folder become owner-writable 0o600/0o700 inside sandbox copy,
+    //    while host originals keep their exact read-only permissions untouched!
+    const workDir = path.join(homeDir, 'Documents');
+    const roDir = path.join(workDir, 'ro-folder');
+    fs.mkdirSync(roDir, { recursive: true });
+    const roFile = path.join(workDir, 'invoice.txt');
+    const roNested = path.join(roDir, 'sheet.csv');
+    fs.writeFileSync(roFile, 'invoice-100', 'utf8');
+    fs.writeFileSync(roNested, 'a,b\n1,2\n', 'utf8');
+    fs.chmodSync(roFile, 0o444);
+    fs.chmodSync(roNested, 0o444);
+    fs.chmodSync(roDir, 0o555);
+
+    try {
+      const res = await ingestHostPathsIntoMembraneInbox([roFile, roDir], {
+        inboxDir: verified,
+        homeDir,
+        cloneBinaryPath: path.join(homeDir, 'nonexistent-clone-bin'),
+      });
+      assert.equal(res.rejected.length, 0);
+      assert.equal(res.drops.length, 2);
+
+      const copyFileMode = fs.lstatSync(path.join(verified, 'invoice.txt')).mode & 0o777;
+      const copyDirMode = fs.lstatSync(path.join(verified, 'ro-folder')).mode & 0o777;
+      const copyNestedMode = fs.lstatSync(path.join(verified, 'ro-folder', 'sheet.csv')).mode & 0o777;
+      assert.equal(copyFileMode, 0o600, 'Sandbox file copy must be owner-writable 0o600 with zero 0o077 exposure');
+      assert.equal(copyDirMode, 0o700, 'Sandbox dir copy must be owner-rwx 0o700 with zero 0o077 exposure');
+      assert.equal(copyNestedMode, 0o600, 'Nested sandbox file copy must be owner-writable 0o600');
+
+      // Host originals stay 100% untouched read-only!
+      assert.equal(fs.lstatSync(roFile).mode & 0o777, 0o444);
+      assert.equal(fs.lstatSync(roDir).mode & 0o777, 0o555);
+    } finally {
+      // Restore write perms on temp fixture so rmSync cleanup succeeds cleanly
+      try { fs.chmodSync(roDir, 0o700); } catch {}
+      try { fs.chmodSync(roNested, 0o600); } catch {}
+      try { fs.chmodSync(roFile, 0o600); } catch {}
+    }
   });
 });

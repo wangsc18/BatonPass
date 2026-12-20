@@ -296,6 +296,8 @@ export function buildMacosVmBinaries({ sign = true, force = false, outDir = defa
         'QuartzCore',
         '-framework',
         'Foundation',
+        '-framework',
+        'UniformTypeIdentifiers',
         '-o',
         vmhostOut,
         ...swiftFiles,

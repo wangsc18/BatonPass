@@ -511,6 +511,7 @@ func printUsage() {
     batonpass-vmhost check-overlay <json>
     batonpass-vmhost check-spatial <json>
     batonpass-vmhost check-membrane <json>
+    batonpass-vmhost check-dragout-name <rawName>
   """
   fputs(text + "\n", stderr)
 }
@@ -644,6 +645,19 @@ do {
       JsonEmitter.shared.emit(["ok": false, "error": errMsg])
       exit(1)
     }
+
+  case "check-dragout-name":
+    guard let rawName = parsed.positional.first else {
+      JsonEmitter.shared.emit(["ok": false, "error": "check-dragout-name requires a <rawName> argument"])
+      exit(1)
+    }
+    let sanitized = GlassPanelController.sanitizeExportFileName(rawName)
+    JsonEmitter.shared.emit([
+      "ok": true,
+      "sanitized": sanitized,
+      "utf8Bytes": sanitized.utf8.count,
+    ])
+    exit(0)
 
   case "install":
     guard let vmDir = parsed.options["--vm-dir"], !vmDir.isEmpty else {

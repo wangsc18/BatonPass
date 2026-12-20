@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
+  ActiveVmFolderShare,
   VmAutoPlan,
   VmHostProfile,
   VmLifecycleState,
@@ -122,6 +123,11 @@ export type VmHostNdjsonEvent =
       event: 'ui_action';
       action: 'membrane_file_drop';
       paths: string[];
+    }
+  | {
+      event: 'ui_action';
+      action: 'membrane_file_dragout';
+      fileNames: string[];
     }
   | {
       event: 'error';
@@ -455,6 +461,27 @@ export function parseVmHostNdjsonLine(rawLine: string): VmHostNdjsonEvent | null
         event: 'ui_action',
         action: 'membrane_file_drop',
         paths: validPaths,
+      };
+    }
+    if (obj.action === 'membrane_file_dragout') {
+      if (!Array.isArray(obj.fileNames) || obj.fileNames.length === 0 || obj.fileNames.length > 8) {
+        return null;
+      }
+      const cleanNames: string[] = [];
+      for (const item of obj.fileNames) {
+        if (typeof item !== 'string' || item.includes('\0') || item.includes('/') || item.includes('\\')) {
+          return null;
+        }
+        const cleaned = item.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim();
+        if (!cleaned || cleaned === '.' || cleaned === '..' || cleaned.length > 160) {
+          return null;
+        }
+        cleanNames.push(cleaned);
+      }
+      return {
+        event: 'ui_action',
+        action: 'membrane_file_dragout',
+        fileNames: cleanNames,
       };
     }
     return null;
@@ -1535,4 +1562,203 @@ export function computeVmTakeoverUiState(
     canTakeover: false,
     canHandoff: false,
   };
+}
+
+/**
+ * Merges active user-authorized folder shares with the private `BatonPass Inbox` (`readOnly: false`)
+ * for boot-time `--folders-json` and live `vm.set_folders` syncs, avoiding duplicate mount names (#249).
+ */
+export function buildInitialVmFolders(
+  activeShares: readonly ActiveVmFolderShare[],
+  inboxDir?: string | null,
+  inboxMountName = 'BatonPass Inbox',
+): ActiveVmFolderShare[] {
+  const out: ActiveVmFolderShare[] = activeShares.map((s) => ({
+    mountName: s.mountName,
+    hostPath: s.hostPath,
+    readOnly: Boolean(s.readOnly),
+  }));
+  const trimmedInbox = typeof inboxDir === 'string' ? inboxDir.trim() : '';
+  if (
+    trimmedInbox &&
+    !out.some((s) => s.mountName.toLowerCase() === inboxMountName.toLowerCase())
+  ) {
+    out.push({
+      mountName: inboxMountName,
+      hostPath: trimmedInbox,
+      readOnly: false,
+    });
+  }
+  return out;
+}
+
+export type VmMoreMenuActionId =
+  | 'spatial_tool_allow'
+  | 'spatial_tool_deny'
+  | 'spatial_clear'
+  | 'membrane_drop_picker'
+  | 'send_clipboard'
+  | 'open_studio'
+  | 'open_handoff'
+  | 'pause_vm'
+  | 'resume_vm'
+  | 'suspend_vm'
+  | 'detach_vm'
+  | 'redock_vm'
+  | 'show_guest_agent_guide';
+
+export type VmMoreMenuItemSpec =
+  | { type: 'separator' }
+  | {
+      type: 'header';
+      label: string;
+    }
+  | {
+      type: 'normal' | 'checkbox';
+      label: string;
+      action: VmMoreMenuActionId;
+      enabled: boolean;
+      checked?: boolean;
+    };
+
+export interface VmMoreMenuBuildContext {
+  state: VmLifecycleState;
+  docked: boolean;
+  guestConnected: boolean;
+  guestPermsReady: boolean;
+  spatialTool: VmSpatialToolKind;
+  spatialFenceCount: number;
+  spatialDirectiveCount: number;
+  membraneDropCount: number;
+  activeFolderCount: number;
+  folderChangedCount: number;
+}
+
+/**
+ * Pure declarative menu builder for the native macOS `⋯` Glass toolbar popup menu (#249).
+ * Renders at `NSPopUpMenuWindowLevel` (101) strictly above the docked native VM `GlassPanel` (level 4).
+ */
+export function buildVmMoreMenuItems(ctx: VmMoreMenuBuildContext): VmMoreMenuItemSpec[] {
+  const isRunning = ctx.state === 'running';
+  const isPaused = ctx.state === 'paused';
+  const isRunningOrPaused = isRunning || isPaused;
+  const totalSpatial = Math.max(0, ctx.spatialFenceCount) + Math.max(0, ctx.spatialDirectiveCount);
+  const folderCount = Math.max(0, Math.floor(ctx.activeFolderCount));
+  const changedCount = Math.max(0, Math.floor(ctx.folderChangedCount));
+  const dropCount = Math.max(0, Math.floor(ctx.membraneDropCount));
+
+  const guestGuideLabel = !ctx.guestConnected
+    ? '⚪ 安装 Guest Agent 指引…'
+    : ctx.guestPermsReady
+      ? '🟢 Guest Agent 状态与权限…'
+      : '🟡 补齐 Guest Agent 权限指引…';
+
+  const items: VmMoreMenuItemSpec[] = [
+    // Group 1: Visual Geofence & Spatial Steering
+    { type: 'header', label: '空间电子围栏' },
+    {
+      type: 'checkbox',
+      label: '🚧 绘制绿区（允许工作区）',
+      action: 'spatial_tool_allow',
+      enabled: isRunning,
+      checked: ctx.spatialTool === 'allowFence',
+    },
+    {
+      type: 'checkbox',
+      label: '⛔ 绘制红区（物理禁触区）',
+      action: 'spatial_tool_deny',
+      enabled: isRunning,
+      checked: ctx.spatialTool === 'denyFence',
+    },
+    {
+      type: 'normal',
+      label: totalSpatial > 0 ? `✕ 清除全部围栏与指引 (${totalSpatial})` : '✕ 清除全部围栏与指引',
+      action: 'spatial_clear',
+      enabled: isRunning && totalSpatial > 0,
+    },
+    { type: 'separator' },
+
+    // Group 2: Permeable File Membrane, Clipboard & Shared Folders
+    { type: 'header', label: '文件与剪贴板' },
+    {
+      type: 'normal',
+      label: dropCount > 0 ? `📥 投喂文件到沙盒…（${dropCount} 待确认）` : '📥 投喂文件到沙盒…',
+      action: 'membrane_drop_picker',
+      enabled: isRunningOrPaused,
+    },
+    {
+      type: 'normal',
+      label: '📋 发送宿主机剪贴板到虚拟机',
+      action: 'send_clipboard',
+      enabled: isRunningOrPaused && ctx.guestConnected,
+    },
+    {
+      type: 'normal',
+      label:
+        changedCount > 0
+          ? `📁 管理共享文件夹 (${folderCount}) · ${changedCount} 改动…`
+          : `📁 管理共享文件夹 (${folderCount})…`,
+      action: 'open_studio',
+      enabled: true,
+    },
+    {
+      type: 'normal',
+      label: changedCount > 0 ? `🤝 交接摘要 (${changedCount})…` : '🤝 文件夹交接摘要…',
+      action: 'open_handoff',
+      enabled: changedCount > 0,
+    },
+    { type: 'separator' },
+
+    // Group 3: VM Lifecycle & Window Controls
+    { type: 'header', label: '虚拟机控制' },
+    isPaused
+      ? {
+          type: 'normal',
+          label: '▶ 恢复运行虚拟 macOS',
+          action: 'resume_vm',
+          enabled: true,
+        }
+      : {
+          type: 'normal',
+          label: '⏸ 冻结虚拟 macOS',
+          action: 'pause_vm',
+          enabled: isRunning,
+        },
+    {
+      type: 'normal',
+      label: '💤 挂起保存内存',
+      action: 'suspend_vm',
+      enabled: isRunningOrPaused,
+    },
+    ctx.docked
+      ? {
+          type: 'normal',
+          label: '↗ 独立弹出窗口',
+          action: 'detach_vm',
+          enabled: isRunningOrPaused,
+        }
+      : {
+          type: 'normal',
+          label: '↙ 贴回主玻璃窗',
+          action: 'redock_vm',
+          enabled: isRunningOrPaused,
+        },
+    ...(isRunningOrPaused
+      ? [
+          {
+            type: 'normal' as const,
+            label: guestGuideLabel,
+            action: 'show_guest_agent_guide' as const,
+            enabled: true,
+          },
+        ]
+      : []),
+    {
+      type: 'normal',
+      label: '⚙️ 隔离 macOS 设置与快照…',
+      action: 'open_studio',
+      enabled: true,
+    },
+  ];
+  return items;
 }

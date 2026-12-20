@@ -190,6 +190,30 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
       }
     )
     self.panel = panelCtrl
+    panelCtrl.onQuerySelectedFiles = { [weak self] timeoutMs in
+      guard let self = self else {
+        return .failure(code: -32020, message: "VM host shutting down")
+      }
+      return self.vsockBridge.callGuestHostInternal(
+        method: "guest.get_selected_files",
+        params: [:],
+        timeoutMs: timeoutMs
+      )
+    }
+    panelCtrl.onReadFileChunk = { [weak self] path, offset, length, timeoutMs in
+      guard let self = self else {
+        return .failure(code: -32020, message: "VM host shutting down")
+      }
+      return self.vsockBridge.callGuestHostInternal(
+        method: "guest.read_file_chunk",
+        params: [
+          "path": path,
+          "offset": Int(offset),
+          "length": length,
+        ],
+        timeoutMs: timeoutMs
+      )
+    }
     self.vsockBridge.onDisplaySizeChanged = { [weak panelCtrl] size in
       panelCtrl?.updateGuestDisplaySize(size)
     }
@@ -438,6 +462,13 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
         "event": "ui_action",
         "action": "membrane_file_drop",
         "paths": paths,
+      ])
+
+    case .membraneFileDragOut(let fileNames):
+      JsonEmitter.shared.emit([
+        "event": "ui_action",
+        "action": "membrane_file_dragout",
+        "fileNames": fileNames,
       ])
 
     case .togglePause:
@@ -932,6 +963,9 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
     case "vm.guest_rpc":
       guard let guestMethod = params["method"] as? String, !guestMethod.isEmpty else {
         return .failure(code: -32602, message: "vm.guest_rpc requires string params.method")
+      }
+      if VsockBridge.hostInternalOnlyMethods.contains(guestMethod) {
+        return .failure(code: -32601, message: "Guest method \(guestMethod) is restricted to host-internal human drag-out only")
       }
       let guestParams: [String: Any]
       if let rawP = params["params"], !(rawP is NSNull) {

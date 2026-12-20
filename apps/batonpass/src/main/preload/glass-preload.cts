@@ -45,6 +45,12 @@ contextBridge.exposeInMainWorld('__batonpassGlass', {
   ) {
     ipcRenderer.send('batonpass:glass:action', { action: 'vm_action', vmAction });
   },
+  openVmMoreMenu(anchor?: { x: number; y: number }) {
+    ipcRenderer.send('batonpass:glass:action', {
+      action: 'open_vm_more_menu',
+      ...(anchor ? { anchor } : {}),
+    });
+  },
   togglePin() {
     ipcRenderer.send('batonpass:glass:action', { action: 'toggle_pin' });
   },

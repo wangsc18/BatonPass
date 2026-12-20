@@ -1707,6 +1707,55 @@ final class ViewportHudOverlayView: NSView {
     }
   }
 
+  func setDragOutHighlight(active: Bool, fileNames: [String]) {
+    guard active, !fileNames.isEmpty else {
+      clearDropSeamImmediate()
+      return
+    }
+    let needsAnim = !dropSeamVisible
+    dropSeamVisible = true
+    dropSeamCount = min(8, fileNames.count)
+    let first = SpatialOverlayState.sanitizeSingleLine(fileNames[0])
+    let displayFirst = first.count > 28 ? String(first.prefix(27)) + "…" : first
+    if fileNames.count == 1 {
+      dropSeamLabel.stringValue = "⬡ 穿玻璃提取：\(displayFirst) · 松手落到宿主机"
+    } else {
+      dropSeamLabel.stringValue = "⬡ 穿玻璃提取：\(displayFirst) 等 \(fileNames.count) 项 · 松手落到宿主机"
+    }
+    positionDropSeamVisuals()
+
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    dropSeamLayer.opacity = 1.0
+    if needsAnim {
+      dropSeamLayer.removeAnimation(forKey: "membraneDashMarch")
+      let march = CABasicAnimation(keyPath: "lineDashPhase")
+      march.fromValue = 0
+      march.toValue = 28
+      march.duration = 0.75
+      march.repeatCount = .infinity
+      dropSeamLayer.add(march, forKey: "membraneDashMarch")
+    }
+    CATransaction.commit()
+
+    dropSeamPill.isHidden = false
+    dropSeamPill.alphaValue = 1.0
+  }
+
+  func showDragOutConfirm(fileNames: [String]) {
+    guard !fileNames.isEmpty else { return }
+    triggerDropConfirmPulse()
+    let first = SpatialOverlayState.sanitizeSingleLine(fileNames[0])
+    let displayFirst = first.count > 28 ? String(first.prefix(27)) + "…" : first
+    let text: String
+    if fileNames.count == 1 {
+      text = "📤 已穿玻璃提取：\(displayFirst)"
+    } else {
+      text = "📤 已穿玻璃提取 \(fileNames.count) 个文件（\(displayFirst) 等）"
+    }
+    showDropToast(text)
+  }
+
   func clearDropSeamImmediate() {
     dropSeamVisible = false
     dropSeamCount = 0
@@ -1788,7 +1837,8 @@ final class ViewportHudOverlayView: NSView {
     let expectedGen = dropToastGeneration
     dropToastWorkItem?.cancel()
 
-    dropToastLabel.stringValue = rawText.hasPrefix("📥") ? rawText : "📥 \(rawText)"
+    let hasPrefixEmoji = rawText.hasPrefix("📥") || rawText.hasPrefix("📤")
+    dropToastLabel.stringValue = hasPrefixEmoji ? rawText : "📥 \(rawText)"
     dropToastPill.isHidden = false
     dropToastPill.alphaValue = 1.0
     positionMembraneVisuals()

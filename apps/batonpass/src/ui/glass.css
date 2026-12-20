@@ -701,6 +701,18 @@ body[data-state="Reconciling"] .guide-text {
   flex-shrink: 0;
 }
 
+.macos-fence-pill {
+  padding: 2px 7px;
+  font-size: 10.5px;
+  font-weight: 700;
+  border-radius: 999px;
+  border: 1px solid rgba(16, 185, 129, 0.65);
+  background: rgba(16, 185, 129, 0.2);
+  color: #d1fae5;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .tb-divider {
   width: 1px;
   height: 16px;
@@ -804,6 +816,19 @@ body[data-state="Reconciling"] .guide-text {
   border-color: rgba(16, 185, 129, 0.88);
   background: rgba(16, 185, 129, 0.28);
   color: #ecfdf5;
+}
+
+.macos-tb-btn.more-btn {
+  padding: 3px 9px;
+  font-size: 13px;
+  line-height: 1.1;
+  letter-spacing: 0.04em;
+}
+
+.macos-tb-btn.more-btn.has-badge {
+  border-color: rgba(245, 158, 11, 0.72);
+  background: rgba(217, 119, 6, 0.22);
+  color: #fef3c7;
 }
 
 .viewport-slot {

@@ -5,8 +5,10 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  buildInitialVmFolders,
   buildVmConfigOptions,
   buildVmDockFramePayload,
+  buildVmMoreMenuItems,
   buildVmRpcRequestLine,
   computeAllowedVmStorageDirs,
   computeDiskExpandOptions,
@@ -300,6 +302,41 @@ test('parseVmHostNdjsonLine parses all batonpass-vmhost NDJSON events safely and
     null,
     'NUL byte in membrane_file_drop path must be rejected',
   );
+  // Wave 3.5 through-glass dragout confirmation event (#249)
+  assert.deepEqual(
+    parseVmHostNdjsonLine(
+      JSON.stringify({
+        event: 'ui_action',
+        action: 'membrane_file_dragout',
+        fileNames: ['report.pdf', 'Q4 预算.xlsx'],
+      }),
+    ),
+    {
+      event: 'ui_action',
+      action: 'membrane_file_dragout',
+      fileNames: ['report.pdf', 'Q4 预算.xlsx'],
+    },
+  );
+  for (const badNames of [
+    [],
+    Array.from({ length: 9 }, (_, i) => `f${i}.txt`),
+    ['../etc/passwd'],
+    ['subdir/file.txt'],
+    ['back\\slash.txt'],
+    ['.'],
+    ['..'],
+    ['bad\0name.txt'],
+    ['   '],
+    ['x'.repeat(161)],
+  ]) {
+    assert.equal(
+      parseVmHostNdjsonLine(
+        JSON.stringify({ event: 'ui_action', action: 'membrane_file_dragout', fileNames: badNames }),
+      ),
+      null,
+      `Invalid membrane_file_dragout fileNames must be rejected: ${JSON.stringify(badNames)}`,
+    );
+  }
   assert.equal(parseVmHostNdjsonLine(JSON.stringify({ event: 'ui_action', action: 'unknown' })), null);
 
   // Non-JSON, malformed, or unknown events return null without throwing
@@ -539,7 +576,7 @@ test('VM Studio enforces protocol-scheme whitelist, strict CSP, env-only VM toke
   // 4. SeatManager (BatonPassBackend exposed to MCP) MUST NEVER expose host-admin VM, clipboard, or folder-grant methods!
   const seatMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'seat-manager.ts'), 'utf8');
   assert.ok(
-    !/FolderGrantStore|ApfsFolderTimeMachine|VmDiskSnapshotManager|SharedFolderChangeRadar|buildFolderHandoffBrief|expandVmSparseDiskOnDisk|gpt-relocate|relocateTrailingRecoveryPartitionInFd|inspectGptRecoveryLayout|sendClipboardToGuest|guest\.set_clipboard|guest\.probe_point|guest\.probe_region|clipboard\.readText|VmManager|vm\.set_folders|vm\.agent_overlay|vm\.set_mini_loupe|vm\.set_spatial_tool|vm\.set_spatial_state|vm\.set_membrane_hud|vm\.snapshot_|vm\.folder_handoff_|vm\.expand_disk|vm\.relocate_recovery|vm\.copy_disk_resize_cmd|hover_brake|mini_loupe|batonpass:commit:takeover|assessVmGuiClickRisk|evaluateVmSpatialGeofence|addSpatialFence|addSpatialDirective|clearSpatialState|ingestHostPathsIntoMembraneInbox|CoEditMembraneTracker|detectCoEditCommandConflict|membrane_file_drop|membrane-inbox|recordMembraneDrops|startInstall/.test(
+    !/FolderGrantStore|ApfsFolderTimeMachine|VmDiskSnapshotManager|SharedFolderChangeRadar|buildFolderHandoffBrief|expandVmSparseDiskOnDisk|gpt-relocate|relocateTrailingRecoveryPartitionInFd|inspectGptRecoveryLayout|sendClipboardToGuest|guest\.set_clipboard|guest\.probe_point|guest\.probe_region|guest\.get_selected_files|guest\.read_file_chunk|clipboard\.readText|VmManager|vm\.set_folders|vm\.agent_overlay|vm\.set_mini_loupe|vm\.set_spatial_tool|vm\.set_spatial_state|vm\.set_membrane_hud|vm\.snapshot_|vm\.folder_handoff_|vm\.expand_disk|vm\.relocate_recovery|vm\.copy_disk_resize_cmd|hover_brake|mini_loupe|batonpass:commit:takeover|assessVmGuiClickRisk|evaluateVmSpatialGeofence|addSpatialFence|addSpatialDirective|clearSpatialState|ingestHostPathsIntoMembraneInbox|resolveMembraneInboxDir|ensureMembraneInboxDir|CoEditMembraneTracker|detectCoEditCommandConflict|membrane_file_drop|membrane_file_dragout|membrane-inbox|recordMembraneDrops|Menu\.buildFromTemplate|popupVmMoreMenu|--folders-json|startInstall/.test(
       seatMgrSrc,
     ),
     'SeatManager / MCP backend must have ZERO host-admin VM, clipboard, or folder-grant exposure',
@@ -1239,12 +1276,109 @@ test('Lossless sparse VM disk expansion enforces grow-only APFS ftruncate, recov
   assert.ok(!/innerHTML/i.test(studioJs));
 
   // BatonPass Inbox must live strictly outside Library/Application Support/BatonPass so Swift HostFolderPolicy accepts it
-  assert.match(
-    vmMgrSrc,
-    /path\.join\(os\.homedir\(\),\s*'Library',\s*'Caches',\s*'BatonPass',\s*'membrane-inbox',\s*DEFAULT_VM_ID\)/,
-  );
+  assert.match(vmMgrSrc, /resolveMembraneInboxDir\(DEFAULT_VM_ID\)/);
+  assert.match(vmMgrSrc, /ensureMembraneInboxDir\(this\.getMembraneInboxDir\(\)\)/);
   assert.ok(
     !/return path\.join\(this\.getVmDir\(\),\s*'membrane-inbox'\)/.test(vmMgrSrc),
     'membrane-inbox must never be placed inside Library/Application Support/BatonPass (rejected by HostFolderPolicy)',
   );
+});
+
+test('Wave 3.5 boot --folders-json builder, slimmed 4-button macOS toolbar, and native ⋯ secondary menu (#249)', () => {
+  // 1. buildInitialVmFolders merges enabled user shares + RW BatonPass Inbox without duplicating mountName
+  const merged = buildInitialVmFolders(
+    [{ mountName: 'Project', hostPath: '/tmp/project', readOnly: true }],
+    '/tmp/caches/membrane-inbox/default-macos',
+  );
+  assert.deepEqual(merged, [
+    { mountName: 'Project', hostPath: '/tmp/project', readOnly: true },
+    { mountName: 'BatonPass Inbox', hostPath: '/tmp/caches/membrane-inbox/default-macos', readOnly: false },
+  ]);
+
+  const deduped = buildInitialVmFolders(
+    [{ mountName: 'batonpass inbox', hostPath: '/tmp/custom-inbox', readOnly: false }],
+    '/tmp/caches/membrane-inbox/default-macos',
+  );
+  assert.equal(deduped.length, 1, 'Case-insensitive duplicate BatonPass Inbox must not be appended twice');
+
+  const noInbox = buildInitialVmFolders([], null);
+  assert.deepEqual(noInbox, []);
+
+  // 2. buildVmMoreMenuItems builds all 3 grouped sections with accurate state gating
+  const runningMenu = buildVmMoreMenuItems({
+    state: 'running',
+    docked: true,
+    guestConnected: true,
+    guestPermsReady: true,
+    spatialTool: 'denyFence',
+    spatialFenceCount: 2,
+    spatialDirectiveCount: 1,
+    membraneDropCount: 3,
+    activeFolderCount: 2,
+    folderChangedCount: 4,
+  });
+  const headers = runningMenu.filter((i) => i.type === 'header').map((i) => i.label);
+  assert.deepEqual(headers, ['空间电子围栏', '文件与剪贴板', '虚拟机控制']);
+  const byAction = (act: string) =>
+    runningMenu.find((i) => (i.type === 'normal' || i.type === 'checkbox') && i.action === act);
+
+  const allowItem = byAction('spatial_tool_allow');
+  const denyItem = byAction('spatial_tool_deny');
+  const clearItem = byAction('spatial_clear');
+  const dropItem = byAction('membrane_drop_picker');
+  const clipItem = byAction('send_clipboard');
+  const handoffItem = byAction('open_handoff');
+  const pauseItem = byAction('pause_vm');
+  const detachItem = byAction('detach_vm');
+
+  assert.ok(allowItem && allowItem.type === 'checkbox' && allowItem.enabled && !allowItem.checked);
+  assert.ok(denyItem && denyItem.type === 'checkbox' && denyItem.enabled && denyItem.checked);
+  assert.ok(clearItem && clearItem.type === 'normal' && clearItem.enabled && clearItem.label.includes('(3)'));
+  assert.ok(dropItem && dropItem.type === 'normal' && dropItem.enabled && dropItem.label.includes('3'));
+  assert.ok(clipItem && clipItem.type === 'normal' && clipItem.enabled);
+  assert.ok(handoffItem && handoffItem.type === 'normal' && handoffItem.enabled && handoffItem.label.includes('(4)'));
+  assert.ok(pauseItem && pauseItem.type === 'normal' && pauseItem.enabled);
+  assert.ok(detachItem && detachItem.type === 'normal' && detachItem.enabled);
+  assert.equal(byAction('resume_vm'), undefined);
+  assert.equal(byAction('redock_vm'), undefined);
+
+  // Paused + detached + guest disconnected + zero changes/fences
+  const pausedMenu = buildVmMoreMenuItems({
+    state: 'paused',
+    docked: false,
+    guestConnected: false,
+    guestPermsReady: false,
+    spatialTool: 'none',
+    spatialFenceCount: 0,
+    spatialDirectiveCount: 0,
+    membraneDropCount: 0,
+    activeFolderCount: 0,
+    folderChangedCount: 0,
+  });
+  const pausedAction = (act: string) =>
+    pausedMenu.find((i) => (i.type === 'normal' || i.type === 'checkbox') && i.action === act);
+  assert.equal(pausedAction('spatial_tool_allow')?.enabled, false);
+  assert.equal(pausedAction('spatial_clear')?.enabled, false);
+  assert.equal(pausedAction('send_clipboard')?.enabled, false);
+  assert.equal(pausedAction('open_handoff')?.enabled, false);
+  assert.equal(pausedAction('resume_vm')?.enabled, true);
+  assert.equal(pausedAction('redock_vm')?.enabled, true);
+
+  // 3. Slimmed macOS toolbar contains strictly the 4 core action buttons (zero secondary button clutter)
+  const glassHtml = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.html'), 'utf8');
+  const actionsMatch = /<div class="macos-tb-actions">([\s\S]*?)<\/div>/.exec(glassHtml);
+  assert.ok(actionsMatch, 'glass.html must contain .macos-tb-actions');
+  const buttonIds = [...actionsMatch![1]!.matchAll(/<button[^>]*\bid="([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(
+    buttonIds,
+    ['btn-macos-spatial-steer', 'btn-macos-more', 'btn-vm-takeover', 'btn-vm-handoff'],
+    'Slimmed macOS toolbar right-side actions must contain ONLY the 4 core buttons',
+  );
+
+  // 4. Trusted IPC sender guard & index wiring for open_vm_more_menu (0 MCP exposure)
+  const seatMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'seat-manager.ts'), 'utf8');
+  const indexSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'index.ts'), 'utf8');
+  assert.match(seatMgrSrc, /if \(action === 'open_vm_more_menu'\)/);
+  assert.match(seatMgrSrc, /if \(this\.activeSurface !== 'macos'\) return;/);
+  assert.match(indexSrc, /onOpenVmMoreMenu:\s*\(win,\s*anchor\)\s*=>\s*vmManager\?\.popupVmMoreMenu\(win,\s*anchor\)/);
 });
