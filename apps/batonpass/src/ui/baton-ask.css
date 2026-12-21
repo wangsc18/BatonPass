@@ -1,0 +1,319 @@
+* {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background: transparent;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+  user-select: none;
+}
+
+.ask-shell {
+  width: 100%;
+  height: 100%;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+}
+
+.ask-card {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 15px 12px;
+  border-radius: 14px;
+  background: rgba(15, 23, 42, 0.96);
+  color: #f8fafc;
+  border: 1.5px solid rgba(56, 189, 248, 0.62);
+  box-shadow: 0 18px 44px rgba(2, 6, 23, 0.64);
+  overflow: hidden;
+}
+
+.ask-card[data-kind="need_human"] {
+  border-color: rgba(245, 158, 11, 0.8);
+}
+
+.ask-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.ask-kind-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  background: rgba(14, 165, 233, 0.28);
+  border: 1px solid rgba(56, 189, 248, 0.72);
+  color: #e0f2fe;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ask-card[data-kind="need_human"] .ask-kind-pill {
+  background: rgba(217, 119, 6, 0.34);
+  border-color: rgba(251, 191, 36, 0.82);
+  color: #fef3c7;
+}
+
+.ask-agent-pill {
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  background: rgba(51, 65, 85, 0.75);
+  border: 1px solid rgba(148, 163, 184, 0.32);
+  color: #cbd5e1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.ask-queue-pill {
+  padding: 2px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  background: rgba(124, 58, 237, 0.32);
+  border: 1px solid rgba(167, 139, 250, 0.65);
+  color: #ede9fe;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ask-countdown {
+  margin-left: auto;
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 11px;
+  color: #94a3b8;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ask-close-btn {
+  appearance: none;
+  border: none;
+  background: rgba(255, 255, 255, 0.08);
+  color: #cbd5e1;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.ask-close-btn:hover {
+  background: rgba(239, 68, 68, 0.35);
+  color: #ffffff;
+}
+
+.ask-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.ask-question {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.45;
+  color: #f8fafc;
+  word-break: break-word;
+  user-select: text;
+}
+
+.ask-detail {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #cbd5e1;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+
+.ask-previews {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
+  gap: 8px;
+}
+
+.ask-preview-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  background: rgba(30, 41, 59, 0.72);
+}
+
+.ask-preview-img {
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  object-fit: cover;
+  display: block;
+}
+
+.ask-preview-caption {
+  padding: 2px 6px 5px;
+  font-size: 10px;
+  color: #cbd5e1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ask-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ask-option-btn {
+  appearance: none;
+  width: 100%;
+  text-align: left;
+  padding: 8px 11px;
+  border-radius: 9px;
+  border: 1px solid rgba(56, 189, 248, 0.36);
+  background: rgba(30, 41, 59, 0.88);
+  color: #f8fafc;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.ask-option-btn:hover:not(:disabled) {
+  background: rgba(14, 165, 233, 0.26);
+  border-color: rgba(56, 189, 248, 0.85);
+}
+
+.ask-option-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.ask-option-label {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.ask-option-desc {
+  font-size: 11px;
+  color: #94a3b8;
+  line-height: 1.35;
+}
+
+.ask-custom-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ask-custom-input {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.34);
+  background: rgba(11, 18, 34, 0.92);
+  color: #f8fafc;
+  font-size: 12px;
+  outline: none;
+  user-select: text;
+}
+
+.ask-custom-input:focus {
+  border-color: rgba(56, 189, 248, 0.85);
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.22);
+}
+
+.ask-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(148, 163, 184, 0.16);
+  flex-shrink: 0;
+}
+
+.ask-btn {
+  appearance: none;
+  border-radius: 8px;
+  padding: 7px 13px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  border: 1px solid transparent;
+  transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
+}
+
+.ask-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.ask-btn.primary {
+  background: linear-gradient(135deg, #0284c7, #0ea5e9);
+  border-color: rgba(56, 189, 248, 0.82);
+  color: #ffffff;
+}
+
+.ask-btn.primary:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.ask-btn.takeover {
+  background: rgba(217, 119, 6, 0.28);
+  border-color: rgba(245, 158, 11, 0.78);
+  color: #fef3c7;
+}
+
+.ask-btn.takeover:hover:not(:disabled) {
+  background: rgba(217, 119, 6, 0.48);
+  color: #ffffff;
+}
+
+.ask-card[data-kind="need_human"] .ask-btn.takeover {
+  background: linear-gradient(135deg, #d97706, #f59e0b);
+  border-color: rgba(251, 191, 36, 0.9);
+  color: #0f172a;
+}
+
+.ask-btn.ghost {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(148, 163, 184, 0.28);
+  color: #cbd5e1;
+}
+
+.ask-btn.ghost:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.28);
+  border-color: rgba(248, 113, 113, 0.65);
+  color: #ffffff;
+}
+
+.hidden {
+  display: none !important;
+}

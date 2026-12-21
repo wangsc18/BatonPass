@@ -37,7 +37,7 @@ final class ControlServer {
     return d
   }
 
-  private static let maxLineBytes = 1024 * 1024 // 1 MiB safety cap
+  private static let maxLineBytes = 8 * 1024 * 1024 // 8 MiB safety cap (supports vm.guest_call_reply carrying observe screenshots)
   private let socketPath: String
   private let authTokenBytes: [UInt8]
   private let handler: Handler

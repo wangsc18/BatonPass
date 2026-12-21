@@ -2,12 +2,14 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   GUEST_CERT_FILENAME,
+  buildAgentGuideMarkdown,
   buildInstallGuestAgentScript,
   buildMacosVmBinaries,
   parseCli,
@@ -38,6 +40,9 @@ const guestToolsDir = process.env.BATONPASS_GUEST_TOOLS_DIR
 const guestAgentBin = process.env.BATONPASS_GUEST_AGENT_BIN
   ? path.resolve(process.env.BATONPASS_GUEST_AGENT_BIN)
   : path.join(guestToolsDir, 'batonpass-guest-agent');
+const bpBin = process.env.BATONPASS_BP_BIN
+  ? path.resolve(process.env.BATONPASS_BP_BIN)
+  : path.join(guestToolsDir, 'bp');
 const entitlementsPath = path.join(pkgRoot, 'entitlements.plist');
 const setupCliPath = path.join(pkgRoot, 'scripts', 'vm-setup-cli.mjs');
 
@@ -2257,5 +2262,734 @@ test('Stage 5A Turbo-v2: --diff-paths, daemon 4-slot LRU ManifestCache, and >=25
       }
     } catch {}
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Stage 5B: AgentOverlayUpdate actionPhase whitelist, visual badge phase contracts, and check-overlay validation (#307)', { skip: !isDarwinArm64 }, () => {
+  const overlaySrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'AgentOverlayView.swift'), 'utf8');
+  const runnerSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'VmRunner.swift'), 'utf8');
+  const glassSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'GlassPanel.swift'), 'utf8');
+  const mainSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'main.swift'), 'utf8');
+
+  // 1. Source contracts: optional actionPhase whitelist, 4 visual styles, fast interrupted fade, clean passthrough
+  assert.match(overlaySrc, /static let allowedActionPhases:\s*Set<String>\s*=\s*\[/);
+  assert.match(overlaySrc, /let actionPhase:\s*String\?/);
+  assert.match(overlaySrc, /private let badgeDashedBorderLayer = CAShapeLayer\(\)/);
+  assert.match(overlaySrc, /private func applyBadgePhaseStyle\(for size:\s*NSSize\)/);
+  assert.match(overlaySrc, /case "preview":/);
+  assert.match(overlaySrc, /case "dispatched":/);
+  assert.match(overlaySrc, /case "observed":/);
+  assert.match(overlaySrc, /case "interrupted":/);
+  assert.match(overlaySrc, /badgeDashedBorderLayer\.lineDashPattern = \[4, 3\]/);
+  assert.match(overlaySrc, /dispatchBlueColor/);
+  assert.match(overlaySrc, /observedEmeraldColor/);
+  assert.match(overlaySrc, /interruptedAmberColor/);
+  assert.match(overlaySrc, /interruptedFadeSeconds/);
+  assert.match(runnerSrc, /case\s+"vm\.agent_overlay":/);
+  assert.match(glassSrc, /self\.overlayView\.apply\(update\)/);
+  assert.match(mainSrc, /if let ap = parsedUpdate\.actionPhase \{ resp\["actionPhase"\] = ap \}/);
+
+  // 2. Real compiled binary `batonpass-vmhost check-overlay`: all 4 allowed phases pass cleanly
+  for (const phase of ['preview', 'dispatched', 'observed', 'interrupted']) {
+    const payload = JSON.stringify({
+      visible: true,
+      nx: 0.42,
+      ny: 0.36,
+      kind: 'click',
+      actionPhase: phase,
+      badge: `Phase ${phase}`,
+    });
+    const res = spawnSync(vmhostBin, ['check-overlay', payload], { encoding: 'utf8' });
+    assert.equal(res.status, 0, `check-overlay rejected valid actionPhase="${phase}": ${res.stdout} ${res.stderr}`);
+    const parsed = JSON.parse(res.stdout.trim());
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.actionPhase, phase);
+    assert.equal(parsed.badge, `Phase ${phase}`);
+  }
+
+  // 3. Backwards compatibility: omitted and explicit null actionPhase succeed with actionPhase absent
+  for (const compatPayload of [
+    { visible: true, nx: 0.5, ny: 0.5, kind: 'move', badge: 'Legacy' },
+    { visible: true, nx: 0.5, ny: 0.5, kind: 'move', actionPhase: null, badge: 'Explicit null' },
+  ]) {
+    const res = spawnSync(vmhostBin, ['check-overlay', JSON.stringify(compatPayload)], { encoding: 'utf8' });
+    assert.equal(res.status, 0, `check-overlay failed backwards-compat payload: ${res.stdout} ${res.stderr}`);
+    const parsed = JSON.parse(res.stdout.trim());
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.actionPhase, undefined);
+  }
+
+  // 4. Fail-closed rejection of invalid actionPhase values (non-whitelist strings & wrong JSON types)
+  const invalidPayloads = [
+    { visible: true, nx: 0.5, ny: 0.5, actionPhase: 'idle' },
+    { visible: true, nx: 0.5, ny: 0.5, actionPhase: 'unknown' },
+    { visible: true, nx: 0.5, ny: 0.5, actionPhase: 'running' },
+    { visible: true, nx: 0.5, ny: 0.5, actionPhase: '' },
+    { visible: true, nx: 0.5, ny: 0.5, actionPhase: 'PREVIEW' },
+    { visible: true, nx: 0.5, ny: 0.5, actionPhase: 123 },
+    { visible: true, nx: 0.5, ny: 0.5, actionPhase: true },
+    { visible: true, nx: 0.5, ny: 0.5, actionPhase: ['preview'] },
+  ];
+  for (const bad of invalidPayloads) {
+    const res = spawnSync(vmhostBin, ['check-overlay', JSON.stringify(bad)], { encoding: 'utf8' });
+    assert.notEqual(res.status, 0, `check-overlay MUST reject invalid actionPhase: ${JSON.stringify(bad)}`);
+    const parsed = JSON.parse(res.stdout.trim());
+    assert.equal(parsed.ok, false);
+    assert.match(parsed.error, /actionPhase/);
+  }
+});
+
+test('Stage 5B-UX: vm.set_dock_frame compactCard PiP mode, display-freeze ordering, click exit_process_tree, and check-dock validation (#313)', { skip: !isDarwinArm64 }, () => {
+  const glassSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'GlassPanel.swift'), 'utf8');
+  const runnerSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'VmRunner.swift'), 'utf8');
+  const mainSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'main.swift'), 'utf8');
+
+  // 1. Source contracts: compactCard PiP mode ordering & click interception
+  assert.match(glassSrc, /case exitProcessTree/);
+  assert.match(runnerSrc, /case \.exitProcessTree:/);
+  assert.match(runnerSrc, /"action":\s*"exit_process_tree"/);
+  assert.match(runnerSrc, /"compactCard":\s*nextState\.compactCard/);
+  assert.match(mainSrc, /case "check-dock":/);
+
+  // Compact card block MUST disable automaticallyReconfiguresDisplay BEFORE calling panel.setFrame
+  const dockVisMatch = glassSrc.match(/private func applyDockedVisibility[\s\S]*?private func applyPinned/);
+  assert.ok(dockVisMatch, 'Expected applyDockedVisibility implementation');
+  const dockVisBody = dockVisMatch[0];
+  const compactBranchStart = dockVisBody.indexOf('if visible && compactCard {');
+  const fullBranchStart = dockVisBody.indexOf('} else if visible {');
+  const hiddenBranchStart = dockVisBody.indexOf('} else {');
+  assert.ok(compactBranchStart >= 0 && fullBranchStart > compactBranchStart && hiddenBranchStart > fullBranchStart);
+
+  const compactBranch = dockVisBody.slice(compactBranchStart, fullBranchStart);
+  const disableReconfigPos = compactBranch.indexOf('vmView.automaticallyReconfiguresDisplay = false');
+  const compactSetFramePos = compactBranch.indexOf('panel.setFrame(rect');
+  assert.ok(
+    disableReconfigPos >= 0 && compactSetFramePos > disableReconfigPos,
+    'compactCard MUST disable vmView.automaticallyReconfiguresDisplay BEFORE panel.setFrame',
+  );
+  assert.match(compactBranch, /spatialOverlayView\.setCompactMini\(true\)/);
+  assert.match(compactBranch, /overlayView\.setCompactMini\(true\)/);
+  assert.match(compactBranch, /viewportHudOverlay\.setCompactMini\(true\)/);
+  assert.match(compactBranch, /applyHumanControlOnMain\(false,\s*notify:\s*true\)/);
+  assert.match(compactBranch, /applyCompactCardChromeOnMain\(\)/);
+
+  const fullBranch = dockVisBody.slice(fullBranchStart, hiddenBranchStart);
+  const fullSetFramePos = fullBranch.indexOf('panel.setFrame(rect');
+  const enableReconfigPos = fullBranch.indexOf('vmView.automaticallyReconfiguresDisplay = true');
+  assert.ok(
+    fullSetFramePos >= 0 && enableReconfigPos > fullSetFramePos,
+    'Returning from compactCard MUST restore full panel.setFrame BEFORE re-enabling automaticallyReconfiguresDisplay',
+  );
+  assert.match(fullBranch, /resetCompactCardChromeOnMain\(\)/);
+  assert.match(fullBranch, /spatialOverlayView\.setCompactMini\(false\)/);
+  assert.match(fullBranch, /overlayView\.setCompactMini\(false\)/);
+  assert.match(fullBranch, /viewportHudOverlay\.setCompactMini\(false\)/);
+
+  // Chrome & click interception invariants
+  assert.match(glassSrc, /cornerRadius = 12\.0/);
+  assert.match(glassSrc, /masksToBounds = true/);
+  assert.match(glassSrc, /borderWidth = 1\.5/);
+  assert.match(glassSrc, /panel\.hasShadow = true/);
+  assert.match(glassSrc, /onInterceptCompactCardEvent/);
+  const sendEventMatch = glassSrc.match(/override func sendEvent\(_ event: NSEvent\)[\s\S]*?super\.sendEvent\(event\)/);
+  assert.ok(sendEventMatch);
+  assert.ok(
+    sendEventMatch[0].indexOf('onInterceptCompactCardEvent') < sendEventMatch[0].indexOf('onDirectMouseInput'),
+    'Compact card click interceptor MUST run before onDirectMouseInput and super.sendEvent',
+  );
+  assert.match(glassSrc, /private func interceptCompactCardEvent\(_ event: NSEvent\) -> Bool/);
+  assert.match(glassSrc, /onHudAction\(\.exitProcessTree\)/);
+
+  // 2. Real compiled binary `batonpass-vmhost check-dock`: valid compactCard true/false, omitted/null compat, invalid reject
+  const validCompact = spawnSync(
+    vmhostBin,
+    ['check-dock', JSON.stringify({ docked: true, visible: true, x: 940, y: 72, width: 280, height: 180, pinnedOnTop: true, compactCard: true })],
+    { encoding: 'utf8' },
+  );
+  assert.equal(validCompact.status, 0, `check-dock compactCard=true failed: ${validCompact.stdout} ${validCompact.stderr}`);
+  const compactJson = JSON.parse(validCompact.stdout.trim());
+  assert.equal(compactJson.ok, true);
+  assert.equal(compactJson.docked, true);
+  assert.equal(compactJson.visible, true);
+  assert.equal(compactJson.compactCard, true);
+  assert.equal(compactJson.rect.width, 280);
+  assert.equal(compactJson.rect.height, 180);
+
+  for (const compat of [
+    { docked: true, visible: true, x: 100, y: 100, width: 1000, height: 700 },
+    { docked: true, visible: true, x: 100, y: 100, width: 1000, height: 700, compactCard: null },
+    { docked: true, visible: true, x: 100, y: 100, width: 1000, height: 700, compactCard: false },
+  ]) {
+    const res = spawnSync(vmhostBin, ['check-dock', JSON.stringify(compat)], { encoding: 'utf8' });
+    assert.equal(res.status, 0, `check-dock backwards-compat payload failed: ${res.stdout} ${res.stderr}`);
+    const parsed = JSON.parse(res.stdout.trim());
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.compactCard, false);
+  }
+
+  for (const badVal of ['true', 1, 0, [], { enabled: true }]) {
+    const res = spawnSync(
+      vmhostBin,
+      ['check-dock', JSON.stringify({ docked: true, visible: true, x: 100, y: 100, width: 300, height: 200, compactCard: badVal })],
+      { encoding: 'utf8' },
+    );
+    assert.notEqual(res.status, 0, `check-dock MUST reject non-boolean compactCard=${JSON.stringify(badVal)}`);
+    const parsed = JSON.parse(res.stdout.trim());
+    assert.equal(parsed.ok, false);
+    assert.match(parsed.error, /compactCard/);
+  }
+});
+
+test('Stage 6A: reverse VSOCK policy, LocalBpServer, zero-dep bp CLI + bp mcp stdio round-trip, and installer bp verification (#324)', { skip: !isDarwinArm64 }, async () => {
+  // 1. Source invariants across vmhost, guest-agent, and bp
+  const vsockBridgeSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'VsockBridge.swift'), 'utf8');
+  const vmRunnerSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'VmRunner.swift'), 'utf8');
+  const vsockClientSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-guest-agent', 'VsockClient.swift'), 'utf8');
+  const localBpServerSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-guest-agent', 'LocalBpServer.swift'), 'utf8');
+  const shellRunnerSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-guest-agent', 'ShellRunner.swift'), 'utf8');
+  const bpMainSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-bp', 'main.swift'), 'utf8');
+
+  assert.match(vsockBridgeSrc, /static let allowedGuestCallMethods: Set<String>/);
+  assert.match(vsockBridgeSrc, /static let maxInFlightGuestCalls: Int = 16/);
+  assert.match(vsockBridgeSrc, /sendInlineGuestErrorAsync/);
+  assert.match(vsockBridgeSrc, /writeQueue\.async/);
+  assert.match(vsockBridgeSrc, /func sendGuestCallReply\(/);
+  assert.match(vmRunnerSrc, /case "vm\.guest_call_reply":/);
+  const guestReplyBranch = vmRunnerSrc.match(/case "vm\.guest_call_reply":[\s\S]*?default:/);
+  assert.ok(guestReplyBranch);
+  assert.doesNotMatch(guestReplyBranch[0], /vmQueue/, 'vm.guest_call_reply MUST NEVER acquire vmQueue');
+
+  assert.match(vsockClientSrc, /frameType == "host_reply"/);
+  assert.match(vsockClientSrc, /func callHost\(/);
+  assert.match(vsockClientSrc, /func sendGuestCancel\(/);
+  assert.match(vsockClientSrc, /GUEST_DISCONNECTED/);
+
+  assert.match(localBpServerSrc, /chmod\(socketPath,\s*0o600\)/);
+  assert.match(localBpServerSrc, /getpeereid\(fd,\s*&peerUid,\s*&peerGid\)\s*==\s*0,\s*peerUid\s*==\s*getuid\(\)/);
+  assert.match(localBpServerSrc, /MSG_PEEK \| MSG_DONTWAIT/);
+  assert.match(shellRunnerSrc, /BatonPassGuest\/bin/);
+  assert.match(shellRunnerSrc, /\.local\/bin/);
+
+  // Zero external UI/AppKit/Virtualization deps in bp binary
+  assert.match(bpMainSrc, /^import Darwin/m);
+  assert.match(bpMainSrc, /^import Foundation/m);
+  assert.doesNotMatch(bpMainSrc, /^import (?:AppKit|Cocoa|Virtualization|ScreenCaptureKit|CoreGraphics)/m);
+  assert.match(bpMainSrc, /O_NOFOLLOW/);
+  assert.match(bpMainSrc, /getpeereid/);
+
+  // 2. Compiled `batonpass-vmhost check-guest-call`: exact 17-method whitelist, payload & concurrency caps
+  const expectedMethods = [
+    'bp.ping',
+    'bp.status',
+    'bp.context',
+    'bp.observe',
+    'bp.act',
+    'bp.exec',
+    'bp.ack',
+    'bp.ask',
+    'bp.need_human',
+    'bp.tree',
+    'bp.milestone',
+    'bp.relay.create',
+    'bp.relay.list',
+    'bp.relay.inspect',
+    'bp.relay.claim',
+    'bp.relay.complete',
+    'bp.relay.cancel',
+  ];
+
+  for (const method of expectedMethods) {
+    const frame = {
+      type: 'guest_call',
+      guestReqId: `req-${method}`,
+      method,
+      params: {},
+      agent: { agentId: 'dsh-1', harness: 'dsh', model: 'deepseek-4-flash', label: 'Builder' },
+    };
+    const res = spawnSync(vmhostBin, ['check-guest-call', JSON.stringify(frame)], { encoding: 'utf8' });
+    assert.equal(res.status, 0, `check-guest-call rejected allowed method ${method}: ${res.stdout} ${res.stderr}`);
+    const parsed = JSON.parse(res.stdout.trim());
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.method, method);
+    assert.equal(parsed.allowedMethodsCount, 17);
+    assert.equal(parsed.maxPayloadBytes, method === 'bp.ask' ? 2 * 1024 * 1024 : 256 * 1024);
+  }
+
+  for (const disallowed of ['guest.observe', 'vm.install', 'vm.approve', 'bp.takeover', 'bp.switch_branch', 'bp.unknown']) {
+    const frame = { type: 'guest_call', guestReqId: 'req-bad', method: disallowed, params: {} };
+    const res = spawnSync(vmhostBin, ['--check-guest-call-policy', JSON.stringify(frame)], { encoding: 'utf8' });
+    assert.notEqual(res.status, 0, `check-guest-call MUST reject disallowed method ${disallowed}`);
+    const parsed = JSON.parse(res.stdout.trim());
+    assert.equal(parsed.ok, false);
+    assert.equal(parsed.code, 'METHOD_NOT_ALLOWED');
+  }
+
+  // Payload caps: 256 KiB default vs 2 MiB for bp.ask
+  const statusAtCap = spawnSync(
+    vmhostBin,
+    ['check-guest-call', JSON.stringify({ type: 'guest_call', guestReqId: 'r1', method: 'bp.status', params: {} }), '--payload-bytes', String(256 * 1024)],
+    { encoding: 'utf8' },
+  );
+  assert.equal(statusAtCap.status, 0);
+  const statusOverCap = spawnSync(
+    vmhostBin,
+    ['check-guest-call', JSON.stringify({ type: 'guest_call', guestReqId: 'r2', method: 'bp.status', params: {} }), '--payload-bytes', String(256 * 1024 + 1)],
+    { encoding: 'utf8' },
+  );
+  assert.notEqual(statusOverCap.status, 0);
+  assert.equal(JSON.parse(statusOverCap.stdout.trim()).code, 'PAYLOAD_TOO_LARGE');
+
+  const askAtCap = spawnSync(
+    vmhostBin,
+    ['check-guest-call', JSON.stringify({ type: 'guest_call', guestReqId: 'r3', method: 'bp.ask', params: {} }), '--payload-bytes', String(2 * 1024 * 1024)],
+    { encoding: 'utf8' },
+  );
+  assert.equal(askAtCap.status, 0);
+  const askOverCap = spawnSync(
+    vmhostBin,
+    ['check-guest-call', JSON.stringify({ type: 'guest_call', guestReqId: 'r4', method: 'bp.ask', params: {} }), '--payload-bytes', String(2 * 1024 * 1024 + 1)],
+    { encoding: 'utf8' },
+  );
+  assert.notEqual(askOverCap.status, 0);
+  assert.equal(JSON.parse(askOverCap.stdout.trim()).code, 'PAYLOAD_TOO_LARGE');
+
+  // Concurrency cap: max 16 in-flight
+  const inFlightOk = spawnSync(
+    vmhostBin,
+    ['check-guest-call', JSON.stringify({ type: 'guest_call', guestReqId: 'r5', method: 'bp.ping', params: {} }), '--in-flight', '15'],
+    { encoding: 'utf8' },
+  );
+  assert.equal(inFlightOk.status, 0);
+  const inFlightFull = spawnSync(
+    vmhostBin,
+    ['check-guest-call', JSON.stringify({ type: 'guest_call', guestReqId: 'r6', method: 'bp.ping', params: {} }), '--in-flight', '16'],
+    { encoding: 'utf8' },
+  );
+  assert.notEqual(inFlightFull.status, 0);
+  assert.equal(JSON.parse(inFlightFull.stdout.trim()).code, 'TOO_MANY_IN_FLIGHT');
+
+  // 3. Compiled `bp` binary existence, codesign identifier, & standalone commands
+  assert.ok(fs.existsSync(bpBin), `Expected compiled bp binary at ${bpBin}`);
+  const bpIdOut = execFileSync('/usr/bin/codesign', ['-dv', '--', bpBin], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  assert.ok(typeof bpIdOut === 'string');
+  const bpIdCheck = spawnSync('/usr/bin/codesign', ['-dv', '--', bpBin], { encoding: 'utf8' });
+  assert.match(bpIdCheck.stderr, /Identifier=dev\.batonpass\.bp/);
+
+  const verRes = spawnSync(bpBin, ['--version'], { encoding: 'utf8' });
+  assert.equal(verRes.status, 0);
+  assert.match(verRes.stdout, /bp 0\.1\.0/);
+
+  const guideRes = spawnSync(bpBin, ['guide'], { encoding: 'utf8' });
+  assert.equal(guideRes.status, 0);
+  assert.match(guideRes.stdout, /bp mcp/);
+  assert.match(guideRes.stdout, /bp relay/);
+
+  // 4. Real local `0o600` UDS mock server end-to-end round-trip for `bp` CLI + `bp mcp`
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-6a-'));
+  const sockPath = path.join(tmpDir, 'bp.sock');
+  const capturedCalls = [];
+  const fakeJpegBytes = Buffer.from([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, 0xFF, 0xD9]);
+  const fakeJpegB64 = fakeJpegBytes.toString('base64');
+
+  const server = net.createServer((socket) => {
+    let buf = '';
+    socket.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      const nl = buf.indexOf('\n');
+      if (nl === -1) return;
+      const line = buf.slice(0, nl);
+      buf = buf.slice(nl + 1);
+      const req = JSON.parse(line);
+      capturedCalls.push(req);
+
+      let result = { ok: true, echoedMethod: req.method };
+      if (req.method === 'bp.ping') {
+        result = { ok: true, pong: true };
+      } else if (req.method === 'bp.status') {
+        result = {
+          state: 'running',
+          guestConnected: true,
+          guestPermissions: { accessibility: true, screenRecording: true },
+          activeApp: 'Terminal',
+          sharedFolders: [{ mountName: 'Workspace', guestPath: '/Volumes/My Shared Files/Workspace', mode: 'rw' }],
+          floor: { state: 'Agent', epoch: 7 },
+        };
+      } else if (req.method === 'bp.context') {
+        result = {
+          generatedAt: Date.now(),
+          markdown: '# BatonPass Context\n- Floor: Agent (epoch 7)\n',
+        };
+      } else if (req.method === 'bp.observe') {
+        result = {
+          seatId: 'vm_macos',
+          epoch: 7,
+          screenshot: {
+            mimeType: 'image/jpeg',
+            base64: fakeJpegB64,
+            displayWidth: 1440,
+            displayHeight: 900,
+            imageWidth: 800,
+            imageHeight: 500,
+            scale: 2,
+          },
+          windows: [{ windowId: 1, ownerName: 'Terminal', title: 'zsh' }],
+        };
+      } else if (req.method === 'bp.tree') {
+        result = {
+          version: 1,
+          positions: { liveBranchId: 'main', liveHeadNodeId: 'node-3', controlOwner: 'Agent' },
+          branches: [{ branchId: 'main', label: 'Main', status: 'active' }],
+          nodes: [{ nodeId: 'node-3', seq: 3, kind: 'marker', label: 'Draft v1' }],
+        };
+      } else if (req.method === 'bp.ask') {
+        result = { askId: 'ask-1', status: 'answered', selectedOptionId: 'opt-1', selectedOptionLabel: 'A', answeredAt: Date.now() };
+      } else if (req.method === 'bp.need_human') {
+        result = { askId: 'ask-2', status: 'takeover', answeredAt: Date.now() };
+      } else if (req.method === 'bp.relay.create') {
+        result = { batonId: 'baton-1', status: 'open', taskGoal: req.params.taskGoal };
+      }
+      socket.end(JSON.stringify({ ok: true, result }) + '\n');
+    });
+  });
+
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(sockPath, () => {
+      fs.chmodSync(sockPath, 0o600);
+      resolve();
+    });
+  });
+
+  const bpEnv = {
+    ...process.env,
+    BATONPASS_BP_SOCK: sockPath,
+    BATONPASS_AGENT_ID: 'dsh-42',
+    BATONPASS_HARNESS: 'dsh',
+    BATONPASS_MODEL: 'deepseek-4-flash',
+    BATONPASS_AGENT_LABEL: 'Stage6A Tester',
+  };
+
+  const runBpAsync = (args, extraEnv = {}) => new Promise((resolve, reject) => {
+    const child = spawn(bpBin, args, { env: { ...bpEnv, ...extraEnv }, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+    child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+    child.once('error', reject);
+    child.once('close', (code) => resolve({ status: code, stdout, stderr }));
+  });
+
+  try {
+    // 4a. bp ping + agent identity propagation
+    const pingRes = await runBpAsync(['ping']);
+    assert.equal(pingRes.status, 0, `bp ping failed: ${pingRes.stderr}`);
+    assert.equal(JSON.parse(pingRes.stdout.trim()).pong, true);
+    const pingReq = capturedCalls.at(-1);
+    assert.equal(pingReq.method, 'bp.ping');
+    assert.deepEqual(pingReq.agent, {
+      agentId: 'dsh-42',
+      harness: 'dsh',
+      model: 'deepseek-4-flash',
+      label: 'Stage6A Tester',
+    });
+
+    // 4b. bp status --text & bp context --markdown
+    const statusText = await runBpAsync(['status', '--text']);
+    assert.equal(statusText.status, 0, statusText.stderr);
+    assert.match(statusText.stdout, /Floor: owner=Agent epoch=7/);
+    assert.match(statusText.stdout, /Active App: Terminal/);
+
+    const ctxMd = await runBpAsync(['context', '--markdown']);
+    assert.equal(ctxMd.status, 0, ctxMd.stderr);
+    assert.match(ctxMd.stdout, /# BatonPass Context/);
+
+    // 4c. bp see --out (writes 0o600 file, omits base64 by default; preserves base64 with --include-base64; rejects symlink --out)
+    const shotOut = path.join(tmpDir, 'screen.jpg');
+    const seeRes = await runBpAsync(['see', '--want', 'screenshot,windows', '--max-width', '800', '--out', shotOut]);
+    assert.equal(seeRes.status, 0, seeRes.stderr);
+    const seeJson = JSON.parse(seeRes.stdout.trim());
+    assert.equal(seeJson.screenshotPath, shotOut);
+    assert.equal(seeJson.screenshot.base64, undefined, 'bp see MUST strip base64 by default');
+    assert.equal(seeJson.screenshot.base64Omitted, true);
+    assert.deepEqual(fs.readFileSync(shotOut), fakeJpegBytes);
+    assert.equal(fs.statSync(shotOut).mode & 0o777, 0o600, 'Screenshot file MUST be 0o600');
+    const seeReq = capturedCalls.at(-1);
+    assert.deepEqual(seeReq.params.want, ['screenshot', 'windows']);
+    assert.equal(seeReq.params.maxWidth, 800);
+
+    const seeInc = await runBpAsync(['see', '--include-base64']);
+    assert.equal(seeInc.status, 0, seeInc.stderr);
+    const seeIncJson = JSON.parse(seeInc.stdout.trim());
+    assert.equal(seeIncJson.screenshot.base64, fakeJpegB64);
+    assert.ok(seeIncJson.screenshotPath && fs.existsSync(seeIncJson.screenshotPath));
+    assert.equal(fs.statSync(seeIncJson.screenshotPath).mode & 0o777, 0o600);
+    fs.rmSync(seeIncJson.screenshotPath, { force: true });
+
+    const outTarget = path.join(tmpDir, 'do-not-clobber.txt');
+    fs.writeFileSync(outTarget, 'SAFE', 'utf8');
+    const outSym = path.join(tmpDir, 'sym-out.jpg');
+    fs.symlinkSync(outTarget, outSym);
+    const seeSym = await runBpAsync(['see', '--out', outSym]);
+    assert.notEqual(seeSym.status, 0, 'bp see --out MUST refuse symlink');
+    assert.equal(fs.readFileSync(outTarget, 'utf8'), 'SAFE');
+
+    // 4d. GUI actions, exec, ack, tree, milestone
+    const clickRes = await runBpAsync(['click', '120', '340', '--button', 'right', '--epoch', '7']);
+    assert.equal(clickRes.status, 0, clickRes.stderr);
+    assert.deepEqual(capturedCalls.at(-1).params.action, { kind: 'click', x: 120, y: 340, button: 'right' });
+    assert.equal(capturedCalls.at(-1).params.epoch, 7);
+
+    const dragRes = await runBpAsync(['drag', '10', '20', '300', '400', '--duration-ms', '250']);
+    assert.equal(dragRes.status, 0, dragRes.stderr);
+    assert.deepEqual(capturedCalls.at(-1).params.action, { kind: 'drag', fromX: 10, fromY: 20, toX: 300, toY: 400, durationMs: 250 });
+
+    const scrollRes = await runBpAsync(['scroll', '50', '60', '0', '-120']);
+    assert.equal(scrollRes.status, 0, scrollRes.stderr);
+    assert.deepEqual(capturedCalls.at(-1).params.action, { kind: 'scroll', x: 50, y: 60, deltaX: 0, deltaY: -120 });
+
+    const hotkeyRes = await runBpAsync(['hotkey', 's', '--mod', 'command,shift']);
+    assert.equal(hotkeyRes.status, 0, hotkeyRes.stderr);
+    assert.deepEqual(capturedCalls.at(-1).params.action, { kind: 'hotkey', key: 's', modifiers: ['command', 'shift'] });
+
+    const execRes = await runBpAsync(['exec', 'echo hello', '--cwd', '/tmp', '--timeout-ms', '5000', '--epoch', '7']);
+    assert.equal(execRes.status, 0, execRes.stderr);
+    assert.equal(capturedCalls.at(-1).method, 'bp.exec');
+    assert.equal(capturedCalls.at(-1).params.command, 'echo hello');
+    assert.equal(capturedCalls.at(-1).params.cwd, '/tmp');
+    assert.equal(capturedCalls.at(-1).params.timeoutMs, 5000);
+
+    const ackRes = await runBpAsync(['ack', '--delta', '3', '--all', '--directives', 'd1,d2', '--drops', 'dr1', '--coedits', 'c1', '--rewind', 'rw1']);
+    assert.equal(ackRes.status, 0, ackRes.stderr);
+    assert.deepEqual(capturedCalls.at(-1).params, {
+      deltaVersion: 3,
+      all: true,
+      ackDirectiveIds: ['d1', 'd2'],
+      ackDropIds: ['dr1'],
+      ackCoEditIds: ['c1'],
+      ackRewindId: 'rw1',
+    });
+
+    const treeText = await runBpAsync(['tree', '--text']);
+    assert.equal(treeText.status, 0, treeText.stderr);
+    assert.match(treeText.stdout, /liveBranch=main/);
+
+    const msRes = await runBpAsync(['milestone', 'Draft v1', '--note', 'Ready for review']);
+    assert.equal(msRes.status, 0, msRes.stderr);
+    assert.deepEqual(capturedCalls.at(-1).params, { label: 'Draft v1', note: 'Ready for review' });
+
+    // 4e. bp ask --preview (valid PNG/JPEG/WebP magic bytes + negative SVG/symlink/oversized rejections)
+    const validPngPath = path.join(tmpDir, 'preview.png');
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x00]);
+    fs.writeFileSync(validPngPath, pngBytes);
+    const validWebpPath = path.join(tmpDir, 'preview.webp');
+    const webpBytes = Buffer.from([0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20]);
+    fs.writeFileSync(validWebpPath, webpBytes);
+
+    const askRes = await runBpAsync([
+      'ask', 'Pick a layout?',
+      '--options', 'A,B',
+      '--option', 'C',
+      '--detail', 'See screenshots',
+      '--preview', validPngPath,
+      '--preview', shotOut,
+      '--preview', validWebpPath,
+      '--no-custom',
+      '--timeout', '60',
+    ]);
+    assert.equal(askRes.status, 0, askRes.stderr);
+    const askReq = capturedCalls.at(-1);
+    assert.equal(askReq.method, 'bp.ask');
+    assert.equal(askReq.params.question, 'Pick a layout?');
+    assert.equal(askReq.params.allowCustomText, false);
+    assert.equal(askReq.params.timeoutMs, 60_000);
+    assert.equal(askReq.params.options.length, 3);
+    assert.deepEqual(askReq.params.previews.map((p) => p.mimeType), ['image/png', 'image/jpeg', 'image/webp']);
+    assert.equal(askReq.params.previews[0].base64, pngBytes.toString('base64'));
+
+    // Reject fake SVG disguised as .png
+    const fakeSvgPng = path.join(tmpDir, 'evil.png');
+    fs.writeFileSync(fakeSvgPng, '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>', 'utf8');
+    const askSvg = await runBpAsync(['ask', 'Check?', '--preview', fakeSvgPng]);
+    assert.notEqual(askSvg.status, 0, 'bp ask MUST reject SVG / invalid magic bytes');
+
+    // Reject symlink preview
+    const symPng = path.join(tmpDir, 'sym-preview.png');
+    fs.symlinkSync(validPngPath, symPng);
+    const askSym = await runBpAsync(['ask', 'Check?', '--preview', symPng]);
+    assert.notEqual(askSym.status, 0, 'bp ask MUST reject symlink --preview');
+
+    // Reject oversized preview (> 256 KiB)
+    const hugePng = path.join(tmpDir, 'huge.png');
+    fs.writeFileSync(hugePng, Buffer.concat([pngBytes, Buffer.alloc(256 * 1024)]));
+    const askHuge = await runBpAsync(['ask', 'Check?', '--preview', hugePng]);
+    assert.notEqual(askHuge.status, 0, 'bp ask MUST reject preview > 256 KiB');
+
+    // 4f. bp need-human & bp relay create/list/inspect/claim/complete/cancel
+    const nhRes = await runBpAsync(['need-human', 'Please enter 2FA', '--detail', 'Browser login', '--timeout', '120']);
+    assert.equal(nhRes.status, 0, nhRes.stderr);
+    assert.deepEqual(capturedCalls.at(-1).params, { reason: 'Please enter 2FA', detail: 'Browser login', timeoutMs: 120_000 });
+
+    const relayCreate = await runBpAsync([
+      'relay', 'create',
+      '--goal', 'Polish tests',
+      '--summary', 'Core complete',
+      '--to-harness', 'claude-code',
+      '--to-role', 'reviewer',
+      '--to-agent', 'claude-1',
+      '--artifact', '/Volumes/My Shared Files/Workspace/app.ts',
+      '--constraint', 'Keep API stable',
+      '--question', 'Any edge cases?',
+      '--criteria', 'All unit tests pass',
+      '--seal-milestone',
+    ]);
+    assert.equal(relayCreate.status, 0, relayCreate.stderr);
+    const rcReq = capturedCalls.at(-1);
+    assert.equal(rcReq.method, 'bp.relay.create');
+    assert.equal(rcReq.params.taskGoal, 'Polish tests');
+    assert.equal(rcReq.params.handoffSummary, 'Core complete');
+    assert.deepEqual(rcReq.params.target, { harness: 'claude-code', role: 'reviewer', agentId: 'claude-1' });
+    assert.deepEqual(rcReq.params.artifacts, [{ guestPath: '/Volumes/My Shared Files/Workspace/app.ts' }]);
+    assert.equal(rcReq.params.sealMilestone, true);
+
+    assert.equal((await runBpAsync(['relay', 'list', '--status', 'open', '--to-harness', 'claude-code', '--limit', '5'])).status, 0);
+    assert.deepEqual(capturedCalls.at(-1).params, { status: 'open', harness: 'claude-code', limit: 5 });
+    assert.equal((await runBpAsync(['relay', 'inspect', 'baton-1'])).status, 0);
+    assert.deepEqual(capturedCalls.at(-1).params, { batonId: 'baton-1' });
+    assert.equal((await runBpAsync(['relay', 'claim', 'baton-1', '--force'])).status, 0);
+    assert.deepEqual(capturedCalls.at(-1).params, { batonId: 'baton-1', force: true });
+    assert.equal((await runBpAsync(['relay', 'complete', 'baton-1', '--summary', 'All green', '--artifact', '/Volumes/My Shared Files/Workspace/out.txt'])).status, 0);
+    assert.deepEqual(capturedCalls.at(-1).params, {
+      batonId: 'baton-1',
+      completionSummary: 'All green',
+      completionArtifacts: [{ guestPath: '/Volumes/My Shared Files/Workspace/out.txt' }],
+    });
+    assert.equal((await runBpAsync(['relay', 'cancel', 'baton-1', '--reason', 'Superseded'])).status, 0);
+    assert.deepEqual(capturedCalls.at(-1).params, { batonId: 'baton-1', reason: 'Superseded' });
+
+    // 4g. Socket security: reject symlink bp.sock and loose-permission bp.sock
+    const symSock = path.join(tmpDir, 'sym-bp.sock');
+    fs.symlinkSync(sockPath, symSock);
+    const symSockRes = await runBpAsync(['ping'], { BATONPASS_BP_SOCK: symSock });
+    assert.notEqual(symSockRes.status, 0, 'bp MUST refuse symlink socket');
+
+    fs.chmodSync(sockPath, 0o644);
+    const looseSockRes = await runBpAsync(['ping']);
+    assert.notEqual(looseSockRes.status, 0, 'bp MUST refuse non-0600 socket');
+    fs.chmodSync(sockPath, 0o600);
+
+    // 5. Real compiled `bp mcp` stdio JSON-RPC 2.0 end-to-end test
+    const mcpChild = spawn(bpBin, ['mcp'], { env: bpEnv, stdio: ['pipe', 'pipe', 'pipe'] });
+    const mcpResponses = [];
+    let mcpOutBuf = '';
+    let mcpStderr = '';
+    mcpChild.stdout.on('data', (chunk) => {
+      mcpOutBuf += chunk.toString('utf8');
+      let nl;
+      while ((nl = mcpOutBuf.indexOf('\n')) !== -1) {
+        const line = mcpOutBuf.slice(0, nl).trim();
+        mcpOutBuf = mcpOutBuf.slice(nl + 1);
+        if (line) mcpResponses.push(JSON.parse(line));
+      }
+    });
+    mcpChild.stderr.on('data', (d) => { mcpStderr += d.toString('utf8'); });
+
+    const mcpRequests = [
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } } },
+      { jsonrpc: '2.0', method: 'notifications/initialized' },
+      { jsonrpc: '2.0', id: 2, method: 'ping' },
+      { jsonrpc: '2.0', id: 3, method: 'tools/list' },
+      { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'bp_status', arguments: {} } },
+      { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'bp_observe', arguments: { want: ['screenshot', 'windows'] } } },
+      { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'bp_ask_human', arguments: { question: 'Ship Stage 6A?' } } },
+      { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'bp_relay_create', arguments: { taskGoal: 'Verify', handoffSummary: 'Ready' } } },
+      { jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'forbidden_host_tool', arguments: {} } },
+    ];
+    for (const msg of mcpRequests) {
+      mcpChild.stdin.write(JSON.stringify(msg) + '\n');
+    }
+    mcpChild.stdin.end();
+
+    const mcpExit = await new Promise((resolve, reject) => {
+      mcpChild.once('error', reject);
+      mcpChild.once('close', resolve);
+    });
+    assert.equal(mcpExit, 0, `bp mcp exited non-zero (${mcpExit}): ${mcpStderr}`);
+    assert.equal(mcpResponses.length, 8, `Expected exact 8 responses (notification emits 0), got ${mcpResponses.length}`);
+
+    const byId = new Map(mcpResponses.map((r) => [r.id, r]));
+    assert.equal(byId.get(1).result.serverInfo.name, 'batonpass-guest-bp');
+    assert.deepEqual(byId.get(2).result, {});
+
+    const toolNames = byId.get(3).result.tools.map((t) => t.name);
+    assert.deepEqual(toolNames, [
+      'bp_status',
+      'bp_context',
+      'bp_observe',
+      'bp_act',
+      'bp_exec',
+      'bp_ack',
+      'bp_ask_human',
+      'bp_need_human',
+      'bp_tree',
+      'bp_milestone',
+      'bp_relay_create',
+      'bp_relay_list',
+      'bp_relay_inspect',
+      'bp_relay_claim',
+      'bp_relay_complete',
+      'bp_relay_cancel',
+    ]);
+    assert.equal(toolNames.length, 16);
+
+    assert.equal(byId.get(4).result.isError, false);
+    assert.equal(JSON.parse(byId.get(4).result.content[0].text).activeApp, 'Terminal');
+
+    // bp_observe MUST return native MCP `image` content block + text block without base64
+    const obsContent = byId.get(5).result.content;
+    assert.equal(byId.get(5).result.isError, false);
+    assert.equal(obsContent.length, 2);
+    assert.equal(obsContent[0].type, 'image');
+    assert.equal(obsContent[0].mimeType, 'image/jpeg');
+    assert.equal(obsContent[0].data, fakeJpegB64);
+    assert.equal(obsContent[1].type, 'text');
+    const obsMeta = JSON.parse(obsContent[1].text);
+    assert.equal(obsMeta.screenshot.base64, undefined);
+    assert.equal(obsMeta.screenshot.base64InImageBlock, true);
+
+    assert.equal(byId.get(6).result.isError, false);
+    assert.equal(JSON.parse(byId.get(6).result.content[0].text).status, 'answered');
+
+    assert.equal(byId.get(7).result.isError, false);
+    assert.equal(JSON.parse(byId.get(7).result.content[0].text).batonId, 'baton-1');
+
+    assert.equal(byId.get(8).error.code, -32602);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 6. Generated AGENT_GUIDE.md & upgraded Install BatonPass Agent.command contracts
+  const guideFile = path.join(guestToolsDir, 'AGENT_GUIDE.md');
+  assert.ok(fs.existsSync(guideFile), `Expected AGENT_GUIDE.md at ${guideFile}`);
+  const guideMd = buildAgentGuideMarkdown();
+  assert.match(guideMd, /bp mcp/);
+  assert.match(guideMd, /bp relay create/);
+  assert.match(guideMd, /BATONPASS_HARNESS/);
+
+  const installerSrc = buildInstallGuestAgentScript();
+  const installerFile = path.join(guestToolsDir, 'Install BatonPass Agent.command');
+  execFileSync('/bin/zsh', ['-n', installerFile], { stdio: 'pipe' });
+  assert.match(installerSrc, /BP_LABEL="dev\.batonpass\.bp"/);
+  assert.match(installerSrc, /preverify_staged_guest_binary_before_trust "\$\{BP_STAGING_BIN\}" "\$\{BP_LABEL\}"/);
+  assert.match(installerSrc, /verify_staged_guest_binary "\$\{BP_STAGING_BIN\}" "\$\{BP_LABEL\}"/);
+  assert.match(installerSrc, /mv -f "\$\{BP_STAGING_BIN\}" "\$\{BP_INSTALL_BIN\}"/);
+  assert.match(installerSrc, /ensure_shell_path_entry "\$\{HOME\}\/\.zshrc"/);
+  assert.match(installerSrc, /ensure_shell_path_entry "\$\{HOME\}\/\.zprofile"/);
+  // TCC MUST remain strictly scoped to dev.batonpass.guest-agent (`${LABEL}`), NEVER bp
+  const tccLines = installerSrc.split('\n').filter((l) => l.includes('tccutil'));
+  assert.ok(tccLines.length >= 2);
+  for (const line of tccLines) {
+    assert.doesNotMatch(line, /BP_LABEL|batonpass\.bp/);
+    assert.match(line, /\$\{LABEL\}/);
   }
 });

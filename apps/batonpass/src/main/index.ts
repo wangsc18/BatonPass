@@ -222,6 +222,8 @@ async function main(): Promise<void> {
       onRequestRestoreHostFocus: () => {
         void seatManager?.restoreHostFocusIfIdle();
       },
+      isTrustedGlassSender: (senderId, senderFrame) =>
+        Boolean(seatManager?.isTrustedGlassMainFrame(senderId, senderFrame)),
     });
     vmManager.installIpcHandlers();
   }

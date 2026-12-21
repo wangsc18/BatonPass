@@ -46,6 +46,7 @@ export type WorkspaceRestoreJournalStatus =
   | 'compensating'
   | 'committed'
   | 'rolled_back'
+  | 'recovered'
   | 'skipped_only'
   | 'recovery_required';
 
@@ -119,6 +120,8 @@ export interface WorkspaceRestoreRequest {
   assertWritersQuiescent?: () => Promise<void> | void;
   /** Optional hook forwarded to `ApfsFolderTimeMachine.restoreSnapshot` for each target (tests / diagnostics). */
   beforeMutateTargetHook?: (grantId: string, snapshotId: string) => Promise<void> | void;
+  /** Optional hook invoked after disk writes finish and right before terminal `strict_hash` verification (tests). */
+  afterMutateTargetBeforeVerifyHook?: (grantId: string, snapshotId: string) => Promise<void> | void;
 }
 
 export interface WorkspaceRestoredTargetInfo {
@@ -569,7 +572,7 @@ export class WorkspaceCoordinator {
       if (this.lastJournal) {
         const cleared: WorkspaceRestoreJournal = {
           ...cloneJournal(this.lastJournal),
-          status: 'rolled_back',
+          status: 'recovered',
           updatedAt: ts,
           completedAt: this.lastJournal.completedAt ?? ts,
           recoveryAcknowledgedAt: ts,
@@ -873,6 +876,12 @@ export class WorkspaceCoordinator {
                   request.beforeMutateTargetHook!(liveGrant.id, target.snapshotId),
               }
             : {}),
+          ...(request.afterMutateTargetBeforeVerifyHook
+            ? {
+                afterMutateBeforeVerifyHook: () =>
+                  request.afterMutateTargetBeforeVerifyHook!(liveGrant.id, target.snapshotId),
+              }
+            : {}),
         });
         if (!res.verified) {
           throw new RestoreError(
@@ -927,24 +936,37 @@ export class WorkspaceCoordinator {
       };
     }
 
-    // 5. Partial/target failure -> Reverse-order compensation using pre-pinned undoSnapshotIds
+    // 5. Partial/target failure -> Safe reverse-order compensation using pre-pinned undoSnapshotIds
     const primaryErrorCode = extractErrorCode(failureErr);
     const primaryErrorMessage =
       failureErr instanceof Error ? failureErr.message : String(failureErr);
 
     const targetsToCompensate: PreparedTarget[] = [];
-    // If the failing target itself mutated disk before failing, roll it back too;
-    // if it failed cleanly BEFORE mutating disk (e.g. RESTORE_DRIFT_CONFLICT preserving concurrent edit), leave it untouched.
+    const compensationFailures: string[] = [];
+
+    // Stage 5B P0-1: NEVER automatically overwrite a failing target that already mutated disk
+    // (e.g. RESTORE_VERIFY_FAILED when a concurrent external save wrote A3 during final verification,
+    // or mid-write I/O failure). We cannot prove the live bytes on that target belong exclusively to
+    // this transaction, so preserve live files + undoSnapshot untouched, mark `compensation_failed`,
+    // safely compensate previously completed `restored` targets with `expectedCurrentSnapshotId`,
+    // and lock persistent `recovery_required: true`.
     const failedTargetMutatedDisk =
       failureErr instanceof RestoreError ? failureErr.hasMutatedDisk : true;
     if (failedTargetMutatedDisk) {
-      targetsToCompensate.push(failedTarget);
+      const undoId = failedTarget.undoSnapshot?.snapshotId ?? 'none';
+      const preserveReason = `Refused automatic rollback of mutated failing target (${primaryErrorCode}) to preserve potential concurrent external writes; live files and undoSnapshot "${undoId}" preserved for manual review`;
+      failedTarget.record.status = 'compensation_failed';
+      failedTarget.record.errorCode = primaryErrorCode;
+      failedTarget.record.errorMessage = preserveReason;
+      failedTarget.record.updatedAt = this.now();
+      compensationFailures.push(`${failedTarget.grant.mountName}: ${preserveReason}`);
     }
+
     for (let i = completed.length - 1; i >= 0; i -= 1) {
       targetsToCompensate.push(completed[i]!.target);
     }
 
-    if (targetsToCompensate.length === 0) {
+    if (targetsToCompensate.length === 0 && compensationFailures.length === 0) {
       journal.status = 'rolled_back';
       journal.completedAt = this.now();
       journal.errorCode = primaryErrorCode;
@@ -971,7 +993,6 @@ export class WorkspaceCoordinator {
     this.persistJournal(journal);
 
     const compensatedGrantIds: string[] = [];
-    const compensationFailures: string[] = [];
 
     for (const target of targetsToCompensate) {
       const undoSnap = target.undoSnapshot;

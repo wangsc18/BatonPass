@@ -66,6 +66,7 @@
         <button class="ctrl-btn macos-rewind-pill hidden" id="btn-macos-rewind-pill" type="button" title="已执行时间轴倒带，等待 AI 确认新思路 — 点击打开操作时间轴窗口">🕒 倒带待确认</button>
       </div>
       <div class="macos-tb-actions">
+        <button class="ctrl-btn macos-tb-btn tree-btn" id="btn-macos-process-tree" type="button" aria-pressed="false" title="在容器内直接查看卡片式过程树（当前桌面缩至右上角实况卡片；按 Esc 可返回）">🌳 过程树</button>
         <button class="ctrl-btn macos-tb-btn spatial-btn hidden" id="btn-macos-spatial-steer" type="button" aria-pressed="false" title="在玻璃层圈选目标并写一句指引让 Agent 立即转向（也可按住 Option ⌥ + 鼠标左键直接画框）">🎯 指引</button>
         <button class="ctrl-btn macos-tb-btn more-btn" id="btn-macos-more" type="button" aria-haspopup="menu" title="更多虚拟 macOS 控制：电子围栏、投喂文件、传剪贴板、共享文件夹、冻结/挂起与设置">⋯</button>
         <span class="tb-divider" aria-hidden="true"></span>
@@ -91,11 +92,128 @@
           </div>
         </div>
       </div>
+
+      <section class="macos-tree-stage hidden" id="macos-tree-stage" aria-label="容器内联协作过程树">
+        <div class="tree-main-col" id="tree-main-col">
+          <div class="tree-recovery-banner hidden" id="tree-recovery-banner" role="alert">
+            <span class="tree-recovery-badge">⛔ 需人工恢复核对</span>
+            <span class="tree-recovery-text" id="tree-recovery-text">工作区恢复需要人工核对，已锁定切换与 Agent 写入。</span>
+            <button class="tree-tiny-btn danger" id="btn-tree-ack-recovery" type="button">🔓 核对完成，解除写锁</button>
+          </div>
+
+          <div class="tree-subbar" id="tree-subbar">
+            <div class="tree-subbar-left">
+              <span class="tree-subbar-title">🌳 协作过程树</span>
+              <span class="tree-summary-pill" id="tree-summary-pill">0 节点 · 1 分支</span>
+              <span class="tree-summary-pill relay-pill hidden" id="tree-relay-pill"></span>
+            </div>
+            <div class="tree-subbar-actions">
+              <div class="tree-zoom-group" id="tree-zoom-group" aria-label="缩放过程树画布">
+                <button class="tree-zoom-btn" id="btn-tree-zoom-out" type="button" title="缩小过程树（或向下滚动滚轮）">−</button>
+                <button class="tree-zoom-pct" id="btn-tree-zoom-reset" type="button" title="重置缩放到 100%（⌘0）">100%</button>
+                <button class="tree-zoom-btn" id="btn-tree-zoom-in" type="button" title="放大过程树（或向上滚动滚轮）">+</button>
+              </div>
+              <button class="tree-tiny-btn sky" id="btn-tree-mark-here" type="button" title="零暂停在当前位置插入书签（不打断虚拟机）">📍 标在这里</button>
+              <div class="tree-popover-wrap">
+                <button class="tree-tiny-btn" id="btn-tree-more" type="button" aria-haspopup="menu" aria-expanded="false">⋯ 更多</button>
+                <div class="tree-popover-menu hidden" id="tree-more-menu" role="menu">
+                  <button class="tree-menu-item" id="btn-tree-save-cp" type="button" role="menuitem">📸 手动保存节点</button>
+                  <button class="tree-menu-item" id="btn-tree-toggle-thumbs" type="button" role="menuitem">🖼 节点桌面缩略图：已开</button>
+                  <button class="tree-menu-item" id="btn-tree-toggle-rec" type="button" role="menuitem">⏸ 录制已关</button>
+                  <button class="tree-menu-item" id="btn-tree-export-jsonl" type="button" role="menuitem">📄 导出 JSONL</button>
+                  <button class="tree-menu-item" id="btn-tree-open-window" type="button" role="menuitem">🪟 独立窗口查看完整步骤</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="tree-workspace" id="tree-workspace">
+            <div class="tree-graph-scroll" id="tree-graph-scroll">
+              <div class="tree-graph-zoom-stage" id="tree-graph-zoom-stage">
+                <div class="tree-graph-canvas" id="tree-graph-canvas">
+                  <svg class="tree-svg" id="tree-svg" aria-hidden="true"></svg>
+                  <div class="tree-cards-layer" id="tree-cards-layer"></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="tree-hover-popover hidden" id="tree-hover-popover" role="tooltip">
+              <div class="tree-hover-head">
+                <span class="tree-hover-title" id="tree-hover-title"></span>
+                <span class="tree-hover-meta" id="tree-hover-meta"></span>
+              </div>
+              <div class="tree-hover-summary" id="tree-hover-summary"></div>
+              <ul class="tree-hover-events hidden" id="tree-hover-events"></ul>
+              <div class="tree-hover-files hidden" id="tree-hover-files"></div>
+            </div>
+          </div>
+
+          <div class="tree-action-bar" id="tree-action-bar">
+            <div class="tree-action-left">
+              <div class="tree-action-status" id="tree-action-status">点击上方任意卡片预览差异或分叉切换</div>
+              <div class="tree-action-diff" id="tree-action-diff">正在浏览过程树，虚拟机仍在后台独立运行</div>
+            </div>
+            <div class="tree-action-right">
+              <input
+                class="tree-ai-input hidden"
+                id="tree-ai-instruction"
+                type="text"
+                maxlength="200"
+                spellcheck="false"
+                autocomplete="off"
+                placeholder="给 AI 一句新指令（可选）…"
+              >
+              <button class="tree-primary-btn" id="btn-tree-primary-action" type="button">⤢ 返回桌面继续工作</button>
+              <div class="tree-popover-wrap">
+                <button class="tree-tiny-btn hidden" id="btn-tree-node-more" type="button" aria-haspopup="menu" aria-expanded="false" title="更多节点操作：星标或否决">⋯</button>
+                <div class="tree-popover-menu up hidden" id="tree-node-more-menu" role="menu">
+                  <button class="tree-menu-item" id="btn-tree-node-star" type="button" role="menuitem">⭐ 星标保活</button>
+                  <button class="tree-menu-item" id="btn-tree-node-reject" type="button" role="menuitem">🚫 标记否决</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <aside class="tree-live-col" id="tree-live-col" aria-label="实时桌面与选中节点对照">
+          <div class="tree-live-frame" id="tree-live-frame">
+            <span class="tree-live-placeholder" id="tree-live-placeholder">实时桌面卡片</span>
+          </div>
+          <div class="tree-live-footer" id="tree-live-footer">
+            <div class="tree-live-status" id="tree-live-status-text">⚡ 当前：主分支 (A) · ● AGENT</div>
+            <div class="tree-live-btns">
+              <button class="tree-tiny-btn sky" id="btn-tree-return-desktop" type="button" title="放大实况卡片返回虚拟桌面（Esc）">⤢ 返回桌面</button>
+              <button class="tree-tiny-btn amber" id="btn-tree-takeover" type="button" title="立刻接管当前虚拟桌面">✋ 接管</button>
+            </div>
+          </div>
+
+          <div class="tree-selected-preview" id="tree-selected-preview">
+            <div class="tree-selected-preview-head">
+              <span class="tree-selected-preview-badge" id="tree-selected-preview-badge">选中节点画面</span>
+              <span class="tree-selected-preview-clock" id="tree-selected-preview-clock">--:--:--</span>
+            </div>
+            <div class="tree-selected-thumb-box" id="tree-selected-thumb-box">
+              <img class="tree-selected-thumb-img hidden" id="tree-selected-thumb-img" alt="选中节点桌面缩略图">
+              <div class="tree-selected-thumb-empty" id="tree-selected-thumb-empty">点击左侧任意卡片对照历史桌面画面</div>
+            </div>
+            <div class="tree-selected-preview-title" id="tree-selected-preview-title"></div>
+            <div class="tree-selected-preview-summary" id="tree-selected-preview-summary">正在浏览过程树，上方为实时运行中的虚拟桌面</div>
+            <div class="tree-selected-preview-files hidden" id="tree-selected-preview-files"></div>
+          </div>
+        </aside>
+      </section>
     </div>
     <footer class="guidebar" id="guidebar">
       <span class="guide-dot" id="guide-dot"></span>
+      <span class="macos-live-phase-chip hidden" id="macos-live-phase-chip" data-phase="idle" title="当前动作实时阶段"></span>
       <span class="guide-text" id="guide-text">Agent 正在后台操作（不抢焦点）— 随时直接点击玻璃内任意输入框接管</span>
       <button class="allow-host-btn hidden" id="btn-allow-host" type="button" title="仅限人类：在当前会话临时放行此公网域名并刷新">放行此域</button>
+      <div class="macos-guide-actions hidden" id="macos-guide-actions">
+        <button class="guide-pill-btn ask-btn hidden" id="btn-guide-active-ask" type="button" title="虚拟机内 Agent 正在等你回复 — 点击聚焦提问卡片">💬 待回复</button>
+        <span class="guide-relay-pill hidden" id="macos-relay-pill" title="虚拟机内跨 Agent 交棒包状态"></span>
+        <button class="guide-pill-btn mark-here-btn" id="btn-guide-mark-here" type="button" title="零暂停在当前位置打一个阶段书签（绝不中断虚拟机与 Agent 执行）">📍 标在这里</button>
+        <button class="guide-pill-btn process-tree-btn" id="btn-guide-process-tree" type="button" title="打开三位置协作过程树、草稿分支对比与同步倒带窗口">🌳 过程树</button>
+      </div>
       <div class="quick-sites" id="quick-sites"></div>
     </footer>
   </div>

@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 /**
  * Builds the zero-dependency native macOS binaries for `@batonpass/macos-vm`:
- * - `bin/batonpass-clone`  (C POSIX `clonefile(2)` helper)
- * - `bin/batonpass-vmhost` (Swift Apple `Virtualization.framework` host)
+ * - `bin/batonpass-clone`                   (C POSIX `clonefile(2)` helper)
+ * - `bin/batonpass-vmhost`                  (Swift Apple `Virtualization.framework` host)
+ * - `bin/guest-tools/batonpass-guest-agent` (Swift Guest AF_VSOCK & local `bp.sock` daemon)
+ * - `bin/guest-tools/bp`                    (Zero-dep Swift Guest CLI + local stdio MCP server)
  *
  * Usage:
  *   node packages/macos-vm/scripts/build-vmhost.mjs [--no-sign] [--force] [--out-dir <path>] [--sign-identity <name|->]
@@ -93,16 +95,26 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SRC_BIN="\${SCRIPT_DIR}/batonpass-guest-agent"
+BP_SRC="\${SCRIPT_DIR}/bp"
+GUIDE_SRC="\${SCRIPT_DIR}/AGENT_GUIDE.md"
 CERT_SRC="\${SCRIPT_DIR}/${GUEST_CERT_FILENAME}"
 INSTALL_DIR="\${HOME}/Library/Application Support/BatonPassGuest"
 INSTALL_BIN="\${INSTALL_DIR}/batonpass-guest-agent"
 STAGING_BIN="\${INSTALL_BIN}.staging"
+BP_BIN_DIR="\${INSTALL_DIR}/bin"
+BP_INSTALL_BIN="\${BP_BIN_DIR}/bp"
+BP_STAGING_BIN="\${BP_INSTALL_BIN}.staging"
+GUIDE_DST="\${INSTALL_DIR}/AGENT_GUIDE.md"
+LOCAL_BIN_DIR="\${HOME}/.local/bin"
+LOCAL_BP_LINK="\${LOCAL_BIN_DIR}/bp"
 AGENTS_DIR="\${HOME}/Library/LaunchAgents"
 LOGS_DIR="\${HOME}/Library/Logs"
 PLIST_PATH="\${AGENTS_DIR}/dev.batonpass.guest-agent.plist"
 LABEL="dev.batonpass.guest-agent"
+BP_LABEL="dev.batonpass.bp"
 UID_NUM="$(id -u)"
 CERT_SHA1=""
+HAS_BP=0
 
 echo ""
 echo "======================================================================"
@@ -115,9 +127,17 @@ if [ ! -f "\${SRC_BIN}" ] || [ -L "\${SRC_BIN}" ]; then
   exit 1
 fi
 
-if [ -L "\${INSTALL_DIR}" ] || [ -L "\${INSTALL_BIN}" ] || [ -L "\${STAGING_BIN}" ] || [ -L "\${INSTALL_BIN}.tmp" ] || [ -L "\${PLIST_PATH}" ]; then
+if [ -L "\${INSTALL_DIR}" ] || [ -L "\${INSTALL_BIN}" ] || [ -L "\${STAGING_BIN}" ] || [ -L "\${INSTALL_BIN}.tmp" ] || [ -L "\${PLIST_PATH}" ] || [ -L "\${BP_BIN_DIR}" ] || [ -L "\${BP_INSTALL_BIN}" ] || [ -L "\${BP_STAGING_BIN}" ] || [ -L "\${GUIDE_DST}" ]; then
   echo "❌ 检测到不安全的符号链接（安装目录/二进制/暂存文件/LaunchAgent plist），已拒绝安装"
   exit 1
+fi
+
+if [ -e "\${BP_SRC}" ] || [ -L "\${BP_SRC}" ]; then
+  if [ -L "\${BP_SRC}" ] || [ ! -f "\${BP_SRC}" ]; then
+    echo "❌ 检测到不安全的 bp 二进制（符号链接或非常规文件），已拒绝安装：\${BP_SRC}"
+    exit 1
+  fi
+  HAS_BP=1
 fi
 
 # 1. Validate optional public persistent codesign certificate BEFORE importing or staging
@@ -273,15 +293,15 @@ verify_staged_guest_binary() {
   return 0
 }
 
-mkdir -p "\${INSTALL_DIR}" "\${AGENTS_DIR}" "\${LOGS_DIR}"
-chmod 700 "\${INSTALL_DIR}"
+mkdir -p "\${INSTALL_DIR}" "\${BP_BIN_DIR}" "\${AGENTS_DIR}" "\${LOGS_DIR}"
+chmod 700 "\${INSTALL_DIR}" "\${BP_BIN_DIR}"
 
 cleanup_staging() {
-  rm -f "\${STAGING_BIN}" 2>/dev/null || true
+  rm -f "\${STAGING_BIN}" "\${BP_STAGING_BIN}" 2>/dev/null || true
 }
 trap cleanup_staging EXIT
 
-rm -f "\${STAGING_BIN}"
+rm -f "\${STAGING_BIN}" "\${BP_STAGING_BIN}"
 cp -f "\${SRC_BIN}" "\${STAGING_BIN}"
 chmod 755 "\${STAGING_BIN}"
 
@@ -301,10 +321,27 @@ case "\${NEW_REQ}" in
   *"certificate leaf"*|*"certificate root"*) NEW_IS_PERSISTENT=1 ;;
 esac
 
+BP_REQ=""
+BP_IS_PERSISTENT=0
+if [ "\${HAS_BP}" -eq 1 ]; then
+  cp -f "\${BP_SRC}" "\${BP_STAGING_BIN}"
+  chmod 755 "\${BP_STAGING_BIN}"
+  BP_REQ="$(extract_designated_req "\${BP_STAGING_BIN}")"
+  case "\${BP_REQ}" in
+    *"certificate leaf"*|*"certificate root"*) BP_IS_PERSISTENT=1 ;;
+  esac
+fi
+
 # Fail-closed pre-verification BEFORE touching login Keychain trust settings!
 if ! preverify_staged_guest_binary_before_trust "\${STAGING_BIN}" "\${LABEL}" "\${NEW_IS_PERSISTENT}" "\${CERT_SHA1}" "\${NEW_REQ}"; then
-  rm -f "\${STAGING_BIN}"
+  rm -f "\${STAGING_BIN}" "\${BP_STAGING_BIN}"
   exit 1
+fi
+if [ "\${HAS_BP}" -eq 1 ]; then
+  if ! preverify_staged_guest_binary_before_trust "\${BP_STAGING_BIN}" "\${BP_LABEL}" "\${BP_IS_PERSISTENT}" "\${CERT_SHA1}" "\${BP_REQ}"; then
+    rm -f "\${STAGING_BIN}" "\${BP_STAGING_BIN}"
+    exit 1
+  fi
 fi
 
 # 3. Trust public persistent certificate (if present & not yet trusted) ONLY after pre-check passed
@@ -334,12 +371,51 @@ if ! verify_staged_guest_binary "\${STAGING_BIN}" "\${LABEL}" "\${NEW_IS_PERSIST
     /usr/bin/security remove-trusted-cert "\${CERT_SRC}" >/dev/null 2>&1 || true
     /usr/bin/security delete-certificate -Z "\${CERT_SHA1}" "\${LOGIN_KC}" >/dev/null 2>&1 || true
   fi
-  rm -f "\${STAGING_BIN}"
+  rm -f "\${STAGING_BIN}" "\${BP_STAGING_BIN}"
   exit 1
+fi
+if [ "\${HAS_BP}" -eq 1 ]; then
+  if ! verify_staged_guest_binary "\${BP_STAGING_BIN}" "\${BP_LABEL}" "\${BP_IS_PERSISTENT}" "\${CERT_SHA1}"; then
+    if [ "\${CERT_TRUSTED_THIS_RUN}" -eq 1 ] && [ "\${#CERT_SHA1}" -eq 40 ]; then
+      echo "↩️ 正在回滚本次新增的证书信任设置（SHA-1: \${CERT_SHA1}）..."
+      /usr/bin/security remove-trusted-cert "\${CERT_SRC}" >/dev/null 2>&1 || true
+      /usr/bin/security delete-certificate -Z "\${CERT_SHA1}" "\${LOGIN_KC}" >/dev/null 2>&1 || true
+    fi
+    rm -f "\${STAGING_BIN}" "\${BP_STAGING_BIN}"
+    exit 1
+  fi
 fi
 
 # 5. All signature, identifier, and certificate SHA-1 checks passed -> atomic swap!
 mv -f "\${STAGING_BIN}" "\${INSTALL_BIN}"
+if [ "\${HAS_BP}" -eq 1 ]; then
+  mv -f "\${BP_STAGING_BIN}" "\${BP_INSTALL_BIN}"
+  if [ -f "\${GUIDE_SRC}" ] && [ ! -L "\${GUIDE_SRC}" ]; then
+    cp -f "\${GUIDE_SRC}" "\${GUIDE_DST}"
+    chmod 644 "\${GUIDE_DST}"
+  fi
+  if [ ! -L "\${LOCAL_BIN_DIR}" ]; then
+    mkdir -p "\${LOCAL_BIN_DIR}"
+    if [ ! -e "\${LOCAL_BP_LINK}" ] || [ -L "\${LOCAL_BP_LINK}" ]; then
+      ln -sfn "\${BP_INSTALL_BIN}" "\${LOCAL_BP_LINK}"
+    fi
+  fi
+  ensure_shell_path_entry() {
+    local rc_file="$1"
+    if [ -L "\${rc_file}" ]; then
+      return 0
+    fi
+    if [ ! -e "\${rc_file}" ]; then
+      touch "\${rc_file}"
+      chmod 600 "\${rc_file}" 2>/dev/null || true
+    fi
+    if [ -f "\${rc_file}" ] && ! /usr/bin/grep -F "# BatonPass Guest CLI (bp)" "\${rc_file}" >/dev/null 2>&1; then
+      printf '\\n# BatonPass Guest CLI (bp)\\nexport PATH="\$HOME/Library/Application Support/BatonPassGuest/bin:\$HOME/.local/bin:\$PATH"\\n' >> "\${rc_file}"
+    fi
+  }
+  ensure_shell_path_entry "\${HOME}/.zshrc"
+  ensure_shell_path_entry "\${HOME}/.zprofile"
+fi
 
 cat > "\${PLIST_PATH}" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -372,6 +448,10 @@ launchctl bootstrap "gui/\${UID_NUM}" "\${PLIST_PATH}"
 launchctl kickstart -k "gui/\${UID_NUM}/\${LABEL}" >/dev/null 2>&1 || true
 
 echo "✅ BatonPass Guest Agent 已安装并启动（开机自启，通过 Apple AF_VSOCK 端口 52910 连接宿主机，零 TCP/SSH 暴露）！"
+if [ "\${HAS_BP}" -eq 1 ]; then
+  echo "✅ 虚拟机内 Agent 工具 \`bp\` CLI 与本地 \`bp mcp\` 已安装至：\${BP_INSTALL_BIN}（并软链至 ~/.local/bin/bp）"
+  echo "   新开终端即可运行 \`bp guide\` / \`bp context --markdown\` / \`bp mcp\`（无需为 bp 单独勾选 TCC 权限）。"
+fi
 echo ""
 
 if [ "\${NEW_IS_PERSISTENT}" -eq 1 ] && [ "\${OLD_IS_PERSISTENT}" -eq 1 ] && [ "\${OLD_REQ}" = "\${NEW_REQ}" ]; then
@@ -444,6 +524,95 @@ function buildGuestToolsReadme() {
     '- 密码框（AXSecureTextField）与敏感字段在 Guest 侧强制脱敏，绝不传出明文；',
     '- 人类点击宿主机【接管】期间，外部 Agent 立即隐私致盲并撤销操作权；',
     '- 高危终端命令需在宿主机审批卡点击批准后才会执行。',
+    '',
+  ].join('\n');
+}
+
+export function buildAgentGuideMarkdown() {
+  return [
+    '# BatonPass In-VM Agent Guide (`bp` CLI & `bp mcp`)',
+    '',
+    'You are running inside an isolated BatonPass macOS VM. The zero-dependency native tool `bp` connects to the BatonPass Host through the local `0o600` same-UID Unix socket (`~/Library/Application Support/BatonPassGuest/bp.sock`) multiplexed over Apple `AF_VSOCK` (zero TCP/SSH exposure).',
+    '',
+    '## 1. Quick Start (`dsh` / Shell / Terminal Agents)',
+    '',
+    '```bash',
+    '# Inspect full collaborative context (shared folders, human deltas, directives, relays)',
+    'bp context --markdown',
+    '',
+    '# Check floor ownership, epoch, permissions, and shared folders',
+    'bp status --text',
+    '',
+    '# Capture screen (saves 0600 temp JPEG & returns screenshotPath) + AX tree + windows',
+    'bp see',
+    'bp see --out /tmp/screen.jpg --want screenshot,windows,focused',
+    '',
+    '# Controlled GUI actions & shell execution',
+    'bp click 420 300',
+    'bp type "Hello from inside the VM"',
+    'bp hotkey s --mod command',
+    'bp exec "ls -la"',
+    '',
+    '# Acknowledge human handback deltas, spatial directives, file drops, or timeline rewinds',
+    'bp ack --all',
+    '',
+    '# Ask the human a decision question on the host glass UI (with optional image previews <=256 KiB)',
+    'bp ask "Which layout do you prefer?" --options "Option A,Option B" --preview /tmp/a.png',
+    '',
+    '# Hand the baton to the human (e.g. 2FA / login / captcha) and wait for handback delta',
+    'bp need-human "Please sign in with 2FA" --detail "Then click Hand Back"',
+    '',
+    '# Process tree & milestones',
+    'bp tree --text',
+    'bp milestone "Finished initial prototype"',
+    '```',
+    '',
+    '## 2. Cross-Harness Relay (`bp relay`)',
+    '',
+    'Hand off work cleanly across different agent harnesses (e.g. `dsh` -> `claude-code` -> `codex`) without exposing any host paths:',
+    '',
+    '```bash',
+    'bp relay create \\',
+    '  --goal "Polish UI tests" \\',
+    '  --summary "Core implementation passed unit tests; visual check pending" \\',
+    '  --to-harness claude-code \\',
+    '  --artifact "/Volumes/My Shared Files/workspace/README.md" \\',
+    '  --constraint "Do not modify public API"',
+    '',
+    'bp relay list --status open',
+    'bp relay inspect <batonId>',
+    'bp relay claim <batonId>',
+    'bp relay complete <batonId> --summary "All UI checks green"',
+    'bp relay cancel <batonId> --reason "Superseded"',
+    '```',
+    '',
+    '## 3. Agent Identity Attribution',
+    '',
+    'Set optional environment variables (or pass `--agent-id` / `--harness` / `--model` / `--agent-label`):',
+    '',
+    '```bash',
+    'export BATONPASS_AGENT_ID="dsh-main"',
+    'export BATONPASS_HARNESS="dsh"',
+    'export BATONPASS_MODEL="deepseek-4-flash"',
+    'export BATONPASS_AGENT_LABEL="Main Builder"',
+    '```',
+    '',
+    '## 4. Zero-Dependency Local Stdio MCP Server (`bp mcp`)',
+    '',
+    'Configure any MCP-capable harness inside the VM to spawn `bp mcp` over stdio:',
+    '',
+    '```json',
+    '{',
+    '  "mcpServers": {',
+    '    "batonpass": {',
+    '      "command": "bp",',
+    '      "args": ["mcp"]',
+    '    }',
+    '  }',
+    '}',
+    '```',
+    '',
+    'Exposes 16 guest-safe tools: `bp_status`, `bp_context`, `bp_observe` (returns native MCP `image` block + JSON summary), `bp_act`, `bp_exec`, `bp_ack`, `bp_ask_human`, `bp_need_human`, `bp_tree`, `bp_milestone`, `bp_relay_create`, `bp_relay_list`, `bp_relay_inspect`, `bp_relay_claim`, `bp_relay_complete`, `bp_relay_cancel`.',
     '',
   ].join('\n');
 }
@@ -526,7 +695,7 @@ export function buildMacosVmBinaries({
     .filter((f) => f.endsWith('.swift'))
     .sort()
     .map((f) => path.join(guestSwiftDir, f));
-  for (const requiredFile of ['FileExportBridge.swift', 'TrajectoryRecorder.swift']) {
+  for (const requiredFile of ['FileExportBridge.swift', 'TrajectoryRecorder.swift', 'LocalBpServer.swift']) {
     const expectedPath = path.join(guestSwiftDir, requiredFile);
     if (!guestAgentSources.includes(expectedPath)) {
       throw new Error(`Missing required guest-agent source file: ${expectedPath}`);
@@ -538,9 +707,21 @@ export function buildMacosVmBinaries({
   }
   const guestAgentOut = path.join(guestToolsDir, 'batonpass-guest-agent');
 
+  const bpSwiftDir = path.join(pkgRoot, 'Sources', 'batonpass-bp');
+  const bpSwiftFiles = fs
+    .readdirSync(bpSwiftDir)
+    .filter((f) => f.endsWith('.swift'))
+    .sort()
+    .map((f) => path.join(bpSwiftDir, f));
+  if (bpSwiftFiles.length === 0) {
+    throw new Error(`No Swift source files found in ${bpSwiftDir}`);
+  }
+  const bpOut = path.join(guestToolsDir, 'bp');
+
   const cloneUpToDate = !force && isBinaryUpToDate(cloneOut, [cloneSrc, buildScriptPath, setupCodesignPath]);
   const vmhostUpToDate = !force && isBinaryUpToDate(vmhostOut, [...swiftFiles, entitlementsPath, buildScriptPath, setupCodesignPath]);
   const guestAgentUpToDate = !force && isBinaryUpToDate(guestAgentOut, [...guestSwiftFiles, buildScriptPath, setupCodesignPath]);
+  const bpUpToDate = !force && isBinaryUpToDate(bpOut, [...bpSwiftFiles, buildScriptPath, setupCodesignPath]);
 
   // 1. Compile C APFS clonefile helper (`batonpass-clone`)
   if (!cloneUpToDate) {
@@ -552,7 +733,7 @@ export function buildMacosVmBinaries({
     fs.chmodSync(cloneOut, 0o755);
   }
 
-  const moduleCacheDir = (!vmhostUpToDate || !guestAgentUpToDate) ? ensurePrivateModuleCacheDir() : null;
+  const moduleCacheDir = (!vmhostUpToDate || !guestAgentUpToDate || !bpUpToDate) ? ensurePrivateModuleCacheDir() : null;
   const swiftEnv = moduleCacheDir
     ? { ...process.env, CLANG_MODULE_CACHE_PATH: moduleCacheDir }
     : process.env;
@@ -621,14 +802,37 @@ export function buildMacosVmBinaries({
     fs.chmodSync(guestAgentOut, 0o755);
   }
 
-  // 4. Generate double-clickable guest installer & README in `<outDir>/guest-tools/`
+  // 3b. Compile zero-dependency Swift Guest CLI & local MCP server (`guest-tools/bp`)
+  if (!bpUpToDate) {
+    execFileSync(
+      'swiftc',
+      [
+        '-O',
+        '-target',
+        'arm64-apple-macos14.0',
+        '-module-cache-path',
+        moduleCacheDir,
+        '-framework',
+        'Foundation',
+        '-o',
+        bpOut,
+        ...bpSwiftFiles,
+      ],
+      { stdio: 'inherit', env: swiftEnv },
+    );
+    fs.chmodSync(bpOut, 0o755);
+  }
+
+  // 4. Generate double-clickable guest installer, README & AGENT_GUIDE.md in `<outDir>/guest-tools/`
   const installerPath = path.join(guestToolsDir, 'Install BatonPass Agent.command');
   const readmePath = path.join(guestToolsDir, 'README.txt');
+  const agentGuidePath = path.join(guestToolsDir, 'AGENT_GUIDE.md');
   fs.writeFileSync(installerPath, buildInstallGuestAgentScript(), { encoding: 'utf8', mode: 0o755 });
   fs.chmodSync(installerPath, 0o755);
   fs.writeFileSync(readmePath, buildGuestToolsReadme(), { encoding: 'utf8', mode: 0o644 });
+  fs.writeFileSync(agentGuidePath, buildAgentGuideMarkdown(), { encoding: 'utf8', mode: 0o644 });
 
-  // 5. Codesign all 3 native binaries with stable identifiers (persistent local cert if available, else ad-hoc `-`)
+  // 5. Codesign all 4 native binaries with stable identifiers (persistent local cert if available, else ad-hoc `-`)
   let signed = false;
   let signing = { mode: 'unsigned', identity: null, name: null, sha1: null, source: 'no-sign' };
   const guestCertPath = path.join(guestToolsDir, GUEST_CERT_FILENAME);
@@ -679,6 +883,11 @@ export function buildMacosVmBinaries({
       [...baseSignArgs, '--identifier', 'dev.batonpass.guest-agent', '--', guestAgentOut],
       { stdio: 'inherit' },
     );
+    execFileSync(
+      '/usr/bin/codesign',
+      [...baseSignArgs, '--identifier', 'dev.batonpass.bp', '--', bpOut],
+      { stdio: 'inherit' },
+    );
     signed = true;
 
     if (signing.mode === 'persistent') {
@@ -705,13 +914,16 @@ export function buildMacosVmBinaries({
     `[macos-vm] Native binaries ready (signing=${signModeLabel}):\n` +
       `  - ${cloneOut}${cloneUpToDate ? ' (cached)' : ''}\n` +
       `  - ${vmhostOut}${vmhostUpToDate ? ' (cached)' : ''} (signed=${signModeLabel}+virtualization)\n` +
-      `  - ${guestAgentOut}${guestAgentUpToDate ? ' (cached)' : ''} (guest-tools ready${signing.mode === 'persistent' ? `, cert=${GUEST_CERT_FILENAME}` : ''})`,
+      `  - ${guestAgentOut}${guestAgentUpToDate ? ' (cached)' : ''} (guest-tools ready${signing.mode === 'persistent' ? `, cert=${GUEST_CERT_FILENAME}` : ''})\n` +
+      `  - ${bpOut}${bpUpToDate ? ' (cached)' : ''} (zero-dep CLI + stdio MCP)`,
   );
   return {
     skipped: false,
     cloneOut,
     vmhostOut,
     guestAgentOut,
+    bpOut,
+    agentGuidePath,
     guestToolsDir,
     guestCertPath: signing.mode === 'persistent' ? guestCertPath : null,
     signed,

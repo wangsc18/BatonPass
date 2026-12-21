@@ -382,13 +382,13 @@ describe('P0-2: WorkspaceCoordinator unified transactions, 0o600 journal, revers
       assert.equal(coord2.isRecoveryRequired(), true);
       assert.deepEqual(restartedEvents, [true]);
 
-      // Explicit human acknowledgeRecovery clears the lock cleanly!
+      // Explicit human acknowledgeRecovery clears the lock cleanly with independent `'recovered'` status!
       const cleared = await coord2.acknowledgeRecovery({
         acknowledgedBy: 'human-operator',
         reason: 'Verified both folders manually',
       });
       assert.equal(coord2.isRecoveryRequired(), false);
-      assert.equal(cleared?.status, 'rolled_back');
+      assert.equal(cleared?.status, 'recovered');
       assert.equal(cleared?.recoveryAcknowledgedBy, 'human-operator');
       assert.deepEqual(restartedEvents, [true, false]);
 
@@ -617,10 +617,123 @@ describe('P0-2: WorkspaceCoordinator unified transactions, 0o600 journal, revers
         reason: 'Manually merged A1 and B3',
       });
       assert.equal(coord.isRecoveryRequired(), false);
+      assert.equal(cleared?.status, 'recovered');
       assert.equal(cleared?.recoveryResolution, 'reconciled');
       assert.equal(cleared?.recoveryAcknowledgedBy, 'human-reviewer');
       const onDisk = JSON.parse(fs.readFileSync(journalPath, 'utf8')) as WorkspaceRestoreJournal;
+      assert.equal(onDisk.status, 'recovered');
       assert.equal(onDisk.recoveryResolution, 'reconciled');
+      tm.dispose();
+    });
+  });
+
+  it('Stage 5B P0-1: NEVER overwrites concurrent external save A3 during terminal verification (single & multi-folder), keeps undoSnapshot, locks recovery_required across restart, and transitions to recovered on ack', async () => {
+    await withTempWorkspace(async ({ homeDir, snapsDir, journalPath }) => {
+      const dirA = path.join(homeDir, 'Work', 'folderA');
+      const dirB = path.join(homeDir, 'Work', 'folderB');
+      fs.mkdirSync(dirA, { recursive: true });
+      fs.mkdirSync(dirB, { recursive: true });
+      fs.writeFileSync(path.join(dirA, 'a.txt'), 'A1-baseline\n', 'utf8');
+      fs.writeFileSync(path.join(dirB, 'b.txt'), 'B1-baseline\n', 'utf8');
+
+      const grants = new Map<string, SharedFolderGrant>([
+        ['gA', makeGrant('gA', dirA, 'FolderA')],
+        ['gB', makeGrant('gB', dirB, 'FolderB')],
+      ]);
+      const tm = new ApfsFolderTimeMachine({
+        snapshotsDir: snapsDir,
+        cloneBinaryPath: '/nonexistent/force-copy',
+        homeDir,
+      });
+      const coord = new WorkspaceCoordinator({
+        timeMachine: tm,
+        resolveGrant: (id) => grants.get(id),
+        journalPath,
+      });
+
+      const snapA1 = await coord.createSnapshot('gA', 'A1');
+      const snapB1 = await coord.createSnapshot('gB', 'B1');
+
+      // Advance both folders to A2 / B2
+      fs.writeFileSync(path.join(dirA, 'a.txt'), 'A2-pre-rewind\n', 'utf8');
+      fs.writeFileSync(path.join(dirB, 'b.txt'), 'B2-pre-rewind\n', 'utf8');
+
+      // Case 1 (Multi-folder): Folder A restores cleanly to A1; Folder B mutates disk to B1, then
+      // external writer saves B3 right before terminal strict_hash verification -> RESTORE_VERIFY_FAILED (hasMutatedDisk: true)!
+      const multiRes = await coord.executeRestore({
+        kind: 'timeline_rewind',
+        checkpointId: 'cp-p0-1',
+        targets: [
+          { grantId: 'gA', snapshotId: snapA1.snapshotId, mountName: 'FolderA' },
+          { grantId: 'gB', snapshotId: snapB1.snapshotId, mountName: 'FolderB' },
+        ],
+        afterMutateTargetBeforeVerifyHook: (grantId) => {
+          if (grantId === 'gB') {
+            fs.writeFileSync(path.join(dirB, 'b.txt'), 'B3-EXTERNAL-SAVE-DURING-VERIFY\n', 'utf8');
+          }
+        },
+      });
+
+      assert.equal(multiRes.ok, false);
+      assert.equal(multiRes.status, 'recovery_required');
+      assert.equal(multiRes.recoveryRequired, true);
+      assert.equal(coord.isRecoveryRequired(), true);
+      // Previously restored Folder A was safely compensated back to A2 via expectedCurrentSnapshotId=snapA1
+      assert.deepEqual(multiRes.compensatedGrantIds, ['gA']);
+      assert.equal(fs.readFileSync(path.join(dirA, 'a.txt'), 'utf8'), 'A2-pre-rewind\n');
+      // Failing mutated Folder B MUST preserve B3 untouched (NEVER rolled back over B3 to B2!)
+      assert.equal(
+        fs.readFileSync(path.join(dirB, 'b.txt'), 'utf8'),
+        'B3-EXTERNAL-SAVE-DURING-VERIFY\n',
+      );
+
+      const recB = multiRes.journal.targets.find((t) => t.grantId === 'gB');
+      assert.equal(recB?.status, 'compensation_failed');
+      assert.equal(recB?.errorCode, 'RESTORE_VERIFY_FAILED');
+      assert.match(recB?.errorMessage ?? '', /concurrent external writes|preserved/i);
+      assert.ok(recB?.undoSnapshotId, 'Pre-pinned undoSnapshot (B2) must be preserved in journal');
+      // Verify undoSnapshot B2 is still intact in TimeMachine
+      const bSnaps = tm.listSnapshots('gB');
+      assert.ok(bSnaps.some((s) => s.snapshotId === recB!.undoSnapshotId));
+
+      // Simulated restart MUST remain locked in recovery_required
+      const restarted = new WorkspaceCoordinator({
+        timeMachine: tm,
+        resolveGrant: (id) => grants.get(id),
+        journalPath,
+      });
+      assert.equal(restarted.isRecoveryRequired(), true);
+
+      // Acknowledge recovery -> persists independent `'recovered'` status (distinct from `'rolled_back'`)
+      const acked = await restarted.acknowledgeRecovery({
+        resolution: 'reviewed',
+        acknowledgedBy: 'human-auditor',
+        reason: 'Kept B3 and inspected B2 undo snapshot',
+      });
+      assert.equal(restarted.isRecoveryRequired(), false);
+      assert.equal(acked?.status, 'recovered');
+      assert.equal(acked?.recoveryResolution, 'reviewed');
+
+      // Case 2 (Single-folder): Folder A mutates disk to A1, then external save writes A3 before terminal verify!
+      const singleRes = await restarted.executeRestore({
+        kind: 'single_folder',
+        targets: [{ grantId: 'gA', snapshotId: snapA1.snapshotId, mountName: 'FolderA' }],
+        afterMutateTargetBeforeVerifyHook: () => {
+          fs.writeFileSync(path.join(dirA, 'a.txt'), 'A3-SINGLE-FOLDER-EXTERNAL-SAVE\n', 'utf8');
+        },
+      });
+      assert.equal(singleRes.ok, false);
+      assert.equal(singleRes.status, 'recovery_required');
+      assert.equal(singleRes.recoveryRequired, true);
+      assert.deepEqual(singleRes.compensatedGrantIds, []);
+      assert.equal(
+        fs.readFileSync(path.join(dirA, 'a.txt'), 'utf8'),
+        'A3-SINGLE-FOLDER-EXTERNAL-SAVE\n',
+      );
+      const recA = singleRes.journal.targets.find((t) => t.grantId === 'gA');
+      assert.equal(recA?.status, 'compensation_failed');
+      assert.ok(recA?.undoSnapshotId);
+
       tm.dispose();
     });
   });

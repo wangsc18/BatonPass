@@ -3,23 +3,23 @@
 <head>
   <meta charset="utf-8">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:;">
-  <title>BatonPass · 操作时间轴与同步倒带</title>
+  <title>BatonPass · 协作过程树与同步倒带</title>
   <link rel="stylesheet" href="timeline.css">
 </head>
 <body>
   <div class="tl-shell">
     <header class="tl-header">
       <div class="tl-title-group">
-        <span class="tl-icon">🕒</span>
+        <span class="tl-icon">🌳</span>
         <div class="tl-title-stack">
-          <h1 class="tl-title">操作时间轴与同步倒带</h1>
-          <p class="tl-subtitle" id="tl-subtitle">统一语义轨迹（人类示范 · Agent · 黑盒 CUA）与 APFS 毫秒检查点</p>
+          <h1 class="tl-title">协作过程树与同步倒带</h1>
+          <p class="tl-subtitle" id="tl-subtitle">三位置解耦（正在看 · 现场进行中 · 候选分支）· 语义章节 · APFS 毫秒快照与独立分叉</p>
         </div>
       </div>
       <div class="tl-header-actions">
         <span class="tl-status-chip" id="tl-vm-chip" data-state="stopped">⏹ 未运行</span>
         <button class="tl-btn" id="btn-toggle-recording" type="button" aria-pressed="false" title="开关操作轨迹录制（默认关闭；密码框与未知焦点物理零采集）">⏸ 录制已关</button>
-        <button class="tl-btn primary" id="btn-create-checkpoint" type="button" title="立即为所有可写共享目录记录 APFS 检查点">📸 立即打点</button>
+        <button class="tl-btn primary" id="btn-create-checkpoint" type="button" title="立即为所有可写共享目录记录 APFS 已封存检查点">📸 立即打点</button>
         <button class="tl-btn" id="btn-export-jsonl" type="button" title="导出已脱敏的操作轨迹 JSONL（零宿主机路径、零密码、零密钥）">📄 导出 JSONL</button>
       </div>
     </header>
@@ -40,17 +40,65 @@
       <span class="tl-rewind-hint" id="tl-rewind-hint">已硬闸锁住 Agent 写入，等待调用 ackRewindId 确认新思路</span>
     </section>
 
+    <section class="tl-positions-strip" id="tl-positions-strip" aria-label="三位置解耦状态条">
+      <article class="tl-pos-card pos-view" id="pos-view-card">
+        <div class="tl-pos-head">
+          <span class="tl-pos-badge view">👁 正在看</span>
+          <span class="tl-pos-pill readonly" id="pos-view-readonly-tag">🔒 只读预览 · 绝不向虚拟机派发输入</span>
+        </div>
+        <div class="tl-pos-title" id="pos-view-title">尚未选择节点</div>
+        <div class="tl-pos-meta" id="pos-view-meta">点击下方过程树任意节点仅切换只读预览，绝不打断现场</div>
+      </article>
+
+      <article class="tl-pos-card pos-live" id="pos-live-card">
+        <div class="tl-pos-head">
+          <span class="tl-pos-badge live">⚡ 现场进行中</span>
+          <span class="tl-pos-pill owner" id="pos-live-owner" data-owner="Agent">● AGENT</span>
+          <span class="tl-pos-pill phase hidden" id="pos-live-phase" data-phase="idle">空闲</span>
+        </div>
+        <div class="tl-pos-title" id="pos-live-title">主分支 (A) · 代次 G1</div>
+        <div class="tl-pos-bottom">
+          <span class="tl-pos-meta" id="pos-live-meta">虚拟机现场独立运行中</span>
+          <div class="tl-pos-actions">
+            <button class="tl-mini-btn sky" id="btn-mark-here" type="button" title="零暂停在当前位置插入轻量书签（绝不停止虚拟机或 Agent）">📍 标在这里</button>
+            <button class="tl-mini-btn amber" id="btn-takeover-live" type="button" title="立即接管虚拟机现场键鼠并致盲 MCP 观察">✋ 接管现场</button>
+          </div>
+        </div>
+      </article>
+
+      <article class="tl-pos-card pos-candidate" id="pos-candidate-card">
+        <div class="tl-pos-head">
+          <span class="tl-pos-badge candidate">🌿 候选分支</span>
+          <span class="tl-pos-pill isolated" id="pos-candidate-tag">独立副本 · 原件未改</span>
+        </div>
+        <div class="tl-pos-title" id="pos-candidate-title">暂无候选草稿分支</div>
+        <div class="tl-pos-bottom">
+          <span class="tl-pos-meta" id="pos-candidate-meta">选择任意「📦 已封存」节点即可零风险另开 APFS 独立分叉</span>
+          <div class="tl-pos-actions">
+            <button class="tl-mini-btn emerald hidden" id="btn-compare-candidate" type="button" title="对比候选分支与当前现场文件差异（零宿主机路径暴露）">⚖️ 对比差异</button>
+          </div>
+        </div>
+      </article>
+    </section>
+
     <main class="tl-main">
       <section class="tl-scrubber-card">
         <div class="tl-section-head">
           <div class="tl-section-title">
-            <span>检查点时间轴</span>
+            <span>协作过程树</span>
             <span class="tl-count-pill" id="tl-cp-count">0 检查点</span>
           </div>
-          <span class="tl-scrubber-pos" id="tl-cp-pos">拖动滑块预览各检查点状态</span>
+          <span class="tl-scrubber-pos" id="tl-cp-pos">点击任意节点只读预览，现场与候选分支互不干扰</span>
         </div>
 
-        <div class="tl-slider-wrap">
+        <div class="tl-tree-wrap hidden" id="tl-tree-wrap">
+          <div class="tl-tree-canvas" id="tl-tree-canvas">
+            <svg class="tl-tree-svg" id="tl-tree-svg" aria-hidden="true"></svg>
+            <div class="tl-tree-nodes-layer" id="tl-tree-nodes-layer"></div>
+          </div>
+        </div>
+
+        <div class="tl-slider-wrap hidden" id="tl-legacy-slider-wrap">
           <input
             class="tl-slider"
             id="tl-cp-slider"
@@ -80,6 +128,28 @@
             <div class="tl-cp-time" id="tl-cp-time"></div>
             <div class="tl-cp-snaps" id="tl-cp-snaps"></div>
 
+            <div class="tl-honest-notice hidden" id="tl-node-honest-notice" role="status">
+              <span class="tl-honest-text" id="tl-node-honest-text"></span>
+              <button class="tl-mini-btn sky hidden" id="btn-jump-file-base" type="button">↪ 跳到最近已封存基线</button>
+            </div>
+
+            <div class="tl-node-actions hidden" id="tl-node-actions">
+              <button class="tl-mini-btn star-btn" id="btn-node-star" type="button" aria-pressed="false" title="星标节点：独立钉住 APFS 快照防止滚动清理">⭐ 星标</button>
+              <button class="tl-mini-btn reject-btn" id="btn-node-reject" type="button" aria-pressed="false" title="否决标记：独立记录此思路已放弃，不影响星标状态">🚫 否决</button>
+              <button class="tl-mini-btn sky" id="btn-node-compare" type="button" title="将该节点快照与当前现场共享目录做安全差异对比">⚖️ 与现场对比差异</button>
+            </div>
+
+            <div class="tl-diff-drawer hidden" id="tl-diff-drawer" aria-label="分支差异对比抽屉">
+              <div class="tl-diff-head">
+                <div class="tl-diff-head-left">
+                  <span class="tl-diff-title" id="tl-diff-title">⚖️ 文件差异对比</span>
+                  <span class="tl-diff-stats" id="tl-diff-stats"></span>
+                </div>
+                <button class="tl-mini-btn" id="btn-close-diff" type="button">✕ 关闭</button>
+              </div>
+              <div class="tl-diff-body" id="tl-diff-body"></div>
+            </div>
+
             <div class="tl-rewind-controls">
               <input
                 class="tl-instruction-input"
@@ -90,7 +160,7 @@
                 autocomplete="off"
                 placeholder="给 AI 换一句新思路（可选，例如：保留测试文件，改用方案 B）…"
               >
-              <button class="tl-btn rewind-btn" id="btn-rewind" type="button" disabled>↺ 回到此处并让 AI 换思路</button>
+              <button class="tl-btn rewind-btn" id="btn-rewind" type="button" disabled title="保留原分支进度，从所选节点另开新分支或切到这一支继续做">🌿 从这里开新分支继续做</button>
             </div>
           </div>
         </div>
@@ -99,7 +169,10 @@
       <section class="tl-steps-card">
         <div class="tl-section-head">
           <div class="tl-section-title">
-            <span>语义操作轨迹</span>
+            <div class="tl-view-mode-group" id="tl-view-mode-group" role="tablist" aria-label="视图切换">
+              <button class="tl-mode-btn active" id="btn-view-episodes" type="button" data-view="episodes" aria-selected="true">📖 语义章节</button>
+              <button class="tl-mode-btn" id="btn-view-steps" type="button" data-view="steps" aria-selected="false">🔬 原始步骤</button>
+            </div>
             <span class="tl-count-pill" id="tl-step-count">0 步</span>
           </div>
           <div class="tl-filter-group" id="tl-filter-group" role="tablist" aria-label="按来源筛选轨迹">

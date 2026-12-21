@@ -1,18 +1,32 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type {
-  ActiveVmFolderShare,
-  FolderDiffSummary,
-  FolderSnapshotMeta,
-  SharedFolderGrant,
-  VmAutoPlan,
-  VmHostProfile,
-  VmLifecycleState,
-  VmProgressInfo,
-  VmRestoreImageInfo,
-  VmWindowMode,
+import {
+  GUEST_CALL_METHODS,
+  type ActiveVmFolderShare,
+  type AgentSessionIdentity,
+  type FolderDiffSummary,
+  type FolderSnapshotMeta,
+  type GuestCallMethod,
+  type ProcessTreeBranch,
+  type ProcessTreeNode,
+  type ProcessTreeThreePositions,
+  type SharedFolderGrant,
+  type VmAutoPlan,
+  type VmHostProfile,
+  type VmLifecycleState,
+  type VmProgressInfo,
+  type VmRestoreImageInfo,
+  type VmRewindDirective,
+  type VmTimelineCheckpoint,
+  type VmWindowMode,
 } from '@batonpass/protocol';
+import {
+  sanitizeAgentSessionIdentity,
+  type ApfsFolderTimeMachine,
+  type ProcessTreeStore,
+  type WorkspaceCoordinator,
+} from '@batonpass/core';
 import {
   inspectGptRecoveryLayout,
   relocateTrailingRecoveryPartitionInFd,
@@ -85,8 +99,21 @@ export type VmHostNdjsonEvent =
       displaySize?: VmGuestDisplaySize;
     }
   | {
+      event: 'guest_call';
+      connId: number;
+      guestReqId: string;
+      method: GuestCallMethod;
+      params: Record<string, unknown>;
+      agent?: AgentSessionIdentity;
+    }
+  | {
+      event: 'guest_cancel';
+      connId: number;
+      guestReqId: string;
+    }
+  | {
       event: 'ui_action';
-      action: 'open_studio' | 'redock' | 'expand_from_mini';
+      action: 'open_studio' | 'redock' | 'expand_from_mini' | 'exit_process_tree';
     }
   | {
       event: 'ui_action';
@@ -164,6 +191,7 @@ const VALID_VM_STATES = new Set<VmLifecycleState>([
 
 const VALID_WINDOW_MODES = new Set<VmWindowMode>(['full', 'mini', 'hidden']);
 const VALID_SPATIAL_TOOLS = new Set<VmSpatialToolKind>(['none', 'steer', 'allowFence', 'denyFence']);
+const VALID_GUEST_CALL_METHODS = new Set<string>(GUEST_CALL_METHODS);
 
 function parseNormalizedRectField(raw: unknown): VmHostNormalizedRect | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -372,7 +400,8 @@ export function parseVmHostNdjsonLine(rawLine: string): VmHostNdjsonEvent | null
     if (
       obj.action === 'open_studio' ||
       obj.action === 'redock' ||
-      obj.action === 'expand_from_mini'
+      obj.action === 'expand_from_mini' ||
+      obj.action === 'exit_process_tree'
     ) {
       return { event: 'ui_action', action: obj.action };
     }
@@ -484,6 +513,67 @@ export function parseVmHostNdjsonLine(rawLine: string): VmHostNdjsonEvent | null
       };
     }
     return null;
+  }
+
+  if (ev === 'guest_call') {
+    if (
+      typeof obj.connId !== 'number' ||
+      !Number.isInteger(obj.connId) ||
+      obj.connId <= 0
+    ) {
+      return null;
+    }
+    if (
+      typeof obj.guestReqId !== 'string' ||
+      obj.guestReqId.trim().length === 0 ||
+      obj.guestReqId.length > 128 ||
+      /[\x00-\x1f\x7f]/.test(obj.guestReqId)
+    ) {
+      return null;
+    }
+    if (typeof obj.method !== 'string' || !VALID_GUEST_CALL_METHODS.has(obj.method)) {
+      return null;
+    }
+    const params =
+      obj.params && typeof obj.params === 'object' && !Array.isArray(obj.params)
+        ? (obj.params as Record<string, unknown>)
+        : {};
+    const agent = sanitizeAgentSessionIdentity(
+      obj.agent && typeof obj.agent === 'object' && !Array.isArray(obj.agent)
+        ? (obj.agent as Partial<AgentSessionIdentity>)
+        : undefined,
+    );
+    return {
+      event: 'guest_call',
+      connId: obj.connId,
+      guestReqId: obj.guestReqId.trim(),
+      method: obj.method as GuestCallMethod,
+      params,
+      ...(agent ? { agent } : {}),
+    };
+  }
+
+  if (ev === 'guest_cancel') {
+    if (
+      typeof obj.connId !== 'number' ||
+      !Number.isInteger(obj.connId) ||
+      obj.connId <= 0
+    ) {
+      return null;
+    }
+    if (
+      typeof obj.guestReqId !== 'string' ||
+      obj.guestReqId.trim().length === 0 ||
+      obj.guestReqId.length > 128 ||
+      /[\x00-\x1f\x7f]/.test(obj.guestReqId)
+    ) {
+      return null;
+    }
+    return {
+      event: 'guest_cancel',
+      connId: obj.connId,
+      guestReqId: obj.guestReqId.trim(),
+    };
   }
 
   if (ev === 'error') {
@@ -1403,6 +1493,7 @@ export interface VmDockFramePayload {
   width: number;
   height: number;
   pinnedOnTop: boolean;
+  compactCard?: boolean;
 }
 
 export interface GlassViewportInsets {
@@ -1478,7 +1569,20 @@ export function electronDipRectToCocoaRect(
 }
 
 /**
- * Pure helper computing the exact `vm.set_dock_frame` payload from host glass surface & display mode (#154).
+ * Stage 5B-UX (#315): Pure top-right live mini-card layout inside the Glass viewport when the
+ * inline Process Tree view is open (shrinks docked VZVirtualMachineView cleanly without Guest
+ * display reconfiguration).
+ */
+export function computeCompactLiveCardRect(viewport: ScreenRect): ScreenRect {
+  const width = Math.max(220, Math.min(312, Math.round(viewport.width * 0.28)));
+  const height = Math.max(140, Math.round(width * 0.625));
+  const x = Math.round(viewport.x + viewport.width - width - 16);
+  const y = Math.round(viewport.y + 16);
+  return { x, y, width, height };
+}
+
+/**
+ * Pure helper computing the exact `vm.set_dock_frame` payload from host glass surface & display mode (#154/#315).
  */
 export function buildVmDockFramePayload(ctx: {
   docked: boolean;
@@ -1486,6 +1590,7 @@ export function buildVmDockFramePayload(ctx: {
   displayMode: 'full' | 'mini' | 'hidden';
   viewport: ScreenRect | null;
   pinnedOnTop: boolean;
+  processTreeOpen?: boolean;
 }): VmDockFramePayload {
   const fallback: ScreenRect = ctx.viewport ?? { x: 120, y: 120, width: 960, height: 640 };
   if (!ctx.docked) {
@@ -1497,18 +1602,22 @@ export function buildVmDockFramePayload(ctx: {
       width: Math.max(160, fallback.width),
       height: Math.max(120, fallback.height),
       pinnedOnTop: ctx.pinnedOnTop,
+      compactCard: false,
     };
   }
   const visible =
     ctx.displayMode === 'full' && ctx.activeSurface === 'macos' && ctx.viewport !== null;
+  const compactCard = Boolean(visible && ctx.processTreeOpen && ctx.viewport);
+  const rect = compactCard && ctx.viewport ? computeCompactLiveCardRect(ctx.viewport) : fallback;
   return {
     docked: true,
     visible,
-    x: fallback.x,
-    y: fallback.y,
-    width: Math.max(160, fallback.width),
-    height: Math.max(120, fallback.height),
+    x: rect.x,
+    y: rect.y,
+    width: Math.max(160, rect.width),
+    height: Math.max(120, rect.height),
     pinnedOnTop: ctx.pinnedOnTop,
+    compactCard,
   };
 }
 
@@ -1612,6 +1721,7 @@ export function buildInitialVmFolders(
 
 export type VmMoreMenuActionId =
   | 'open_timeline'
+  | 'mark_here'
   | 'create_checkpoint'
   | 'toggle_trajectory_recording'
   | 'export_trajectory_jsonl'
@@ -1685,10 +1795,10 @@ export function buildVmMoreMenuItems(ctx: VmMoreMenuBuildContext): VmMoreMenuIte
   const timelineStats =
     stepCount > 0 || checkpointCount > 0 ? ` (${stepCount} 步 · ${checkpointCount} 检查点)` : '';
   const timelineOpenLabel = recoveryRequired
-    ? '⛔ 打开操作时间轴与倒带…（需人工恢复核对）'
+    ? '⛔ 打开协作过程树与倒带…（需人工恢复核对）'
     : hasPendingRewind
-      ? '🕒 打开操作时间轴与倒带…（待确认）'
-      : `🕒 打开操作时间轴与倒带…${timelineStats}`;
+      ? '🌳 打开协作过程树与倒带…（待确认）'
+      : `🌳 打开协作过程树与倒带…${timelineStats}`;
 
   const recordingLabel =
     recordingStatus === 'pending_stop'
@@ -1713,6 +1823,12 @@ export function buildVmMoreMenuItems(ctx: VmMoreMenuBuildContext): VmMoreMenuIte
       label: timelineOpenLabel,
       action: 'open_timeline',
       enabled: true,
+    },
+    {
+      type: 'normal',
+      label: '📍 标在这里（零暂停书签）',
+      action: 'mark_here',
+      enabled: isRunningOrPaused,
     },
     {
       type: 'normal',
@@ -1974,6 +2090,23 @@ export async function runDecoupledHumanTakeover(
   return completed;
 }
 
+export type ContentDirtyScanStatus = 'clean' | 'dirty' | 'unknown';
+
+export interface ContentDirtyUnknownGrant {
+  grantId: string;
+  mountName: string;
+  reason: 'snapshot_missing' | 'scan_error';
+  errorMessage?: string;
+}
+
+export interface InspectDirtySharedFoldersResult {
+  status: ContentDirtyScanStatus;
+  dirty: boolean;
+  totalChanged: number;
+  changes: ContentDirtyFolderChange[];
+  unknownGrants: ContentDirtyUnknownGrant[];
+}
+
 export interface InspectDirtySharedFoldersDeps {
   grants: readonly SharedFolderGrant[];
   lastCheckpointSnapshotByGrant: ReadonlyMap<string, string>;
@@ -1984,19 +2117,16 @@ export interface InspectDirtySharedFoldersDeps {
 }
 
 /**
- * Stage 5A (#299): Non-blocking content-dirty inspection across enabled RW shared folders.
- * Reuses a fresh radar cached diff when `baselineSnapId === grant.lastSnapshotId` and
- * `canUseCachedDiff` confirms freshness; otherwise awaits `previewDiffAsync` (0 ms main-thread block).
+ * Stage 5A/5B (#299/#310 Codex P1-3): Non-blocking tri-state (`clean | dirty | unknown`) content-dirty
+ * inspection across enabled RW shared folders. Missing baseline snapshots or diff errors are explicitly
+ * recorded in `unknownGrants` with `status: 'unknown'` — NEVER silently reported as `'clean'`.
  */
 export async function inspectDirtySharedFoldersAsync(
   deps: InspectDirtySharedFoldersDeps,
-): Promise<{
-  dirty: boolean;
-  totalChanged: number;
-  changes: ContentDirtyFolderChange[];
-}> {
+): Promise<InspectDirtySharedFoldersResult> {
   const rwGrants = deps.grants.filter((g) => g.enabled && g.mode === 'rw');
   const changes: ContentDirtyFolderChange[] = [];
+  const unknownGrants: ContentDirtyUnknownGrant[] = [];
   let totalChanged = 0;
 
   for (const grant of rwGrants) {
@@ -2015,7 +2145,14 @@ export async function inspectDirtySharedFoldersAsync(
       const snapMeta = deps
         .listSnapshots(grant.id)
         .find((s) => s.snapshotId === baselineSnapId);
-      if (!snapMeta) continue;
+      if (!snapMeta) {
+        unknownGrants.push({
+          grantId: grant.id,
+          mountName: grant.mountName,
+          reason: 'snapshot_missing',
+        });
+        continue;
+      }
 
       let rawDiff: FolderDiffSummary | null = null;
       if (
@@ -2035,10 +2172,307 @@ export async function inspectDirtySharedFoldersAsync(
         changes.push({ mountName: grant.mountName, diff: filtered });
         totalChanged += count;
       }
-    } catch {
-      // Ignore transient races while a directory is mid-rename
+    } catch (err) {
+      unknownGrants.push({
+        grantId: grant.id,
+        mountName: grant.mountName,
+        reason: 'scan_error',
+        errorMessage: err instanceof Error ? err.message : String(err),
+      });
     }
   }
 
-  return { dirty: changes.length > 0, totalChanged, changes };
+  const dirty = changes.length > 0;
+  const status: ContentDirtyScanStatus =
+    unknownGrants.length > 0 ? 'unknown' : dirty ? 'dirty' : 'clean';
+  return { status, dirty, totalChanged, changes, unknownGrants };
+}
+
+export const MAX_HOST_TREE_THUMBNAIL_B64 = 98_304;
+
+export interface HostTreeThumbnailCaptureDeps {
+  treeThumbnailsEnabled: () => boolean;
+  isShuttingDown: () => boolean;
+  isVmRunning: () => boolean;
+  isGuestScreenReady: () => boolean;
+  getSeatInstanceId: () => string;
+  getWorkspaceRevision?: () => number | undefined;
+  getActiveApp: () => string | null;
+  observeGuestScreenshot: () => Promise<Record<string, unknown>>;
+  shouldRedact: (obs: Record<string, unknown>, activeApp: string | null) => boolean;
+}
+
+/**
+ * Stage 5B-UX2 (#321): Captures a host-local 320px JPEG thumbnail for visual Process Tree cards,
+ * strictly decoupled from passive trajectory recording (`recordingEnabled`).
+ * - Verifies `seatInstanceId`, `workspaceRevision`, and `treeThumbnailsEnabled` stayed intact mid-flight.
+ * - Fails closed on sensitive apps/password fields (`privacyRedacted: true`, zero thumbnail saved).
+ * - Enforces `MAX_HOST_TREE_THUMBNAIL_B64 = 98_304` (~72 KiB JPEG); never leaks to MCP or JSONL.
+ */
+export async function captureHostTreeThumbnailWithDeps(
+  deps: HostTreeThumbnailCaptureDeps,
+): Promise<{ thumbnailBase64?: string; privacyRedacted?: boolean }> {
+  if (
+    !deps.treeThumbnailsEnabled() ||
+    deps.isShuttingDown() ||
+    !deps.isVmRunning() ||
+    !deps.isGuestScreenReady()
+  ) {
+    return {};
+  }
+  const seatInstanceBefore = deps.getSeatInstanceId();
+  const revBefore = deps.getWorkspaceRevision ? (deps.getWorkspaceRevision() ?? null) : null;
+  try {
+    const obs = await deps.observeGuestScreenshot();
+    if (!deps.treeThumbnailsEnabled() || deps.isShuttingDown()) {
+      return {};
+    }
+    if (deps.getSeatInstanceId() !== seatInstanceBefore) {
+      return {};
+    }
+    if (revBefore !== null && deps.getWorkspaceRevision && (deps.getWorkspaceRevision() ?? null) !== revBefore) {
+      return {};
+    }
+    if (deps.shouldRedact(obs, deps.getActiveApp())) {
+      return { privacyRedacted: true };
+    }
+    if (obs && typeof obs === 'object' && obs.screenshot && typeof obs.screenshot === 'object') {
+      const shot = obs.screenshot as Record<string, unknown>;
+      const rawB64 = typeof shot.base64 === 'string' ? shot.base64 : undefined;
+      if (rawB64 && rawB64.length > 0 && rawB64.length <= MAX_HOST_TREE_THUMBNAIL_B64) {
+        return { thumbnailBase64: rawB64 };
+      }
+    }
+  } catch {
+    // Best-effort host-local visual card thumbnail; never disrupt checkpoint/bookmark ops
+  }
+  return {};
+}
+
+export interface ProcessTreeBranchTransitionParams {
+  mode: 'fork_and_switch' | 'switch_branch';
+  nodeId?: string;
+  branchId?: string;
+  label?: string;
+  instruction?: string;
+  processTree: ProcessTreeStore;
+  workspaceCoordinator: WorkspaceCoordinator;
+  timeMachine: ApfsFolderTimeMachine;
+  resolveGrant: (grantId: string) => SharedFolderGrant | null | undefined;
+  inspectDirty: () => Promise<InspectDirtySharedFoldersResult>;
+  capturePreSwitchCheckpoint: (label: string, changedFileCount: number) => Promise<VmTimelineCheckpoint>;
+  assertWritersQuiescent?: () => Promise<void>;
+  onRecoveryRequired?: (reason: string) => void;
+  onTargetRestored?: (grantId: string, snapshotId: string, timestamp: number) => void;
+  onCommitRewind?: (info: {
+    targetCheckpointId: string;
+    targetSeq: number;
+    targetLabel: string;
+    restoredMountNames: string[];
+    instruction?: string;
+  }) => VmRewindDirective;
+}
+
+export interface ProcessTreeBranchTransitionResult {
+  mode: 'fork_and_switch' | 'switch_branch';
+  branch: ProcessTreeBranch;
+  activeNode: ProcessTreeNode;
+  previousBranchLabel: string;
+  autoSavedPreviousBranch: boolean;
+  restoredMountNames: string[];
+  skippedMountNames: string[];
+  positions: ProcessTreeThreePositions;
+  directive?: VmRewindDirective;
+}
+
+/**
+ * Stage 5B-UX (#315): Unified, transactional "fork & switch" (`fork_and_switch`) and "switch branch"
+ * (`switch_branch`) state machine strictly preserving the previous branch and ordering disk restore
+ * BEFORE tree activation:
+ * 1. Validates target node is `'sealed'` with snapshots (rejects `'marker'`/`'partial'` honestly).
+ * 2. Runs tri-state `inspectDirty()`: fail-closes on `'unknown'`, auto-seals `'pre_rewind'` checkpoint
+ *    on the current active branch when `'dirty'` so prior work is never lost.
+ * 3. Runs `WorkspaceCoordinator.executeRestore` (writer quiescence + 0600 WAL + Stage 5B P0-1 + strict_hash).
+ * 4. ONLY after `res.ok && res.status === 'committed'`, creates/activates the target branch in `ProcessTreeStore`
+ *    (with `materializeDraft: false` for zero redundant copy on `fork_and_switch`) and commits rewind state.
+ */
+export async function executeProcessTreeBranchTransition(
+  params: ProcessTreeBranchTransitionParams,
+): Promise<ProcessTreeBranchTransitionResult> {
+  const { processTree, workspaceCoordinator, timeMachine, resolveGrant } = params;
+  if (workspaceCoordinator.isRecoveryRequired()) {
+    throw new Error('工作区处于待恢复核对锁定状态，请先核对工作区并解除写锁后再切换分支');
+  }
+
+  // 1. Validate target branch & sealed node BEFORE touching disk or mutating tree state
+  let targetBranch: ProcessTreeBranch | null = null;
+  let targetNode: ProcessTreeNode | null = null;
+
+  if (params.mode === 'fork_and_switch') {
+    const nid = typeof params.nodeId === 'string' ? params.nodeId.trim() : '';
+    if (!nid) {
+      throw new Error('缺少要分叉的节点 ID');
+    }
+    targetNode = processTree.getNode(nid);
+    if (!targetNode) {
+      throw new Error(`未找到目标节点 (${nid})`);
+    }
+    if (targetNode.kind !== 'sealed' || targetNode.sharedFolderSnapshots.length === 0) {
+      const hint = targetNode.fileBaseNodeId
+        ? `请改选最近的已封存节点（${targetNode.fileBaseNodeId}）再开新分支`
+        : '该节点未包含完整的共享目录快照，无法直接开新分支';
+      throw new Error(`节点「${targetNode.label}」为${targetNode.kind === 'marker' ? '轻量书签' : '部分节点'}，不可直接分叉；${hint}`);
+    }
+  } else {
+    const bid = typeof params.branchId === 'string' ? params.branchId.trim() : '';
+    if (!bid) {
+      throw new Error('缺少要切换的分支 ID');
+    }
+    targetBranch = processTree.getBranch(bid);
+    if (!targetBranch) {
+      throw new Error(`未找到目标分支 (${bid})`);
+    }
+    if (targetBranch.status === 'archived') {
+      throw new Error(`分支「${targetBranch.label}」已归档，无法切换`);
+    }
+    const requestedNodeId =
+      typeof params.nodeId === 'string' && params.nodeId.trim()
+        ? params.nodeId.trim()
+        : targetBranch.headNodeId;
+    if (!requestedNodeId) {
+      throw new Error(`分支「${targetBranch.label}」尚无已封存节点，无法切换`);
+    }
+    targetNode = processTree.getNode(requestedNodeId);
+    if (!targetNode || targetNode.branchId !== targetBranch.branchId) {
+      throw new Error(`节点 (${requestedNodeId}) 不属于目标分支「${targetBranch.label}」`);
+    }
+    if (targetNode.kind !== 'sealed' || targetNode.sharedFolderSnapshots.length === 0) {
+      const hint = targetNode.fileBaseNodeId
+        ? `请改选最近的已封存节点（${targetNode.fileBaseNodeId}）再切换`
+        : '该节点不包含完整的共享目录快照，无法直接切换';
+      throw new Error(`节点「${targetNode.label}」为${targetNode.kind === 'marker' ? '轻量书签' : '部分节点'}，不可直接切换；${hint}`);
+    }
+  }
+
+  // Pre-verify every referenced snapshot still exists on disk before auto-saving or mutating anything
+  for (const snapRef of targetNode.sharedFolderSnapshots) {
+    const found = timeMachine
+      .listSnapshots(snapRef.grantId)
+      .find((s) => s.snapshotId === snapRef.snapshotId);
+    if (!found) {
+      throw new Error(`无法切换：共享目录「${snapRef.mountName}」缺少目标快照 (${snapRef.snapshotId})`);
+    }
+  }
+
+  const posBefore = processTree.getPositions();
+  const prevBranch = processTree.getBranch(posBefore.liveBranchId);
+  const previousBranchLabel = prevBranch?.label ?? '原分支';
+
+  // 2. Tri-state dirty inspection on current live branch: fail-closed on 'unknown', auto-seal on 'dirty'
+  const dirtyScan = await params.inspectDirty();
+  if (dirtyScan.status === 'unknown') {
+    const unknownNames = dirtyScan.unknownGrants.map((u) => u.mountName).join('、') || '共享目录';
+    throw new Error(
+      `无法切换分支：共享目录（${unknownNames}）差异状态未知（快照缺失或扫描异常），已拒绝切支以防丢失改动`,
+    );
+  }
+
+  let autoSavedPreviousBranch = false;
+  if (dirtyScan.status === 'dirty' && dirtyScan.dirty) {
+    const saveLabel = formatFileChangeCheckpointLabel(dirtyScan.changes, '切支前自动保存');
+    await params.capturePreSwitchCheckpoint(saveLabel, dirtyScan.totalChanged);
+    autoSavedPreviousBranch = true;
+  }
+
+  // 3. Execute unified transactional disk restore via WorkspaceCoordinator BEFORE mutating tree branch activation
+  const res = await workspaceCoordinator.executeRestore({
+    kind: 'timeline_rewind',
+    checkpointId: targetNode.checkpointId ?? targetNode.nodeId,
+    targets: targetNode.sharedFolderSnapshots.map((s) => ({
+      grantId: s.grantId,
+      snapshotId: s.snapshotId,
+      mountName: s.mountName,
+    })),
+    ineligiblePolicy: 'skip_ineligible',
+    ...(params.assertWritersQuiescent
+      ? { assertWritersQuiescent: params.assertWritersQuiescent }
+      : {}),
+  });
+
+  if (res.recoveryRequired || res.status === 'recovery_required') {
+    const reason =
+      res.journal.recoveryReason ??
+      res.errorMessage ??
+      '切支恢复补偿失败，已锁定 Agent 写入并保留原分支状态，请人工核对工作区后再解除锁定';
+    params.onRecoveryRequired?.(reason);
+    throw new Error(reason);
+  }
+
+  if (res.status === 'skipped_only') {
+    const skippedDesc = res.skippedTargets
+      .map((s) => `${s.mountName}(${s.reason})`)
+      .join('、');
+    throw new Error(
+      res.errorMessage || `目标节点绑定的所有共享目录均不可恢复（${skippedDesc}），已保持当前分支不变`,
+    );
+  }
+
+  if (!res.ok || res.status !== 'committed') {
+    const compSuffix =
+      res.compensatedGrantIds.length > 0
+        ? `（已自动逆序回滚 ${res.compensatedGrantIds.length} 个已改动目录，原分支未受影响）`
+        : '';
+    throw new Error(`${res.errorMessage || '切支文件恢复失败'}${compSuffix}`);
+  }
+
+  // 4. ONLY AFTER transactional restore committed -> activate target/forked branch in ProcessTreeStore!
+  let activeBranch: ProcessTreeBranch;
+  let activeNode: ProcessTreeNode;
+  let positions: ProcessTreeThreePositions;
+
+  if (params.mode === 'fork_and_switch') {
+    const forked = await processTree.forkBranchFromNode({
+      nodeId: targetNode.nodeId,
+      ...(params.label ? { label: params.label } : {}),
+      timeMachine,
+      resolveGrant,
+      materializeDraft: false,
+    });
+    positions = processTree.activateBranch(forked.branch.branchId, forked.rootNode.nodeId);
+    activeBranch = processTree.getBranch(forked.branch.branchId) ?? forked.branch;
+    activeNode = forked.rootNode;
+  } else {
+    positions = processTree.activateBranch(targetBranch!.branchId, targetNode.nodeId);
+    activeBranch = processTree.getBranch(targetBranch!.branchId) ?? targetBranch!;
+    activeNode = targetNode;
+  }
+
+  const restoredMountNames: string[] = [];
+  for (const restored of res.restoredTargets) {
+    params.onTargetRestored?.(restored.grantId, restored.snapshotId, activeNode.timestamp);
+    restoredMountNames.push(restored.mountName);
+  }
+  const skippedMountNames = res.skippedTargets.map((s) => s.mountName);
+
+  const directive = params.onCommitRewind?.({
+    targetCheckpointId: activeNode.checkpointId ?? activeNode.nodeId,
+    targetSeq: activeNode.seq,
+    targetLabel: `${activeBranch.label} · ${activeNode.label}`,
+    restoredMountNames,
+    ...(params.instruction && params.instruction.trim()
+      ? { instruction: params.instruction.trim() }
+      : {}),
+  });
+
+  return {
+    mode: params.mode,
+    branch: activeBranch,
+    activeNode,
+    previousBranchLabel,
+    autoSavedPreviousBranch,
+    restoredMountNames,
+    skippedMountNames,
+    positions,
+    ...(directive ? { directive } : {}),
+  };
 }

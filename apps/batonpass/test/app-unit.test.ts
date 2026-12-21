@@ -49,7 +49,7 @@ const appRoot = path.resolve(__dirname, '..');
 
 test('Trusted UI HTML files enforce strict CSP with zero inline scripts', () => {
   const uiDir = path.join(appRoot, 'src', 'ui');
-  for (const file of ['glass.html', 'membrane.html', 'commit-card.html', 'mini-hud.html', 'vm-studio.html', 'timeline.html']) {
+  for (const file of ['glass.html', 'membrane.html', 'commit-card.html', 'mini-hud.html', 'vm-studio.html', 'timeline.html', 'baton-ask.html']) {
     const html = fs.readFileSync(path.join(uiDir, file), 'utf8');
     assert.match(html, /Content-Security-Policy/, `${file} missing CSP meta tag`);
     assert.match(html, /default-src 'none'/, `${file} must have default-src 'none'`);
@@ -61,7 +61,7 @@ test('Trusted UI HTML files enforce strict CSP with zero inline scripts', () => 
 
 test('Sandboxed preload scripts compile to CommonJS .cjs artifacts', () => {
   const preloadDir = path.join(appRoot, 'dist', 'main', 'preload');
-  for (const name of ['glass-preload.cjs', 'membrane-preload.cjs', 'commit-card-preload.cjs', 'mini-hud-preload.cjs', 'vm-studio-preload.cjs', 'timeline-preload.cjs']) {
+  for (const name of ['glass-preload.cjs', 'membrane-preload.cjs', 'commit-card-preload.cjs', 'mini-hud-preload.cjs', 'vm-studio-preload.cjs', 'timeline-preload.cjs', 'baton-ask-preload.cjs']) {
     const p = path.join(preloadDir, name);
     assert.ok(fs.existsSync(p), `Missing compiled preload: ${p}`);
     const content = fs.readFileSync(p, 'utf8');

@@ -25,6 +25,9 @@ const ALLOWED_FILES: Record<string, string> = {
   '/timeline.html': 'text/html; charset=utf-8',
   '/timeline.css': 'text/css; charset=utf-8',
   '/timeline.js': 'text/javascript; charset=utf-8',
+  '/baton-ask.html': 'text/html; charset=utf-8',
+  '/baton-ask.css': 'text/css; charset=utf-8',
+  '/baton-ask.js': 'text/javascript; charset=utf-8',
 };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));

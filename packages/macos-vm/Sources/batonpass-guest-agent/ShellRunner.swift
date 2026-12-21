@@ -89,13 +89,20 @@ enum ShellRunner {
     posix_spawnattr_setflags(&spawnAttr, flags)
     posix_spawnattr_setpgroup(&spawnAttr, 0)
 
-    // Ensure common tool paths are available even under launchd
+    // Ensure BatonPass Guest CLI (`bp`) and common tool paths are available even under launchd
     var envMap = ProcessInfo.processInfo.environment
-    let defaultPath = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    let homeDir = NSHomeDirectory()
+    let bpBinDir = (homeDir as NSString).appendingPathComponent("Library/Application Support/BatonPassGuest/bin")
+    let localBinDir = (homeDir as NSString).appendingPathComponent(".local/bin")
+    let defaultPath = "\(bpBinDir):\(localBinDir):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
     if let curPath = envMap["PATH"], !curPath.isEmpty {
-      if !curPath.contains("/opt/homebrew/bin") {
-        envMap["PATH"] = "/opt/homebrew/bin:/usr/local/bin:\(curPath)"
+      var parts = curPath.split(separator: ":").map(String.init)
+      for dir in ["/usr/local/bin", "/opt/homebrew/bin", localBinDir, bpBinDir] {
+        if !parts.contains(dir) {
+          parts.insert(dir, at: 0)
+        }
       }
+      envMap["PATH"] = parts.joined(separator: ":")
     } else {
       envMap["PATH"] = defaultPath
     }

@@ -10,14 +10,13 @@ import type {
   SharedFolderGrant,
 } from '@batonpass/protocol';
 import {
-  extractManifestSha256SetAsync,
+  extractManifestSha256SetStrictAsync,
   FastFsClient,
   hashRegularFileFastAsync,
   hashRegularFileFastSync,
-  isEntryNonRacy,
   isProtectedGitSegment,
   readManifestV1File,
-  statTuplesEqual,
+  readManifestV1FileAsync,
   writeAllFdSync,
   writeManifestV1AtomicAsync,
   yieldEventLoop,
@@ -448,100 +447,6 @@ interface TreeEntryInfo {
 }
 
 /**
- * Collects all non-`.git` regular files and symlinks beneath a live or materialized directory.
- * Fail-closed on filesystem read/stat errors so partial unreadable trees are never silently treated as clean.
- */
-function collectNonGitEntries(rootDir: string): Map<string, TreeEntryInfo> {
-  const result = new Map<string, TreeEntryInfo>();
-  const walk = (absDir: string, relPrefix: string) => {
-    const entries = fs.readdirSync(absDir);
-    for (const name of entries) {
-      if (isProtectedGitSegment(name)) continue;
-      const absPath = path.join(absDir, name);
-      const relPath = relPrefix ? `${relPrefix}/${name}` : name;
-      const st = fs.lstatSync(absPath);
-      if (st.isSymbolicLink()) {
-        result.set(relPath, {
-          kind: 'symlink',
-          size: 0,
-          linkTarget: fs.readlinkSync(absPath),
-          absPath,
-          mode: st.mode & 0o777,
-        });
-      } else if (st.isFile()) {
-        result.set(relPath, {
-          kind: 'file',
-          size: st.size,
-          absPath,
-          mode: st.mode & 0o777,
-        });
-      } else if (st.isDirectory()) {
-        walk(absPath, relPath);
-      }
-    }
-  };
-  walk(rootDir, '');
-  return result;
-}
-
-/**
- * Collects all snapshot entries from EITHER a CAS `manifest.nul` snapshot OR a materialized `data/` snapshot.
- */
-function collectSnapshotEntries(expectedDataDir: string): {
-  entries: Map<string, TreeEntryInfo>;
-  casDirSet: Set<string> | null;
-} {
-  const layout = inspectSnapshotLayout(expectedDataDir);
-  if (layout.isCas && layout.manifestPath) {
-    const manifest = loadManifestCached(layout.manifestPath);
-    if (!manifest) {
-      throw new RestoreError(
-        'RESTORE_IO_ERROR',
-        `Failed to load CAS snapshot manifest: ${layout.manifestPath}`,
-        { hasMutatedDisk: false },
-      );
-    }
-    const entries = new Map<string, TreeEntryInfo>();
-    const casDirSet = new Set<string>();
-    for (const [relPath, mEntry] of manifest.entries.entries()) {
-      if (pathHasProtectedGitSegment(relPath)) continue;
-      const segs = relPath.split('/');
-      for (let i = 1; i < segs.length; i += 1) {
-        casDirSet.add(segs.slice(0, i).join('/'));
-      }
-      if (mEntry.kind === 'symlink') {
-        entries.set(relPath, {
-          kind: 'symlink',
-          size: 0,
-          linkTarget: mEntry.linkTarget,
-          absPath: expectedDataDir,
-          mode: mEntry.mode,
-        });
-      } else {
-        const blobPath = resolveVerifiedCasBlobPath(layout.objectsDir, mEntry.sha256);
-        if (!blobPath) {
-          throw new RestoreError(
-            'RESTORE_IO_ERROR',
-            `Missing or unsafe CAS object blob ${mEntry.sha256} for "${relPath}"`,
-            { hasMutatedDisk: false, details: { relPath, sha256: mEntry.sha256 } },
-          );
-        }
-        entries.set(relPath, {
-          kind: 'file',
-          size: mEntry.size,
-          absPath: blobPath,
-          mode: mEntry.mode,
-          sha256: mEntry.sha256,
-        });
-      }
-    }
-    return { entries, casDirSet };
-  }
-
-  return { entries: collectNonGitEntries(expectedDataDir), casDirSet: null };
-}
-
-/**
  * Checks recursively (without following symlinks) whether `absDir` contains any `.git` entry
  * (case-insensitive / Unicode NFC), protecting both top-level and nested Git repositories.
  */
@@ -560,49 +465,27 @@ function containsProtectedGitSubtree(absDir: string): boolean {
   return false;
 }
 
+async function containsProtectedGitSubtreeAsync(absDir: string): Promise<boolean> {
+  const st = await fs.promises.lstat(absDir);
+  if (st.isSymbolicLink() || !st.isDirectory()) return false;
+  const entries = await fs.promises.readdir(absDir, { withFileTypes: true });
+  for (const d of entries) {
+    if (isProtectedGitSegment(d.name)) return true;
+    const child = path.join(absDir, d.name);
+    if (d.isDirectory()) {
+      if (await containsProtectedGitSubtreeAsync(child)) return true;
+    } else if (!d.isFile() && !d.isSymbolicLink()) {
+      const childSt = await fs.promises.lstat(child);
+      if (!childSt.isSymbolicLink() && childSt.isDirectory()) {
+        if (await containsProtectedGitSubtreeAsync(child)) return true;
+      }
+    }
+  }
+  return false;
+}
+
 function hashFileSha256(filePath: string): string {
   return hashRegularFileFastSync(filePath).sha256;
-}
-
-function entriesDiffer(snapEntry: TreeEntryInfo, curEntry: TreeEntryInfo): boolean {
-  if (snapEntry.kind !== curEntry.kind) return true;
-  if (snapEntry.kind === 'symlink') {
-    return snapEntry.linkTarget !== curEntry.linkTarget;
-  }
-  if (snapEntry.size !== curEntry.size) return true;
-  const snapHash = snapEntry.sha256 ?? hashFileSha256(snapEntry.absPath);
-  const curHash = curEntry.sha256 ?? hashFileSha256(curEntry.absPath);
-  return snapHash !== curHash;
-}
-
-function computeDiffFromEntries(
-  snapEntries: Map<string, TreeEntryInfo>,
-  curEntries: Map<string, TreeEntryInfo>,
-): FolderDiffSummary {
-  const added: string[] = [];
-  const modified: string[] = [];
-  const deleted: string[] = [];
-
-  for (const [relPath, curEntry] of curEntries.entries()) {
-    const snapEntry = snapEntries.get(relPath);
-    if (!snapEntry) {
-      added.push(relPath);
-    } else if (entriesDiffer(snapEntry, curEntry)) {
-      modified.push(relPath);
-    }
-  }
-
-  for (const relPath of snapEntries.keys()) {
-    if (!curEntries.has(relPath)) {
-      deleted.push(relPath);
-    }
-  }
-
-  added.sort();
-  modified.sort();
-  deleted.sort();
-
-  return { added, modified, deleted, skippedGit: true };
 }
 
 async function writePrivateAtomicFileAsync(filePath: string, content: string): Promise<void> {
@@ -709,38 +592,48 @@ async function readPrivateMetaJsonAsync(metaPath: string): Promise<FolderSnapsho
   }
 }
 
-function removeEmptyNonGitDirs(
+async function removeEmptyNonGitDirsAsync(
   rootDir: string,
   snapshotDir: string,
   casDirSet: Set<string> | null,
-): void {
-  const walk = (absDir: string, relPrefix: string): boolean => {
-    const entries = fs.readdirSync(absDir);
+): Promise<void> {
+  let ops = 0;
+  const walk = async (absDir: string, relPrefix: string): Promise<boolean> => {
+    const dirents = await fs.promises.readdir(absDir, { withFileTypes: true });
     let hasRemaining = false;
-    for (const name of entries) {
+    for (const d of dirents) {
+      const name = d.name;
       if (isProtectedGitSegment(name)) {
         hasRemaining = true;
         continue;
       }
+      ops += 1;
+      if (ops % 64 === 0) {
+        await yieldEventLoop();
+      }
       const absChild = path.join(absDir, name);
       const relChild = relPrefix ? `${relPrefix}/${name}` : name;
-      const st = fs.lstatSync(absChild);
-      if (!st.isSymbolicLink() && st.isDirectory()) {
-        const childHasContent = walk(absChild, relChild);
+      let isRealDir = d.isDirectory();
+      if (!isRealDir && !d.isFile() && !d.isSymbolicLink()) {
+        const st = await fs.promises.lstat(absChild);
+        isRealDir = !st.isSymbolicLink() && st.isDirectory();
+      }
+      if (isRealDir) {
+        const childHasContent = await walk(absChild, relChild);
         let existedInSnapAsDir = false;
         if (casDirSet !== null) {
           existedInSnapAsDir = casDirSet.has(relChild);
         } else {
           const snapSibling = path.join(snapshotDir, relChild);
           try {
-            const snapSt = fs.lstatSync(snapSibling);
+            const snapSt = await fs.promises.lstat(snapSibling);
             existedInSnapAsDir = !snapSt.isSymbolicLink() && snapSt.isDirectory();
           } catch {
             existedInSnapAsDir = false;
           }
         }
         if (!childHasContent && !existedInSnapAsDir) {
-          fs.rmdirSync(absChild);
+          await fs.promises.rmdir(absChild);
         } else {
           hasRemaining = true;
         }
@@ -750,7 +643,7 @@ function removeEmptyNonGitDirs(
     }
     return hasRemaining;
   };
-  walk(rootDir, '');
+  await walk(rootDir, '');
 }
 
 /**
@@ -850,10 +743,10 @@ interface ImmutableRestorePlan {
   readonly casDirSet: Set<string> | null;
 }
 
-function captureBaselineFingerprint(absPath: string): PlannedEntryFingerprint {
+async function captureBaselineFingerprintAsync(absPath: string): Promise<PlannedEntryFingerprint> {
   let st: fs.Stats;
   try {
-    st = fs.lstatSync(absPath);
+    st = await fs.promises.lstat(absPath);
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
       return { kind: 'absent' };
@@ -861,10 +754,11 @@ function captureBaselineFingerprint(absPath: string): PlannedEntryFingerprint {
     throw err;
   }
   if (st.isSymbolicLink()) {
-    return { kind: 'symlink', linkTarget: fs.readlinkSync(absPath) };
+    return { kind: 'symlink', linkTarget: await fs.promises.readlink(absPath) };
   }
   if (st.isFile()) {
-    return { kind: 'file', size: st.size, sha256: hashFileSha256(absPath) };
+    const hashed = await hashRegularFileFastAsync(absPath);
+    return { kind: 'file', size: st.size, sha256: hashed.sha256 };
   }
   if (st.isDirectory()) {
     return { kind: 'directory' };
@@ -966,149 +860,81 @@ function assertFingerprintMatchesLive(
   }
 }
 
-function buildImmutableRestorePlan(
-  canonicalHost: string,
+async function resolveVerifiedCasBlobPathAsync(
+  objectsDir: string,
+  sha256: string,
+): Promise<string | null> {
+  if (!SHA256_HEX_RE.test(sha256)) return null;
+  try {
+    const objSt = await fs.promises.lstat(objectsDir);
+    if (objSt.isSymbolicLink() || !objSt.isDirectory()) return null;
+    const prefixDir = path.join(objectsDir, sha256.slice(0, 2));
+    const preSt = await fs.promises.lstat(prefixDir);
+    if (preSt.isSymbolicLink() || !preSt.isDirectory()) return null;
+    const blobPath = path.join(prefixDir, sha256);
+    const blobSt = await fs.promises.lstat(blobPath);
+    if (blobSt.isSymbolicLink() || !blobSt.isFile()) return null;
+    return blobPath;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveMaterializedEntryAsync(
   expectedDataDir: string,
-): ImmutableRestorePlan {
-  const rootStat = fs.lstatSync(canonicalHost);
-  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
-    throw new RestoreError(
-      'RESTORE_IO_ERROR',
-      `Current host path must be a non-symlink directory: ${canonicalHost}`,
-      { hasMutatedDisk: false },
+  segs: readonly string[],
+): Promise<TreeEntryInfo | null> {
+  let cur = path.resolve(expectedDataDir);
+  for (let i = 0; i < segs.length - 1; i += 1) {
+    cur = path.join(cur, segs[i]!);
+    try {
+      const st = await fs.promises.lstat(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) return null;
+    } catch {
+      return null;
+    }
+  }
+  const leaf = path.join(cur, segs[segs.length - 1]!);
+  try {
+    const st = await fs.promises.lstat(leaf);
+    if (st.isSymbolicLink()) {
+      return {
+        kind: 'symlink',
+        size: 0,
+        linkTarget: await fs.promises.readlink(leaf),
+        absPath: leaf,
+        mode: st.mode & 0o777,
+      };
+    }
+    if (st.isFile()) {
+      return {
+        kind: 'file',
+        size: st.size,
+        absPath: leaf,
+        mode: st.mode & 0o777,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function assertSymlinkTargetInsideRoot(rootDir: string, dstLinkAbs: string, linkTarget: string): void {
+  if (path.isAbsolute(linkTarget) || linkTarget.includes('\0')) {
+    throw Object.assign(
+      new Error(`Refusing symlink escape target "${linkTarget}" outside draft root`),
+      { code: 'DRAFT_SYMLINK_ESCAPE' },
     );
   }
-
-  const { entries: snapEntries, casDirSet } = collectSnapshotEntries(expectedDataDir);
-  const curEntries = collectNonGitEntries(canonicalHost);
-  const diff = computeDiffFromEntries(snapEntries, curEntries);
-
-  const plannedDeleteRelSet = new Set<string>();
-  const deleteItems: PlannedDeleteItem[] = [];
-
-  for (const relPath of diff.added) {
-    const segs = relPath.split('/');
-    if (segs.includes('..') || pathHasProtectedGitSegment(relPath)) {
-      throw new RestoreError(
-        'PROTECTED_SUBTREE_CONFLICT',
-        `Refusing unsafe or protected delete path: "${relPath}"`,
-        { hasMutatedDisk: false, details: { relPath } },
-      );
-    }
-    if (hasSymlinkParentInsideRoot(canonicalHost, segs)) {
-      throw new RestoreError(
-        'RESTORE_IO_ERROR',
-        `Refusing to delete "${relPath}" through a symlink parent directory`,
-        { hasMutatedDisk: false, details: { relPath } },
-      );
-    }
-    const absTarget = path.join(canonicalHost, ...segs);
-    const fp = captureBaselineFingerprint(absTarget);
-    if (fp.kind !== 'file' && fp.kind !== 'symlink') {
-      throw new RestoreError(
-        'RESTORE_DRIFT_CONFLICT',
-        `Planned delete entry "${relPath}" changed type during planning (${fp.kind})`,
-        { hasMutatedDisk: false, details: { relPath } },
-      );
-    }
-    plannedDeleteRelSet.add(relPath);
-    deleteItems.push({ relPath, segs, baseline: fp });
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedTarget = path.resolve(path.dirname(dstLinkAbs), linkTarget);
+  if (resolvedTarget !== resolvedRoot && !resolvedTarget.startsWith(`${resolvedRoot}${path.sep}`)) {
+    throw Object.assign(
+      new Error(`Refusing symlink escape target "${linkTarget}" outside draft root`),
+      { code: 'DRAFT_SYMLINK_ESCAPE' },
+    );
   }
-
-  const restoreItems: PlannedRestoreItem[] = [];
-  const toRestoreEntries: Array<{ relPath: string; op: 'modify' | 'create' }> = [
-    ...diff.modified.map((relPath) => ({ relPath, op: 'modify' as const })),
-    ...diff.deleted.map((relPath) => ({ relPath, op: 'create' as const })),
-  ];
-
-  for (const { relPath, op } of toRestoreEntries) {
-    const segs = relPath.split('/');
-    if (segs.includes('..') || pathHasProtectedGitSegment(relPath)) {
-      throw new RestoreError(
-        'PROTECTED_SUBTREE_CONFLICT',
-        `Refusing unsafe or protected restore path: "${relPath}"`,
-        { hasMutatedDisk: false, details: { relPath } },
-      );
-    }
-    const snapEntry = snapEntries.get(relPath);
-    if (!snapEntry) {
-      throw new RestoreError(
-        'RESTORE_IO_ERROR',
-        `Snapshot entry missing for planned restore path "${relPath}"`,
-        { hasMutatedDisk: false, details: { relPath } },
-      );
-    }
-
-    let blockedByPlannedDeletedAncestor: string | null = null;
-    let curAbs = canonicalHost;
-    for (let i = 0; i < segs.length - 1; i += 1) {
-      const seg = segs[i]!;
-      if (isProtectedGitSegment(seg)) {
-        throw new RestoreError(
-          'PROTECTED_SUBTREE_CONFLICT',
-          `Refusing restore inside protected .git ancestor: "${relPath}"`,
-          { hasMutatedDisk: false, details: { relPath } },
-        );
-      }
-      curAbs = path.join(curAbs, seg);
-      const ancRel = segs.slice(0, i + 1).join('/');
-      let ancSt: fs.Stats | null = null;
-      try {
-        ancSt = fs.lstatSync(curAbs);
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
-      }
-      if (!ancSt) {
-        break;
-      }
-      if (ancSt.isSymbolicLink() || !ancSt.isDirectory()) {
-        if (plannedDeleteRelSet.has(ancRel)) {
-          blockedByPlannedDeletedAncestor = ancRel;
-          break;
-        }
-        throw new RestoreError(
-          'PROTECTED_SUBTREE_CONFLICT',
-          `Ancestor "${ancRel}" has conflicting non-directory type blocking restore of "${relPath}"`,
-          { hasMutatedDisk: false, details: { relPath, ancestor: ancRel } },
-        );
-      }
-    }
-
-    let baseline: PlannedEntryFingerprint;
-    if (blockedByPlannedDeletedAncestor) {
-      baseline = {
-        kind: 'behind_planned_deleted_ancestor',
-        ancestorRelPath: blockedByPlannedDeletedAncestor,
-      };
-    } else {
-      const absDst = path.join(canonicalHost, ...segs);
-      baseline = captureBaselineFingerprint(absDst);
-      if (baseline.kind === 'directory' && containsProtectedGitSubtree(absDst)) {
-        throw new RestoreError(
-          'PROTECTED_SUBTREE_CONFLICT',
-          `Refusing file↔dir type conflict at "${relPath}" that would overwrite a protected .git subtree`,
-          { hasMutatedDisk: false, details: { relPath } },
-        );
-      }
-    }
-
-    restoreItems.push({
-      relPath,
-      segs,
-      op,
-      baseline,
-      snapEntry,
-    });
-  }
-
-  return Object.freeze({
-    rootDev: rootStat.dev,
-    rootIno: rootStat.ino,
-    diff,
-    deleteItems: Object.freeze(deleteItems),
-    restoreItems: Object.freeze(restoreItems),
-    casDirSet,
-  });
 }
 
 function ensureRealDirsInsideRootStrict(
@@ -1162,6 +988,8 @@ export interface ApfsFolderTimeMachineOptions {
 export interface CreateSnapshotOptions {
   protectedSnapshotIds?: string[];
   storageMode?: SnapshotStorageMode;
+  /** Optional hook invoked immediately after materialized CoW clone and before stat-index sealing (tests). */
+  afterCloneBeforeIndexHook?: () => Promise<void> | void;
 }
 
 export interface PreviewDiffOptions {
@@ -1180,6 +1008,8 @@ export interface RestoreSnapshotOptions {
   expectedCurrentSnapshotId?: string;
   /** Optional hook invoked after building the immutable plan & undo snapshot, right before mutating disk (for tests). */
   beforeMutateHook?: () => Promise<void> | void;
+  /** Optional hook invoked after disk mutations finish and right before terminal `strict_hash` verification (for tests). */
+  afterMutateBeforeVerifyHook?: () => Promise<void> | void;
 }
 
 export interface RestoreSnapshotResult {
@@ -1214,9 +1044,28 @@ export class ApfsFolderTimeMachine {
   private readonly fastFs: FastFsClient;
 
   private readonly pendingGcGrants = new Set<string>();
+  /** Stage 5B P0-2: tracks in-flight snapshot seals per grant so background GC never deletes blobs mid-seal. */
+  private readonly activeSealsByGrant = new Map<string, number>();
   private gcTimer: ReturnType<typeof setTimeout> | null = null;
   private gcChain: Promise<void> = Promise.resolve();
   private disposed = false;
+
+  private beginActiveSeal(grantId: string): void {
+    this.activeSealsByGrant.set(grantId, (this.activeSealsByGrant.get(grantId) ?? 0) + 1);
+  }
+
+  private endActiveSeal(grantId: string): void {
+    const next = (this.activeSealsByGrant.get(grantId) ?? 1) - 1;
+    if (next <= 0) {
+      this.activeSealsByGrant.delete(grantId);
+    } else {
+      this.activeSealsByGrant.set(grantId, next);
+    }
+  }
+
+  private hasActiveSeal(grantId: string): boolean {
+    return (this.activeSealsByGrant.get(grantId) ?? 0) > 0;
+  }
 
   constructor(opts: ApfsFolderTimeMachineOptions = {}) {
     this.snapshotsDir = path.resolve(opts.snapshotsDir ?? DEFAULT_SNAPSHOTS_DIR);
@@ -1315,12 +1164,17 @@ export class ApfsFolderTimeMachine {
       }
     } catch {}
 
-    // 2. Reachability-closure GC on `_objects/<aa>/<sha256>` with grace period
+    // 2. Reachability-closure GC on `_objects/<aa>/<sha256>` with fail-closed manifest safety (Stage 5B P0-2)
     const objectsDir = path.join(grantRoot, '_objects');
     try {
       const objSt = await fs.promises.lstat(objectsDir);
       if (objSt.isSymbolicLink() || !objSt.isDirectory()) return;
     } catch {
+      return;
+    }
+
+    // Abort `_objects/` deletion immediately if ANY seal is active for this grant
+    if (this.hasActiveSeal(grantId)) {
       return;
     }
 
@@ -1333,13 +1187,89 @@ export class ApfsFolderTimeMachine {
       return;
     }
 
+    const initialLiveSnapDirs = new Set<string>();
     for (const dirName of liveDirNames) {
-      if (dirName.startsWith('_') || !SAFE_ID_RE.test(dirName)) continue;
+      if (dirName.startsWith('_')) continue;
       const envDir = path.join(grantRoot, dirName);
-      for (const mName of ['manifest.nul', 'stat-index.nul']) {
-        const mPath = path.join(envDir, mName);
-        await extractManifestSha256SetAsync(mPath, reachable);
+      let envSt: fs.Stats;
+      try {
+        envSt = await fs.promises.lstat(envDir);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          continue; // Concurrently retired into `_retiring/`
+        }
+        // Fail-closed: cannot inspect surviving entry -> abort ALL `_objects/` deletion for this grant!
+        return;
       }
+      if (envSt.isSymbolicLink() || !envSt.isDirectory()) {
+        continue;
+      }
+      initialLiveSnapDirs.add(dirName);
+
+      const manifestPath = path.join(envDir, 'manifest.nul');
+      const markerPath = path.join(envDir, 'data', CAS_MANIFEST_MARKER_FILENAME);
+      const metaPath = path.join(envDir, 'meta.json');
+
+      // Determine whether `manifest.nul` is REQUIRED for this surviving snapshot envelope:
+      // true if `manifest.nul` exists (or lstat fails non-ENOENT), OR CAS marker exists (or lstat fails non-ENOENT),
+      // OR `meta.json` cannot be read/parsed (e.g. in-flight or partially written envelope).
+      let manifestRequired = false;
+      try {
+        await fs.promises.lstat(manifestPath);
+        manifestRequired = true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          return; // Fail-closed on EIO / EACCES inspecting manifest.nul
+        }
+      }
+      if (!manifestRequired) {
+        try {
+          await fs.promises.lstat(markerPath);
+          manifestRequired = true;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+            return; // Fail-closed on EIO / EACCES inspecting CAS marker
+          }
+        }
+      }
+      if (!manifestRequired) {
+        const meta = await readPrivateMetaJsonAsync(metaPath);
+        if (!meta) {
+          manifestRequired = true;
+        }
+      }
+
+      const manifestExtract = await extractManifestSha256SetStrictAsync(manifestPath, reachable);
+      if (manifestRequired && manifestExtract.status !== 'ok') {
+        // P0-2 fail-closed: required CAS manifest missing/unreadable/EIO/corrupt -> abort ALL `_objects/` deletion!
+        return;
+      }
+      if (manifestExtract.status === 'error') {
+        // Even on non-CAS envelope, any I/O or parse error opening manifest.nul aborts GC safely
+        return;
+      }
+
+      const statIndexPath = path.join(envDir, 'stat-index.nul');
+      const statExtract = await extractManifestSha256SetStrictAsync(statIndexPath, reachable);
+      if (statExtract.status === 'error') {
+        return;
+      }
+    }
+
+    // Re-verify right before unlinking: no active seal started AND no new snapshot directory appeared during scan!
+    if (this.hasActiveSeal(grantId)) {
+      return;
+    }
+    try {
+      const currentDirNames = await fs.promises.readdir(grantRoot);
+      for (const dirName of currentDirNames) {
+        if (dirName.startsWith('_')) continue;
+        if (!initialLiveSnapDirs.has(dirName)) {
+          return; // A new snapshot envelope appeared mid-GC -> abort `_objects/` deletion safely!
+        }
+      }
+    } catch {
+      return;
     }
 
     const cutoffMs = ignoreGracePeriod ? Number.POSITIVE_INFINITY : Date.now() - this.gcGraceMs;
@@ -1353,6 +1283,7 @@ export class ApfsFolderTimeMachine {
     let scannedBlobs = 0;
     for (const prefix of prefixDirs) {
       if (!/^[0-9a-f]{2}$/.test(prefix)) continue;
+      if (this.hasActiveSeal(grantId)) return;
       const prefixPath = path.join(objectsDir, prefix);
       let blobs: string[] = [];
       try {
@@ -1368,12 +1299,14 @@ export class ApfsFolderTimeMachine {
         scannedBlobs += 1;
         if (scannedBlobs % 500 === 0) {
           await yieldEventLoop();
+          if (this.hasActiveSeal(grantId)) return;
         }
         const blobPath = path.join(prefixPath, blobName);
         if (blobName.startsWith('.blob.') && blobName.endsWith('.tmp')) {
           try {
             const bSt = await fs.promises.lstat(blobPath);
             if (bSt.mtimeMs < cutoffMs) {
+              if (this.hasActiveSeal(grantId)) return;
               await fs.promises.unlink(blobPath);
               continue;
             }
@@ -1392,6 +1325,7 @@ export class ApfsFolderTimeMachine {
         try {
           const bSt = await fs.promises.lstat(blobPath);
           if (!bSt.isSymbolicLink() && bSt.isFile() && bSt.mtimeMs < cutoffMs) {
+            if (this.hasActiveSeal(grantId)) return;
             await fs.promises.unlink(blobPath);
           } else {
             remaining += 1;
@@ -1483,60 +1417,119 @@ export class ApfsFolderTimeMachine {
     return null;
   }
 
+  /**
+   * Stage 5B P1-3: Builds `stat-index.nul` using the immutable cloned `dataPath` as the SOLE
+   * source of truth for `sha256`, `size`, `mode`, `fileCount`, and `totalBytes`.
+   * Only attaches `liveDir`'s `(dev, ino, mtime, ctime)` acceleration tuple when the live file's
+   * `size` AND content (`sha256`) strictly match `dataPath`; if the live file drifted between
+   * `cloneOrCopyTree` and indexing (`draft A -> draft B`), records `dataPath`'s true `sha256`
+   * with a zeroed stat tuple (`dev=0n, ino=0n, mtimeSec=0n, ctimeSec=0n`) so fast diffs always
+   * detect `modified` immediately.
+   */
   private async writeMaterializedStatIndex(
     liveDir: string,
+    dataPath: string,
     statIndexPath: string,
-    prevManifestPath: string | null,
   ): Promise<{ fileCount: number; totalBytes: number }> {
-    const scan = await this.fastFs.scanAsync(liveDir);
-    const prevManifest = prevManifestPath ? loadManifestCached(prevManifestPath) : null;
+    const snapScan = await this.fastFs.scanAsync(dataPath);
+    const liveScan = await this.fastFs.scanAsync(liveDir);
     const manifestEntries = new Map<string, ManifestEntry>();
-    const pathsToHash: Array<{ relPath: string; absPath: string; entry: Extract<ManifestEntry, { kind: 'file' }> }> = [];
 
-    for (const [relPath, entry] of scan.entries.entries()) {
+    interface SnapFileJob {
+      relPath: string;
+      snapAbs: string;
+      snapEntry: Extract<ManifestEntry, { kind: 'file' }>;
+    }
+    const snapFileJobs: SnapFileJob[] = [];
+
+    for (const [relPath, entry] of snapScan.entries.entries()) {
       if (entry.kind === 'symlink') {
         manifestEntries.set(relPath, entry);
         continue;
       }
-      const prevEntry = prevManifest?.entries.get(relPath);
-      if (
-        prevManifest &&
-        prevEntry &&
-        prevEntry.kind === 'file' &&
-        statTuplesEqual(entry, prevEntry) &&
-        isEntryNonRacy(entry, prevManifest.snapStartSec, prevManifest.snapStartNsec)
-      ) {
-        manifestEntries.set(relPath, { ...entry, sha256: prevEntry.sha256 });
-      } else {
-        const placeholder = { ...entry, sha256: '' };
-        manifestEntries.set(relPath, placeholder);
-        pathsToHash.push({
-          relPath,
-          absPath: path.join(liveDir, ...relPath.split('/')),
-          entry: placeholder,
-        });
-      }
+      const placeholder: Extract<ManifestEntry, { kind: 'file' }> = {
+        kind: 'file',
+        relPath,
+        dev: 0n,
+        ino: 0n,
+        size: entry.size,
+        mode: entry.mode,
+        mtimeSec: 0n,
+        mtimeNsec: 0n,
+        ctimeSec: 0n,
+        ctimeNsec: 0n,
+        sha256: '',
+      };
+      manifestEntries.set(relPath, placeholder);
+      snapFileJobs.push({
+        relPath,
+        snapAbs: path.join(dataPath, ...relPath.split('/')),
+        snapEntry: placeholder,
+      });
     }
 
-    if (pathsToHash.length > 0) {
-      const hashed = await this.fastFs.hashBatchAsync(pathsToHash.map((p) => p.absPath));
-      for (let i = 0; i < pathsToHash.length; i += 1) {
-        const h = hashed[i];
-        const target = pathsToHash[i]!;
+    // 1. Hash every immutable regular file inside `dataPath` (sole source of truth!)
+    if (snapFileJobs.length > 0) {
+      const snapHashed = await this.fastFs.hashBatchAsync(snapFileJobs.map((j) => j.snapAbs));
+      for (let i = 0; i < snapFileJobs.length; i += 1) {
+        const h = snapHashed[i];
+        const job = snapFileJobs[i]!;
         if (h && h.ok) {
-          target.entry.sha256 = h.sha256;
+          job.snapEntry.sha256 = h.sha256;
+          job.snapEntry.size = h.size;
         } else {
-          target.entry.sha256 = hashFileSha256(target.absPath);
+          const fallback = await hashRegularFileFastAsync(job.snapAbs);
+          job.snapEntry.sha256 = fallback.sha256;
+          job.snapEntry.size = fallback.size;
+        }
+      }
+
+      // 2. Verify live counterparts of equal size; only copy live stat tuple when SHA-256 strictly matches `dataPath`!
+      const liveCheckJobs: Array<{
+        job: SnapFileJob;
+        liveAbs: string;
+        liveEntry: Extract<import('./fast-fs-client.js').ScanEntry, { kind: 'file' }>;
+      }> = [];
+      for (const job of snapFileJobs) {
+        const liveEntry = liveScan.entries.get(job.relPath);
+        if (liveEntry && liveEntry.kind === 'file' && liveEntry.size === job.snapEntry.size) {
+          liveCheckJobs.push({
+            job,
+            liveAbs: path.join(liveDir, ...job.relPath.split('/')),
+            liveEntry,
+          });
+        }
+      }
+
+      if (liveCheckJobs.length > 0) {
+        const liveHashed = await this.fastFs.hashBatchAsync(liveCheckJobs.map((c) => c.liveAbs));
+        for (let i = 0; i < liveCheckJobs.length; i += 1) {
+          const lh = liveHashed[i];
+          const check = liveCheckJobs[i]!;
+          if (
+            lh &&
+            lh.ok &&
+            lh.size === check.job.snapEntry.size &&
+            lh.sha256 === check.job.snapEntry.sha256
+          ) {
+            check.job.snapEntry.dev = check.liveEntry.dev;
+            check.job.snapEntry.ino = check.liveEntry.ino;
+            check.job.snapEntry.mtimeSec = check.liveEntry.mtimeSec;
+            check.job.snapEntry.mtimeNsec = check.liveEntry.mtimeNsec;
+            check.job.snapEntry.ctimeSec = check.liveEntry.ctimeSec;
+            check.job.snapEntry.ctimeNsec = check.liveEntry.ctimeNsec;
+          }
+          // Otherwise leave `(dev=0n, ino=0n, mtimeSec=0n, ctimeSec=0n)` zeroed so fast diff detects drift!
         }
       }
     }
 
     await writeManifestV1AtomicAsync(statIndexPath, {
-      snapStartSec: scan.nowSec,
-      snapStartNsec: scan.nowNsec,
+      snapStartSec: liveScan.nowSec,
+      snapStartNsec: liveScan.nowNsec,
       entries: manifestEntries,
     });
-    return { fileCount: scan.fileCount, totalBytes: scan.totalBytes };
+    return { fileCount: snapScan.fileCount, totalBytes: snapScan.totalBytes };
   }
 
   async createSnapshot(
@@ -1576,48 +1569,57 @@ export class ApfsFolderTimeMachine {
     let totalBytes = 0;
     let method: 'apfs_clonefile' | 'copy_fallback' = 'copy_fallback';
 
-    if (effectiveMode === 'cas_manifest') {
-      const objectsDir = ensurePrivateUserDir(path.join(grantRoot, '_objects'));
-      const manifestPath = path.join(snapEnvelope, 'manifest.nul');
-      const sealed = await this.fastFs.casSealAsync(
-        canonicalHost,
-        objectsDir,
-        prevManifestPath,
-        manifestPath,
-        { copyFallback: true },
-      );
-      fileCount = sealed.fileCount;
-      totalBytes = sealed.totalBytes;
-      method = sealed.method;
+    this.beginActiveSeal(grant.id);
+    let meta: FolderSnapshotMeta;
+    try {
+      if (effectiveMode === 'cas_manifest') {
+        const objectsDir = ensurePrivateUserDir(path.join(grantRoot, '_objects'));
+        const manifestPath = path.join(snapEnvelope, 'manifest.nul');
+        const sealed = await this.fastFs.casSealAsync(
+          canonicalHost,
+          objectsDir,
+          prevManifestPath,
+          manifestPath,
+          { copyFallback: true },
+        );
+        fileCount = sealed.fileCount;
+        totalBytes = sealed.totalBytes;
+        method = sealed.method;
 
-      // Create empty non-symlink `data/` dir with atomic durable marker so `lstatSync(snapshotPath).isDirectory()` holds
-      ensurePrivateUserDir(dataPath);
-      const markerPath = path.join(dataPath, CAS_MANIFEST_MARKER_FILENAME);
-      await writePrivateAtomicFileAsync(markerPath, `V1\n${snapshotId}\n`);
-    } else {
-      method = await this.cloneOrCopyTree(canonicalHost, dataPath);
-      const statIndexPath = path.join(snapEnvelope, 'stat-index.nul');
-      const indexed = await this.writeMaterializedStatIndex(
-        canonicalHost,
-        statIndexPath,
-        prevManifestPath,
-      );
-      fileCount = indexed.fileCount;
-      totalBytes = indexed.totalBytes;
+        // Create empty non-symlink `data/` dir with atomic durable marker so `lstatSync(snapshotPath).isDirectory()` holds
+        ensurePrivateUserDir(dataPath);
+        const markerPath = path.join(dataPath, CAS_MANIFEST_MARKER_FILENAME);
+        await writePrivateAtomicFileAsync(markerPath, `V1\n${snapshotId}\n`);
+      } else {
+        method = await this.cloneOrCopyTree(canonicalHost, dataPath);
+        if (opts?.afterCloneBeforeIndexHook) {
+          await opts.afterCloneBeforeIndexHook();
+        }
+        const statIndexPath = path.join(snapEnvelope, 'stat-index.nul');
+        const indexed = await this.writeMaterializedStatIndex(
+          canonicalHost,
+          dataPath,
+          statIndexPath,
+        );
+        fileCount = indexed.fileCount;
+        totalBytes = indexed.totalBytes;
+      }
+
+      meta = {
+        snapshotId,
+        grantId: grant.id,
+        hostPath: canonicalHost,
+        snapshotPath: dataPath,
+        createdAt,
+        ...(label ? { label } : {}),
+        fileCount,
+        totalBytes,
+        method,
+      };
+      await writePrivateMetaJsonAsync(path.join(snapEnvelope, 'meta.json'), meta);
+    } finally {
+      this.endActiveSeal(grant.id);
     }
-
-    const meta: FolderSnapshotMeta = {
-      snapshotId,
-      grantId: grant.id,
-      hostPath: canonicalHost,
-      snapshotPath: dataPath,
-      createdAt,
-      ...(label ? { label } : {}),
-      fileCount,
-      totalBytes,
-      method,
-    };
-    await writePrivateMetaJsonAsync(path.join(snapEnvelope, 'meta.json'), meta);
 
     this.pruneSnapshots(grant.id, this.maxSnapshotsPerGrant, [
       snapshotId,
@@ -1901,6 +1903,442 @@ export class ApfsFolderTimeMachine {
   }
 
   /**
+   * Stage 5B: Computes exact non-`.git` diff from `fromSnapshotId` (baseline) to `toSnapshotId` (target)
+   * without touching the live host directory. When both snapshots have V1 manifests (`manifest.nul` /
+   * `stat-index.nul`), compares SHA-256 digests directly in memory with zero file reads/hashing!
+   */
+  async diffSnapshotsAsync(
+    grantId: string,
+    fromSnapshotId: string,
+    toSnapshotId: string,
+  ): Promise<FolderDiffSummary> {
+    const { expectedDataDir: fromDir } = this.resolveVerifiedSnapshotDataDir(grantId, fromSnapshotId);
+    const { expectedDataDir: toDir } = this.resolveVerifiedSnapshotDataDir(grantId, toSnapshotId);
+    if (fromSnapshotId === toSnapshotId) {
+      return { added: [], modified: [], deleted: [], skippedGit: true };
+    }
+
+    const fromLayout = await inspectSnapshotLayoutAsync(fromDir);
+    const toLayout = await inspectSnapshotLayoutAsync(toDir);
+    const fromManifestPath = fromLayout.manifestPath ?? fromLayout.statIndexPath;
+    const toManifestPath = toLayout.manifestPath ?? toLayout.statIndexPath;
+
+    if (fromManifestPath && toManifestPath) {
+      const [fromManifest, toManifest] = await Promise.all([
+        readManifestV1FileAsync(fromManifestPath),
+        readManifestV1FileAsync(toManifestPath),
+      ]);
+      if (fromManifest && toManifest) {
+        const added: string[] = [];
+        const modified: string[] = [];
+        const deleted: string[] = [];
+        let ops = 0;
+        for (const [relPath, toEntry] of toManifest.entries.entries()) {
+          ops += 1;
+          if (ops % 1_000 === 0) await yieldEventLoop();
+          if (pathHasProtectedGitSegment(relPath)) continue;
+          const fromEntry = fromManifest.entries.get(relPath);
+          if (!fromEntry) {
+            added.push(relPath);
+          } else if (fromEntry.kind !== toEntry.kind) {
+            modified.push(relPath);
+          } else if (fromEntry.kind === 'symlink' && toEntry.kind === 'symlink') {
+            if (fromEntry.linkTarget !== toEntry.linkTarget) modified.push(relPath);
+          } else if (fromEntry.kind === 'file' && toEntry.kind === 'file') {
+            if (fromEntry.size !== toEntry.size || fromEntry.sha256 !== toEntry.sha256) {
+              modified.push(relPath);
+            }
+          }
+        }
+        for (const relPath of fromManifest.entries.keys()) {
+          ops += 1;
+          if (ops % 1_000 === 0) await yieldEventLoop();
+          if (pathHasProtectedGitSegment(relPath)) continue;
+          if (!toManifest.entries.has(relPath)) {
+            deleted.push(relPath);
+          }
+        }
+        added.sort();
+        modified.sort();
+        deleted.sort();
+        return { added, modified, deleted, skippedGit: true };
+      }
+    }
+
+    // Fallback for legacy materialized snapshots without stat-index
+    if (fromLayout.isCas && fromLayout.manifestPath && !toLayout.isCas) {
+      return await this.fastFs.diffManifestAsync(toDir, fromLayout.manifestPath, fromLayout.objectsDir, {
+        strictHash: true,
+      });
+    }
+    if (!fromLayout.isCas && toLayout.isCas && toLayout.manifestPath) {
+      const reversed = await this.fastFs.diffManifestAsync(
+        fromDir,
+        toLayout.manifestPath,
+        toLayout.objectsDir,
+        { strictHash: true },
+      );
+      return {
+        added: reversed.deleted,
+        modified: reversed.modified,
+        deleted: reversed.added,
+        skippedGit: true,
+      };
+    }
+    return await this.fastFs.diffAsync(toDir, fromDir, { strictHash: true });
+  }
+
+  /**
+   * Stage 5B: Materializes a verified snapshot (CAS or materialized) into a brand-new, isolated
+   * private draft directory via APFS CoW (`cloneBatchAsync`, copy fallback on `EXDEV`), strictly
+   * skipping `.git`/`.GIT` and refusing symlink targets escaping `targetDir`.
+   * NEVER touches the live host folder or mutates snapshot blobs.
+   */
+  async materializeSnapshotToDraftDir(
+    grantId: string,
+    snapshotId: string,
+    targetDir: string,
+  ): Promise<{ fileCount: number; method: 'apfs_clonefile' | 'copy_fallback' }> {
+    const { expectedDataDir } = this.resolveVerifiedSnapshotDataDir(grantId, snapshotId);
+    const resolvedTarget = path.resolve(targetDir);
+    const parentDir = path.dirname(resolvedTarget);
+
+    // Ensure parent exists as a real non-symlink directory and targetDir does NOT already exist
+    const parentSt = await fs.promises.lstat(parentDir);
+    if (parentSt.isSymbolicLink() || !parentSt.isDirectory()) {
+      throw new Error(`Draft parent directory is missing or unsafe: ${parentDir}`);
+    }
+    try {
+      await fs.promises.lstat(resolvedTarget);
+      throw new Error(`Refusing to overwrite existing draft directory: ${resolvedTarget}`);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw err;
+      }
+    }
+
+    await fs.promises.mkdir(resolvedTarget, { mode: 0o700 });
+    let usedApfsClone = false;
+    let usedCopyFallback = false;
+    let fileCount = 0;
+
+    try {
+      const layout = await inspectSnapshotLayoutAsync(expectedDataDir);
+      interface DraftFileJob {
+        srcAbs: string;
+        dstAbs: string;
+        mode: number;
+      }
+      const fileJobs: DraftFileJob[] = [];
+      const symlinkJobs: Array<{ dstAbs: string; linkTarget: string }> = [];
+
+      if (layout.isCas && layout.manifestPath) {
+        const manifest = await readManifestV1FileAsync(layout.manifestPath);
+        if (!manifest) {
+          throw new Error(`Failed to read CAS snapshot manifest: ${layout.manifestPath}`);
+        }
+        let ops = 0;
+        for (const [relPath, entry] of manifest.entries.entries()) {
+          ops += 1;
+          if (ops % 256 === 0) await yieldEventLoop();
+          const segs = normalizeSafeRelPath(relPath);
+          if (!segs) {
+            throw new Error(`Unsafe relative path in snapshot manifest: "${relPath}"`);
+          }
+          if (segs.some((s) => isProtectedGitSegment(s))) continue;
+          const dstAbs = path.join(resolvedTarget, ...segs);
+          ensureRealDirsInsideRootStrict(resolvedTarget, segs.slice(0, -1), false);
+
+          if (entry.kind === 'symlink') {
+            assertSymlinkTargetInsideRoot(resolvedTarget, dstAbs, entry.linkTarget);
+            symlinkJobs.push({ dstAbs, linkTarget: entry.linkTarget });
+          } else {
+            const blobPath = await resolveVerifiedCasBlobPathAsync(layout.objectsDir, entry.sha256);
+            if (!blobPath) {
+              throw new Error(`Missing or unsafe CAS object blob ${entry.sha256} for "${relPath}"`);
+            }
+            fileJobs.push({ srcAbs: blobPath, dstAbs, mode: entry.mode });
+          }
+        }
+      } else {
+        const snapScan = await this.fastFs.scanAsync(expectedDataDir);
+        let ops = 0;
+        for (const [relPath, entry] of snapScan.entries.entries()) {
+          ops += 1;
+          if (ops % 256 === 0) await yieldEventLoop();
+          const segs = normalizeSafeRelPath(relPath);
+          if (!segs) {
+            throw new Error(`Unsafe relative path in snapshot tree: "${relPath}"`);
+          }
+          if (segs.some((s) => isProtectedGitSegment(s))) continue;
+          const dstAbs = path.join(resolvedTarget, ...segs);
+          ensureRealDirsInsideRootStrict(resolvedTarget, segs.slice(0, -1), false);
+
+          if (entry.kind === 'symlink') {
+            assertSymlinkTargetInsideRoot(resolvedTarget, dstAbs, entry.linkTarget);
+            symlinkJobs.push({ dstAbs, linkTarget: entry.linkTarget });
+          } else {
+            const srcAbs = path.join(expectedDataDir, ...segs);
+            fileJobs.push({ srcAbs, dstAbs, mode: entry.mode });
+          }
+        }
+      }
+
+      if (fileJobs.length > 0) {
+        const cloneResults = await this.fastFs.cloneBatchAsync(
+          fileJobs.map((j) => ({ src: j.srcAbs, dst: j.dstAbs })),
+        );
+        for (let i = 0; i < fileJobs.length; i += 1) {
+          if (i > 0 && i % 256 === 0) await yieldEventLoop();
+          const job = fileJobs[i]!;
+          const res = cloneResults[i];
+          if (res === 'OK') {
+            usedApfsClone = true;
+            if (typeof process.getuid === 'function') {
+              await fs.promises.chmod(job.dstAbs, job.mode & 0o777);
+            }
+          } else {
+            usedCopyFallback = true;
+            try {
+              await fs.promises.rm(job.dstAbs, { force: true });
+            } catch {}
+            copyFileNoFollowToExclusive(job.srcAbs, job.dstAbs, job.mode);
+          }
+          fileCount += 1;
+        }
+      }
+
+      for (const sym of symlinkJobs) {
+        await fs.promises.symlink(sym.linkTarget, sym.dstAbs);
+        fileCount += 1;
+      }
+
+      const method: 'apfs_clonefile' | 'copy_fallback' =
+        usedCopyFallback ? 'copy_fallback' : usedApfsClone ? 'apfs_clonefile' : 'copy_fallback';
+      return { fileCount, method };
+    } catch (err) {
+      try {
+        await fs.promises.rm(resolvedTarget, { recursive: true, force: true });
+      } catch {}
+      throw err;
+    }
+  }
+
+  /**
+   * Stage 5B P1-3: Non-blocking async restore plan builder using `previewDiffAsync(..., { mode: 'strict_hash' })`
+   * and async baseline fingerprinting on ONLY the changed entries (eliminating the 1.36s event-loop stall on
+   * large repositories while preserving 100% of P0-3 drift & `.git` subtree security invariants).
+   */
+  private async buildImmutableRestorePlanAsync(
+    canonicalHost: string,
+    expectedDataDir: string,
+  ): Promise<ImmutableRestorePlan> {
+    const rootStat = await fs.promises.lstat(canonicalHost);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      throw new RestoreError(
+        'RESTORE_IO_ERROR',
+        `Current host path must be a non-symlink directory: ${canonicalHost}`,
+        { hasMutatedDisk: false },
+      );
+    }
+
+    const layout = await inspectSnapshotLayoutAsync(expectedDataDir);
+    const diff = await this.previewDiffAsync(canonicalHost, expectedDataDir, {
+      mode: 'strict_hash',
+    });
+
+    let casManifest: ManifestV1 | null = null;
+    let casDirSet: Set<string> | null = null;
+    if (layout.isCas && layout.manifestPath) {
+      casManifest = await readManifestV1FileAsync(layout.manifestPath);
+      if (!casManifest) {
+        throw new RestoreError(
+          'RESTORE_IO_ERROR',
+          `Failed to load CAS snapshot manifest: ${layout.manifestPath}`,
+          { hasMutatedDisk: false },
+        );
+      }
+      casDirSet = new Set<string>();
+      let keyOps = 0;
+      for (const relPath of casManifest.entries.keys()) {
+        keyOps += 1;
+        if (keyOps % 1_000 === 0) await yieldEventLoop();
+        if (pathHasProtectedGitSegment(relPath)) continue;
+        const segs = relPath.split('/');
+        for (let i = 1; i < segs.length; i += 1) {
+          casDirSet.add(segs.slice(0, i).join('/'));
+        }
+      }
+    }
+
+    const plannedDeleteRelSet = new Set<string>();
+    const deleteItems: PlannedDeleteItem[] = [];
+    let ops = 0;
+
+    for (const relPath of diff.added) {
+      ops += 1;
+      if (ops % 32 === 0) await yieldEventLoop();
+      const segs = relPath.split('/');
+      if (segs.includes('..') || pathHasProtectedGitSegment(relPath)) {
+        throw new RestoreError(
+          'PROTECTED_SUBTREE_CONFLICT',
+          `Refusing unsafe or protected delete path: "${relPath}"`,
+          { hasMutatedDisk: false, details: { relPath } },
+        );
+      }
+      if (await hasSymlinkParentInsideRootAsync(canonicalHost, segs)) {
+        throw new RestoreError(
+          'RESTORE_IO_ERROR',
+          `Refusing to delete "${relPath}" through a symlink parent directory`,
+          { hasMutatedDisk: false, details: { relPath } },
+        );
+      }
+      const absTarget = path.join(canonicalHost, ...segs);
+      const fp = await captureBaselineFingerprintAsync(absTarget);
+      if (fp.kind !== 'file' && fp.kind !== 'symlink') {
+        throw new RestoreError(
+          'RESTORE_DRIFT_CONFLICT',
+          `Planned delete entry "${relPath}" changed type during planning (${fp.kind})`,
+          { hasMutatedDisk: false, details: { relPath } },
+        );
+      }
+      plannedDeleteRelSet.add(relPath);
+      deleteItems.push({ relPath, segs, baseline: fp });
+    }
+
+    const restoreItems: PlannedRestoreItem[] = [];
+    const toRestoreEntries: Array<{ relPath: string; op: 'modify' | 'create' }> = [
+      ...diff.modified.map((relPath) => ({ relPath, op: 'modify' as const })),
+      ...diff.deleted.map((relPath) => ({ relPath, op: 'create' as const })),
+    ];
+
+    for (const { relPath, op } of toRestoreEntries) {
+      ops += 1;
+      if (ops % 32 === 0) await yieldEventLoop();
+      const segs = relPath.split('/');
+      if (segs.includes('..') || pathHasProtectedGitSegment(relPath)) {
+        throw new RestoreError(
+          'PROTECTED_SUBTREE_CONFLICT',
+          `Refusing unsafe or protected restore path: "${relPath}"`,
+          { hasMutatedDisk: false, details: { relPath } },
+        );
+      }
+
+      let snapEntry: TreeEntryInfo | null = null;
+      if (layout.isCas && casManifest) {
+        const mEntry = casManifest.entries.get(relPath);
+        if (mEntry) {
+          if (mEntry.kind === 'symlink') {
+            snapEntry = {
+              kind: 'symlink',
+              size: 0,
+              linkTarget: mEntry.linkTarget,
+              absPath: expectedDataDir,
+              mode: mEntry.mode,
+            };
+          } else {
+            const blobPath = await resolveVerifiedCasBlobPathAsync(layout.objectsDir, mEntry.sha256);
+            if (!blobPath) {
+              throw new RestoreError(
+                'RESTORE_IO_ERROR',
+                `Missing or unsafe CAS object blob ${mEntry.sha256} for "${relPath}"`,
+                { hasMutatedDisk: false, details: { relPath, sha256: mEntry.sha256 } },
+              );
+            }
+            snapEntry = {
+              kind: 'file',
+              size: mEntry.size,
+              absPath: blobPath,
+              mode: mEntry.mode,
+              sha256: mEntry.sha256,
+            };
+          }
+        }
+      } else {
+        snapEntry = await resolveMaterializedEntryAsync(expectedDataDir, segs);
+      }
+
+      if (!snapEntry) {
+        throw new RestoreError(
+          'RESTORE_IO_ERROR',
+          `Snapshot entry missing for planned restore path "${relPath}"`,
+          { hasMutatedDisk: false, details: { relPath } },
+        );
+      }
+
+      let blockedByPlannedDeletedAncestor: string | null = null;
+      let curAbs = canonicalHost;
+      for (let i = 0; i < segs.length - 1; i += 1) {
+        const seg = segs[i]!;
+        if (isProtectedGitSegment(seg)) {
+          throw new RestoreError(
+            'PROTECTED_SUBTREE_CONFLICT',
+            `Refusing restore inside protected .git ancestor: "${relPath}"`,
+            { hasMutatedDisk: false, details: { relPath } },
+          );
+        }
+        curAbs = path.join(curAbs, seg);
+        const ancRel = segs.slice(0, i + 1).join('/');
+        let ancSt: fs.Stats | null = null;
+        try {
+          ancSt = await fs.promises.lstat(curAbs);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+        }
+        if (!ancSt) {
+          break;
+        }
+        if (ancSt.isSymbolicLink() || !ancSt.isDirectory()) {
+          if (plannedDeleteRelSet.has(ancRel)) {
+            blockedByPlannedDeletedAncestor = ancRel;
+            break;
+          }
+          throw new RestoreError(
+            'PROTECTED_SUBTREE_CONFLICT',
+            `Ancestor "${ancRel}" has conflicting non-directory type blocking restore of "${relPath}"`,
+            { hasMutatedDisk: false, details: { relPath, ancestor: ancRel } },
+          );
+        }
+      }
+
+      let baseline: PlannedEntryFingerprint;
+      if (blockedByPlannedDeletedAncestor) {
+        baseline = {
+          kind: 'behind_planned_deleted_ancestor',
+          ancestorRelPath: blockedByPlannedDeletedAncestor,
+        };
+      } else {
+        const absDst = path.join(canonicalHost, ...segs);
+        baseline = await captureBaselineFingerprintAsync(absDst);
+        if (baseline.kind === 'directory' && (await containsProtectedGitSubtreeAsync(absDst))) {
+          throw new RestoreError(
+            'PROTECTED_SUBTREE_CONFLICT',
+            `Refusing file↔dir type conflict at "${relPath}" that would overwrite a protected .git subtree`,
+            { hasMutatedDisk: false, details: { relPath } },
+          );
+        }
+      }
+
+      restoreItems.push({
+        relPath,
+        segs,
+        op,
+        baseline,
+        snapEntry,
+      });
+    }
+
+    return Object.freeze({
+      rootDev: rootStat.dev,
+      rootIno: rootStat.ino,
+      diff,
+      deleteItems: Object.freeze(deleteItems),
+      restoreItems: Object.freeze(restoreItems),
+      casDirSet,
+    });
+  }
+
+  /**
    * Restores a shared host folder back to `snapshotId` (supports BOTH materialized and CAS snapshots):
    * 1. Verifies `grant.hostPath` is still outside security redlines and not a symlink.
    * 2. If `opts.expectedCurrentSnapshotId` is provided (compensation guard), verifies live folder
@@ -1951,8 +2389,8 @@ export class ApfsFolderTimeMachine {
       }
     }
 
-    // 1. Build immutable restore plan BEFORE mutating disk (checks .git subtree conflicts + records SHA-256 baselines)
-    const plan = buildImmutableRestorePlan(canonicalHost, expectedDataDir);
+    // 1. Build immutable restore plan asynchronously BEFORE mutating disk (checks .git subtree conflicts + records SHA-256 baselines)
+    const plan = await this.buildImmutableRestorePlanAsync(canonicalHost, expectedDataDir);
 
     // 2. Auto pre-restore safety backup (or reuse pre-pinned undo snapshot from WorkspaceCoordinator)
     const undoSnapshot =
@@ -2118,7 +2556,11 @@ export class ApfsFolderTimeMachine {
     }
 
     // 6. Remove empty directories that did not exist in snapshot (strictly preserving .git!)
-    removeEmptyNonGitDirs(canonicalHost, expectedDataDir, plan.casDirSet);
+    await removeEmptyNonGitDirsAsync(canonicalHost, expectedDataDir, plan.casDirSet);
+
+    if (opts?.afterMutateBeforeVerifyHook) {
+      await opts.afterMutateBeforeVerifyHook();
+    }
 
     // 7. Terminal strict_hash verification pass: confirm non-.git diff is strictly zero
     const verifiedDiff = await this.previewDiffAsync(canonicalHost, expectedDataDir, {

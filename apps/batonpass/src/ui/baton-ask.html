@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; style-src 'self'; script-src 'self';">
+  <title>BatonPass Agent Ask</title>
+  <link rel="stylesheet" href="baton-ask.css">
+</head>
+<body>
+  <div class="ask-shell" id="ask-shell">
+    <section class="ask-card" id="ask-card" role="dialog" aria-labelledby="ask-question">
+      <header class="ask-header">
+        <span class="ask-kind-pill" id="ask-kind-pill">💬 Agent 询问</span>
+        <span class="ask-agent-pill hidden" id="ask-agent-pill"></span>
+        <span class="ask-queue-pill hidden" id="ask-queue-pill"></span>
+        <span class="ask-countdown" id="ask-countdown">--s</span>
+        <button class="ask-close-btn" id="btn-ask-close" type="button" title="忽略并关闭">×</button>
+      </header>
+
+      <div class="ask-body">
+        <h1 class="ask-question" id="ask-question">正在加载请求…</h1>
+        <p class="ask-detail hidden" id="ask-detail"></p>
+
+        <div class="ask-previews hidden" id="ask-previews"></div>
+
+        <div class="ask-options hidden" id="ask-options"></div>
+
+        <form class="ask-custom-row hidden" id="ask-custom-form">
+          <input
+            class="ask-custom-input"
+            id="ask-custom-input"
+            type="text"
+            maxlength="400"
+            spellcheck="false"
+            autocomplete="off"
+            placeholder="输入你的补充指示或自定义回复…"
+          >
+          <button class="ask-btn primary" id="btn-ask-send" type="submit">发送</button>
+        </form>
+      </div>
+
+      <footer class="ask-footer" id="ask-footer">
+        <button class="ask-btn takeover" id="btn-ask-takeover" type="button">✋ 接管处理</button>
+        <button class="ask-btn ghost" id="btn-ask-decline" type="button">忽略</button>
+      </footer>
+    </section>
+  </div>
+  <script src="baton-ask.js"></script>
+</body>
+</html>

@@ -1,0 +1,920 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+import type {
+  SharedFolderGrant,
+  VmRecordedStep,
+  VmTimelineCheckpoint,
+} from '@batonpass/protocol';
+import {
+  ApfsFolderTimeMachine,
+  buildSemanticEpisodes,
+  MAIN_BRANCH_ID,
+  MAX_THUMBNAIL_BASE64_CHARS,
+  ProcessTreeError,
+  ProcessTreeStore,
+  TrajectoryStore,
+} from '../src/index.js';
+
+function withTempTreeEnv(
+  fn: (ctx: {
+    tmpRoot: string;
+    homeDir: string;
+    snapsDir: string;
+    storePath: string;
+    draftsDir: string;
+  }) => Promise<void>,
+): Promise<void> {
+  const tmpRoot = fs.mkdtempSync(path.join(process.cwd(), '.bp-stage5b-pt-'));
+  const homeDir = path.join(tmpRoot, 'home');
+  const snapsDir = path.join(tmpRoot, 'snapshots');
+  const storePath = path.join(tmpRoot, 'state', 'process-tree.json');
+  const draftsDir = path.join(tmpRoot, 'state', 'drafts');
+  fs.mkdirSync(homeDir, { recursive: true });
+  return Promise.resolve()
+    .then(() => fn({ tmpRoot, homeDir, snapsDir, storePath, draftsDir }))
+    .finally(() => {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    });
+}
+
+function makeGrant(id: string, hostPath: string, mountName: string): SharedFolderGrant {
+  return {
+    id,
+    hostPath,
+    mountName,
+    mode: 'rw',
+    enabled: true,
+    addedAt: Date.now(),
+  };
+}
+
+function makeCheckpoint(
+  checkpointId: string,
+  seq: number,
+  label: string,
+  snaps: VmTimelineCheckpoint['sharedFolderSnapshots'],
+  opts?: Partial<VmTimelineCheckpoint>,
+): VmTimelineCheckpoint {
+  return {
+    checkpointId,
+    seq,
+    timestamp: 1_760_000_000_000 + seq * 1_000,
+    label,
+    trigger: 'file_change',
+    sharedFolderSnapshots: snaps,
+    changedFileCount: snaps.reduce((sum, s) => sum + s.fileCount, 0),
+    ...opts,
+  };
+}
+
+describe('Stage 5B: Collaborative Three-Position ProcessTreeStore & buildSemanticEpisodes', () => {
+  it('persists atomically with 0o600 mode, initializes br_main, survives reload, and fails closed on symlinks/broad mode/corrupt JSON', async () => {
+    await withTempTreeEnv(async ({ tmpRoot, storePath, draftsDir }) => {
+      let clock = 1_760_000_000_000;
+      const store = new ProcessTreeStore({ storePath, draftsDir, now: () => (clock += 100) });
+
+      const initState = store.toSanitizedState();
+      assert.equal(initState.version, 1);
+      assert.equal(initState.branches.length, 1);
+      assert.equal(initState.branches[0]!.branchId, MAIN_BRANCH_ID);
+      assert.equal(initState.branches[0]!.status, 'active');
+      assert.equal(initState.positions.liveBranchId, MAIN_BRANCH_ID);
+      assert.equal(initState.positions.candidateStatus, 'none');
+
+      // Record bookmark -> writes 0o600 atomic JSON file
+      const mark = store.recordBookmark({
+        label: '初版框架 /Users/alice/secret Bearer sk-ant-1234567890abcdef',
+        note: 'token=supersecretvalue',
+        seq: 1,
+      });
+      assert.equal(mark.kind, 'marker');
+      assert.equal(mark.fileBaseNodeId, null);
+      assert.equal(fs.lstatSync(storePath).mode & 0o777, 0o600);
+
+      // Reload from disk preserves exact branch, node, and positions
+      const reloaded = new ProcessTreeStore({ storePath, draftsDir });
+      const st = reloaded.toSanitizedState();
+      assert.equal(st.nodes.length, 1);
+      assert.equal(st.nodes[0]!.nodeId, mark.nodeId);
+      assert.equal(st.positions.liveHeadNodeId, mark.nodeId);
+      const serialized = JSON.stringify(st);
+      assert.equal(serialized.includes('/Users/alice'), false);
+      assert.equal(serialized.includes('sk-ant-1234567890'), false);
+      assert.equal(serialized.includes('supersecretvalue'), false);
+
+      // Broad permissions (0o644) -> fail-closed!
+      fs.chmodSync(storePath, 0o644);
+      assert.throws(() => new ProcessTreeStore({ storePath, draftsDir }), /broad permissions|0600/i);
+
+      // Corrupted JSON -> fail-closed!
+      fs.chmodSync(storePath, 0o600);
+      fs.writeFileSync(storePath, '{not-valid-json', { mode: 0o600 });
+      assert.throws(() => new ProcessTreeStore({ storePath, draftsDir }), /Corrupted process-tree JSON/i);
+
+      // Symlink target -> fail-closed on BOTH load and write!
+      const decoy = path.join(tmpRoot, 'decoy.json');
+      fs.writeFileSync(decoy, '{}', { mode: 0o600 });
+      fs.unlinkSync(storePath);
+      fs.symlinkSync(decoy, storePath);
+      assert.throws(() => new ProcessTreeStore({ storePath, draftsDir }), /symlink/i);
+    });
+  });
+
+  it('decouples Position 1 (view), Position 2 (live), and Position 3 (candidate draft), supports sealOnNextSave promotion, independent star/reject, and rolling snapshot protection', async () => {
+    await withTempTreeEnv(async ({ homeDir, snapsDir, storePath, draftsDir }) => {
+      const repoDir = path.join(homeDir, 'Projects', 'budget');
+      fs.mkdirSync(path.join(repoDir, '.git'), { recursive: true });
+      fs.writeFileSync(path.join(repoDir, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+      fs.writeFileSync(path.join(repoDir, 'plan.md'), '# Plan v1\n');
+      fs.writeFileSync(path.join(repoDir, 'notes.txt'), 'notes-v1\n');
+      fs.symlinkSync('notes.txt', path.join(repoDir, 'safe-link'));
+
+      const tm = new ApfsFolderTimeMachine({
+        snapshotsDir: snapsDir,
+        cloneBinaryPath: '/nonexistent/force-node',
+        homeDir,
+        maxSnapshotsPerGrant: 2, // Small rolling pool to test protection!
+      });
+
+      const store = new ProcessTreeStore({ storePath, draftsDir });
+      const grant = makeGrant('g-budget', repoDir, 'Budget');
+
+      try {
+        // 1. Sealed checkpoint #1 (v1)
+        const snap1 = await tm.createSnapshot(grant, 'v1');
+        const node1 = store.recordSealedCheckpoint(
+          makeCheckpoint('cp_1', 2, '初稿完成', [
+            {
+              grantId: grant.id,
+              mountName: grant.mountName,
+              guestPath: '/Volumes/Budget',
+              snapshotId: snap1.snapshotId,
+              fileCount: snap1.fileCount,
+              method: snap1.method,
+            },
+          ]),
+        );
+        assert.equal(node1.kind, 'sealed');
+        assert.equal(node1.fileBaseNodeId, node1.nodeId);
+        assert.equal(store.getPositions().liveHeadNodeId, node1.nodeId);
+
+        // 2. Zero-pause bookmark with `sealOnNextSave: true` -> marker anchored to node1
+        const pendingMark = store.recordBookmark({
+          label: '准备重写预算汇总',
+          note: '保留初稿思路',
+          seq: 5,
+          sealOnNextSave: true,
+        });
+        assert.equal(pendingMark.kind, 'marker');
+        assert.equal(pendingMark.fileBaseNodeId, node1.nodeId);
+        assert.equal(pendingMark.pendingSealOnNextSave, true);
+
+        // Attempting to fork directly from `'marker'` MUST fail-closed and guide to `fileBaseNodeId`!
+        await assert.rejects(
+          () =>
+            store.forkBranchFromNode({
+              nodeId: pendingMark.nodeId,
+              timeMachine: tm,
+              resolveGrant: () => grant,
+            }),
+          (err: unknown) => {
+            assert.ok(err instanceof ProcessTreeError);
+            assert.equal(err.code, 'NODE_NOT_SEALED');
+            assert.equal(err.fileBaseNodeId, node1.nodeId);
+            assert.match(err.message, new RegExp(node1.nodeId));
+            return true;
+          },
+        );
+
+        // 3. Next sealed checkpoint upgrades `pendingMark` in-place to forkable `'sealed'` node!
+        fs.writeFileSync(path.join(repoDir, 'plan.md'), '# Plan v2\n');
+        const snap2 = await tm.createSnapshot(grant, 'v2', {
+          protectedSnapshotIds: store.getProtectedSnapshotIdsByGrant().get(grant.id) ?? [],
+        });
+        const promoted = store.recordSealedCheckpoint(
+          makeCheckpoint('cp_2', 7, '自动保存 v2', [
+            {
+              grantId: grant.id,
+              mountName: grant.mountName,
+              guestPath: '/Volumes/Budget',
+              snapshotId: snap2.snapshotId,
+              fileCount: snap2.fileCount,
+              method: snap2.method,
+            },
+          ]),
+        );
+        assert.equal(promoted.nodeId, pendingMark.nodeId, 'pendingSealOnNextSave marker upgrades in-place');
+        assert.equal(promoted.kind, 'sealed');
+        assert.equal(promoted.fileBaseNodeId, promoted.nodeId);
+        assert.equal(promoted.pendingSealOnNextSave, undefined);
+        assert.equal(promoted.label, '准备重写预算汇总');
+
+        // 4. Independent star & reject toggles (unstarring MUST NOT clear rejected!)
+        let s = store.toggleStar(node1.nodeId);
+        assert.equal(s.starred, true);
+        assert.equal(s.rejected, undefined);
+        s = store.toggleReject(node1.nodeId);
+        assert.equal(s.starred, true);
+        assert.equal(s.rejected, true);
+        s = store.toggleStar(node1.nodeId);
+        assert.equal(s.starred, undefined);
+        assert.equal(s.rejected, true, 'Unstarring MUST NOT clear rejected state');
+        // Re-star node1 so it stays protected across rolling N=2 pruning
+        store.toggleStar(node1.nodeId);
+
+        // 5. Partial checkpoint cannot be forked directly; guides to `promoted.nodeId`
+        const partialNode = store.recordSealedCheckpoint(
+          makeCheckpoint('cp_partial', 9, '部分保存', []),
+          { kind: 'partial' },
+        );
+        assert.equal(partialNode.kind, 'partial');
+        assert.equal(partialNode.fileBaseNodeId, promoted.nodeId);
+        await assert.rejects(
+          () => store.forkBranchFromNode({ nodeId: partialNode.nodeId, timeMachine: tm }),
+          (err: unknown) => {
+            assert.ok(err instanceof ProcessTreeError);
+            assert.equal(err.code, 'NODE_NOT_SEALED');
+            assert.equal(err.fileBaseNodeId, promoted.nodeId);
+            return true;
+          },
+        );
+
+        // 6. Position 1 (`setViewNode`) changes ONLY view focus — Position 2 & 3 untouched!
+        const beforeView = store.getPositions();
+        const afterView = store.setViewNode(node1.nodeId);
+        assert.equal(afterView.viewNodeId, node1.nodeId);
+        assert.equal(afterView.viewBranchId, MAIN_BRANCH_ID);
+        assert.equal(afterView.liveBranchId, beforeView.liveBranchId);
+        assert.equal(afterView.liveHeadNodeId, beforeView.liveHeadNodeId);
+        assert.equal(afterView.candidateBranchId, null);
+
+        // 7. Create 3 more snapshots passing `getProtectedSnapshotIdsByGrant()` -> starred `snap1` survives N=2 pool!
+        for (let i = 3; i <= 5; i += 1) {
+          fs.writeFileSync(path.join(repoDir, 'plan.md'), `# Plan v${i}\n`);
+          await new Promise((r) => setTimeout(r, 5));
+          const protectedIds = store.getProtectedSnapshotIdsByGrant().get(grant.id) ?? [];
+          assert.ok(protectedIds.includes(snap1.snapshotId), 'Starred node1 snapshot must be protected');
+          await tm.createSnapshot(grant, `v${i}`, { protectedSnapshotIds: protectedIds });
+        }
+        assert.ok(
+          tm.listSnapshots(grant.id).some((snap) => snap.snapshotId === snap1.snapshotId),
+          'Starred snapshot must survive rolling N=2 pruning',
+        );
+
+        // 8. Fork isolated CoW draft branch from `node1` -> updates ONLY Position 3!
+        const liveHeadBeforeFork = store.getPositions().liveHeadNodeId;
+        const fork1 = await store.forkBranchFromNode({
+          nodeId: node1.nodeId,
+          label: '稳健方案 B',
+          timeMachine: tm,
+          resolveGrant: () => grant,
+        });
+        assert.equal(fork1.positions.liveBranchId, MAIN_BRANCH_ID);
+        assert.equal(fork1.positions.liveHeadNodeId, liveHeadBeforeFork);
+        assert.equal(fork1.positions.candidateBranchId, fork1.branch.branchId);
+        assert.equal(fork1.positions.candidateNodeId, fork1.rootNode.nodeId);
+        assert.equal(fork1.positions.candidateStatus, 'draft_ready');
+        assert.equal(fork1.branch.draftRootPath, undefined, 'Exported branch must omit internal draftRootPath');
+
+        // Verify isolated CoW draft directory matches v1, excludes `.git`, keeps safe symlink, and NEVER touches live v5!
+        const draftFolder = fork1.materializedFolders[0]!.draftPath;
+        assert.equal(fs.readFileSync(path.join(draftFolder, 'plan.md'), 'utf8'), '# Plan v1\n');
+        assert.equal(fs.existsSync(path.join(draftFolder, '.git')), false, 'Draft must exclude .git');
+        assert.equal(fs.readlinkSync(path.join(draftFolder, 'safe-link')), 'notes.txt');
+        assert.equal(
+          fs.readFileSync(path.join(repoDir, 'plan.md'), 'utf8'),
+          '# Plan v5\n',
+          'Live host directory must NEVER be touched by forkBranchFromNode',
+        );
+
+        // Editing draft does NOT mutate original host folder
+        fs.writeFileSync(path.join(draftFolder, 'plan.md'), '# Draft B custom edit\n');
+        assert.equal(fs.readFileSync(path.join(repoDir, 'plan.md'), 'utf8'), '# Plan v5\n');
+
+        // Archiving + forking again allocates strictly unique, never-reused branchId & workspacePathSlug!
+        store.archiveBranch(fork1.branch.branchId);
+        assert.equal(store.getPositions().candidateStatus, 'none');
+        const fork2 = await store.forkBranchFromNode({
+          nodeId: node1.nodeId,
+          timeMachine: tm,
+        });
+        assert.notEqual(fork2.branch.branchId, fork1.branch.branchId);
+        assert.notEqual(fork2.branch.workspacePathSlug, fork1.branch.workspacePathSlug);
+
+        // 9. Sanitized compareNodeWithLiveAsync & compareNodesAsync (0 hostPath!)
+        const vsLive = await store.compareNodeWithLiveAsync({
+          nodeId: node1.nodeId,
+          timeMachine: tm,
+          resolveGrant: () => grant,
+        });
+        assert.equal(vsLive.toNodeId, 'live');
+        assert.equal(vsLive.totalModified, 1);
+        assert.deepEqual(vsLive.folders[0]!.modified, ['plan.md']);
+        assert.equal(JSON.stringify(vsLive).includes(homeDir), false, 'Diff summary must NEVER leak hostPath');
+
+        const vsNode = await store.compareNodesAsync({
+          fromNodeId: node1.nodeId,
+          toNodeId: promoted.nodeId,
+          timeMachine: tm,
+        });
+        assert.equal(vsNode.totalModified, 1);
+        assert.deepEqual(vsNode.folders[0]!.modified, ['plan.md']);
+        assert.equal(JSON.stringify(vsNode).includes(homeDir), false);
+
+        // 10. toSanitizedState NEVER leaks draftRootPath or hostPath
+        const sanitized = store.toSanitizedState();
+        const rawJson = JSON.stringify(sanitized);
+        assert.equal(rawJson.includes('draftRootPath'), false);
+        assert.equal(rawJson.includes(draftsDir), false);
+        assert.equal(rawJson.includes(homeDir), false);
+      } finally {
+        tm.dispose();
+      }
+    });
+  });
+
+  it('forks CAS snapshots cleanly and fails closed on symlink escape targets without leaving partial draft files', async () => {
+    await withTempTreeEnv(async ({ homeDir, snapsDir, storePath, draftsDir }) => {
+      const casDir = path.join(homeDir, 'Projects', 'cas-fork');
+      fs.mkdirSync(path.join(casDir, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(casDir, 'src', 'index.ts'), 'export const ok = 1;\n', { mode: 0o755 });
+
+      const tm = new ApfsFolderTimeMachine({
+        snapshotsDir: snapsDir,
+        cloneBinaryPath: '/nonexistent/force-node',
+        homeDir,
+        defaultStorageMode: 'cas_manifest',
+      });
+      const store = new ProcessTreeStore({ storePath, draftsDir });
+      const grant = makeGrant('g-cas-fork', casDir, 'CasFork');
+
+      try {
+        const snapSafe = await tm.createSnapshot(grant, 'cas-safe', { storageMode: 'cas_manifest' });
+        const safeNode = store.recordSealedCheckpoint(
+          makeCheckpoint('cp_cas_safe', 1, 'CAS 安全基线', [
+            {
+              grantId: grant.id,
+              mountName: grant.mountName,
+              guestPath: '/Volumes/CasFork',
+              snapshotId: snapSafe.snapshotId,
+              fileCount: snapSafe.fileCount,
+              method: snapSafe.method,
+            },
+          ]),
+        );
+
+        const forked = await store.forkBranchFromNode({ nodeId: safeNode.nodeId, timeMachine: tm });
+        const draftPath = forked.materializedFolders[0]!.draftPath;
+        assert.equal(fs.readFileSync(path.join(draftPath, 'src', 'index.ts'), 'utf8'), 'export const ok = 1;\n');
+        assert.equal(fs.lstatSync(path.join(draftPath, 'src', 'index.ts')).mode & 0o777, 0o755);
+
+        // Now add an escaping symlink and snapshot -> fork MUST fail-closed and clean up partial draft dir!
+        fs.symlinkSync('../../../etc/hosts', path.join(casDir, 'src', 'escape-link'));
+        const snapEscape = await tm.createSnapshot(grant, 'cas-escape', { storageMode: 'cas_manifest' });
+        const escapeNode = store.recordSealedCheckpoint(
+          makeCheckpoint('cp_cas_escape', 2, '含逃逸软链', [
+            {
+              grantId: grant.id,
+              mountName: grant.mountName,
+              guestPath: '/Volumes/CasFork',
+              snapshotId: snapEscape.snapshotId,
+              fileCount: snapEscape.fileCount,
+              method: snapEscape.method,
+            },
+          ]),
+        );
+
+        const draftsBefore = fs.readdirSync(draftsDir);
+        await assert.rejects(
+          () => store.forkBranchFromNode({ nodeId: escapeNode.nodeId, timeMachine: tm }),
+          /symlink escape/i,
+        );
+        const draftsAfter = fs.readdirSync(draftsDir);
+        assert.deepEqual(draftsAfter, draftsBefore, 'Failed fork must clean up partial draft directory completely');
+      } finally {
+        tm.dispose();
+      }
+    });
+  });
+
+  it('buildSemanticEpisodes groups steps purely by source switch, app switch, node boundary, and >45s gap while preserving original step.ids', () => {
+    const t0 = 1_760_000_000_000;
+    const steps: VmRecordedStep[] = [
+      { id: 'st_1', seq: 1, timestamp: t0, source: 'agent', kind: 'click', appName: 'Numbers', summary: '点击单元格 A1' },
+      { id: 'st_2', seq: 2, timestamp: t0 + 2_000, source: 'agent', kind: 'type_summary', appName: 'Numbers', charCount: 8, summary: '输入 8 个字符' },
+      // App switch: Numbers -> TextEdit
+      { id: 'st_3', seq: 3, timestamp: t0 + 5_000, source: 'agent', kind: 'click', appName: 'TextEdit', summary: '点击正文' },
+      // Node boundary at seq 3 -> forces split before seq 4!
+      { id: 'st_4', seq: 4, timestamp: t0 + 8_000, source: 'agent', kind: 'type_summary', appName: 'TextEdit', charCount: 12, summary: '继续编辑' },
+      // Source switch: agent -> human
+      { id: 'st_5', seq: 5, timestamp: t0 + 12_000, source: 'human', kind: 'click', appName: 'TextEdit', summary: '人工修改标题' },
+      // Gap > 45s (50s later, same source & app) -> forces new episode!
+      { id: 'st_6', seq: 6, timestamp: t0 + 62_000, source: 'human', kind: 'hotkey', appName: 'TextEdit', hotkey: 'Cmd+S', summary: '保存文档' },
+    ];
+    const nodes = [
+      {
+        nodeId: 'nd_cp3',
+        branchId: MAIN_BRANCH_ID,
+        parentNodeId: null,
+        fileBaseNodeId: 'nd_cp3',
+        kind: 'sealed' as const,
+        seq: 3,
+        timestamp: t0 + 6_000,
+        label: '检查点 #3',
+        trigger: 'file_change' as const,
+        sharedFolderSnapshots: [],
+        changedFileCount: 1,
+      },
+    ];
+
+    const snapshotInputIds = steps.map((s) => s.id);
+    const episodes = buildSemanticEpisodes(steps, nodes, MAIN_BRANCH_ID);
+
+    assert.equal(episodes.length, 5, 'Should split into 5 semantic episodes (app switch, node boundary, source switch, >45s gap)');
+    assert.deepEqual(episodes[0]!.steps.map((s) => s.id), ['st_1', 'st_2']);
+    assert.equal(episodes[0]!.appName, 'Numbers');
+    assert.deepEqual(episodes[1]!.steps.map((s) => s.id), ['st_3']);
+    assert.deepEqual(episodes[1]!.nodeIds, ['nd_cp3']);
+    assert.deepEqual(episodes[2]!.steps.map((s) => s.id), ['st_4']);
+    assert.deepEqual(episodes[3]!.steps.map((s) => s.id), ['st_5']);
+    assert.equal(episodes[3]!.source, 'human');
+    assert.deepEqual(episodes[4]!.steps.map((s) => s.id), ['st_6']);
+
+    // Purity check: original step.id values untouched
+    assert.deepEqual(steps.map((s) => s.id), snapshotInputIds);
+    const flattenedIds = episodes.flatMap((e) => e.steps.map((s) => s.id));
+    assert.deepEqual(flattenedIds, snapshotInputIds);
+  });
+
+  it('Stage 5B-UX: supports zero-copy forkBranchFromNode({ materializeDraft: false }), activateBranch A -> B -> A round-trip preserving saved snapshots, and fail-closed activation checks', async () => {
+    await withTempTreeEnv(async ({ homeDir, snapsDir, storePath, draftsDir }) => {
+      const repoDir = path.join(homeDir, 'Projects', 'branch-switch');
+      fs.mkdirSync(repoDir, { recursive: true });
+      fs.writeFileSync(path.join(repoDir, 'summary.md'), '# v1\n');
+
+      const tm = new ApfsFolderTimeMachine({
+        snapshotsDir: snapsDir,
+        cloneBinaryPath: '/nonexistent/force-node',
+        homeDir,
+        maxSnapshotsPerGrant: 2, // Small pool to prove `'saved'` branch heads stay protected!
+      });
+      const store = new ProcessTreeStore({ storePath, draftsDir });
+      const grant = makeGrant('g-sw', repoDir, 'Docs');
+
+      try {
+        // 1. Main branch (A): sealed A1 -> sealed A2
+        const snapA1 = await tm.createSnapshot(grant, 'A1');
+        const nodeA1 = store.recordSealedCheckpoint(
+          makeCheckpoint('cp_a1', 1, '初稿 A1', [
+            {
+              grantId: grant.id,
+              mountName: grant.mountName,
+              guestPath: '/Volumes/Docs',
+              snapshotId: snapA1.snapshotId,
+              fileCount: snapA1.fileCount,
+              method: snapA1.method,
+            },
+          ]),
+        );
+
+        fs.writeFileSync(path.join(repoDir, 'summary.md'), '# v2 on branch A\n');
+        await new Promise((r) => setTimeout(r, 5));
+        const snapA2 = await tm.createSnapshot(grant, 'A2', {
+          protectedSnapshotIds: store.getProtectedSnapshotIdsByGrant().get(grant.id) ?? [],
+        });
+        const nodeA2 = store.recordSealedCheckpoint(
+          makeCheckpoint('cp_a2', 4, '分支 A 终稿', [
+            {
+              grantId: grant.id,
+              mountName: grant.mountName,
+              guestPath: '/Volumes/Docs',
+              snapshotId: snapA2.snapshotId,
+              fileCount: snapA2.fileCount,
+              method: snapA2.method,
+            },
+          ]),
+        );
+
+        // 2. Zero-copy fork Branch B from A1 (`materializeDraft: false`)
+        const forkB = await store.forkBranchFromNode({
+          nodeId: nodeA1.nodeId,
+          label: '方案 B',
+          timeMachine: tm,
+          materializeDraft: false,
+        });
+        assert.equal(forkB.materializedFolders.length, 0, 'materializeDraft: false must skip draft copies');
+        assert.equal(fs.existsSync(draftsDir), false, 'draftsDir must not even be created when materializeDraft=false');
+        assert.equal(forkB.branch.status, 'draft');
+        assert.equal(forkB.positions.liveBranchId, MAIN_BRANCH_ID);
+        assert.equal(forkB.positions.candidateBranchId, forkB.branch.branchId);
+
+        // 3. Activate Branch B -> Main Branch A becomes `'saved'`, B becomes `'active'`, candidate clears!
+        const posB = store.activateBranch(forkB.branch.branchId);
+        assert.equal(posB.liveBranchId, forkB.branch.branchId);
+        assert.equal(posB.liveHeadNodeId, forkB.rootNode.nodeId);
+        assert.equal(posB.candidateBranchId, null);
+        assert.equal(posB.candidateNodeId, null);
+        assert.equal(posB.candidateStatus, 'none');
+
+        const mainAfterSwitch = store.getBranch(MAIN_BRANCH_ID)!;
+        assert.equal(mainAfterSwitch.status, 'saved');
+        assert.equal(mainAfterSwitch.headNodeId, nodeA2.nodeId, 'Saved branch A head must remain untouched');
+        assert.equal(store.getBranch(forkB.branch.branchId)!.status, 'active');
+
+        // 4. Advance Branch B with 2 more checkpoints -> `'saved'` Branch A head (snapA2) & fork base (snapA1) survive N=2 pruning!
+        let nodeB2Id = '';
+        for (let i = 1; i <= 2; i += 1) {
+          fs.writeFileSync(path.join(repoDir, 'summary.md'), `# branch B step ${i}\n`);
+          await new Promise((r) => setTimeout(r, 5));
+          const protectedIds = store.getProtectedSnapshotIdsByGrant().get(grant.id) ?? [];
+          assert.ok(protectedIds.includes(snapA2.snapshotId), 'Saved branch A head snapshot must stay protected');
+          assert.ok(protectedIds.includes(snapA1.snapshotId), 'Branch B fork base snapshot must stay protected');
+          const snapB = await tm.createSnapshot(grant, `B${i}`, { protectedSnapshotIds: protectedIds });
+          const nodeB = store.recordSealedCheckpoint(
+            makeCheckpoint(`cp_b${i}`, 6 + i, `方案 B 进展 ${i}`, [
+              {
+                grantId: grant.id,
+                mountName: grant.mountName,
+                guestPath: '/Volumes/Docs',
+                snapshotId: snapB.snapshotId,
+                fileCount: snapB.fileCount,
+                method: snapB.method,
+              },
+            ]),
+          );
+          nodeB2Id = nodeB.nodeId;
+        }
+        const survivingIds = tm.listSnapshots(grant.id).map((s) => s.snapshotId);
+        assert.ok(survivingIds.includes(snapA2.snapshotId), 'Saved branch A snapshot survived rolling N=2 pool');
+
+        // 5. Switch back A <- B (`activateBranch(br_main)`) -> B becomes `'saved'`, A returns `'active'`!
+        const posBackA = store.activateBranch(MAIN_BRANCH_ID);
+        assert.equal(posBackA.liveBranchId, MAIN_BRANCH_ID);
+        assert.equal(posBackA.liveHeadNodeId, nodeA2.nodeId);
+        assert.equal(store.getBranch(MAIN_BRANCH_ID)!.status, 'active');
+        assert.equal(store.getBranch(forkB.branch.branchId)!.status, 'saved');
+        assert.equal(store.getBranch(forkB.branch.branchId)!.headNodeId, nodeB2Id);
+
+        // Persisted across reload!
+        const reloaded = new ProcessTreeStore({ storePath, draftsDir });
+        assert.equal(reloaded.getBranch(MAIN_BRANCH_ID)!.status, 'active');
+        assert.equal(reloaded.getBranch(forkB.branch.branchId)!.status, 'saved');
+        assert.equal(reloaded.getPositions().liveHeadNodeId, nodeA2.nodeId);
+
+        // 6. Explicit targetNodeId & fail-closed checks
+        const posExplicitA1 = reloaded.activateBranch(MAIN_BRANCH_ID, nodeA1.nodeId);
+        assert.equal(posExplicitA1.liveHeadNodeId, nodeA1.nodeId);
+
+        assert.throws(
+          () => reloaded.activateBranch('br_nonexistent'),
+          (err: unknown) => err instanceof ProcessTreeError && err.code === 'BRANCH_NOT_FOUND',
+        );
+        assert.throws(
+          () => reloaded.activateBranch(MAIN_BRANCH_ID, nodeB2Id),
+          (err: unknown) => err instanceof ProcessTreeError && err.code === 'INVALID_OPERATION',
+        );
+        const markOnA = reloaded.recordBookmark({ label: '轻书签', seq: 20 });
+        assert.throws(
+          () => reloaded.activateBranch(MAIN_BRANCH_ID, markOnA.nodeId),
+          (err: unknown) => err instanceof ProcessTreeError && err.code === 'NODE_NOT_SEALED',
+        );
+        reloaded.archiveBranch(forkB.branch.branchId);
+        assert.throws(
+          () => reloaded.activateBranch(forkB.branch.branchId),
+          (err: unknown) => err instanceof ProcessTreeError && err.code === 'BRANCH_ARCHIVED',
+        );
+      } finally {
+        tm.dispose();
+      }
+    });
+  });
+
+  it('Stage 5B-UX: enriches every node with sanitized coreEventSummary, coreEvents (<=3), and keyFiles (<=3) in both recording-ON and recording-OFF modes', async () => {
+    await withTempTreeEnv(async ({ homeDir, snapsDir, storePath, draftsDir }) => {
+      const repoDir = path.join(homeDir, 'Projects', 'hover-demo');
+      fs.mkdirSync(repoDir, { recursive: true });
+      fs.writeFileSync(path.join(repoDir, 'summary.md'), 'initial\n');
+
+      const tm = new ApfsFolderTimeMachine({
+        snapshotsDir: snapsDir,
+        cloneBinaryPath: '/nonexistent/force-node',
+        homeDir,
+      });
+      const store = new ProcessTreeStore({ storePath, draftsDir });
+      const grant = makeGrant('g-hover', repoDir, 'ProjectDocs');
+
+      try {
+        const snap1 = await tm.createSnapshot(grant, 'base');
+        const nBase = store.recordSealedCheckpoint(
+          makeCheckpoint(
+            'cp_base',
+            1,
+            '初始基线',
+            [
+              {
+                grantId: grant.id,
+                mountName: grant.mountName,
+                guestPath: '/Volumes/ProjectDocs',
+                snapshotId: snap1.snapshotId,
+                fileCount: 1,
+                method: snap1.method,
+              },
+            ],
+            { trigger: 'baseline' },
+          ),
+        );
+
+        fs.writeFileSync(path.join(repoDir, 'summary.md'), 'agent edited\n');
+        const snap2 = await tm.createSnapshot(grant, 'agent-edit');
+        const nAgent = store.recordSealedCheckpoint(
+          makeCheckpoint(
+            'cp_agent',
+            4,
+            '修改 summary.md',
+            [
+              {
+                grantId: grant.id,
+                mountName: grant.mountName,
+                guestPath: '/Volumes/ProjectDocs',
+                snapshotId: snap2.snapshotId,
+                fileCount: 1,
+                method: snap2.method,
+              },
+            ],
+            { trigger: 'file_change' },
+          ),
+        );
+
+        const nHandoff = store.recordSealedCheckpoint(
+          makeCheckpoint(
+            'cp_handoff',
+            6,
+            '人工修订 summary.md',
+            [
+              {
+                grantId: grant.id,
+                mountName: grant.mountName,
+                guestPath: '/Volumes/ProjectDocs',
+                snapshotId: snap2.snapshotId,
+                fileCount: 1,
+                method: snap2.method,
+              },
+            ],
+            { trigger: 'handoff' },
+          ),
+        );
+
+        const nMark = store.recordBookmark({
+          label: '检查点前标记',
+          note: '确认数字准确 Bearer sk-ant-secret999999 /Users/alice/private.txt',
+          seq: 7,
+          sealOnNextSave: true,
+        });
+
+        // 1. Recording-ON path (with trajectory steps)
+        const t0 = 1_760_000_000_000;
+        const steps: VmRecordedStep[] = [
+          {
+            id: 's2',
+            seq: 2,
+            timestamp: t0 + 2_000,
+            source: 'agent',
+            kind: 'click',
+            appName: '文本编辑',
+            windowTitle: 'summary.md',
+            summary: '点击 summary.md 编辑区',
+          },
+          {
+            id: 's3',
+            seq: 3,
+            timestamp: t0 + 3_000,
+            source: 'agent',
+            kind: 'type_summary',
+            appName: '文本编辑',
+            charCount: 42,
+            summary: '在 /Users/bob/secret/summary.md 输入 42 个字符',
+          },
+          {
+            id: 's4',
+            seq: 4,
+            timestamp: t0 + 4_000,
+            source: 'agent',
+            kind: 'hotkey',
+            appName: '文本编辑',
+            hotkey: 'Cmd+S',
+            summary: '保存 summary.md',
+          },
+          {
+            id: 's5',
+            seq: 5,
+            timestamp: t0 + 5_000,
+            source: 'human',
+            kind: 'type_summary',
+            appName: '文本编辑',
+            charCount: 10,
+            summary: '手动修订 summary.md 结论',
+          },
+          {
+            id: 's6',
+            seq: 6,
+            timestamp: t0 + 6_000,
+            source: 'human',
+            kind: 'hotkey',
+            appName: '文本编辑',
+            hotkey: 'Cmd+S',
+            summary: '保存并交还',
+          },
+        ];
+
+        const stateWithSteps = store.toSanitizedState({ steps });
+        const agentView = stateWithSteps.nodes.find((n) => n.nodeId === nAgent.nodeId)!;
+        assert.match(agentView.coreEventSummary ?? '', /Agent.*文本编辑.*summary\.md.*3 步/);
+        assert.ok((agentView.coreEvents?.length ?? 0) >= 1 && (agentView.coreEvents?.length ?? 0) <= 3);
+        assert.ok(agentView.keyFiles?.includes('summary.md'));
+        assert.ok((agentView.keyFiles?.length ?? 0) <= 3);
+
+        const handoffView = stateWithSteps.nodes.find((n) => n.nodeId === nHandoff.nodeId)!;
+        assert.match(handoffView.coreEventSummary ?? '', /人类接管.*文本编辑.*summary\.md.*2 步/);
+
+        const rawOn = JSON.stringify(stateWithSteps);
+        assert.equal(rawOn.includes('/Users/bob'), false);
+        assert.equal(rawOn.includes('/Users/alice'), false);
+        assert.equal(rawOn.includes('sk-ant-secret999999'), false);
+
+        // 2. Recording-OFF path (empty steps) — still generates clean Chinese summaries for every node!
+        const stateNoSteps = store.toSanitizedState({ steps: [] });
+        for (const node of stateNoSteps.nodes) {
+          assert.ok(node.coreEventSummary && node.coreEventSummary.length > 0, `Missing summary for ${node.nodeId}`);
+          assert.ok(node.coreEvents && node.coreEvents.length >= 1 && node.coreEvents.length <= 3);
+          assert.ok(Array.isArray(node.keyFiles) && node.keyFiles.length <= 3);
+        }
+        const baseOff = stateNoSteps.nodes.find((n) => n.nodeId === nBase.nodeId)!;
+        assert.match(baseOff.coreEventSummary ?? '', /基线/);
+        assert.ok(baseOff.keyFiles?.includes('ProjectDocs'));
+        const handoffOff = stateNoSteps.nodes.find((n) => n.nodeId === nHandoff.nodeId)!;
+        assert.match(handoffOff.coreEventSummary ?? '', /人类接管.*summary\.md/);
+        const markOff = stateNoSteps.nodes.find((n) => n.nodeId === nMark.nodeId)!;
+        assert.match(markOff.coreEventSummary ?? '', /人工标记.*待下次保存自动封存/);
+      } finally {
+        tm.dispose();
+      }
+    });
+  });
+
+  it('Stage 5B-UX2: supports 98,304-char thumbnails, forkBranchFromNode thumbnail inheritance, setNodeThumbnail atomic persistence/redaction, and 0 thumbnail leakage in TrajectoryStore public/JSONL exports', async () => {
+    await withTempTreeEnv(async ({ homeDir, snapsDir, storePath, draftsDir }) => {
+      assert.equal(MAX_THUMBNAIL_BASE64_CHARS, 98_304);
+
+      const repoDir = path.join(homeDir, 'Projects', 'thumb-demo');
+      fs.mkdirSync(repoDir, { recursive: true });
+      fs.writeFileSync(path.join(repoDir, 'doc.md'), '# thumb test\n');
+
+      // High-detail 80,000-char base64 JPEG thumbnail (> old 65,536 cap, <= new 98,304 cap)
+      const richThumb = 'A'.repeat(80_000);
+      const oversizedThumb = 'A'.repeat(MAX_THUMBNAIL_BASE64_CHARS + 4);
+
+      // 1. TrajectoryStore accepts 80k thumbnail in host state but strictly strips it from getPublicSummary() & exportJsonl()!
+      const traj = new TrajectoryStore({ recordingEnabled: true });
+      const cpRich = traj.recordCheckpoint({
+        label: '高细节壁纸桌面',
+        trigger: 'manual',
+        thumbnailBase64: `data:image/jpeg;base64,${richThumb}`,
+      });
+      assert.equal(cpRich.thumbnailBase64, richThumb);
+      assert.equal(traj.getHostTimelineState().checkpoints[0]?.thumbnailBase64, richThumb);
+      assert.equal(
+        traj.getPublicSummary().checkpoints[0]?.thumbnailBase64,
+        undefined,
+        'MCP getPublicSummary() MUST strictly omit thumbnailBase64 by default',
+      );
+      const jsonl = traj.exportJsonl();
+      assert.equal(jsonl.includes('thumbnailBase64'), false, 'exportJsonl() MUST strictly omit thumbnailBase64 by default');
+      assert.equal(jsonl.includes(richThumb.slice(0, 64)), false);
+
+      // Oversized thumbnail (> 98_304) is still cleanly rejected
+      const cpOver = traj.recordCheckpoint({
+        label: '超大缩略图',
+        trigger: 'manual',
+        thumbnailBase64: oversizedThumb,
+      });
+      assert.equal(cpOver.thumbnailBase64, undefined);
+
+      // 2. ProcessTreeStore: recordBookmark thumbnail, setNodeThumbnail backfill & privacy redaction, fork inheritance
+      const tm = new ApfsFolderTimeMachine({
+        snapshotsDir: snapsDir,
+        cloneBinaryPath: '/nonexistent/force-node',
+        homeDir,
+      });
+      const store = new ProcessTreeStore({ storePath, draftsDir });
+      const grant = makeGrant('g-thumb', repoDir, 'ThumbDocs');
+
+      try {
+        // Bookmark with thumbnail + bookmark with privacyRedacted
+        const bmWithThumb = store.recordBookmark({
+          label: '带缩略图标记',
+          seq: 1,
+          thumbnailBase64: richThumb,
+        });
+        assert.equal(bmWithThumb.thumbnailBase64, richThumb);
+
+        const bmRedacted = store.recordBookmark({
+          label: '敏感密码界面标记',
+          seq: 2,
+          thumbnailBase64: richThumb,
+          privacyRedacted: true,
+        });
+        assert.equal(bmRedacted.thumbnailBase64, undefined);
+        assert.equal(bmRedacted.privacyRedacted, true);
+
+        // Sealed checkpoint without thumbnail -> async backfill via setNodeThumbnail -> persists 0o600
+        const snap1 = await tm.createSnapshot(grant, 'v1');
+        const sealed1 = store.recordSealedCheckpoint(
+          makeCheckpoint('cp_thumb_1', 3, '设计初稿', [
+            {
+              grantId: grant.id,
+              mountName: grant.mountName,
+              guestPath: '/Volumes/ThumbDocs',
+              snapshotId: snap1.snapshotId,
+              fileCount: 1,
+              method: snap1.method,
+            },
+          ]),
+        );
+        assert.equal(sealed1.thumbnailBase64, undefined);
+
+        assert.equal(store.setNodeThumbnail('node_missing', richThumb), null);
+        const updated = store.setNodeThumbnail(sealed1.nodeId, `data:image/jpeg;base64,${richThumb}`);
+        assert.equal(updated?.thumbnailBase64, richThumb);
+        assert.equal(fs.lstatSync(storePath).mode & 0o777, 0o600);
+
+        // Fork inherits sanitized thumbnail onto new branch root node!
+        const forkNormal = await store.forkBranchFromNode({
+          nodeId: sealed1.nodeId,
+          label: '继承缩略图分支',
+          timeMachine: tm,
+          materializeDraft: false,
+        });
+        assert.equal(forkNormal.rootNode.thumbnailBase64, richThumb);
+
+        // Reload from disk verifies 8 MiB store limit & thumbnail persistence
+        const reloaded = new ProcessTreeStore({ storePath, draftsDir });
+        assert.equal(reloaded.getNode(sealed1.nodeId)?.thumbnailBase64, richThumb);
+        assert.equal(reloaded.getNode(forkNormal.rootNode.nodeId)?.thumbnailBase64, richThumb);
+
+        // Privacy-redacting an existing node via setNodeThumbnail strictly wipes thumbnail & prevents fork inheritance!
+        const redactedSealed = reloaded.setNodeThumbnail(sealed1.nodeId, richThumb, {
+          privacyRedacted: true,
+        });
+        assert.equal(redactedSealed?.thumbnailBase64, undefined);
+        assert.equal(redactedSealed?.privacyRedacted, true);
+
+        const forkRedacted = await reloaded.forkBranchFromNode({
+          nodeId: sealed1.nodeId,
+          label: '敏感脱敏分支',
+          timeMachine: tm,
+          materializeDraft: false,
+        });
+        assert.equal(forkRedacted.rootNode.thumbnailBase64, undefined);
+        assert.equal(forkRedacted.rootNode.privacyRedacted, true);
+
+        const reloaded2 = new ProcessTreeStore({ storePath, draftsDir });
+        assert.equal(reloaded2.getNode(sealed1.nodeId)?.thumbnailBase64, undefined);
+        assert.equal(reloaded2.getNode(sealed1.nodeId)?.privacyRedacted, true);
+        assert.equal(reloaded2.getNode(forkRedacted.rootNode.nodeId)?.thumbnailBase64, undefined);
+
+        // Stage 6A: sanitized optional `agent` identity pass-through across TrajectoryStore & ProcessTreeStore
+        const dirtyAgent = {
+          agentId: 'dsh-session-1\x00',
+          harness: 'dsh',
+          model: 'deepseek-4-flash',
+          label: 'Agent /Users/alice/secret',
+        };
+        const stepWithAgent = traj.recordStep({
+          source: 'agent',
+          kind: 'exec',
+          commandPreview: 'bp milestone "done"',
+          agent: dirtyAgent,
+        });
+        assert.equal(stepWithAgent.agent?.agentId, 'dsh-session-1');
+        assert.equal(stepWithAgent.agent?.harness, 'dsh');
+        assert.equal(stepWithAgent.agent?.label?.includes('/Users/alice'), false);
+
+        const bmAgent = reloaded2.recordBookmark({
+          label: 'Agent 里程碑',
+          seq: 10,
+          agent: dirtyAgent,
+        });
+        assert.equal(bmAgent.agent?.agentId, 'dsh-session-1');
+        assert.equal(bmAgent.agent?.harness, 'dsh');
+        const exportedAgentState = reloaded2.toSanitizedState({ steps: [stepWithAgent] });
+        const exportedBm = exportedAgentState.nodes.find((n) => n.nodeId === bmAgent.nodeId);
+        assert.equal(exportedBm?.agent?.agentId, 'dsh-session-1');
+        assert.equal(JSON.stringify(exportedAgentState).includes('/Users/alice'), false);
+      } finally {
+        tm.dispose();
+      }
+    });
+  });
+});

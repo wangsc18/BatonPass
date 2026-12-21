@@ -11,6 +11,27 @@ final class VsockClient {
   typealias RpcHandler = (_ method: String, _ params: [String: Any]) -> Result<[String: Any], GuestAgentError>
   typealias StatusProvider = () -> [String: Any]
 
+  struct HostCallResult {
+    let ok: Bool
+    let result: Any?
+    let code: String?
+    let error: String?
+
+    func toDict() -> [String: Any] {
+      if ok {
+        return [
+          "ok": true,
+          "result": result ?? [String: Any](),
+        ]
+      }
+      return [
+        "ok": false,
+        "code": (code?.isEmpty == false ? code! : "HOST_ERROR"),
+        "error": (error?.isEmpty == false ? error! : "Host call failed"),
+      ]
+    }
+  }
+
   /// Single-owner fd wrapper guaranteeing `close(fd)` runs at most once, strictly serialized on `writeQueue`.
   private final class SocketHandle {
     let fd: Int32
@@ -19,6 +40,18 @@ final class VsockClient {
 
     init(fd: Int32) {
       self.fd = fd
+    }
+  }
+
+  private final class PendingHostCall {
+    let guestReqId: String
+    let handle: SocketHandle
+    let sem = DispatchSemaphore(value: 0)
+    var reply: HostCallResult?
+
+    init(guestReqId: String, handle: SocketHandle) {
+      self.guestReqId = guestReqId
+      self.handle = handle
     }
   }
 
@@ -31,6 +64,7 @@ final class VsockClient {
 
   private var stopped = false
   private var currentHandle: SocketHandle?
+  private var pendingHostCalls: [String: PendingHostCall] = [:]
   private let fdLock = NSLock()
 
   init(
@@ -48,12 +82,148 @@ final class VsockClient {
     stopped = true
     let handle = currentHandle
     currentHandle = nil
+    let toFail = Array(pendingHostCalls.values)
+    pendingHostCalls.removeAll()
     fdLock.unlock()
+
+    for call in toFail {
+      call.reply = HostCallResult(
+        ok: false,
+        result: nil,
+        code: "GUEST_DISCONNECTED",
+        error: "BatonPass Guest Agent is shutting down"
+      )
+      call.sem.signal()
+    }
 
     if let h = handle {
       shutdownSocket(h)
       closeSocketOnWriteQueue(h, synchronous: true)
     }
+  }
+
+  /// Sends a reverse Guest->Host `guest_call` frame over the active AF_VSOCK channel and waits
+  /// for the matching `host_reply` frame without blocking Host->Guest RPC dispatch.
+  /// Polls `isClientDisconnected` every <= 200ms and sends `guest_cancel` immediately on disconnect/timeout.
+  func callHost(
+    guestReqId: String,
+    method: String,
+    params: [String: Any],
+    agent: [String: Any]?,
+    timeoutMs: Int,
+    isClientDisconnected: (() -> Bool)? = nil
+  ) -> HostCallResult {
+    let clampedTimeoutMs = max(1_000, min(660_000, timeoutMs))
+
+    fdLock.lock()
+    if stopped {
+      fdLock.unlock()
+      return HostCallResult(ok: false, result: nil, code: "GUEST_DISCONNECTED", error: "Guest agent is stopped")
+    }
+    guard let handle = currentHandle, !handle.closed, !handle.shutdownIssued else {
+      fdLock.unlock()
+      return HostCallResult(
+        ok: false,
+        result: nil,
+        code: "GUEST_DISCONNECTED",
+        error: "Not connected to BatonPass host over AF_VSOCK"
+      )
+    }
+    if pendingHostCalls[guestReqId] != nil {
+      fdLock.unlock()
+      return HostCallResult(
+        ok: false,
+        result: nil,
+        code: "DUPLICATE_GUEST_REQ_ID",
+        error: "Duplicate in-flight guestReqId: \(guestReqId)"
+      )
+    }
+    let pending = PendingHostCall(guestReqId: guestReqId, handle: handle)
+    pendingHostCalls[guestReqId] = pending
+    fdLock.unlock()
+
+    var frame: [String: Any] = [
+      "type": "guest_call",
+      "guestReqId": guestReqId,
+      "method": method,
+      "params": params,
+    ]
+    if let agentObj = agent {
+      frame["agent"] = agentObj
+    }
+
+    guard sendFrame(handle: handle, obj: frame) else {
+      fdLock.lock()
+      if pendingHostCalls[guestReqId] === pending {
+        pendingHostCalls.removeValue(forKey: guestReqId)
+      }
+      fdLock.unlock()
+      return HostCallResult(
+        ok: false,
+        result: nil,
+        code: "GUEST_WRITE_FAILED",
+        error: "Failed sending \(method) over AF_VSOCK"
+      )
+    }
+
+    let deadline = Date().addingTimeInterval(Double(clampedTimeoutMs) / 1000.0)
+    while true {
+      let remainingMs = Int(ceil(deadline.timeIntervalSinceNow * 1000.0))
+      if remainingMs <= 0 {
+        fdLock.lock()
+        let stillPending = (pendingHostCalls[guestReqId] === pending)
+        if stillPending {
+          pendingHostCalls.removeValue(forKey: guestReqId)
+        }
+        fdLock.unlock()
+        if !stillPending, let reply = pending.reply {
+          return reply
+        }
+        sendGuestCancel(guestReqId: guestReqId)
+        return HostCallResult(
+          ok: false,
+          result: nil,
+          code: "HOST_CALL_TIMEOUT",
+          error: "Host call \(method) timed out after \(clampedTimeoutMs)ms"
+        )
+      }
+
+      let sliceMs = min(200, remainingMs)
+      if pending.sem.wait(timeout: .now() + .milliseconds(sliceMs)) == .success {
+        return pending.reply ?? HostCallResult(
+          ok: false,
+          result: nil,
+          code: "EMPTY_HOST_REPLY",
+          error: "Received empty reply from host for \(method)"
+        )
+      }
+
+      if isClientDisconnected?() == true {
+        fdLock.lock()
+        if pendingHostCalls[guestReqId] === pending {
+          pendingHostCalls.removeValue(forKey: guestReqId)
+        }
+        fdLock.unlock()
+        sendGuestCancel(guestReqId: guestReqId)
+        return HostCallResult(
+          ok: false,
+          result: nil,
+          code: "CLIENT_DISCONNECTED",
+          error: "Local bp client disconnected while waiting for \(method)"
+        )
+      }
+    }
+  }
+
+  func sendGuestCancel(guestReqId: String) {
+    fdLock.lock()
+    let handle = currentHandle
+    fdLock.unlock()
+    guard let h = handle else { return }
+    _ = sendFrame(handle: h, obj: [
+      "type": "guest_cancel",
+      "guestReqId": guestReqId,
+    ])
   }
 
   /// Blocking reconnect loop (intended to run on a dedicated background thread while `NSApplication` runs on main).
@@ -167,7 +337,23 @@ final class VsockClient {
     if currentHandle === handle {
       currentHandle = nil
     }
+    var toFail: [PendingHostCall] = []
+    for (reqId, call) in pendingHostCalls where call.handle === handle {
+      toFail.append(call)
+      pendingHostCalls.removeValue(forKey: reqId)
+    }
     fdLock.unlock()
+
+    for call in toFail {
+      call.reply = HostCallResult(
+        ok: false,
+        result: nil,
+        code: "GUEST_DISCONNECTED",
+        error: "VSOCK connection to BatonPass host closed"
+      )
+      call.sem.signal()
+    }
+
     shutdownSocket(handle)
     closeSocketOnWriteQueue(handle, synchronous: true)
   }
@@ -226,8 +412,35 @@ final class VsockClient {
         return
       }
 
-      guard let rawObj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
-            let idNum = rawObj["id"] as? NSNumber,
+      guard let rawObj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] else {
+        guestLog("Malformed VSOCK JSON frame; ignoring")
+        continue
+      }
+
+      // 1. Reverse RPC reply from Host (`type == "host_reply"`)
+      if let frameType = rawObj["type"] as? String, frameType == "host_reply" {
+        guard let guestReqId = rawObj["guestReqId"] as? String, !guestReqId.isEmpty else {
+          guestLog("Malformed host_reply without guestReqId; ignoring")
+          continue
+        }
+        fdLock.lock()
+        let matched = pendingHostCalls.removeValue(forKey: guestReqId)
+        fdLock.unlock()
+        if let call = matched {
+          let ok = GuestJson.parseBool(rawObj["ok"]) ?? false
+          call.reply = HostCallResult(
+            ok: ok,
+            result: rawObj["result"],
+            code: rawObj["code"] as? String,
+            error: rawObj["error"] as? String
+          )
+          call.sem.signal()
+        }
+        continue
+      }
+
+      // 2. Host -> Guest RPC request (`id` + `method`)
+      guard let idNum = rawObj["id"] as? NSNumber,
             CFGetTypeID(idNum) != CFBooleanGetTypeID(),
             let method = rawObj["method"] as? String,
             !method.isEmpty

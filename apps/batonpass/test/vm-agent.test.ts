@@ -13,7 +13,14 @@ import type {
   SharedFolderGrant,
   VmLifecycleState,
 } from '@batonpass/protocol';
-import { BatonPassIpcClient, BatonPassIpcServer } from '@batonpass/core';
+import {
+  BatonAskManager,
+  BatonPassIpcClient,
+  BatonPassIpcServer,
+  BatonRelayStore,
+  ProcessTreeStore,
+} from '@batonpass/core';
+import { VmGuestCallRouter } from '../src/main/vm-guest-call-router.js';
 import {
   diffVmTextSnapshots,
   formatVmActionSubtitle,
@@ -46,6 +53,7 @@ function makeTestHarness(opts?: {
   onAgentExecStateChange?: (active: boolean) => void;
   onAckCoEditDiffs?: (ids: string[]) => void;
   onAgentMilestone?: (label: string) => void;
+  onStateChange?: () => void;
 }) {
   let vmState: VmLifecycleState = opts?.initialVmState ?? 'stopped';
   const folders: SharedFolderGrant[] = [
@@ -158,6 +166,7 @@ function makeTestHarness(opts?: {
     ...(opts?.onAgentExecStateChange ? { onAgentExecStateChange: opts.onAgentExecStateChange } : {}),
     ...(opts?.onAckCoEditDiffs ? { onAckCoEditDiffs: opts.onAckCoEditDiffs } : {}),
     ...(opts?.onAgentMilestone ? { onAgentMilestone: opts.onAgentMilestone } : {}),
+    ...(opts?.onStateChange ? { onStateChange: opts.onStateChange } : {}),
   });
 
   return {
@@ -3369,4 +3378,695 @@ test('Codex Appendix B & P0-4/P1-4/P0-5: post-takeover output discard, total Hum
   // Clearing recovery lock (host-only UI action) restores normal execution
   h.controller.setRecoveryRequired(false);
   assert.equal(h.controller.isRecoveryRequired(), false);
+});
+
+test('Stage 5B (#310): transient liveAction 4-phase lifecycle (preview/dispatched/observed/interrupted) pushes overlay actionPhase while recordingEnabled === false with ZERO persisted steps or MCP exposure', async () => {
+  const overlayEvents: VmAgentOverlayPayload[] = [];
+  const observedPhases: Array<{ phase: string; cancellable: boolean; kind: string }> = [];
+  let actDispatches = 0;
+
+  let controllerRef: VmAgentController | null = null;
+  const h = makeTestHarness({
+    initialVmState: 'running',
+    ghostPreviewMs: 45,
+    onOverlayEvent: (p) => overlayEvents.push(p),
+    onStateChange: () => {
+      const live = controllerRef?.getLiveAction();
+      if (live) {
+        const last = observedPhases[observedPhases.length - 1];
+        if (!last || last.phase !== live.phase || last.kind !== live.kind) {
+          observedPhases.push({
+            phase: live.phase,
+            cancellable: live.cancellable,
+            kind: live.kind,
+          });
+        }
+      }
+    },
+    callGuest: async (method) => {
+      if (method === 'guest.probe_point') return { found: false };
+      if (method === 'guest.act') {
+        actDispatches += 1;
+        return { ok: true };
+      }
+      if (method === 'guest.exec') {
+        return { exitCode: 0, stdout: 'ok', stderr: '', durationMs: 2 };
+      }
+      return { ok: true };
+    },
+  });
+  controllerRef = h.controller;
+
+  h.controller.onVmStartedFresh();
+  h.controller.handleGuestAgentEvent({
+    connected: true,
+    permissions: { accessibility: true, screenRecording: true },
+    displaySize: { width: 1440, height: 900, scale: 2 },
+  });
+
+  // Recording is strictly OFF by default
+  assert.equal(h.controller.getTimelineCounts().recordingEnabled, false);
+  assert.equal(h.controller.getTimelineCounts().stepCount, 0);
+
+  const ep1 = h.controller.getFloorSnapshot().epoch;
+
+  // 1. vm.act click completes: preview -> dispatched -> observed (pushed to host UI + overlay actionPhase, 0 recorded steps!)
+  const clickRes = await h.controller.vmAct('agent-main', {
+    epoch: ep1,
+    idempotencyKey: 'stage5b-live-click-1',
+    action: { kind: 'click', x: 320, y: 240 },
+  });
+  assert.equal(clickRes.ok, true);
+  assert.equal(actDispatches, 1);
+
+  const clickOverlayPhases = overlayEvents
+    .map((e) => e.actionPhase)
+    .filter((p): p is NonNullable<typeof p> => Boolean(p));
+  assert.ok(clickOverlayPhases.includes('preview'), 'Overlay must emit actionPhase: preview');
+  assert.ok(clickOverlayPhases.includes('dispatched'), 'Overlay must emit actionPhase: dispatched');
+  assert.ok(clickOverlayPhases.includes('observed'), 'Overlay must emit actionPhase: observed');
+  assert.ok(
+    clickOverlayPhases.indexOf('preview') < clickOverlayPhases.indexOf('dispatched') &&
+      clickOverlayPhases.indexOf('dispatched') < clickOverlayPhases.indexOf('observed'),
+    `Expected strict preview -> dispatched -> observed ordering, got ${JSON.stringify(clickOverlayPhases)}`,
+  );
+
+  assert.deepEqual(
+    observedPhases.map((p) => p.phase),
+    ['preview', 'dispatched', 'observed'],
+  );
+  assert.equal(observedPhases[0]?.cancellable, true, 'preview phase must be marked cancellable');
+  assert.equal(observedPhases[1]?.cancellable, false, 'dispatched phase must not claim cancellable');
+  assert.equal(observedPhases[2]?.cancellable, false, 'observed phase must not claim cancellable');
+
+  // Strict privacy & MCP boundary: 0 steps written to TrajectoryStore & 0 liveAction field in MCP vmStatus!
+  assert.equal(
+    h.controller.getTimelineCounts().stepCount,
+    0,
+    'liveAction telemetry must NEVER write steps to TrajectoryStore when recordingEnabled === false',
+  );
+  const statusRes = await h.controller.vmStatus('agent-main');
+  assert.equal(
+    'liveAction' in (statusRes as unknown as Record<string, unknown>),
+    false,
+    'MCP vm.status MUST NOT expose host-only liveAction',
+  );
+
+  // 2. vm.exec completes: dispatched -> observed (and 0 recorded steps when recording is OFF)
+  overlayEvents.length = 0;
+  observedPhases.length = 0;
+  const execRes = await h.controller.vmExec('agent-main', {
+    epoch: ep1,
+    idempotencyKey: 'stage5b-live-exec-1',
+    command: 'pwd',
+  });
+  assert.equal(execRes.ok, true);
+  assert.ok(observedPhases.some((p) => p.phase === 'dispatched'));
+  assert.ok(observedPhases.some((p) => p.phase === 'observed'));
+  assert.equal(h.controller.getTimelineCounts().stepCount, 0);
+
+  // 3. Human takeover during ghost preview interrupts cleanly: preview -> interrupted, 0 guest dispatch!
+  overlayEvents.length = 0;
+  observedPhases.length = 0;
+  const dispatchesBeforeInterrupt = actDispatches;
+  const interruptP = h.controller.vmAct('agent-main', {
+    epoch: ep1,
+    idempotencyKey: 'stage5b-live-interrupt-1',
+    action: { kind: 'click', x: 400, y: 300 },
+  });
+  await new Promise((r) => setTimeout(r, 12));
+  h.controller.beginHumanTakeover();
+  const interruptRes = await interruptP;
+  assert.equal(interruptRes.ok, false);
+  assert.equal(interruptRes.code, 'HUMAN_TAKEOVER_ACTIVE');
+  assert.equal(actDispatches, dispatchesBeforeInterrupt, 'Interrupted preview must dispatch 0 guest.act RPCs');
+  assert.ok(observedPhases.some((p) => p.phase === 'preview'));
+  assert.ok(observedPhases.some((p) => p.phase === 'interrupted'));
+  assert.equal(h.controller.getLiveAction()?.phase, 'interrupted');
+  assert.equal(h.controller.getTimelineCounts().stepCount, 0);
+});
+
+test('Stage 6A (#326): VmGuestCallRouter 17 bp.* methods — Human blinding, auto-epoch act + Geofence + Stage A HOLD + agent attribution, bp.ask/need_human handback, bp.milestone rate limit, and bp.relay lifecycle', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'batonpass-stage6a-agent-'));
+  const overlayEvents: VmAgentOverlayPayload[] = [];
+  const liveAgentsSeen: Array<string | undefined> = [];
+  let probeRiskMode: 'safe' | 'risky' = 'safe';
+  let observeCalls = 0;
+  let actCalls = 0;
+  let execCalls = 0;
+  let takeoverCalls = 0;
+  let fakeNow = 1_700_000_000_000;
+  let recoveryLocked = false;
+  let handoffTextValue = 'Initial draft';
+
+  const h = makeTestHarness({
+    initialVmState: 'running',
+    holdTimeoutMs: 5_000,
+    ghostPreviewMs: 15,
+    onOverlayEvent: (p) => overlayEvents.push(p),
+    onStateChange: () => {
+      const la = h.controller.getLiveAction();
+      if (la) liveAgentsSeen.push(la.agent?.label ?? la.agent?.harness);
+    },
+    callGuest: async (method, params) => {
+      if (method === 'guest.observe') {
+        observeCalls += 1;
+        return {
+          displaySize: { width: 1440, height: 900, scale: 2 },
+          apps: [{ name: 'Keynote', pid: 400, active: true, hidden: false }],
+          focusedElement: {
+            appName: 'Keynote',
+            role: 'AXTextArea',
+            title: 'Slide Title',
+            valuePreview: handoffTextValue,
+          },
+          textSnapshot: [
+            {
+              appName: 'Keynote',
+              role: 'AXTextArea',
+              label: 'Slide Title',
+              value: handoffTextValue,
+            },
+          ],
+          screenshot: { base64: 'AAAA', mimeType: 'image/jpeg', width: 1280, height: 800 },
+        };
+      }
+      if (method === 'guest.probe_point') {
+        return probeRiskMode === 'risky'
+          ? {
+              found: true,
+              appName: 'Mail',
+              role: 'AXButton',
+              label: 'Send Email',
+              title: 'Send',
+              bounds: { x: 500, y: 400, width: 80, height: 30 },
+            }
+          : {
+              found: true,
+              appName: 'Keynote',
+              role: 'AXButton',
+              label: 'Format',
+              bounds: { x: 180, y: 180, width: 60, height: 24 },
+            };
+      }
+      if (method === 'guest.act') {
+        actCalls += 1;
+        return { ok: true };
+      }
+      if (method === 'guest.exec') {
+        execCalls += 1;
+        return {
+          exitCode: 0,
+          stdout: `ran:${String(params.command ?? '')}`,
+          stderr: '',
+          stdoutTruncated: false,
+          stderrTruncated: false,
+          timedOut: false,
+          durationMs: 4,
+        };
+      }
+      return { ok: true };
+    },
+  });
+
+  const askManager = new BatonAskManager({
+    now: () => fakeNow,
+    minTimeoutMsForTest: 50,
+  });
+  const relayStore = new BatonRelayStore({
+    storePath: path.join(tmpRoot, 'relays.json'),
+    now: () => fakeNow,
+  });
+  const processTree = new ProcessTreeStore({
+    storePath: path.join(tmpRoot, 'pt.json'),
+  });
+
+  try {
+    h.controller.onVmStartedFresh();
+    h.controller.handleGuestAgentEvent({
+      connected: true,
+      permissions: { accessibility: true, screenRecording: true },
+      displaySize: { width: 1440, height: 900, scale: 2 },
+    });
+    h.controller.setTrajectoryRecordingStatus('on');
+
+    // Seed an initial ProcessTree node WITH a host-local thumbnailBase64 to prove Guest NEVER receives it
+    const seedCp = h.controller.recordCheckpoint({
+      label: '基线节点',
+      trigger: 'baseline',
+      sharedFolderSnapshots: [],
+      changedFileCount: 0,
+      thumbnailBase64: 'A'.repeat(256),
+      recordAsStep: false,
+    });
+    processTree.recordSealedCheckpoint(seedCp, { kind: 'sealed' });
+
+    const router = new VmGuestCallRouter({
+      agentController: h.controller,
+      askManager,
+      relayStore,
+      getVmState: () => 'running',
+      getProcessTreeSnapshot: () =>
+        processTree.toSanitizedState({
+          steps: h.controller.getTimelineState().recentSteps,
+          workspaceGeneration: 1,
+          controlOwner: h.controller.getFloorSnapshot().state,
+        }),
+      isRecoveryRequired: () => recoveryLocked,
+      onRequestTakeover: () => {
+        takeoverCalls += 1;
+        if (h.controller.getFloorSnapshot().state !== 'Human') {
+          h.controller.beginHumanTakeover();
+        }
+      },
+      captureMilestone: async ({ label, note, agent }) => {
+        const cp = h.controller.recordCheckpoint({
+          label,
+          trigger: 'agent_milestone',
+          sharedFolderSnapshots: [],
+          changedFileCount: 1,
+          thumbnailBase64: 'B'.repeat(256),
+          recordAsStep: true,
+        });
+        const node = processTree.recordSealedCheckpoint(cp, { kind: 'sealed', note, agent });
+        return {
+          nodeId: node.nodeId,
+          branchId: node.branchId,
+          kind: node.kind,
+          label: node.label,
+          ...(node.note ? { note: node.note } : {}),
+          seq: node.seq,
+          timestamp: node.timestamp,
+          changedFileCount: node.changedFileCount,
+          ...(node.agent ? { agent: node.agent } : {}),
+        };
+      },
+      now: () => fakeNow,
+      milestoneMinIntervalMs: 5_000,
+    });
+
+    const dshAgent = {
+      agentId: 'dsh-1',
+      harness: 'dsh',
+      model: 'deepseek-4-flash',
+      label: 'dsh · flash',
+    };
+    const claudeAgent = {
+      agentId: 'claude-2',
+      harness: 'claude-code',
+      model: 'claude-sonnet',
+      label: 'Claude Code',
+    };
+
+    // 1. bp.ping
+    const pingReply = await router.handleCall({
+      connId: 1,
+      guestReqId: 'req-ping',
+      method: 'bp.ping',
+      params: {},
+      agent: dshAgent,
+    });
+    assert.equal(pingReply.ok, true);
+    assert.equal((pingReply.result as { pong?: boolean }).pong, true);
+
+    // 2. bp.observe & bp.context & bp.tree (strictly zero thumbnailBase64 / hostPath / draftRootPath)
+    const obsReply = await router.handleCall({
+      connId: 1,
+      guestReqId: 'req-obs',
+      method: 'bp.observe',
+      params: { want: ['apps', 'focused'] },
+      agent: dshAgent,
+    });
+    assert.equal(obsReply.ok, true);
+    assert.equal(observeCalls, 1);
+
+    const ctxReply = await router.handleCall({
+      connId: 1,
+      guestReqId: 'req-ctx',
+      method: 'bp.context',
+      params: {},
+      agent: dshAgent,
+    });
+    assert.equal(ctxReply.ok, true);
+    const ctxStr = JSON.stringify(ctxReply.result);
+    assert.ok(!ctxStr.includes('thumbnailBase64'), 'bp.context must strip thumbnailBase64');
+    assert.ok(!ctxStr.includes('secret-host-user'), 'bp.context must strip hostPath');
+    assert.ok(!ctxStr.includes('draftRootPath'), 'bp.context must strip draftRootPath');
+    assert.match(String((ctxReply.result as { markdown: string }).markdown), /BatonPass Isolated macOS Context/);
+
+    const treeReply = await router.handleCall({
+      connId: 1,
+      guestReqId: 'req-tree',
+      method: 'bp.tree',
+      params: {},
+      agent: dshAgent,
+    });
+    assert.equal(treeReply.ok, true);
+    const treeStr = JSON.stringify(treeReply.result);
+    assert.ok(!treeStr.includes('thumbnailBase64'), 'bp.tree must strip thumbnailBase64');
+    assert.ok(!treeStr.includes('draftRootPath'), 'bp.tree must strip draftRootPath');
+
+    // 3. bp.act: auto-fills epoch/seatInstanceId/idempotencyKey, propagates agent badge & trajectory attribution
+    overlayEvents.length = 0;
+    liveAgentsSeen.length = 0;
+    const actReply = await router.handleCall({
+      connId: 1,
+      guestReqId: 'req-act-1',
+      method: 'bp.act',
+      params: { action: { kind: 'click', x: 180, y: 180 } },
+      agent: dshAgent,
+    });
+    assert.equal(actReply.ok, true);
+    assert.equal((actReply.result as { ok: boolean }).ok, true);
+    assert.equal(actCalls, 1);
+    assert.ok(
+      overlayEvents.some((ev) => typeof ev.badge === 'string' && ev.badge.includes('dsh · flash')),
+      'Guest bp.act overlay badge must include agent label',
+    );
+    assert.ok(liveAgentsSeen.includes('dsh · flash'), 'liveAction must carry agent identity');
+    const latestStep = h.controller.getTimelineState().recentSteps.at(-1);
+    assert.equal(latestStep?.agent?.harness, 'dsh');
+    assert.equal(latestStep?.agent?.model, 'deepseek-4-flash');
+
+    // bp.act enforces Visual Geofence (deny zone blocks with SPATIAL_FENCE_BLOCKED)
+    h.controller.addSpatialFence('deny', { nx: 0.7, ny: 0.7, nw: 0.25, nh: 0.25 }, 'No Touch');
+    const fencedAct = await router.handleCall({
+      connId: 1,
+      guestReqId: 'req-act-fenced',
+      method: 'bp.act',
+      params: { action: { kind: 'click', x: 1200, y: 750 } },
+      agent: dshAgent,
+    });
+    assert.equal(fencedAct.ok, true);
+    assert.equal((fencedAct.result as { ok: boolean; code?: string }).code, 'SPATIAL_FENCE_BLOCKED');
+    assert.equal(actCalls, 1, 'Geofence block must NOT dispatch guest.act');
+    h.controller.clearSpatialState();
+
+    // bp.act enforces Stage A GUI click HOLD (Mail -> Send Email)
+    probeRiskMode = 'risky';
+    const holdCountBefore = h.holdsCreated.length;
+    const riskyActP = router.handleCall({
+      connId: 1,
+      guestReqId: 'req-act-risky',
+      method: 'bp.act',
+      params: { action: { kind: 'click', x: 520, y: 410 } },
+      agent: dshAgent,
+    });
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(h.holdsCreated.length, holdCountBefore + 1, 'bp.act must trigger Stage A HOLD');
+    const guiHold = h.holdsCreated.at(-1)!;
+    h.controller.approvalManager.resolveDecision({
+      txId: guiHold.tx.txId,
+      decision: 'reject',
+      expectedBusinessFields: guiHold.tx.businessFields,
+      expectedPolicyVersion: guiHold.tx.policyVersion,
+      trustedUiNonce: guiHold.nonce,
+    });
+    const riskyActRes = await riskyActP;
+    assert.equal(riskyActRes.ok, true);
+    assert.equal((riskyActRes.result as { code?: string }).code, 'APPROVAL_DENIED');
+    probeRiskMode = 'safe';
+
+    // 4. bp.exec auto-fills epoch & propagates agent identity
+    const execReply = await router.handleCall({
+      connId: 1,
+      guestReqId: 'req-exec-1',
+      method: 'bp.exec',
+      params: { command: 'echo hello' },
+      agent: dshAgent,
+    });
+    assert.equal(execReply.ok, true);
+    assert.equal((execReply.result as { ok: boolean; stdout?: string }).stdout, 'ran:echo hello');
+    assert.equal(execCalls, 1);
+
+    // 5. bp.ask: choice answer + takeover + guest_cancel
+    const askChoiceP = router.handleCall({
+      connId: 1,
+      guestReqId: 'req-ask-choice',
+      method: 'bp.ask',
+      params: {
+        question: '选择导出格式？',
+        options: ['PDF', 'Keynote'],
+        allowCustom: true,
+      },
+      agent: dshAgent,
+    });
+    const activeAsk1 = askManager.getActiveAsk()!;
+    assert.ok(activeAsk1 && activeAsk1.trustedUiNonce);
+    askManager.resolveAsk(activeAsk1.askId, {
+      trustedUiNonce: activeAsk1.trustedUiNonce,
+      status: 'answered',
+      selectedOptionId: activeAsk1.options[0]!.id,
+    });
+    const askChoiceReply = await askChoiceP;
+    assert.equal(askChoiceReply.ok, true);
+    assert.equal((askChoiceReply.result as { status: string }).status, 'answered');
+    assert.equal((askChoiceReply.result as { selectedOptionLabel?: string }).selectedOptionLabel, 'PDF');
+
+    // bp.ask guest_cancel dismisses immediately
+    const askCancelP = router.handleCall({
+      connId: 1,
+      guestReqId: 'req-ask-cancel',
+      method: 'bp.ask',
+      params: { question: '将要 Ctrl+C 的提问' },
+      agent: dshAgent,
+    });
+    assert.equal(router.handleCancel('req-ask-cancel'), true);
+    const askCancelReply = await askCancelP;
+    assert.equal(askCancelReply.ok, true);
+    assert.equal((askCancelReply.result as { status: string }).status, 'cancelled');
+
+    // 6. bp.need_human: takeover -> Human blinding -> handoff -> returns real VmHumanDelta with pinnedHumanEdits!
+    const needHumanP = router.handleCall({
+      connId: 1,
+      guestReqId: 'req-need-human',
+      method: 'bp.need_human',
+      params: { reason: '请手动完成双重验证登录' },
+      agent: dshAgent,
+    });
+    const activeNeed = askManager.getActiveAsk()!;
+    assert.equal(activeNeed.kind, 'need_human');
+    askManager.resolveAsk(activeNeed.askId, {
+      trustedUiNonce: activeNeed.trustedUiNonce!,
+      status: 'takeover',
+    });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(takeoverCalls, 1);
+    assert.equal(h.controller.getFloorSnapshot().state, 'Human');
+
+    // During Human takeover, bp.status / bp.context / bp.observe / bp.tree / bp.act / bp.milestone MUST ALL be blinded/blocked!
+    const blindedStatus = await router.handleCall({
+      connId: 1,
+      guestReqId: 'req-blind-status',
+      method: 'bp.status',
+      params: {},
+    });
+    assert.equal(blindedStatus.ok, true);
+    assert.equal((blindedStatus.result as { activeApp: unknown }).activeApp, null);
+
+    const blindedCtx = await router.handleCall({
+      connId: 1,
+      guestReqId: 'req-blind-ctx',
+      method: 'bp.context',
+      params: {},
+    });
+    assert.equal(blindedCtx.ok, true);
+    assert.equal((blindedCtx.result as { activeApp: unknown; recentSteps: unknown[] }).activeApp, null);
+    assert.equal((blindedCtx.result as { recentSteps: unknown[] }).recentSteps.length, 0);
+    assert.match(String((blindedCtx.result as { markdown: string }).markdown), /Privacy Blinded/);
+
+    const blindedObs = await router.handleCall({
+      connId: 1,
+      guestReqId: 'req-blind-obs',
+      method: 'bp.observe',
+      params: { want: ['apps'] },
+    });
+    assert.equal(blindedObs.ok, false);
+    assert.equal(blindedObs.code, 'OBSERVATION_BLOCKED');
+
+    const blindedTree = await router.handleCall({
+      connId: 1,
+      guestReqId: 'req-blind-tree',
+      method: 'bp.tree',
+      params: {},
+    });
+    assert.equal(blindedTree.ok, false);
+    assert.equal(blindedTree.code, 'OBSERVATION_BLOCKED');
+
+    const blindedAct = await router.handleCall({
+      connId: 1,
+      guestReqId: 'req-blind-act',
+      method: 'bp.act',
+      params: { action: { kind: 'click', x: 100, y: 100 } },
+    });
+    assert.equal(blindedAct.ok, true);
+    assert.equal((blindedAct.result as { ok: boolean; code?: string }).ok, false);
+    assert.equal((blindedAct.result as { ok: boolean; code?: string }).code, 'HUMAN_ACTIVE');
+
+    const blindedMs = await router.handleCall({
+      connId: 1,
+      guestReqId: 'req-blind-ms',
+      method: 'bp.milestone',
+      params: { label: '禁止在人工接管期封存' },
+    });
+    assert.equal(blindedMs.ok, false);
+    assert.equal(blindedMs.code, 'HUMAN_TAKEOVER_ACTIVE');
+
+    // Human edits Slide Title & clicks Handoff -> completes bp.need_human with real VmHumanDelta!
+    handoffTextValue = 'Q4 Launch Final (Human Approved)';
+    const handoffRes = await h.controller.completeHumanHandoff();
+    assert.ok(handoffRes.delta.pinnedHumanEdits && handoffRes.delta.pinnedHumanEdits.length > 0);
+    const needHumanReply = await needHumanP;
+    assert.equal(needHumanReply.ok, true);
+    const nhResult = needHumanReply.result as { status: string; delta?: { deltaVersion: number } };
+    assert.equal(nhResult.status, 'answered');
+    assert.equal(nhResult.delta?.deltaVersion, handoffRes.delta.deltaVersion);
+
+    // 7. bp.ack --all acknowledges pending HumanDelta + spatial directive + transitions back to Agent!
+    await h.controller.addSpatialDirective({ nx: 0.1, ny: 0.1, nw: 0.2, nh: 0.2 }, '先检查标题');
+    const ackReply = await router.handleCall({
+      connId: 1,
+      guestReqId: 'req-ack-all',
+      method: 'bp.ack',
+      params: { all: true },
+      agent: dshAgent,
+    });
+    assert.equal(ackReply.ok, true);
+    const ackResult = ackReply.result as {
+      ok: boolean;
+      ackedDelta: boolean;
+      ackedDirectiveIds: string[];
+      floor: { state: string };
+    };
+    assert.equal(ackResult.ok, true);
+    assert.equal(ackResult.ackedDelta, true);
+    assert.equal(ackResult.ackedDirectiveIds.length, 1);
+    assert.equal(ackResult.floor.state, 'Agent');
+
+    // 8. bp.milestone: seals with agent attribution, strips thumbnailBase64, enforces 5s rate limit & recovery lock
+    const ms1 = await router.handleCall({
+      connId: 1,
+      guestReqId: 'req-ms-1',
+      method: 'bp.milestone',
+      params: { label: '阶段里程碑 1', note: '完成封面' },
+      agent: dshAgent,
+    });
+    assert.equal(ms1.ok, true);
+    assert.equal((ms1.result as { agent?: { harness: string } }).agent?.harness, 'dsh');
+    assert.ok(!JSON.stringify(ms1.result).includes('thumbnailBase64'));
+
+    // Immediate second milestone hits 5s rate limit
+    const msRateLimited = await router.handleCall({
+      connId: 1,
+      guestReqId: 'req-ms-2',
+      method: 'bp.milestone',
+      params: { label: '过快里程碑' },
+      agent: dshAgent,
+    });
+    assert.equal(msRateLimited.ok, false);
+    assert.equal(msRateLimited.code, 'RATE_LIMITED');
+
+    // Advance clock > 5s; recovery lock blocks milestone
+    fakeNow += 6_000;
+    recoveryLocked = true;
+    const msRecBlocked = await router.handleCall({
+      connId: 1,
+      guestReqId: 'req-ms-rec',
+      method: 'bp.milestone',
+      params: { label: '恢复锁期间里程碑' },
+      agent: dshAgent,
+    });
+    assert.equal(msRecBlocked.ok, false);
+    assert.equal(msRecBlocked.code, 'RECOVERY_REQUIRED');
+    recoveryLocked = false;
+
+    // 9. bp.relay.* full lifecycle: create (auto-inherits pinnedHumanEdits + branchId + sealMilestone) -> list -> inspect -> claim -> unauthorized cancel blocked -> complete
+    const createRelay = await router.handleCall({
+      connId: 1,
+      guestReqId: 'req-relay-create',
+      method: 'bp.relay.create',
+      params: {
+        goal: '完成第 2 页财务图表并验证导出',
+        summary: '封面已由人类定稿，请接手后续页面',
+        toHarness: 'claude-code',
+        artifacts: [{ guestPath: '/Volumes/My Shared Files/demo-repo/deck.key', label: 'Deck' }],
+        humanDecisions: ['使用深蓝主色'],
+        sealMilestone: true,
+      },
+      agent: dshAgent,
+    });
+    assert.equal(createRelay.ok, true);
+    const createdBaton = (createRelay.result as {
+      baton: {
+        batonId: string;
+        branchId?: string;
+        anchorNodeId?: string;
+        humanDecisions: string[];
+        target?: { harness?: string };
+      };
+    }).baton;
+    assert.ok(createdBaton.batonId);
+    assert.equal(createdBaton.branchId, 'br_main');
+    assert.ok(createdBaton.anchorNodeId, 'sealMilestone: true must bind anchorNodeId');
+    assert.equal(createdBaton.target?.harness, 'claude-code');
+    assert.ok(
+      createdBaton.humanDecisions.some((d) => d.includes('Q4 Launch Final')),
+      'bp.relay.create MUST automatically inherit session pinnedHumanEdits into humanDecisions',
+    );
+    assert.ok(createdBaton.humanDecisions.includes('使用深蓝主色'));
+
+    const listRelays = await router.handleCall({
+      connId: 1,
+      guestReqId: 'req-relay-list',
+      method: 'bp.relay.list',
+      params: { harness: 'claude-code' },
+    });
+    assert.equal(listRelays.ok, true);
+    assert.equal((listRelays.result as { batons: unknown[] }).batons.length, 1);
+
+    const inspectRelay = await router.handleCall({
+      connId: 1,
+      guestReqId: 'req-relay-inspect',
+      method: 'bp.relay.inspect',
+      params: { batonId: createdBaton.batonId },
+    });
+    assert.equal(inspectRelay.ok, true);
+
+    const claimRelay = await router.handleCall({
+      connId: 1,
+      guestReqId: 'req-relay-claim',
+      method: 'bp.relay.claim',
+      params: { batonId: createdBaton.batonId },
+      agent: claudeAgent,
+    });
+    assert.equal(claimRelay.ok, true);
+    assert.equal((claimRelay.result as { baton: { status: string } }).baton.status, 'claimed');
+
+    // Third-party Guest agent CANNOT cancel another agent's baton even if passing force: true!
+    const rogueCancel = await router.handleCall({
+      connId: 1,
+      guestReqId: 'req-relay-cancel-rogue',
+      method: 'bp.relay.cancel',
+      params: { batonId: createdBaton.batonId, force: true, reason: 'rogue' },
+      agent: { agentId: 'rogue-9', harness: 'codex' },
+    });
+    assert.equal(rogueCancel.ok, false);
+    assert.equal(rogueCancel.code, 'BATON_UNAUTHORIZED');
+
+    const completeRelay = await router.handleCall({
+      connId: 1,
+      guestReqId: 'req-relay-complete',
+      method: 'bp.relay.complete',
+      params: {
+        batonId: createdBaton.batonId,
+        summary: '已完成全部页面并通过 PDF 导出校验',
+      },
+      agent: claudeAgent,
+    });
+    assert.equal(completeRelay.ok, true);
+    assert.equal((completeRelay.result as { baton: { status: string } }).baton.status, 'completed');
+  } finally {
+    askManager.dispose();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });

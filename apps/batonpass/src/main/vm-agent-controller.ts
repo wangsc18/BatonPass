@@ -1,9 +1,13 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 import type {
+  AgentSessionIdentity,
   ApprovalTransaction,
+  BatonRelaySummary,
+  BpContextPayload,
   FloorSnapshot,
   FolderChangeWatchItem,
+  ProcessTreeNode,
   SharedFolderGrant,
   VmActAction,
   VmActParams,
@@ -28,6 +32,8 @@ import type {
   VmGuiRiskAssessment,
   VmHumanDelta,
   VmLifecycleState,
+  VmLiveActionPhase,
+  VmLiveActionState,
   VmMembraneDropItem,
   VmMembraneState,
   VmNormalizedRect,
@@ -58,6 +64,7 @@ import {
   FloorArbiter,
   MEMBRANE_INBOX_GUEST_ROOT,
   MEMBRANE_INBOX_MOUNT_NAME,
+  sanitizeAgentSessionIdentity,
   TrajectoryStore,
   type HoldReleaseOutcome,
   type RawGuestTrajectoryEvent,
@@ -138,6 +145,8 @@ export interface VmAgentOverlayTargetRect {
   nh: number;
 }
 
+export type VmOverlayActionPhase = 'preview' | 'dispatched' | 'observed' | 'interrupted';
+
 export interface VmAgentOverlayPayload {
   visible: boolean;
   clear?: boolean;
@@ -152,6 +161,7 @@ export interface VmAgentOverlayPayload {
   spotlight?: boolean;
   targetRect?: VmAgentOverlayTargetRect;
   kind?: VmAgentOverlayKind;
+  actionPhase?: VmOverlayActionPhase;
   badge?: string;
   activity?: VmAgentOverlayActivityItem[];
 }
@@ -385,6 +395,46 @@ const OVERLAY_SECRET_PATTERNS: Array<[RegExp, string]> = [
 export function sanitizeOverlayText(raw: string, maxLen = MAX_OVERLAY_TEXT_CHARS): string {
   const limit = Math.max(1, Math.min(MAX_OVERLAY_TEXT_CHARS, Math.floor(maxLen)));
   return sanitizeSpatialText(raw, limit);
+}
+
+function formatAgentBadgePrefix(agent?: AgentSessionIdentity): string {
+  if (!agent) return 'Agent';
+  const raw = agent.label || agent.harness || 'Agent';
+  return sanitizeOverlayText(raw, 36) || 'Agent';
+}
+
+export interface GuestAckParams {
+  all?: boolean;
+  deltaVersion?: number;
+  delta?: number;
+  seatInstanceId?: string;
+  directiveIds?: string[];
+  ackDirectiveIds?: string[];
+  dropIds?: string[];
+  ackDropIds?: string[];
+  coEditIds?: string[];
+  ackCoEditIds?: string[];
+  rewindId?: string;
+  ackRewindId?: string;
+}
+
+export interface GuestAckResult {
+  ok: boolean;
+  code?: string;
+  message?: string;
+  floor: FloorSnapshot;
+  ackedDelta: boolean;
+  ackedDirectiveIds: string[];
+  ackedDropIds: string[];
+  ackedCoEditIds: string[];
+  ackedRewindId: string | null;
+  errors: string[];
+}
+
+export interface HumanHandbackWaitResult {
+  status: 'handback' | 'cancelled' | 'timeout';
+  delta: VmHumanDelta | null;
+  floor: FloorSnapshot;
 }
 
 /**
@@ -840,7 +890,13 @@ export class VmAgentController {
   private preTakeoverTextSnapshot: VmTextSnapshotItem[] = [];
   private preTakeoverPrivacyRedacted = false;
   private pendingVmDelta: VmHumanDelta | null = null;
+  private sessionPinnedHumanEdits: string[] = [];
+  private readonly handbackWaiters = new Set<
+    (result: { status: 'handback' | 'cancelled'; delta: VmHumanDelta | null; floor: FloorSnapshot }) => void
+  >();
   private agentActionText: string | null = null;
+  private liveAction: VmLiveActionState | null = null;
+  private liveActionClearTimer: ReturnType<typeof setTimeout> | null = null;
   private hoverBrakeActive = false;
   private readonly hoverBrakeWaiters = new Set<(reason: 'cleared' | 'takeover' | 'stopped') => void>();
   private readonly previewInterruptWaiters = new Set<
@@ -928,6 +984,85 @@ export class VmAgentController {
 
   getAgentActionText(): string | null {
     return this.agentActionText;
+  }
+
+  /**
+   * Host-only transient live action telemetry (`preview` / `dispatched` / `observed` / `interrupted`,
+   * Stage 5B #310). Pushed to Glass & Process Tree UI even when `recordingEnabled === false`, and
+   * NEVER persisted into `TrajectoryStore` steps or exposed over MCP.
+   */
+  getLiveAction(): VmLiveActionState | null {
+    return this.liveAction ? { ...this.liveAction } : null;
+  }
+
+  private setLiveAction(next: VmLiveActionState | null, autoClearMs = 0): void {
+    if (this.liveActionClearTimer) {
+      clearTimeout(this.liveActionClearTimer);
+      this.liveActionClearTimer = null;
+    }
+    this.liveAction = next ? { ...next } : null;
+    if (next && autoClearMs > 0) {
+      const targetId = next.actionId;
+      this.liveActionClearTimer = setTimeout(() => {
+        this.liveActionClearTimer = null;
+        if (this.liveAction?.actionId === targetId) {
+          this.liveAction = null;
+          this.notifyStateChange();
+        }
+      }, autoClearMs);
+      this.liveActionClearTimer.unref?.();
+    }
+    this.notifyStateChange();
+  }
+
+  private updateLiveActionPhase(
+    actionId: string,
+    phase: VmLiveActionPhase,
+    kind: string,
+    label: string,
+    startedAt: number,
+    opts?: {
+      cancellable?: boolean;
+      appName?: string | null;
+      autoClearMs?: number;
+      agent?: AgentSessionIdentity;
+    },
+  ): void {
+    const now = Date.now();
+    this.setLiveAction(
+      {
+        actionId,
+        phase,
+        kind,
+        label: sanitizeOverlayText(label, MAX_OVERLAY_TEXT_CHARS),
+        source: 'agent',
+        cancellable: opts?.cancellable ?? phase === 'preview',
+        startedAt,
+        updatedAt: now,
+        ...(opts?.appName !== undefined ? { appName: opts.appName } : { appName: this.activeApp }),
+        ...(opts?.agent ? { agent: { ...opts.agent } } : {}),
+      },
+      opts?.autoClearMs ?? 0,
+    );
+  }
+
+  getSessionPinnedHumanEdits(): string[] {
+    return [...this.sessionPinnedHumanEdits];
+  }
+
+  private wakeHandbackWaiters(
+    status: 'handback' | 'cancelled',
+    delta: VmHumanDelta | null,
+    floor: FloorSnapshot,
+  ): void {
+    if (this.handbackWaiters.size === 0) return;
+    const waiters = [...this.handbackWaiters];
+    this.handbackWaiters.clear();
+    for (const wake of waiters) {
+      try {
+        wake({ status, delta, floor });
+      } catch {}
+    }
   }
 
   isHoverBrakeActive(): boolean {
@@ -1492,6 +1627,11 @@ export class VmAgentController {
     this.wakePreviewWaiters('stopped');
     this.pendingVmDelta = null;
     this.agentActionText = null;
+    if (this.liveActionClearTimer) {
+      clearTimeout(this.liveActionClearTimer);
+      this.liveActionClearTimer = null;
+    }
+    this.liveAction = null;
     this.activeApp = null;
     this.lastKnownApps = [];
     this.lastFocusedElement = null;
@@ -1512,6 +1652,7 @@ export class VmAgentController {
     this.takeoverStartedAt = 0;
     this.lastHandoffCompletedAt = 0;
     this.preTakeoverDrainPromise = null;
+    this.sessionPinnedHumanEdits = [];
     this.rewindInProgress = false;
     this.trajectoryStore.clear();
     this.arbiter.unregisterSeat(VM_MACOS_SEAT_ID);
@@ -1521,6 +1662,7 @@ export class VmAgentController {
       principalId: this.principalId,
       initialState: 'Agent',
     });
+    this.wakeHandbackWaiters('cancelled', null, this.getFloorSnapshot());
     this.clearOverlay(true);
     this.emitSpatialState();
     this.notifyStateChange();
@@ -1531,6 +1673,11 @@ export class VmAgentController {
     this.wakeHoverBrakeWaiters('stopped');
     this.wakePreviewWaiters('stopped');
     this.agentActionText = null;
+    if (this.liveActionClearTimer) {
+      clearTimeout(this.liveActionClearTimer);
+      this.liveActionClearTimer = null;
+    }
+    this.liveAction = null;
     this.pendingVmDelta = null;
     this.arbiter.pauseSeat(VM_MACOS_SEAT_ID, reason, 'policy_revoked');
     this.clearOverlay(false);
@@ -1587,7 +1734,13 @@ export class VmAgentController {
     this.lastPrivacyRedacted = false;
     this.preTakeoverPrivacyRedacted = false;
     this.pendingVmDelta = null;
+    this.sessionPinnedHumanEdits = [];
     this.agentActionText = null;
+    if (this.liveActionClearTimer) {
+      clearTimeout(this.liveActionClearTimer);
+      this.liveActionClearTimer = null;
+    }
+    this.liveAction = null;
     this.spatialFences = [];
     this.spatialDirectives = [];
     this.membraneDrops = [];
@@ -1596,6 +1749,7 @@ export class VmAgentController {
     this.rewindInProgress = false;
     this.trajectoryStore.setRecordingStatus('off');
     this.arbiter.pauseSeat(VM_MACOS_SEAT_ID, reason, 'seat_closed');
+    this.wakeHandbackWaiters('cancelled', null, this.getFloorSnapshot());
     this.clearOverlay(true);
     this.emitSpatialState();
     this.notifyStateChange();
@@ -1616,6 +1770,20 @@ export class VmAgentController {
     this.hoverBrakeActive = false;
     this.pendingVmDelta = null;
     this.agentActionText = null;
+    if (
+      this.liveAction &&
+      (this.liveAction.phase === 'preview' || this.liveAction.phase === 'dispatched')
+    ) {
+      this.setLiveAction(
+        {
+          ...this.liveAction,
+          phase: 'interrupted',
+          cancellable: false,
+          updatedAt: Date.now(),
+        },
+        1_500,
+      );
+    }
 
     const begin = this.arbiter.beginTakeover(VM_MACOS_SEAT_ID, 'manual_button');
     const confirmed = this.arbiter.confirmTakeover(
@@ -1878,6 +2046,17 @@ export class VmAgentController {
       privacyRedacted,
     };
     this.pendingVmDelta = delta;
+    if (Array.isArray(textDiff.pinnedHumanEdits) && textDiff.pinnedHumanEdits.length > 0) {
+      for (const edit of textDiff.pinnedHumanEdits) {
+        if (edit && !this.sessionPinnedHumanEdits.includes(edit)) {
+          this.sessionPinnedHumanEdits.push(edit);
+        }
+      }
+      if (this.sessionPinnedHumanEdits.length > MAX_PINNED_EDITS) {
+        this.sessionPinnedHumanEdits = this.sessionPinnedHumanEdits.slice(-MAX_PINNED_EDITS);
+      }
+    }
+    this.wakeHandbackWaiters('handback', delta, snapshot);
     this.notifyStateChange();
     return { snapshot, delta };
   }
@@ -1908,7 +2087,13 @@ export class VmAgentController {
     };
   }
 
-  async vmObserve(principalId: string, params: VmObserveParams = {}): Promise<VmObserveResult> {
+  async vmObserve(
+    principalId: string,
+    params: VmObserveParams = {},
+    agent?: AgentSessionIdentity,
+  ): Promise<VmObserveResult> {
+    const cleanAgent = sanitizeAgentSessionIdentity(agent);
+    const badgePrefix = formatAgentBadgePrefix(cleanAgent);
     const lease = this.arbiter.checkObserveLease(VM_MACOS_SEAT_ID, principalId);
     if (!lease.allowed || !lease.snapshot) {
       throw new BatonPassIpcErrorResponse(
@@ -1994,7 +2179,7 @@ export class VmAgentController {
     const obsActId = this.pushActivity('active', '观察虚拟桌面');
     this.emitVisibleOverlay({
       kind: 'observe',
-      badge: 'Agent · 观察虚拟桌面',
+      badge: `${badgePrefix} · 观察虚拟桌面`,
     });
 
     let raw: Record<string, unknown>;
@@ -2005,7 +2190,7 @@ export class VmAgentController {
       this.updateActivity(obsActId, 'error', `观察失败 (${mapped.code})`);
       this.emitVisibleOverlay({
         kind: 'observe',
-        badge: `Agent · 观察失败 (${mapped.code})`,
+        badge: `${badgePrefix} · 观察失败 (${mapped.code})`,
       });
       throw new BatonPassIpcErrorResponse(mapped.message, -32010, mapped.code, {
         snapshot: this.getFloorSnapshot(),
@@ -2086,7 +2271,7 @@ export class VmAgentController {
     this.updateActivity(obsActId, 'done', '观察虚拟桌面');
     this.emitVisibleOverlay({
       kind: 'observe',
-      badge: 'Agent · 已观察虚拟桌面',
+      badge: `${badgePrefix} · 已观察虚拟桌面`,
     });
 
     const result: VmObserveResult = {
@@ -2125,7 +2310,13 @@ export class VmAgentController {
     return result;
   }
 
-  async vmAct(principalId: string, params: VmActParams): Promise<VmActResult> {
+  async vmAct(
+    principalId: string,
+    params: VmActParams,
+    agent?: AgentSessionIdentity,
+  ): Promise<VmActResult> {
+    const cleanAgent = sanitizeAgentSessionIdentity(agent);
+    const badgePrefix = formatAgentBadgePrefix(cleanAgent);
     const lease = this.arbiter.checkActLease(
       VM_MACOS_SEAT_ID,
       principalId,
@@ -2296,6 +2487,8 @@ export class VmAgentController {
     const coords = this.computeActOverlayCoords(params.action);
     const actOverlayKind: VmAgentOverlayKind =
       params.action.kind === 'wait' ? 'observe' : params.action.kind;
+    const liveActionId = `act_${crypto.randomUUID().slice(0, 8)}`;
+    const liveActionStartedAt = Date.now();
     let actEntryId: number | null = null;
     let previewShown = false;
     let guiDecision: 'ALLOW' | 'HOLD' | undefined;
@@ -2409,7 +2602,7 @@ export class VmAgentController {
         }
       }
 
-      // 2. 200ms interruptible ghost preview before landing clicks/drags (#211 Direction 2)
+      // 2. 200ms interruptible ghost preview before landing clicks/drags (#211 Direction 2 / Stage 5B #310)
       if (
         params.action.kind === 'click' ||
         params.action.kind === 'double_click' ||
@@ -2417,17 +2610,34 @@ export class VmAgentController {
       ) {
         if (this.ghostPreviewMs > 0) {
           previewShown = true;
+          this.updateLiveActionPhase(
+            liveActionId,
+            'preview',
+            params.action.kind,
+            subtitle,
+            liveActionStartedAt,
+            { cancellable: true, ...(cleanAgent ? { agent: cleanAgent } : {}) },
+          );
           this.emitVisibleOverlay({
             ...coords,
             preview: true,
             pulse: false,
             doublePulse: false,
             kind: actOverlayKind,
-            badge: `预告 · ${subtitle}`,
+            actionPhase: 'preview',
+            badge: cleanAgent ? `${badgePrefix} 预告 · ${subtitle}` : `预告 · ${subtitle}`,
           });
           const previewOutcome = await this.sleepInterruptible(this.ghostPreviewMs);
           if (previewOutcome === 'takeover') {
             previewShown = false;
+            this.updateLiveActionPhase(
+              liveActionId,
+              'interrupted',
+              params.action.kind,
+              subtitle,
+              liveActionStartedAt,
+              { cancellable: false, autoClearMs: 1_500, ...(cleanAgent ? { agent: cleanAgent } : {}) },
+            );
             this.actIdem.abortInFlight(
               principalId,
               VM_MACOS_SEAT_ID,
@@ -2450,6 +2660,14 @@ export class VmAgentController {
           }
           if (previewOutcome === 'stopped') {
             previewShown = false;
+            this.updateLiveActionPhase(
+              liveActionId,
+              'interrupted',
+              params.action.kind,
+              subtitle,
+              liveActionStartedAt,
+              { cancellable: false, autoClearMs: 1_500 },
+            );
             this.actIdem.abortInFlight(
               principalId,
               VM_MACOS_SEAT_ID,
@@ -2476,6 +2694,14 @@ export class VmAgentController {
               params.seatInstanceId,
             );
             if (!brakeAfterPreview.ok) {
+              this.updateLiveActionPhase(
+                liveActionId,
+                'interrupted',
+                params.action.kind,
+                subtitle,
+                liveActionStartedAt,
+                { cancellable: false, autoClearMs: 1_500 },
+              );
               clearGhostPreviewIfShown(`Agent · ${subtitle} 已取消`);
               this.actIdem.abortInFlight(
                 principalId,
@@ -2570,6 +2796,18 @@ export class VmAgentController {
               48,
             );
             actEntryId = this.pushActivity('hold', `待确认点击: ${controlDesc}`);
+            this.updateLiveActionPhase(
+              liveActionId,
+              'preview',
+              params.action.kind,
+              `待确认点击: ${controlDesc}`,
+              liveActionStartedAt,
+              {
+                cancellable: true,
+                appName: guiRisk.appName ?? probe.appName ?? this.activeApp,
+                ...(cleanAgent ? { agent: cleanAgent } : {}),
+              },
+            );
             this.emitVisibleOverlay({
               ...coords,
               preview: false,
@@ -2577,7 +2815,10 @@ export class VmAgentController {
               spotlight: true,
               ...(targetRect ? { targetRect } : {}),
               kind: 'hold',
-              badge: `⛨ 待确认点击 · ${controlDesc}`,
+              actionPhase: 'preview',
+              badge: cleanAgent
+                ? `⛨ ${badgePrefix} 待确认点击 · ${controlDesc}`
+                : `⛨ 待确认点击 · ${controlDesc}`,
             });
 
             let resolveOutcome!: (outcome: HoldReleaseOutcome) => void;
@@ -2635,6 +2876,14 @@ export class VmAgentController {
                       ? 'APPROVAL_CANCELLED_TAKEOVER'
                       : 'APPROVAL_CANCELLED';
               const snap = this.getFloorSnapshot();
+              this.updateLiveActionPhase(
+                liveActionId,
+                'interrupted',
+                params.action.kind,
+                `点击未批准: ${controlDesc}`,
+                liveActionStartedAt,
+                { cancellable: false, autoClearMs: 1_500, ...(cleanAgent ? { agent: cleanAgent } : {}) },
+              );
               if (snap.canAgentObserve) {
                 if (actEntryId !== null) {
                   this.updateActivity(actEntryId, 'error', `点击未批准: ${controlDesc}`);
@@ -2643,6 +2892,7 @@ export class VmAgentController {
                   ...coords,
                   spotlight: false,
                   kind: 'hold',
+                  actionPhase: 'interrupted',
                   badge: `✕ 点击未批准 · ${controlDesc}`,
                 });
               }
@@ -2667,7 +2917,7 @@ export class VmAgentController {
               ...coords,
               spotlight: false,
               kind: actOverlayKind,
-              badge: `Agent · 已批准点击 ${controlDesc}`,
+              badge: `${badgePrefix} · 已批准点击 ${controlDesc}`,
             });
             const brakeAfterApprove = await this.waitForHoverBrakeClear(
               principalId,
@@ -2922,6 +3172,14 @@ export class VmAgentController {
         actEntryId = this.pushActivity('active', subtitle);
       }
       previewShown = false;
+      this.updateLiveActionPhase(
+        liveActionId,
+        'dispatched',
+        params.action.kind,
+        subtitle,
+        liveActionStartedAt,
+        { cancellable: false, ...(cleanAgent ? { agent: cleanAgent } : {}) },
+      );
       this.emitVisibleOverlay({
         ...coords,
         preview: false,
@@ -2929,7 +3187,8 @@ export class VmAgentController {
         pulse: params.action.kind === 'click',
         doublePulse: params.action.kind === 'double_click',
         kind: actOverlayKind,
-        badge: `Agent · ${subtitle}`,
+        actionPhase: 'dispatched',
+        badge: `${badgePrefix} · ${subtitle}`,
       });
 
       const rpcTimeout =
@@ -2986,6 +3245,24 @@ export class VmAgentController {
             : discardCode === 'REWIND_DIRECTIVE_PENDING'
               ? 'Guest action completion discarded: timeline rewind or workspace revision changed while action was in flight'
               : 'Guest action completion discarded: floor lease, epoch, or human takeover changed while action was in flight';
+        this.updateLiveActionPhase(
+          liveActionId,
+          'interrupted',
+          params.action.kind,
+          subtitle,
+          liveActionStartedAt,
+          { cancellable: false, autoClearMs: 1_500, ...(cleanAgent ? { agent: cleanAgent } : {}) },
+        );
+        if (postSnap.canAgentObserve) {
+          this.emitVisibleOverlay({
+            ...coords,
+            preview: false,
+            spotlight: false,
+            kind: actOverlayKind,
+            actionPhase: 'interrupted',
+            badge: `⚡ 已打断 · ${subtitle}`,
+          });
+        }
         return {
           ok: false,
           seatId: VM_MACOS_SEAT_ID,
@@ -3006,10 +3283,18 @@ export class VmAgentController {
       }
 
       this.recordRecentAgentAction(params.action);
-      this.recordAgentActStep(params.action, probedClickMeta);
+      this.recordAgentActStep(params.action, probedClickMeta, cleanAgent);
       if (approvalTxId) {
         this.approvalManager.markDeliveryOutcome(approvalTxId, 'delivered');
       }
+      this.updateLiveActionPhase(
+        liveActionId,
+        'observed',
+        params.action.kind,
+        subtitle,
+        liveActionStartedAt,
+        { cancellable: false, autoClearMs: 2_000, ...(cleanAgent ? { agent: cleanAgent } : {}) },
+      );
       if (actEntryId !== null) {
         this.updateActivity(actEntryId, 'done', subtitle);
         this.emitVisibleOverlay({
@@ -3019,7 +3304,8 @@ export class VmAgentController {
           pulse: false,
           doublePulse: false,
           kind: actOverlayKind,
-          badge: `Agent · ${subtitle}`,
+          actionPhase: 'observed',
+          badge: `${badgePrefix} · ${subtitle}`,
         });
       }
       const result: VmActResult = {
@@ -3064,10 +3350,10 @@ export class VmAgentController {
           pulse: false,
           doublePulse: false,
           kind: actOverlayKind,
-          badge: `Agent · ${subtitle} 失败`,
+          badge: `${badgePrefix} · ${subtitle} 失败`,
         });
       } else {
-        clearGhostPreviewIfShown(`Agent · ${subtitle} 失败`);
+        clearGhostPreviewIfShown(`${badgePrefix} · ${subtitle} 失败`);
       }
       const snap = this.getFloorSnapshot();
       return {
@@ -3088,7 +3374,13 @@ export class VmAgentController {
     }
   }
 
-  async vmExec(principalId: string, params: VmExecParams): Promise<VmExecResult> {
+  async vmExec(
+    principalId: string,
+    params: VmExecParams,
+    agent?: AgentSessionIdentity,
+  ): Promise<VmExecResult> {
+    const cleanAgent = sanitizeAgentSessionIdentity(agent);
+    const badgePrefix = formatAgentBadgePrefix(cleanAgent);
     const lease = this.arbiter.checkActLease(
       VM_MACOS_SEAT_ID,
       principalId,
@@ -3330,15 +3622,26 @@ export class VmAgentController {
     // 2. HOLD -> pop up trusted host Commit Card and await human decision
     let approvalTxId: string | undefined;
     let execEntryId: number | null = null;
+    const execLiveActionId = `exec_${crypto.randomUUID().slice(0, 8)}`;
+    const execLiveStartedAt = Date.now();
     if (risk.decision === 'HOLD') {
       if (this.hoverBrakeActive) {
         this.hoverBrakeActive = false;
         this.wakeHoverBrakeWaiters('cleared');
       }
       execEntryId = this.pushActivity('hold', `待审批: ${safeCmdPreview}`);
+      this.updateLiveActionPhase(
+        execLiveActionId,
+        'preview',
+        'exec',
+        `待审批: ${safeCmdPreview}`,
+        execLiveStartedAt,
+        { cancellable: true },
+      );
       this.emitVisibleOverlay({
         hoverBrake: false,
         kind: 'hold',
+        actionPhase: 'preview',
         badge: `⛨ 待审批 · ${safeCmdPreview}`,
       });
 
@@ -3395,10 +3698,19 @@ export class VmAgentController {
                 ? 'APPROVAL_CANCELLED_TAKEOVER'
                 : 'APPROVAL_CANCELLED';
         const snap = this.getFloorSnapshot();
+        this.updateLiveActionPhase(
+          execLiveActionId,
+          'interrupted',
+          'exec',
+          `审批未通过: ${safeCmdPreview}`,
+          execLiveStartedAt,
+          { cancellable: false, autoClearMs: 1_500 },
+        );
         if (execEntryId !== null && snap.canAgentObserve) {
           this.updateActivity(execEntryId, 'error', `审批未通过: ${safeCmdPreview}`);
           this.emitVisibleOverlay({
             kind: 'hold',
+            actionPhase: 'interrupted',
             badge: `✕ 审批未通过 · ${safeCmdPreview}`,
           });
         }
@@ -3645,9 +3957,18 @@ export class VmAgentController {
     } else {
       execEntryId = this.pushActivity('active', `执行命令: ${safeCmdPreview}`);
     }
+    this.updateLiveActionPhase(
+      execLiveActionId,
+      'dispatched',
+      'exec',
+      `执行命令: ${safeCmdPreview}`,
+      execLiveStartedAt,
+      { cancellable: false, ...(cleanAgent ? { agent: cleanAgent } : {}) },
+    );
     this.emitVisibleOverlay({
       kind: 'exec',
-      badge: `Agent · 执行命令: ${safeCmdPreview}`,
+      actionPhase: 'dispatched',
+      badge: `${badgePrefix} · 执行命令: ${safeCmdPreview}`,
     });
     const t0 = Date.now();
     this.onAgentExecStateChange?.(true);
@@ -3705,6 +4026,21 @@ export class VmAgentController {
             : discardCode === 'REWIND_DIRECTIVE_PENDING'
               ? 'Guest command output discarded: timeline rewind or workspace revision changed while command was in flight'
               : 'Guest command output discarded: floor lease, epoch, or human takeover changed while command was in flight';
+        this.updateLiveActionPhase(
+          execLiveActionId,
+          'interrupted',
+          'exec',
+          `执行命令: ${safeCmdPreview}`,
+          execLiveStartedAt,
+          { cancellable: false, autoClearMs: 1_500, ...(cleanAgent ? { agent: cleanAgent } : {}) },
+        );
+        if (postSnap.canAgentObserve) {
+          this.emitVisibleOverlay({
+            kind: 'exec',
+            actionPhase: 'interrupted',
+            badge: `⚡ 已打断 · ${safeCmdPreview}`,
+          });
+        }
         return {
           ok: false,
           seatId: VM_MACOS_SEAT_ID,
@@ -3744,6 +4080,14 @@ export class VmAgentController {
           ? Math.max(0, Math.round(raw.durationMs))
           : Date.now() - t0;
 
+      this.updateLiveActionPhase(
+        execLiveActionId,
+        'observed',
+        'exec',
+        `完成命令: ${safeCmdPreview}`,
+        execLiveStartedAt,
+        { cancellable: false, autoClearMs: 2_000, ...(cleanAgent ? { agent: cleanAgent } : {}) },
+      );
       if (execEntryId !== null) {
         const failed = timedOut || (exitCode !== null && exitCode !== 0);
         this.updateActivity(
@@ -3753,9 +4097,10 @@ export class VmAgentController {
         );
         this.emitVisibleOverlay({
           kind: 'exec',
+          actionPhase: 'observed',
           badge: failed
-            ? `Agent · 命令退出(${exitCode ?? 'timeout'}): ${safeCmdPreview}`
-            : `Agent · 完成命令: ${safeCmdPreview}`,
+            ? `${badgePrefix} · 命令退出(${exitCode ?? 'timeout'}): ${safeCmdPreview}`
+            : `${badgePrefix} · 完成命令: ${safeCmdPreview}`,
         });
       }
 
@@ -3766,6 +4111,7 @@ export class VmAgentController {
           appName: this.activeApp,
           commandPreview: params.command,
           summary: `执行命令：${safeCmdPreview}`,
+          ...(cleanAgent ? { agent: cleanAgent } : {}),
         });
         this.notifyStateChange();
       }
@@ -3817,7 +4163,7 @@ export class VmAgentController {
         this.updateActivity(execEntryId, 'error', `命令失败: ${safeCmdPreview}`);
         this.emitVisibleOverlay({
           kind: 'exec',
-          badge: `Agent · 命令失败: ${safeCmdPreview}`,
+          badge: `${badgePrefix} · 命令失败: ${safeCmdPreview}`,
         });
       }
       const snap = this.getFloorSnapshot();
@@ -3855,6 +4201,433 @@ export class VmAgentController {
       this.notifyStateChange();
     }
     return res;
+  }
+
+  // ---- Stage 6A: Guest-Inside Agent Enablement (`bp` CLI / `bp mcp`) Controlled Host Methods ----
+
+  async handleGuestStatus(_agent?: AgentSessionIdentity): Promise<VmAgentStatusResult> {
+    return this.vmStatus(this.principalId);
+  }
+
+  handleGuestContext(extras: {
+    processTree?: BpContextPayload['processTree'];
+    activeAsk?: BpContextPayload['activeAsk'];
+    relays: BatonRelaySummary;
+  }): BpContextPayload {
+    const generatedAt = Date.now();
+    const floor = this.getFloorSnapshot();
+    const sharedFolders = toSanitizedSharedFolderViews(this.getEnabledFolders());
+    const vmState = this.getVmState();
+    const canObserve = floor.canAgentObserve;
+
+    if (!canObserve) {
+      const emptyRelays: BatonRelaySummary = {
+        total: 0,
+        openCount: 0,
+        claimedCount: 0,
+        completedCount: 0,
+        cancelledCount: 0,
+        expiredCount: 0,
+        openBatons: [],
+        claimedBatons: [],
+      };
+      return {
+        generatedAt,
+        seatId: VM_MACOS_SEAT_ID,
+        seatInstanceId: floor.seatInstanceId,
+        vmState,
+        guestConnected: this.guestConnected,
+        guestPermissions: { ...this.guestPermissions },
+        activeApp: null,
+        floor,
+        sharedFolders,
+        pendingDelta: null,
+        pendingRewind: null,
+        spatialFences: [],
+        activeDirectives: [],
+        recentSteps: [],
+        activeAsk: null,
+        relays: emptyRelays,
+        markdown: [
+          '# BatonPass Context (Privacy Blinded)',
+          `- Floor: **${floor.state}** (epoch=${floor.epoch}) — Human control or VM pause is active.`,
+          '- Wait until the human hands back control before observing or acting.',
+        ].join('\n'),
+      };
+    }
+
+    const timeline = this.trajectoryStore.getPublicSummary();
+    const pendingRewind = this.trajectoryStore.getPendingRewind();
+    const spatialFences = this.getSpatialFences();
+    const activeDirectives = this.getSpatialDirectives();
+    const membrane = this.getMembraneState(true);
+    const recentSteps = timeline.recentSteps.slice(-12);
+
+    // Defensively strip any thumbnailBase64 or unexpected host paths from processTree nodes
+    let safeTree: BpContextPayload['processTree'] | undefined;
+    if (extras.processTree) {
+      safeTree = {
+        liveBranchId: extras.processTree.liveBranchId,
+        ...(extras.processTree.liveBranchLabel
+          ? { liveBranchLabel: extras.processTree.liveBranchLabel }
+          : {}),
+        liveHeadNodeId: extras.processTree.liveHeadNodeId,
+        recentNodes: extras.processTree.recentNodes.slice(-20).map((n): ProcessTreeNode => ({
+          nodeId: n.nodeId,
+          branchId: n.branchId,
+          parentNodeId: n.parentNodeId,
+          fileBaseNodeId: n.fileBaseNodeId,
+          kind: n.kind,
+          seq: n.seq,
+          timestamp: n.timestamp,
+          label: n.label,
+          ...(n.note ? { note: n.note } : {}),
+          trigger: n.trigger,
+          ...(n.checkpointId ? { checkpointId: n.checkpointId } : {}),
+          sharedFolderSnapshots: [],
+          changedFileCount: n.changedFileCount,
+          ...(n.starred ? { starred: true } : {}),
+          ...(n.rejected ? { rejected: true } : {}),
+          ...(n.coreEventSummary ? { coreEventSummary: n.coreEventSummary } : {}),
+          ...(n.coreEvents ? { coreEvents: [...n.coreEvents] } : {}),
+          ...(n.keyFiles ? { keyFiles: [...n.keyFiles] } : {}),
+          ...(n.agent ? { agent: { ...n.agent } } : {}),
+        })),
+      };
+    }
+
+    const mdLines: string[] = [
+      '# BatonPass Isolated macOS Context',
+      `- **Floor**: \`${floor.state}\` (epoch=\`${floor.epoch}\`, canObserve=${floor.canAgentObserve}, canAct=${floor.canAgentAct})`,
+      `- **VM**: \`${vmState}\` | Guest Agent: ${this.guestConnected ? 'connected' : 'disconnected'} | Active App: ${this.activeApp ?? '(none)'}`,
+    ];
+    if (sharedFolders.length > 0) {
+      mdLines.push(
+        `- **Shared Folders**: ${sharedFolders.map((f) => `\`${f.guestPath}\` (${f.mode})`).join(', ')}`,
+      );
+    }
+    if (this.pendingVmDelta) {
+      mdLines.push(
+        `- **⚠️ Pending Human Delta (v${this.pendingVmDelta.deltaVersion})**: ${this.pendingVmDelta.summary} — run \`bp ack --delta ${this.pendingVmDelta.deltaVersion}\` before writing.`,
+      );
+      if (this.pendingVmDelta.pinnedHumanEdits && this.pendingVmDelta.pinnedHumanEdits.length > 0) {
+        mdLines.push(
+          `  - Pinned human edits: ${this.pendingVmDelta.pinnedHumanEdits.slice(0, 6).join(' | ')}`,
+        );
+      }
+    }
+    if (pendingRewind) {
+      mdLines.push(
+        `- **↺ Pending Rewind (\`${pendingRewind.rewindId}\`)**: rewound to "${pendingRewind.targetLabel}"${pendingRewind.instruction ? ` — instruction: ${pendingRewind.instruction}` : ''}`,
+      );
+    }
+    const pendingDirectives = activeDirectives.filter((d) => d.status === 'pending');
+    if (pendingDirectives.length > 0) {
+      mdLines.push(
+        `- **🎯 Pending Spatial Directives (${pendingDirectives.length})**: ${pendingDirectives.map((d) => `[${d.id}] ${d.instruction}`).join(' ; ')}`,
+      );
+    }
+    if (spatialFences.length > 0) {
+      mdLines.push(
+        `- **🚧 Active Geofences (${spatialFences.length})**: ${spatialFences.map((f) => `${f.kind}${f.label ? `(${f.label})` : ''}`).join(', ')}`,
+      );
+    }
+    const pendingDropCount = membrane.drops.filter((d) => d.status === 'pending').length;
+    if (pendingDropCount > 0 || membrane.activeLocks.length > 0) {
+      mdLines.push(
+        `- **📥 Membrane**: ${pendingDropCount} pending drop(s), ${membrane.activeLocks.length} active host co-edit lock(s)`,
+      );
+    }
+    if (safeTree) {
+      mdLines.push(
+        `- **🌳 Process Tree**: branch \`${safeTree.liveBranchLabel ?? safeTree.liveBranchId}\` (${safeTree.recentNodes.length} recent nodes)`,
+      );
+    }
+    if (extras.activeAsk) {
+      mdLines.push(`- **💬 Active Ask (\`${extras.activeAsk.askId}\`)**: ${extras.activeAsk.question}`);
+    }
+    if (extras.relays.openCount > 0 || extras.relays.claimedCount > 0) {
+      mdLines.push(
+        `- **🤝 Relays**: ${extras.relays.openCount} open, ${extras.relays.claimedCount} claimed`,
+      );
+      for (const b of [...extras.relays.openBatons, ...extras.relays.claimedBatons].slice(0, 5)) {
+        const targetStr = b.target?.harness ? ` → ${b.target.harness}` : '';
+        mdLines.push(
+          `  - [${b.status}] \`${b.batonId}\` (${b.fromAgent.harness}${targetStr}): ${b.taskGoal}`,
+        );
+      }
+    }
+    if (recentSteps.length > 0) {
+      mdLines.push('## Recent Steps');
+      for (const st of recentSteps.slice(-6)) {
+        const who = st.agent?.label || st.agent?.harness || st.source;
+        mdLines.push(`- #${st.seq} [${who}] ${st.summary}`);
+      }
+    }
+
+    return {
+      generatedAt,
+      seatId: VM_MACOS_SEAT_ID,
+      seatInstanceId: floor.seatInstanceId,
+      vmState,
+      guestConnected: this.guestConnected,
+      guestPermissions: { ...this.guestPermissions },
+      activeApp: this.activeApp,
+      floor,
+      sharedFolders,
+      pendingDelta: this.pendingVmDelta,
+      pendingRewind,
+      spatialFences,
+      activeDirectives,
+      membrane,
+      recentSteps,
+      ...(safeTree ? { processTree: safeTree } : {}),
+      activeAsk: extras.activeAsk ?? null,
+      relays: extras.relays,
+      markdown: mdLines.join('\n'),
+    };
+  }
+
+  async handleGuestObserve(
+    params: VmObserveParams = {},
+    agent?: AgentSessionIdentity,
+  ): Promise<VmObserveResult> {
+    return this.vmObserve(this.principalId, params, agent);
+  }
+
+  async handleGuestAct(
+    params: Partial<VmActParams> & { action: VmActAction },
+    agent?: AgentSessionIdentity,
+  ): Promise<VmActResult> {
+    const floor = this.getFloorSnapshot();
+    const resolved: VmActParams = {
+      ...params,
+      action: params.action,
+      epoch:
+        typeof params.epoch === 'number' && Number.isFinite(params.epoch)
+          ? Math.floor(params.epoch)
+          : floor.epoch,
+      seatInstanceId:
+        typeof params.seatInstanceId === 'string' && params.seatInstanceId.trim().length > 0
+          ? params.seatInstanceId.trim()
+          : floor.seatInstanceId,
+      idempotencyKey:
+        typeof params.idempotencyKey === 'string' && params.idempotencyKey.trim().length > 0
+          ? params.idempotencyKey.trim()
+          : `bp_act_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+    };
+    return this.vmAct(this.principalId, resolved, agent);
+  }
+
+  async handleGuestExec(
+    params: Partial<VmExecParams> & { command: string },
+    agent?: AgentSessionIdentity,
+  ): Promise<VmExecResult> {
+    const floor = this.getFloorSnapshot();
+    const resolved: VmExecParams = {
+      ...params,
+      command: params.command,
+      epoch:
+        typeof params.epoch === 'number' && Number.isFinite(params.epoch)
+          ? Math.floor(params.epoch)
+          : floor.epoch,
+      seatInstanceId:
+        typeof params.seatInstanceId === 'string' && params.seatInstanceId.trim().length > 0
+          ? params.seatInstanceId.trim()
+          : floor.seatInstanceId,
+      idempotencyKey:
+        typeof params.idempotencyKey === 'string' && params.idempotencyKey.trim().length > 0
+          ? params.idempotencyKey.trim()
+          : `bp_exec_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+    };
+    return this.vmExec(this.principalId, resolved, agent);
+  }
+
+  async handleGuestAck(params: GuestAckParams = {}): Promise<GuestAckResult> {
+    const floorBefore = this.getFloorSnapshot();
+    if (!floorBefore.canAgentObserve) {
+      return {
+        ok: false,
+        code: 'OBSERVATION_BLOCKED',
+        message: `Cannot acknowledge while floor is in "${floorBefore.state}" state; wait for human handback`,
+        floor: floorBefore,
+        ackedDelta: false,
+        ackedDirectiveIds: [],
+        ackedDropIds: [],
+        ackedCoEditIds: [],
+        ackedRewindId: null,
+        errors: [`Floor is in "${floorBefore.state}" state`],
+      };
+    }
+
+    const ackAll = params.all === true;
+    const errors: string[] = [];
+    let ackedDelta = false;
+    const ackedDirectiveIds: string[] = [];
+    const ackedDropIds: string[] = [];
+    const ackedCoEditIds: string[] = [];
+    let ackedRewindId: string | null = null;
+
+    // 1. HumanDelta acknowledgment
+    const explicitDeltaVer =
+      typeof params.deltaVersion === 'number' && Number.isFinite(params.deltaVersion)
+        ? Math.floor(params.deltaVersion)
+        : typeof params.delta === 'number' && Number.isFinite(params.delta)
+          ? Math.floor(params.delta)
+          : undefined;
+    const targetDeltaVer =
+      explicitDeltaVer !== undefined
+        ? explicitDeltaVer
+        : ackAll && floorBefore.state === 'Reconciling' && this.pendingVmDelta
+          ? this.pendingVmDelta.deltaVersion
+          : undefined;
+    if (targetDeltaVer !== undefined) {
+      const ackRes = await this.vmFloorAckDelta(this.principalId, {
+        deltaVersion: targetDeltaVer,
+        ...(typeof params.seatInstanceId === 'string' && params.seatInstanceId.trim()
+          ? { seatInstanceId: params.seatInstanceId.trim() }
+          : {}),
+      });
+      if (ackRes.ok) {
+        ackedDelta = true;
+      } else {
+        errors.push(ackRes.message ?? ackRes.code ?? 'Failed to acknowledge delta');
+      }
+    }
+
+    // 2. Spatial Directives
+    const reqDirectives = [
+      ...(Array.isArray(params.directiveIds) ? params.directiveIds : []),
+      ...(Array.isArray(params.ackDirectiveIds) ? params.ackDirectiveIds : []),
+      ...(ackAll ? this.getPendingSpatialDirectives().map((d) => d.id) : []),
+    ].filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
+    const uniqueDirectives = [...new Set(reqDirectives)];
+    if (uniqueDirectives.length > 0) {
+      const pendingBefore = new Set(this.getPendingSpatialDirectives().map((d) => d.id));
+      this.ackDirectivesById(uniqueDirectives);
+      for (const id of uniqueDirectives) {
+        if (pendingBefore.has(id)) ackedDirectiveIds.push(id);
+      }
+    }
+
+    // 3. Membrane Drops
+    const pendingDropsBefore = this.membraneDrops.filter((d) => d.status === 'pending');
+    const reqDrops = [
+      ...(Array.isArray(params.dropIds) ? params.dropIds : []),
+      ...(Array.isArray(params.ackDropIds) ? params.ackDropIds : []),
+      ...(ackAll ? pendingDropsBefore.map((d) => d.id) : []),
+    ].filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
+    const uniqueDrops = [...new Set(reqDrops)];
+    if (uniqueDrops.length > 0) {
+      const pendingSet = new Set(pendingDropsBefore.map((d) => d.id));
+      this.ackMembraneDropsById(uniqueDrops);
+      for (const id of uniqueDrops) {
+        if (pendingSet.has(id)) ackedDropIds.push(id);
+      }
+    }
+
+    // 4. Co-Edit Diffs
+    const pendingCoEditsBefore = this.coEditDiffs.filter((d) => d.status === 'pending');
+    const reqCoEdits = [
+      ...(Array.isArray(params.coEditIds) ? params.coEditIds : []),
+      ...(Array.isArray(params.ackCoEditIds) ? params.ackCoEditIds : []),
+      ...(ackAll ? pendingCoEditsBefore.map((d) => d.id) : []),
+    ].filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
+    const uniqueCoEdits = [...new Set(reqCoEdits)];
+    if (uniqueCoEdits.length > 0) {
+      const pendingSet = new Set(pendingCoEditsBefore.map((d) => d.id));
+      this.ackCoEditDiffsById(uniqueCoEdits);
+      for (const id of uniqueCoEdits) {
+        if (pendingSet.has(id)) ackedCoEditIds.push(id);
+      }
+    }
+
+    // 5. Pending Rewind Directive (blocked if rewindInProgress or recoveryRequired)
+    const explicitRewindId =
+      typeof params.rewindId === 'string' && params.rewindId.trim()
+        ? params.rewindId.trim()
+        : typeof params.ackRewindId === 'string' && params.ackRewindId.trim()
+          ? params.ackRewindId.trim()
+          : undefined;
+    const pendingRewind = this.trajectoryStore.getPendingRewind();
+    const targetRewindId =
+      explicitRewindId ?? (ackAll && pendingRewind ? pendingRewind.rewindId : undefined);
+    if (targetRewindId) {
+      if (this.rewindInProgress || this.isRecoveryRequired()) {
+        errors.push('Cannot acknowledge rewind while rewind is in progress or workspace recovery is required');
+      } else if (this.ackRewindById(targetRewindId)) {
+        ackedRewindId = targetRewindId;
+      } else if (explicitRewindId) {
+        errors.push(`Rewind "${explicitRewindId}" did not match current pending rewind`);
+      }
+    }
+
+    return {
+      ok: errors.length === 0,
+      ...(errors.length > 0 ? { code: 'ACK_PARTIAL_ERROR', message: errors.join('; ') } : {}),
+      floor: this.getFloorSnapshot(),
+      ackedDelta,
+      ackedDirectiveIds,
+      ackedDropIds,
+      ackedCoEditIds,
+      ackedRewindId,
+      errors,
+    };
+  }
+
+  /**
+   * Waits until the human finishes takeover and hands back control (`completeHumanHandoff`),
+   * returning the sanitized `VmHumanDelta`. Used by `bp.need_human` with bounded timeout and
+   * clean `AbortSignal` (`guest_cancel`) cancellation.
+   */
+  waitForHumanHandback(
+    timeoutMs: number,
+    abortSignal?: AbortSignal,
+  ): Promise<HumanHandbackWaitResult> {
+    const curFloor = this.getFloorSnapshot();
+    if (abortSignal?.aborted) {
+      return Promise.resolve({ status: 'cancelled', delta: null, floor: curFloor });
+    }
+    const clampedMs = Math.max(100, Math.min(600_000, Math.floor(timeoutMs)));
+    return new Promise<HumanHandbackWaitResult>((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+
+      const finish = (res: HumanHandbackWaitResult) => {
+        if (settled) return;
+        settled = true;
+        this.handbackWaiters.delete(onWake);
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (abortSignal) {
+          abortSignal.removeEventListener('abort', onAbort);
+        }
+        resolve(res);
+      };
+
+      const onWake = (res: {
+        status: 'handback' | 'cancelled';
+        delta: VmHumanDelta | null;
+        floor: FloorSnapshot;
+      }) => {
+        finish(res);
+      };
+
+      const onAbort = () => {
+        finish({ status: 'cancelled', delta: null, floor: this.getFloorSnapshot() });
+      };
+
+      this.handbackWaiters.add(onWake);
+      if (abortSignal) {
+        abortSignal.addEventListener('abort', onAbort, { once: true });
+      }
+      timer = setTimeout(() => {
+        finish({ status: 'timeout', delta: null, floor: this.getFloorSnapshot() });
+      }, clampedMs);
+      timer.unref?.();
+    });
   }
 
   listOutbox(principalId: string): ApprovalTransaction[] {
@@ -4329,11 +5102,13 @@ export class VmAgentController {
       label?: string;
       privacyRedacted?: boolean;
     } | null,
+    agent?: AgentSessionIdentity,
   ): void {
     if (!this.trajectoryStore.isRecordingEnabled()) return;
     if (action.kind === 'wait' || action.kind === 'move') return;
 
     const appName = probedMeta?.appName ?? this.activeApp;
+    const agentField = agent ? { agent } : {};
     switch (action.kind) {
       case 'click':
         this.trajectoryStore.recordStep({
@@ -4344,6 +5119,7 @@ export class VmAgentController {
           targetLabel: probedMeta?.label,
           point: { x: Math.round(action.x), y: Math.round(action.y) },
           privacyRedacted: probedMeta?.privacyRedacted === true,
+          ...agentField,
         });
         break;
       case 'double_click':
@@ -4355,6 +5131,7 @@ export class VmAgentController {
           targetLabel: probedMeta?.label,
           point: { x: Math.round(action.x), y: Math.round(action.y) },
           privacyRedacted: probedMeta?.privacyRedacted === true,
+          ...agentField,
         });
         break;
       case 'drag':
@@ -4364,6 +5141,7 @@ export class VmAgentController {
           appName,
           point: { x: Math.round(action.fromX), y: Math.round(action.fromY) },
           toPoint: { x: Math.round(action.toX), y: Math.round(action.toY) },
+          ...agentField,
         });
         break;
       case 'scroll':
@@ -4372,6 +5150,7 @@ export class VmAgentController {
           kind: 'scroll',
           appName,
           point: { x: Math.round(action.x), y: Math.round(action.y) },
+          ...agentField,
         });
         break;
       case 'type':
@@ -4382,6 +5161,7 @@ export class VmAgentController {
           appName,
           charCount: this.lastPrivacyRedacted ? 0 : action.text.length,
           privacyRedacted: this.lastPrivacyRedacted,
+          ...agentField,
         });
         break;
       case 'hotkey': {
@@ -4394,6 +5174,7 @@ export class VmAgentController {
           appName,
           hotkey: this.lastPrivacyRedacted ? undefined : `${mods}${action.key}`,
           privacyRedacted: this.lastPrivacyRedacted,
+          ...agentField,
         });
         break;
       }
@@ -4402,6 +5183,7 @@ export class VmAgentController {
           source: 'agent',
           kind: 'open_app',
           appName: action.app,
+          ...agentField,
         });
         break;
     }
@@ -4582,6 +5364,7 @@ export class VmAgentController {
     spotlight?: boolean;
     targetRect?: VmAgentOverlayTargetRect;
     kind: VmAgentOverlayKind;
+    actionPhase?: VmOverlayActionPhase;
     badge: string;
   }): void {
     if (!this.onOverlayEvent) return;
@@ -4602,6 +5385,7 @@ export class VmAgentController {
       ...(opts.spotlight !== undefined ? { spotlight: opts.spotlight } : {}),
       ...(opts.targetRect ? { targetRect: opts.targetRect } : {}),
       kind: opts.kind,
+      ...(opts.actionPhase ? { actionPhase: opts.actionPhase } : {}),
       badge: sanitizeOverlayText(opts.badge, MAX_OVERLAY_TEXT_CHARS),
       activity: this.snapshotActivity(),
     };

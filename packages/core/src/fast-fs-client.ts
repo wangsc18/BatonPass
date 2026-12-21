@@ -677,22 +677,59 @@ async function readRegularFileNoFollowAsync(
   }
 }
 
+export type ExtractManifestSha256Result =
+  | { status: 'ok' }
+  | { status: 'missing' }
+  | { status: 'error'; error: string };
+
 /**
- * Non-blocking, zero-BigInt, zero-Map extractor for background CAS GC:
- * reads `manifestPath` asynchronously via libuv (`O_NOFOLLOW`) and scans NUL-delimited `F\t`
- * records directly over the Buffer to collect the 10th-column 64-hex `sha256` into `target`,
- * yielding to the event loop every 2,000 records so main-thread stall stays `< 2 ms`.
+ * Strict, fail-closed, non-blocking, zero-BigInt extractor for background CAS GC (Stage 5B P0-2):
+ * distinguishes clean `ENOENT` (`status: 'missing'`) from real I/O, permission, symlink (`ELOOP`),
+ * size-cap, or manifest corruption errors (`status: 'error'`) so GC NEVER deletes protected blobs
+ * when a surviving manifest fails to open or parse.
  */
-export async function extractManifestSha256SetAsync(
+export async function extractManifestSha256SetStrictAsync(
   manifestPath: string,
   target: Set<string>,
-): Promise<boolean> {
-  const buf = await readRegularFileNoFollowAsync(manifestPath, MAX_MANIFEST_BYTES);
-  if (!buf || buf.length < 4) return false;
-  // Validate `V1\t` header
-  if (buf[0] !== 0x56 || buf[1] !== 0x31 || buf[2] !== 0x09) return false;
+): Promise<ExtractManifestSha256Result> {
+  let fh: fs.promises.FileHandle | null = null;
+  let buf: Buffer;
+  try {
+    fh = await fs.promises.open(
+      manifestPath,
+      fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0),
+    );
+    const st = await fh.stat();
+    if (!st.isFile() || st.size > MAX_MANIFEST_BYTES) {
+      return {
+        status: 'error',
+        error: `Manifest is not a regular file or exceeds ${MAX_MANIFEST_BYTES} bytes: ${manifestPath}`,
+      };
+    }
+    buf = await fh.readFile();
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return { status: 'missing' };
+    }
+    return {
+      status: 'error',
+      error: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    if (fh) {
+      try {
+        await fh.close();
+      } catch {}
+    }
+  }
+
+  if (buf.length < 4 || buf[0] !== 0x56 || buf[1] !== 0x31 || buf[2] !== 0x09) {
+    return { status: 'error', error: `Invalid V1 manifest header: ${manifestPath}` };
+  }
   const hdrEnd = buf.indexOf(0, 3);
-  if (hdrEnd === -1) return false;
+  if (hdrEnd === -1) {
+    return { status: 'error', error: `Truncated V1 manifest header: ${manifestPath}` };
+  }
 
   let offset = hdrEnd + 1;
   let records = 0;
@@ -701,36 +738,38 @@ export async function extractManifestSha256SetAsync(
     const nulIdx = buf.indexOf(0, offset);
     const end = nulIdx === -1 ? buf.length : nulIdx;
 
-    if (end - offset >= 2) {
+    if (end > offset) {
+      if (end - offset < 2) {
+        return { status: 'error', error: `Malformed manifest record at offset ${offset}` };
+      }
       const tag = buf[offset]!;
       const sep = buf[offset + 1]!;
       if (tag === 0x4c && sep === 0x09) {
         // `L\t<mode>\t<relPath>\0<linkTarget>\0`: skip both NUL tokens so linkTarget can never alias `F\t`
-        if (nulIdx === -1) break;
+        if (nulIdx === -1) {
+          return { status: 'error', error: `Truncated symlink L record at offset ${offset}` };
+        }
         const targetNul = buf.indexOf(0, nulIdx + 1);
         offset = targetNul === -1 ? buf.length : targetNul + 1;
       } else if (tag === 0x46 && sep === 0x09) {
         // `F\tdev\tino\tsize\tmode\tmsec\tmnsec\tcsec\tcnsec\t<sha256>\t<relPath>`
         // Tab #1 is at offset+1; find 8 more tabs to reach tab #9 immediately preceding sha256
         let tabPos = offset + 1;
-        let ok = true;
         for (let t = 0; t < 8; t += 1) {
           tabPos = buf.indexOf(0x09, tabPos + 1);
           if (tabPos === -1 || tabPos >= end) {
-            ok = false;
-            break;
+            return { status: 'error', error: `Malformed F record tab structure at offset ${offset}` };
           }
         }
-        if (ok) {
-          const shaStart = tabPos + 1;
-          const shaEnd = shaStart + 64;
-          if (shaEnd < end && buf[shaEnd] === 0x09 && isLowerHex64(buf, shaStart)) {
-            target.add(buf.toString('ascii', shaStart, shaEnd));
-          }
+        const shaStart = tabPos + 1;
+        const shaEnd = shaStart + 64;
+        if (shaEnd >= end || buf[shaEnd] !== 0x09 || !isLowerHex64(buf, shaStart)) {
+          return { status: 'error', error: `Invalid sha256 field in F record at offset ${offset}` };
         }
+        target.add(buf.toString('ascii', shaStart, shaEnd));
         offset = nulIdx === -1 ? buf.length : nulIdx + 1;
       } else {
-        offset = nulIdx === -1 ? buf.length : nulIdx + 1;
+        return { status: 'error', error: `Unexpected manifest record tag at offset ${offset}` };
       }
     } else {
       offset = nulIdx === -1 ? buf.length : nulIdx + 1;
@@ -742,7 +781,21 @@ export async function extractManifestSha256SetAsync(
     }
   }
 
-  return true;
+  return { status: 'ok' };
+}
+
+/**
+ * Non-blocking, zero-BigInt, zero-Map extractor for background CAS GC:
+ * reads `manifestPath` asynchronously via libuv (`O_NOFOLLOW`) and scans NUL-delimited `F\t`
+ * records directly over the Buffer to collect the 10th-column 64-hex `sha256` into `target`,
+ * yielding to the event loop every 500 records so main-thread stall stays `< 2 ms`.
+ */
+export async function extractManifestSha256SetAsync(
+  manifestPath: string,
+  target: Set<string>,
+): Promise<boolean> {
+  const res = await extractManifestSha256SetStrictAsync(manifestPath, target);
+  return res.status === 'ok';
 }
 
 /**

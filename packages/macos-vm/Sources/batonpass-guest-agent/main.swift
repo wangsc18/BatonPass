@@ -165,6 +165,14 @@ if let portIdx = cliArgs.firstIndex(of: "--port"), portIdx + 1 < cliArgs.count,
   vsockPort = parsedPort
 }
 
+var bpSockPath = LocalBpServer.defaultSocketPath()
+if let sockIdx = cliArgs.firstIndex(of: "--bp-sock"), sockIdx + 1 < cliArgs.count {
+  let candidate = cliArgs[sockIdx + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+  if !candidate.isEmpty {
+    bpSockPath = candidate
+  }
+}
+
 // Initialize NSApplication with `.prohibited` policy (pure background agent: zero Dock icon, zero menu bar)
 let app = NSApplication.shared
 app.setActivationPolicy(.prohibited)
@@ -175,6 +183,13 @@ let client = VsockClient(
   handler: { method, params in dispatchGuestRpc(method: method, params: params) }
 )
 
+let bpServer = LocalBpServer(socketPath: bpSockPath, vsockClient: client)
+do {
+  try bpServer.start()
+} catch {
+  guestLog("Warning: failed starting LocalBpServer at \(bpSockPath): \(error.localizedDescription)")
+}
+
 signal(SIGINT, SIG_IGN)
 signal(SIGTERM, SIG_IGN)
 let sigQueue = DispatchQueue(label: "dev.batonpass.guest.signals")
@@ -182,6 +197,7 @@ let sigintSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: sigQueue)
 sigintSrc.setEventHandler {
   guestLog("Received SIGINT, shutting down")
   TrajectoryRecorder.shared.stop()
+  bpServer.stop()
   client.stop()
   DispatchQueue.main.async { NSApplication.shared.terminate(nil); exit(0) }
 }
@@ -191,6 +207,7 @@ let sigtermSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: sigQueu
 sigtermSrc.setEventHandler {
   guestLog("Received SIGTERM, shutting down")
   TrajectoryRecorder.shared.stop()
+  bpServer.stop()
   client.stop()
   DispatchQueue.main.async { NSApplication.shared.terminate(nil); exit(0) }
 }

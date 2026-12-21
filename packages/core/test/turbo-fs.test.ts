@@ -22,6 +22,7 @@ import {
   parseHashBatchOutput,
   parseManifestV1,
   parseScanOutput,
+  readManifestV1File,
   resolveSnapshotFile,
   serializeManifestV1,
   writeManifestV1Atomic,
@@ -983,6 +984,184 @@ process.stdout.write(JSON.stringify(diff));
       const parsed = JSON.parse(result.stdout) as { added: string[] };
       assert.deepEqual(parsed.added, ['settled_ok.txt']);
       assert.equal(result.stderr.includes('unsettled top-level await'), false);
+    });
+  });
+
+  it('Stage 5B P0-2: aborts CAS _objects/ GC (0 blobs deleted) when a protected manifest.nul fails with EIO or a seal is active', async () => {
+    await withTempTurboDir(async ({ homeDir, snapsDir }) => {
+      const repoDir = path.join(homeDir, 'Projects', 'cas-eio-gc');
+      fs.mkdirSync(repoDir, { recursive: true });
+      fs.writeFileSync(path.join(repoDir, 'kept.txt'), 'kept-v1', 'utf8');
+
+      const tm = new ApfsFolderTimeMachine({
+        snapshotsDir: snapsDir,
+        cloneBinaryPath: '/nonexistent/force-node',
+        homeDir,
+        defaultStorageMode: 'cas_manifest',
+        maxSnapshotsPerGrant: 2,
+        gcGraceMs: 1, // Ultra-short grace period to aggressively expose any GC bug
+      });
+
+      const grant = makeGrant('g-eio', repoDir, 'CasEio');
+      try {
+        const snapKeep = await tm.createSnapshot(grant, 'keep-v1');
+        assert.equal(isCasSnapshotPath(snapKeep.snapshotPath), true);
+        const keepManifestPath = path.resolve(path.dirname(snapKeep.snapshotPath), 'manifest.nul');
+
+        // Mutate file across 3 more snapshots while protecting snapKeep so older snapshots get retired
+        for (let i = 2; i <= 4; i += 1) {
+          fs.writeFileSync(path.join(repoDir, 'kept.txt'), `version-${i}`, 'utf8');
+          await new Promise((r) => setTimeout(r, 10));
+          await tm.createSnapshot(grant, `v${i}`, {
+            protectedSnapshotIds: [snapKeep.snapshotId],
+          });
+        }
+
+        // Wait past short 1ms grace window
+        await new Promise((r) => setTimeout(r, 15));
+
+        // Inject first-open EIO specifically on snapKeep's manifest.nul right before GC sweep!
+        const origOpen = fs.promises.open;
+        let injectedEioCount = 0;
+        (fs.promises as unknown as { open: typeof fs.promises.open }).open = (async (
+          filePath: fs.PathLike,
+          ...rest: unknown[]
+        ) => {
+          if (injectedEioCount === 0 && path.resolve(String(filePath)) === keepManifestPath) {
+            injectedEioCount += 1;
+            throw Object.assign(new Error('EIO: simulated transient disk error on manifest.nul'), {
+              code: 'EIO',
+            });
+          }
+          return await (origOpen as (...args: unknown[]) => Promise<fs.promises.FileHandle>)(
+            filePath,
+            ...rest,
+          );
+        }) as typeof fs.promises.open;
+
+        try {
+          await tm.flushPendingGc({ ignoreGracePeriod: false });
+        } finally {
+          (fs.promises as unknown as { open: typeof fs.promises.open }).open = origOpen;
+        }
+
+        assert.equal(injectedEioCount, 1, 'Expected EIO fault to fire on protected manifest.nul');
+
+        // Protected CAS snapshot blob MUST remain 100% intact and readable as 'kept-v1'!
+        const resolved = resolveSnapshotFile(snapKeep.snapshotPath, 'kept.txt');
+        assert.equal(resolved.kind, 'file', 'Protected CAS file MUST survive GC after manifest EIO');
+        if (resolved.kind === 'file') {
+          assert.equal(fs.readFileSync(resolved.absPath, 'utf8'), 'kept-v1');
+        }
+
+        // Subsequent clean GC sweep (with no EIO) succeeds while STILL preserving snapKeep's blob!
+        await tm.flushPendingGc({ ignoreGracePeriod: true });
+        const resolvedAfterCleanGc = resolveSnapshotFile(snapKeep.snapshotPath, 'kept.txt');
+        assert.equal(resolvedAfterCleanGc.kind, 'file');
+        if (resolvedAfterCleanGc.kind === 'file') {
+          assert.equal(fs.readFileSync(resolvedAfterCleanGc.absPath, 'utf8'), 'kept-v1');
+        }
+      } finally {
+        tm.dispose();
+      }
+    });
+  });
+
+  it('Stage 5B P1-3: materialized stat-index uses immutable dataPath as sole truth (zeros stat tuple on clone->index race) and restore plan runs asynchronously without blocking event loop', async () => {
+    await withTempTurboDir(async ({ homeDir, snapsDir }) => {
+      const repoDir = path.join(homeDir, 'Projects', 'mat-race');
+      fs.mkdirSync(repoDir, { recursive: true });
+      const docPath = path.join(repoDir, 'doc.txt');
+      const stablePath = path.join(repoDir, 'stable.txt');
+      fs.writeFileSync(docPath, 'draft A', 'utf8');
+      fs.writeFileSync(stablePath, 'unchanged', 'utf8');
+
+      const tm = new ApfsFolderTimeMachine({
+        snapshotsDir: snapsDir,
+        cloneBinaryPath: '/nonexistent/force-node',
+        homeDir,
+      });
+
+      const grant = makeGrant('g-mat-race', repoDir, 'MatRace');
+      try {
+        // Inject equal-length concurrent overwrite (`draft A` -> `draft B`) right between clone and stat-index!
+        const snap = await tm.createSnapshot(grant, 'mat-v1', {
+          storageMode: 'materialized',
+          afterCloneBeforeIndexHook: () => {
+            fs.writeFileSync(docPath, 'draft B', 'utf8');
+          },
+        });
+
+        // 1. Immutable snapshot dataPath holds `draft A`
+        const snapDoc = resolveSnapshotFile(snap.snapshotPath, 'doc.txt');
+        assert.equal(snapDoc.kind, 'file');
+        if (snapDoc.kind === 'file') {
+          assert.equal(fs.readFileSync(snapDoc.absPath, 'utf8'), 'draft A');
+        }
+
+        // 2. stat-index.nul recorded zeroed stat tuple for drifted `doc.txt` and real tuple for `stable.txt`
+        const statIndex = readManifestV1File(path.join(path.dirname(snap.snapshotPath), 'stat-index.nul'));
+        assert.ok(statIndex);
+        const docIdx = statIndex!.entries.get('doc.txt');
+        assert.equal(docIdx?.kind, 'file');
+        if (docIdx?.kind === 'file') {
+          assert.equal(docIdx.dev, 0n);
+          assert.equal(docIdx.ino, 0n);
+          assert.equal(docIdx.mtimeSec, 0n);
+          assert.equal(docIdx.ctimeSec, 0n);
+        }
+        const stableIdx = statIndex!.entries.get('stable.txt');
+        assert.equal(stableIdx?.kind, 'file');
+        if (stableIdx?.kind === 'file') {
+          assert.ok(stableIdx.ino !== 0n, 'Unchanged file should retain fast stat acceleration tuple');
+        }
+
+        // 3. BOTH fast previewDiffAsync AND diffPathsAsync MUST immediately report `modified: ['doc.txt']`!
+        const fastDiff = await tm.previewDiffAsync(repoDir, snap.snapshotPath, { mode: 'fast' });
+        assert.deepEqual(fastDiff.modified, ['doc.txt']);
+        const pathPatch = await tm.diffPathsAsync(repoDir, snap.snapshotPath, ['doc.txt', 'stable.txt']);
+        assert.deepEqual(pathPatch.modified, ['doc.txt']);
+        assert.deepEqual(pathPatch.unchanged, ['stable.txt']);
+
+        // 4. Async restore plan restores `draft A` cleanly and verifies 0 diff
+        const restored = await tm.restoreSnapshot(grant, snap.snapshotId);
+        assert.equal(restored.verified, true);
+        assert.equal(fs.readFileSync(docPath, 'utf8'), 'draft A');
+
+        // 5. Async restore plan on larger CAS folder avoids long main-thread freeze
+        const bigDir = path.join(homeDir, 'Projects', 'big-restore-async');
+        fs.mkdirSync(path.join(bigDir, 'src'), { recursive: true });
+        for (let i = 0; i < 400; i += 1) {
+          fs.writeFileSync(path.join(bigDir, 'src', `f_${i}.ts`), `export const x = ${i};\n`);
+        }
+        const bigGrant = makeGrant('g-big-async', bigDir, 'BigAsync');
+        const bigSnap = await tm.createSnapshot(bigGrant, 'big-v1', { storageMode: 'cas_manifest' });
+        fs.writeFileSync(path.join(bigDir, 'src', 'f_0.ts'), 'export const x = 999;\n');
+        fs.writeFileSync(path.join(bigDir, 'src', 'extra.ts'), 'export const extra = 1;\n');
+
+        let maxStall = 0;
+        let last = performance.now();
+        const timer = setInterval(() => {
+          const now = performance.now();
+          const gap = now - last;
+          if (gap > maxStall) maxStall = gap;
+          last = now;
+        }, 2);
+        try {
+          const bigRestored = await tm.restoreSnapshot(bigGrant, bigSnap.snapshotId);
+          assert.equal(bigRestored.verified, true);
+          assert.equal(fs.readFileSync(path.join(bigDir, 'src', 'f_0.ts'), 'utf8'), 'export const x = 0;\n');
+          assert.equal(fs.existsSync(path.join(bigDir, 'src', 'extra.ts')), false);
+        } finally {
+          clearInterval(timer);
+        }
+        assert.ok(
+          maxStall < 80,
+          `Expected async restore plan not to stall event loop (observed maxStall=${maxStall.toFixed(2)}ms)`,
+        );
+      } finally {
+        tm.dispose();
+      }
     });
   });
 });

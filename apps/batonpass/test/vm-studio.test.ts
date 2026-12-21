@@ -11,7 +11,9 @@ import {
   buildVmDockFramePayload,
   buildVmMoreMenuItems,
   buildVmRpcRequestLine,
+  captureHostTreeThumbnailWithDeps,
   computeAllowedVmStorageDirs,
+  computeCompactLiveCardRect,
   computeDiskExpandOptions,
   computeVmActionAvailability,
   computeVmConfigEditMode,
@@ -19,6 +21,7 @@ import {
   computeVmTakeoverUiState,
   countFolderDiffEntries,
   electronDipRectToCocoaRect,
+  executeProcessTreeBranchTransition,
   expandVmSparseDiskOnDisk,
   externalVolumeVmStorageDir,
   filterMeaningfulFolderDiff,
@@ -32,6 +35,7 @@ import {
   isTimelineSenderAllowed,
   isVmStudioSenderAllowed,
   MAX_DISK_GB,
+  MAX_HOST_TREE_THUMBNAIL_B64,
   MIN_DISK_GB,
   parseVmHostNdjsonLine,
   parseVmRpcResponseLine,
@@ -41,10 +45,13 @@ import {
   updateVmBundleConfigOnDisk,
   validateVmCustomConfig,
 } from '../src/main/vm-studio-state.js';
+import { shouldRedactCheckpointThumbnail } from '../src/main/vm-agent-controller.js';
 import {
   ApfsFolderTimeMachine,
   computeVmAutoPlan,
   DEFAULT_VM_STORAGE_ROOT,
+  ProcessTreeStore,
+  RestoreError,
   TrajectoryStore,
   WorkspaceCoordinator,
 } from '@batonpass/core';
@@ -973,6 +980,7 @@ test('Docked macOS tab computes exact Electron->Cocoa screen geometry, coalesces
     width: 1032,
     height: 672,
     pinnedOnTop: true,
+    compactCard: false,
   });
 
   // Switching to a Web tab hides docked VM (visible: false) without detaching or stopping it!
@@ -1374,15 +1382,15 @@ test('Wave 3.5 boot --folders-json builder, slimmed 4-button macOS toolbar, and 
   assert.equal(pausedAction('resume_vm')?.enabled, true);
   assert.equal(pausedAction('redock_vm')?.enabled, true);
 
-  // 3. Slimmed macOS toolbar contains strictly the 4 core action buttons (zero secondary button clutter)
+  // 3. Slimmed macOS toolbar contains strictly the 5 core action buttons (zero secondary button clutter, Stage 5B-UX #315)
   const glassHtml = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.html'), 'utf8');
   const actionsMatch = /<div class="macos-tb-actions">([\s\S]*?)<\/div>/.exec(glassHtml);
   assert.ok(actionsMatch, 'glass.html must contain .macos-tb-actions');
   const buttonIds = [...actionsMatch![1]!.matchAll(/<button[^>]*\bid="([^"]+)"/g)].map((m) => m[1]);
   assert.deepEqual(
     buttonIds,
-    ['btn-macos-spatial-steer', 'btn-macos-more', 'btn-vm-takeover', 'btn-vm-handoff'],
-    'Slimmed macOS toolbar right-side actions must contain ONLY the 4 core buttons',
+    ['btn-macos-process-tree', 'btn-macos-spatial-steer', 'btn-macos-more', 'btn-vm-takeover', 'btn-vm-handoff'],
+    'Slimmed macOS toolbar right-side actions must contain ONLY the 5 core buttons',
   );
 
   // 4. Trusted IPC sender guard & index wiring for open_vm_more_menu (0 MCP exposure)
@@ -1527,6 +1535,7 @@ test('Wave 4 Timeline modal-panel, protocol-scheme whitelist, ⋯ menu group, 4-
   // 5. Real APFS TimeMachine + TrajectoryStore rewind test: >5 checkpoints protected from N=5 pruning, .git/ untouched!
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-w4-rewind-'));
   fs.chmodSync(tmpRoot, 0o700);
+  let tmToDispose: ApfsFolderTimeMachine | null = null;
   try {
     const fakeHome = path.join(tmpRoot, 'home');
     const workDir = path.join(fakeHome, 'Projects', 'demo-app');
@@ -1548,6 +1557,7 @@ test('Wave 4 Timeline modal-panel, protocol-scheme whitelist, ⋯ menu group, 4-
       maxSnapshotsPerGrant: 5,
       homeDir: fakeHome,
     });
+    tmToDispose = tm;
     const store = new TrajectoryStore();
 
     // Create 7 checkpoints (> N=5 default prune limit!) protecting all active timeline snapshots
@@ -1610,6 +1620,7 @@ test('Wave 4 Timeline modal-panel, protocol-scheme whitelist, ⋯ menu group, 4-
       );
     }
   } finally {
+    tmToDispose?.dispose();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
@@ -1707,6 +1718,7 @@ test('P0-2 / P0-3 / P0-5 / §1.4: WorkspaceCoordinator multi-folder compensation
   // 1. Real-disk WorkspaceCoordinator integration: multi-folder A succeeds + B fails -> reverse rollback A -> compensation failure locks recovery_required across restart
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-p0-workspace-coord-'));
   fs.chmodSync(tmpRoot, 0o700);
+  let tmToDispose: ApfsFolderTimeMachine | null = null;
   try {
     const fakeHome = path.join(tmpRoot, 'home');
     const dirA = path.join(fakeHome, 'Work', 'repo-a');
@@ -1748,6 +1760,7 @@ test('P0-2 / P0-3 / P0-5 / §1.4: WorkspaceCoordinator multi-folder compensation
       maxSnapshotsPerGrant: 5,
       homeDir: fakeHome,
     });
+    tmToDispose = tm;
 
     let failCompensateA = false;
     const recoveryChanges: boolean[] = [];
@@ -1781,7 +1794,9 @@ test('P0-2 / P0-3 / P0-5 / §1.4: WorkspaceCoordinator multi-folder compensation
       ineligiblePolicy: 'skip_ineligible',
       beforeMutateTargetHook: (grantId) => {
         if (grantId === 'grant-b') {
-          throw new Error('Injected failure on repo-b');
+          throw new RestoreError('RESTORE_IO_ERROR', 'Injected failure on repo-b', {
+            hasMutatedDisk: false,
+          });
         }
       },
     });
@@ -1871,6 +1886,7 @@ test('P0-2 / P0-3 / P0-5 / §1.4: WorkspaceCoordinator multi-folder compensation
     await coordAfterRestart.acknowledgeRecovery({ acknowledgedBy: 'human', reason: 'Verified files' });
     assert.equal(coordAfterRestart.isRecoveryRequired(), false);
   } finally {
+    tmToDispose?.dispose();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 
@@ -1950,10 +1966,10 @@ test('P0-2 / P0-3 / P0-5 / §1.4: WorkspaceCoordinator multi-folder compensation
   assert.match(vmMgrSrc, /waitForInFlightGuestOps/);
   assert.match(vmMgrSrc, /AUTO_FILE_CHECKPOINT_MAX_WAIT_MS\s*=\s*15_000/);
   assert.match(vmMgrSrc, /schedulePostSuppressionRescan\(\)/);
-  assert.match(vmMgrSrc, /timelineBefore\.recordingEnabled === true/);
-  assert.match(vmMgrSrc, /floorAfter\.epoch === floorBefore\.epoch/);
-  assert.match(vmMgrSrc, /floorAfter\.seatInstanceId === floorBefore\.seatInstanceId/);
-  assert.match(vmMgrSrc, /timelineAfter\.workspaceRevision === timelineBefore\.workspaceRevision/);
+  assert.match(vmMgrSrc, /captureHostTreeThumbnailAsync\(\)/);
+  assert.match(vmMgrSrc, /captureHostTreeThumbnailWithDeps\(/);
+  assert.match(vmMgrSrc, /getSeatInstanceId:\s*\(\)\s*=>/);
+  assert.match(vmMgrSrc, /getWorkspaceRevision:\s*\(\)\s*=>/);
   assert.match(vmMgrSrc, /setTrajectoryRecordingStatus\('pending_stop'\)/);
   assert.match(vmMgrSrc, /case 'acknowledge_recovery':/);
 
@@ -2367,4 +2383,2150 @@ test('Stage 5A (#299): decoupled non-blocking takeoverVm, async previewDiffAsync
   await (btnRewind.dispatch as (ev: string) => Promise<void>)('click');
   assert.equal(rewindCalls.length, 1);
   assert.equal(rewindCalls[0]!.checkpointId, 'cp_2');
+});
+
+test('Stage 5B (#310): Codex P1-3 tri-state dirty detection, ProcessTreeStore bookmark/fork privacy, live timeline.js Three-Position UI & SVG tree, and Glass/VmManager/SeatManager invariants', async () => {
+  // 1. Codex P1-3 tri-state inspectDirtySharedFoldersAsync: clean | dirty | unknown (NEVER silently mask snapshot_missing/scan_error as clean!)
+  const rwGrantA = {
+    id: 'g-a',
+    hostPath: '/tmp/proj-a',
+    mountName: 'proj-a',
+    mode: 'rw' as const,
+    enabled: true,
+    addedAt: 1,
+    lastSnapshotId: 'snap-a1',
+  };
+  const rwGrantB = {
+    id: 'g-b',
+    hostPath: '/tmp/proj-b',
+    mountName: 'proj-b',
+    mode: 'rw' as const,
+    enabled: true,
+    addedAt: 1,
+    lastSnapshotId: 'snap-b1',
+  };
+
+  // 1a. Clean case
+  const cleanRes = await inspectDirtySharedFoldersAsync({
+    grants: [rwGrantA],
+    lastCheckpointSnapshotByGrant: new Map([['g-a', 'snap-a1']]),
+    listSnapshots: () => [
+      {
+        snapshotId: 'snap-a1',
+        grantId: 'g-a',
+        hostPath: '/tmp/proj-a',
+        snapshotPath: '/tmp/snaps/a1',
+        createdAt: 1,
+        fileCount: 2,
+        method: 'apfs_clonefile',
+      },
+    ],
+    getCachedDiff: () => null,
+    canUseCachedDiff: () => false,
+    previewDiffAsync: async () => ({ added: [], modified: [], deleted: [], skippedGit: true }),
+  });
+  assert.equal(cleanRes.status, 'clean');
+  assert.equal(cleanRes.dirty, false);
+  assert.equal(cleanRes.unknownGrants.length, 0);
+
+  // 1b. Unknown case: snapshot_missing + scan_error MUST return status === 'unknown' (NOT 'clean'!)
+  const unknownRes = await inspectDirtySharedFoldersAsync({
+    grants: [rwGrantA, rwGrantB],
+    lastCheckpointSnapshotByGrant: new Map([
+      ['g-a', 'snap-evicted'],
+      ['g-b', 'snap-b1'],
+    ]),
+    listSnapshots: (grantId) =>
+      grantId === 'g-b'
+        ? [
+            {
+              snapshotId: 'snap-b1',
+              grantId: 'g-b',
+              hostPath: '/tmp/proj-b',
+              snapshotPath: '/tmp/snaps/b1',
+              createdAt: 1,
+              fileCount: 1,
+              method: 'apfs_clonefile',
+            },
+          ]
+        : [],
+    getCachedDiff: () => null,
+    canUseCachedDiff: () => false,
+    previewDiffAsync: async () => {
+      throw new Error('EACCES: simulated disk read failure');
+    },
+  });
+  assert.equal(unknownRes.status, 'unknown');
+  assert.equal(unknownRes.dirty, false);
+  assert.equal(unknownRes.unknownGrants.length, 2);
+  assert.deepEqual(
+    unknownRes.unknownGrants.map((u) => ({ grantId: u.grantId, reason: u.reason })),
+    [
+      { grantId: 'g-a', reason: 'snapshot_missing' },
+      { grantId: 'g-b', reason: 'scan_error' },
+    ],
+  );
+
+  // 1c. Partial-dirty + unknown: returns status === 'dirty' while preserving unknownGrants so VmManager marks checkpoint 'partial'
+  const mixedRes = await inspectDirtySharedFoldersAsync({
+    grants: [rwGrantA, rwGrantB],
+    lastCheckpointSnapshotByGrant: new Map([
+      ['g-a', 'snap-a1'],
+      ['g-b', 'snap-missing'],
+    ]),
+    listSnapshots: (grantId) =>
+      grantId === 'g-a'
+        ? [
+            {
+              snapshotId: 'snap-a1',
+              grantId: 'g-a',
+              hostPath: '/tmp/proj-a',
+              snapshotPath: '/tmp/snaps/a1',
+              createdAt: 1,
+              fileCount: 2,
+              method: 'apfs_clonefile',
+            },
+          ]
+        : [],
+    getCachedDiff: () => null,
+    canUseCachedDiff: () => false,
+    previewDiffAsync: async () => ({
+      added: ['draft.md'],
+      modified: [],
+      deleted: [],
+      skippedGit: true,
+    }),
+  });
+  assert.equal(mixedRes.status, 'unknown', 'Any missing/errored grant MUST mark overall scan status unknown');
+  assert.equal(mixedRes.dirty, true);
+  assert.equal(mixedRes.totalChanged, 1);
+  assert.equal(mixedRes.unknownGrants.length, 1);
+  assert.equal(mixedRes.unknownGrants[0]?.reason, 'snapshot_missing');
+
+  // 2. ProcessTreeStore real-disk mark_here + sealed fork (isolated CoW draft, 0 hostPath/draftRootPath leak)
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-stage5b-pt-'));
+  fs.chmodSync(tmpRoot, 0o700);
+  const fakeHome = path.join(tmpRoot, 'home');
+  const workDir = path.join(fakeHome, 'Work', 'report');
+  const tm = new ApfsFolderTimeMachine({
+    snapshotsDir: path.join(tmpRoot, 'snaps'),
+    maxSnapshotsPerGrant: 5,
+    homeDir: fakeHome,
+  });
+  try {
+    fs.mkdirSync(workDir, { recursive: true });
+    fs.writeFileSync(path.join(workDir, 'summary.md'), '# V1 Baseline\n', 'utf8');
+    const grant = {
+      id: 'g-report',
+      hostPath: workDir,
+      mountName: 'report',
+      mode: 'rw' as const,
+      enabled: true,
+      addedAt: 1000,
+    };
+    const snap1 = await tm.createSnapshot(grant, 'v1');
+    const ptStore = new ProcessTreeStore({
+      storePath: path.join(tmpRoot, 'state', 'process-tree.json'),
+      draftsDir: path.join(tmpRoot, 'drafts'),
+    });
+    const sealedNode = ptStore.recordSealedCheckpoint(
+      {
+        checkpointId: 'cp_sealed_1',
+        seq: 2,
+        timestamp: 2000,
+        label: '已封存基线',
+        trigger: 'manual',
+        sharedFolderSnapshots: [
+          {
+            grantId: grant.id,
+            mountName: grant.mountName,
+            guestPath: '/Volumes/My Shared Files/report',
+            snapshotId: snap1.snapshotId,
+            fileCount: snap1.fileCount,
+            method: snap1.method,
+          },
+        ],
+        changedFileCount: 1,
+      },
+      { kind: 'sealed' },
+    );
+    const markerNode = ptStore.recordBookmark({
+      label: '这里感觉不错',
+      seq: 3,
+      sealOnNextSave: false,
+    });
+    assert.equal(markerNode.kind, 'marker');
+    assert.equal(markerNode.fileBaseNodeId, sealedNode.nodeId);
+
+    const forked = await ptStore.forkBranchFromNode({
+      nodeId: sealedNode.nodeId,
+      label: '方案 B 草稿',
+      timeMachine: tm,
+      resolveGrant: (id) => (id === grant.id ? grant : null),
+    });
+    assert.equal(forked.branch.status, 'draft');
+    assert.equal('draftRootPath' in forked.branch, false, 'Sanitized branch MUST strip draftRootPath');
+    assert.equal(forked.positions.liveBranchId, 'br_main', 'Forking MUST NOT mutate Position 2 liveBranchId');
+    assert.equal(forked.positions.candidateBranchId, forked.branch.branchId);
+    assert.equal(forked.positions.candidateStatus, 'draft_ready');
+
+    const sanitizedState = ptStore.toSanitizedState({
+      workspaceGeneration: 2,
+      controlOwner: 'Agent',
+      steps: [
+        {
+          id: 'st_1',
+          seq: 1,
+          timestamp: 1500,
+          source: 'agent',
+          kind: 'click',
+          appName: 'Pages',
+          summary: '点击标题栏',
+        },
+        {
+          id: 'st_2',
+          seq: 2,
+          timestamp: 1800,
+          source: 'agent',
+          kind: 'type_summary',
+          appName: 'Pages',
+          summary: '输入正文段落（18 字符）',
+        },
+        {
+          id: 'st_3',
+          seq: 3,
+          timestamp: 2500,
+          source: 'human',
+          kind: 'click',
+          appName: 'Finder',
+          summary: '检查共享文件夹',
+        },
+      ],
+    });
+    const serializedPt = JSON.stringify(sanitizedState);
+    assert.ok(!serializedPt.includes(tmpRoot), 'Sanitized ProcessTreeState MUST NOT leak host paths');
+    assert.ok(!serializedPt.includes('draftRootPath'));
+    assert.ok(sanitizedState.episodes.length >= 2, 'Semantic episodes must group steps cleanly');
+
+    // 3. Live execution of upgraded apps/batonpass/src/ui/timeline.js in Process Tree mode (node:vm)
+    const makeMockEl = (tag = 'div', id = '') => {
+      const classes = new Set<string>();
+      const listeners = new Map<string, Array<(ev: unknown) => void>>();
+      const attrs = new Map<string, string>();
+      const el: Record<string, unknown> = {
+        tagName: tag.toUpperCase(),
+        id,
+        value: '',
+        min: '',
+        max: '',
+        disabled: false,
+        title: '',
+        type: '',
+        src: '',
+        style: {} as Record<string, string>,
+        dataset: {} as Record<string, string>,
+        childNodes: [] as unknown[],
+        classList: {
+          add: (...names: string[]) => names.forEach((n) => classes.add(n)),
+          remove: (...names: string[]) => names.forEach((n) => classes.delete(n)),
+          toggle: (name: string, force?: boolean) => {
+            if (force === undefined) {
+              if (classes.has(name)) classes.delete(name);
+              else classes.add(name);
+            } else if (force) {
+              classes.add(name);
+            } else {
+              classes.delete(name);
+            }
+          },
+          contains: (name: string) => classes.has(name),
+        },
+        set className(v: string) {
+          classes.clear();
+          for (const p of String(v).split(/\s+/).filter(Boolean)) classes.add(p);
+        },
+        get className() {
+          return [...classes].join(' ');
+        },
+        setAttribute: (k: string, v: string) => attrs.set(k, String(v)),
+        getAttribute: (k: string) => attrs.get(k) ?? null,
+        removeAttribute: (k: string) => {
+          attrs.delete(k);
+          if (k === 'src') el.src = '';
+        },
+        appendChild: (child: unknown) => {
+          (el.childNodes as unknown[]).push(child);
+          return child;
+        },
+        append: (...children: unknown[]) => {
+          (el.childNodes as unknown[]).push(...children);
+        },
+        querySelectorAll: () => [],
+        addEventListener: (ev: string, fn: (e: unknown) => void) => {
+          const list = listeners.get(ev) ?? [];
+          list.push(fn);
+          listeners.set(ev, list);
+        },
+        dispatch: async (ev: string, payload: unknown = {}) => {
+          for (const fn of listeners.get(ev) ?? []) {
+            await fn(payload);
+          }
+        },
+      };
+      let _text = '';
+      Object.defineProperty(el, 'textContent', {
+        get: () => _text,
+        set: (v: string) => {
+          _text = String(v);
+          (el.childNodes as unknown[]).length = 0;
+        },
+      });
+      return el;
+    };
+
+    const allIds = [
+      'tl-vm-chip',
+      'btn-toggle-recording',
+      'btn-create-checkpoint',
+      'btn-export-jsonl',
+      'tl-recovery-banner',
+      'tl-recovery-text',
+      'btn-ack-recovery',
+      'tl-rewind-banner',
+      'tl-rewind-text',
+      'tl-rewind-hint',
+      'tl-positions-strip',
+      'pos-view-title',
+      'pos-view-meta',
+      'pos-live-owner',
+      'pos-live-phase',
+      'pos-live-title',
+      'pos-live-meta',
+      'btn-mark-here',
+      'btn-takeover-live',
+      'pos-candidate-title',
+      'pos-candidate-meta',
+      'btn-compare-candidate',
+      'tl-cp-count',
+      'tl-cp-pos',
+      'tl-tree-wrap',
+      'tl-tree-canvas',
+      'tl-tree-svg',
+      'tl-tree-nodes-layer',
+      'tl-legacy-slider-wrap',
+      'tl-cp-slider',
+      'tl-cp-track',
+      'tl-thumb-img',
+      'tl-thumb-empty',
+      'tl-cp-trigger',
+      'tl-cp-label',
+      'tl-cp-seq',
+      'tl-cp-time',
+      'tl-cp-snaps',
+      'tl-node-honest-notice',
+      'tl-node-honest-text',
+      'btn-jump-file-base',
+      'tl-node-actions',
+      'btn-node-star',
+      'btn-node-reject',
+      'btn-node-fork',
+      'btn-node-compare',
+      'tl-diff-drawer',
+      'tl-diff-title',
+      'tl-diff-stats',
+      'tl-diff-body',
+      'btn-close-diff',
+      'tl-rewind-instruction',
+      'btn-rewind',
+      'tl-view-mode-group',
+      'btn-view-episodes',
+      'btn-view-steps',
+      'tl-step-count',
+      'tl-filter-group',
+      'tl-steps-list',
+      'tl-toast',
+    ];
+    const elements = new Map<string, ReturnType<typeof makeMockEl>>();
+    for (const id of allIds) elements.set(id, makeMockEl('div', id));
+
+    const partialNode = ptStore.recordSealedCheckpoint(
+      {
+        checkpointId: 'cp_partial_1',
+        seq: 4,
+        timestamp: 3000,
+        label: '降级部分检查点',
+        trigger: 'file_change',
+        sharedFolderSnapshots: [],
+        changedFileCount: 0,
+      },
+      { kind: 'partial', note: '目录扫描异常' },
+    );
+    const ptState = ptStore.toSanitizedState({
+      workspaceGeneration: 2,
+      controlOwner: 'Agent',
+      steps: sanitizedState.episodes.flatMap((e) => e.steps),
+    });
+
+    const ipcCalls: Array<{ fn: string; args: unknown[] }> = [];
+    let onStateCb: ((payload: unknown) => void) | null = null;
+    const makeTreePayload = (tree: typeof ptState) => ({
+      vmState: 'running',
+      humanTakeover: false,
+      guestConnected: true,
+      recordingEnabled: false,
+      recordingStatus: 'off',
+      workspaceRevision: 1,
+      recoveryRequired: false,
+      recoveryReason: null,
+      totalSteps: 3,
+      steps: sanitizedState.episodes.flatMap((e) => e.steps),
+      checkpoints: [],
+      pendingRewind: null,
+      liveAction: {
+        actionId: 'act_preview_1',
+        phase: 'preview',
+        kind: 'click',
+        label: '点击「导出报告」',
+        source: 'agent',
+        cancellable: true,
+        startedAt: 4000,
+        updatedAt: 4000,
+      },
+      processTree: tree,
+    });
+
+    const initialPayload = makeTreePayload(ptState);
+    const bridge = {
+      getState: async () => ({ ok: true, payload: initialPayload }),
+      onState: (cb: (p: unknown) => void) => {
+        onStateCb = cb;
+      },
+      markHere: async () => {
+        ipcCalls.push({ fn: 'markHere', args: [] });
+        return { ok: true, node: markerNode, payload: initialPayload };
+      },
+      selectViewNode: async (nodeId: string | null) => {
+        ipcCalls.push({ fn: 'selectViewNode', args: [nodeId] });
+        return { ok: true, positions: ptState.positions, payload: initialPayload };
+      },
+      forkBranch: async (nodeId: string, label?: string) => {
+        ipcCalls.push({ fn: 'forkBranch', args: [nodeId, label] });
+        return { ok: true, branch: forked.branch, rootNode: forked.rootNode, payload: initialPayload };
+      },
+      forkAndSwitch: async (nodeId: string, opts?: unknown) => {
+        ipcCalls.push({ fn: 'forkAndSwitch', args: [nodeId, opts] });
+        return { ok: true, branch: forked.branch, activeNode: forked.rootNode, payload: initialPayload };
+      },
+      switchBranch: async (branchId: string, opts?: unknown) => {
+        ipcCalls.push({ fn: 'switchBranch', args: [branchId, opts] });
+        return { ok: true, branch: forked.branch, activeNode: forked.rootNode, payload: initialPayload };
+      },
+      compareNodes: async (nodeId: string, target?: string) => {
+        ipcCalls.push({ fn: 'compareNodes', args: [nodeId, target] });
+        return {
+          ok: true,
+          diff: {
+            fromNodeId: nodeId,
+            toNodeId: target ?? 'live',
+            comparedAt: 5000,
+            totalAdded: 1,
+            totalModified: 1,
+            totalDeleted: 0,
+            totalChanged: 2,
+            folders: [
+              {
+                grantId: 'g-report',
+                mountName: 'report',
+                guestPath: '/Volumes/My Shared Files/report',
+                added: ['notes.txt'],
+                modified: ['summary.md'],
+                deleted: [],
+                skippedGit: true,
+              },
+            ],
+          },
+        };
+      },
+      toggleStar: async (nodeId: string) => {
+        ipcCalls.push({ fn: 'toggleStar', args: [nodeId] });
+        return { ok: true, node: { ...sealedNode, starred: true }, payload: initialPayload };
+      },
+      toggleReject: async (nodeId: string) => {
+        ipcCalls.push({ fn: 'toggleReject', args: [nodeId] });
+        return { ok: true, node: { ...sealedNode, rejected: true }, payload: initialPayload };
+      },
+      takeoverLive: async () => {
+        ipcCalls.push({ fn: 'takeoverLive', args: [] });
+        return { ok: true, payload: initialPayload };
+      },
+      rewind: async (checkpointId: string) => {
+        ipcCalls.push({ fn: 'rewind', args: [checkpointId] });
+        return { ok: true, restoredMountNames: ['report'], payload: initialPayload };
+      },
+      setRecording: async () => ({ ok: true, payload: initialPayload }),
+      acknowledgeRecovery: async () => ({ ok: true, payload: initialPayload }),
+      createCheckpoint: async () => ({ ok: true, payload: initialPayload }),
+      exportJsonl: async () => ({ ok: true, lineCount: 3 }),
+    };
+
+    class MockHTMLElement {}
+    const tlSrc = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'timeline.js'), 'utf8');
+    vm.runInNewContext(tlSrc, {
+      HTMLElement: MockHTMLElement,
+      document: {
+        getElementById: (id: string) => elements.get(id) ?? null,
+        createElement: (tag: string) => makeMockEl(tag),
+        createElementNS: (_ns: string, tag: string) => makeMockEl(tag),
+      },
+      window: { __batonpassTimeline: bridge },
+    });
+    await new Promise((r) => setImmediate(r));
+
+    // Three-Position Strip & liveAction preview chip populated
+    assert.equal(
+      (elements.get('tl-positions-strip')!.classList as { contains: (c: string) => boolean }).contains('hidden'),
+      false,
+    );
+    assert.match(String(elements.get('pos-live-phase')!.textContent), /预览/);
+    assert.match(String(elements.get('pos-candidate-title')!.textContent), /方案 B 草稿/);
+
+    // SVG branching edges + `● 此刻 (NOW)` rendered
+    const svgEdges = elements.get('tl-tree-svg')!.childNodes as Array<ReturnType<typeof makeMockEl>>;
+    assert.ok(svgEdges.length >= 2, 'SVG process tree must render parent/fork edges');
+    const treeLayerChildren = elements.get('tl-tree-nodes-layer')!.childNodes as Array<
+      ReturnType<typeof makeMockEl>
+    >;
+    assert.ok(
+      treeLayerChildren.some((c) => c.id === 'tl-tree-now-pill'),
+      'Process tree must render pulsing NOW indicator at active branch tip',
+    );
+
+    // Click 'partial' node (initially selected as live head) -> honest notice visible, fork & rewind DISABLED!
+    assert.equal(elements.get('tl-cp-label')!.textContent, partialNode.label);
+    assert.equal(
+      (elements.get('tl-node-honest-notice')!.classList as { contains: (c: string) => boolean }).contains('hidden'),
+      false,
+    );
+    assert.equal(elements.get('btn-node-fork')!.disabled, true);
+    assert.equal(elements.get('btn-rewind')!.disabled, true);
+
+    // Click 'marker' node -> honest notice + jump-to-fileBaseNodeId visible, fork & rewind DISABLED!
+    const markerBtn = treeLayerChildren.find(
+      (c) => (c.dataset as Record<string, string>)?.nodeId === markerNode.nodeId,
+    );
+    assert.ok(markerBtn);
+    await (markerBtn!.dispatch as (ev: string) => Promise<void>)('click');
+    await new Promise((r) => setImmediate(r));
+    assert.equal(elements.get('tl-cp-label')!.textContent, '这里感觉不错');
+    assert.equal(elements.get('btn-node-fork')!.disabled, true);
+    assert.equal(elements.get('btn-rewind')!.disabled, true);
+    assert.ok(
+      ipcCalls.some((c) => c.fn === 'selectViewNode' && c.args[0] === markerNode.nodeId),
+    );
+
+    // Click `#btn-jump-file-base` -> jumps Position 1 directly to sealed ancestor (`sealedNode`), enabling Fork & Rewind!
+    await (elements.get('btn-jump-file-base')!.dispatch as (ev: string) => Promise<void>)('click');
+    await new Promise((r) => setImmediate(r));
+    assert.equal(elements.get('tl-cp-label')!.textContent, sealedNode.label);
+    assert.equal(elements.get('btn-node-fork')!.disabled, false);
+    assert.equal(elements.get('btn-rewind')!.disabled, false);
+
+    // Trigger Compare, Star, Reject, Mark Here, and Unified Fork-and-Switch
+    await (elements.get('btn-node-compare')!.dispatch as (ev: string) => Promise<void>)('click');
+    await (elements.get('btn-node-star')!.dispatch as (ev: string) => Promise<void>)('click');
+    await (elements.get('btn-node-reject')!.dispatch as (ev: string) => Promise<void>)('click');
+    await (elements.get('btn-mark-here')!.dispatch as (ev: string) => Promise<void>)('click');
+    await (elements.get('btn-rewind')!.dispatch as (ev: string) => Promise<void>)('click');
+    assert.ok(ipcCalls.some((c) => c.fn === 'compareNodes' && c.args[0] === sealedNode.nodeId));
+    assert.ok(ipcCalls.some((c) => c.fn === 'toggleStar' && c.args[0] === sealedNode.nodeId));
+    assert.ok(ipcCalls.some((c) => c.fn === 'toggleReject' && c.args[0] === sealedNode.nodeId));
+    assert.ok(ipcCalls.some((c) => c.fn === 'markHere'));
+    assert.ok(ipcCalls.some((c) => c.fn === 'forkAndSwitch' && c.args[0] === sealedNode.nodeId));
+
+    // Inline diff drawer opened cleanly with sanitized guestPath (zero hostPath!)
+    assert.equal(
+      (elements.get('tl-diff-drawer')!.classList as { contains: (c: string) => boolean }).contains('hidden'),
+      false,
+    );
+    assert.match(String(elements.get('tl-diff-stats')!.textContent), /\+1 \/ ~1 \/ -0/);
+
+    // Bottom Dual-View Switcher: default Semantic Episodes renders collapsible cards -> switch to Raw Steps!
+    const episodeCards = elements.get('tl-steps-list')!.childNodes as Array<ReturnType<typeof makeMockEl>>;
+    assert.ok(episodeCards.length >= 2, 'Default bottom view must render semantic episode cards');
+    assert.ok(
+      episodeCards.every((c) =>
+        (c.classList as { contains: (k: string) => boolean }).contains('tl-episode-card'),
+      ),
+    );
+    // Expand first episode card -> renders preserved original steps inside body
+    const firstHead = (episodeCards[0]!.childNodes as Array<ReturnType<typeof makeMockEl>>)[0]!;
+    await (firstHead.dispatch as (ev: string) => Promise<void>)('click');
+    const expandedCards = elements.get('tl-steps-list')!.childNodes as Array<ReturnType<typeof makeMockEl>>;
+    assert.equal((expandedCards[0]!.childNodes as unknown[]).length, 2, 'Expanded episode must show body');
+
+    // Switch to Raw Steps
+    await (elements.get('btn-view-steps')!.dispatch as (ev: string) => Promise<void>)('click');
+    const rawStepRows = elements.get('tl-steps-list')!.childNodes as Array<ReturnType<typeof makeMockEl>>;
+    assert.ok(
+      rawStepRows.some((r) =>
+        (r.classList as { contains: (k: string) => boolean }).contains('tl-step-row'),
+      ),
+      'Switching to raw steps view must render step rows',
+    );
+
+    // Stage 5B Stale-Selection Guard: if currently selected node (forked.rootNode) disappears on refresh -> NEVER jump!
+    const prunedTree = {
+      ...ptState,
+      nodes: ptState.nodes.filter((n) => n.nodeId !== forked.rootNode.nodeId),
+    };
+    onStateCb!(makeTreePayload(prunedTree));
+    assert.equal((elements.get('tl-cp-trigger')!.dataset as Record<string, string>).trigger, 'stale');
+    assert.equal(elements.get('btn-rewind')!.disabled, true);
+    const transitionsBeforeStaleClick = ipcCalls.filter(
+      (c) => c.fn === 'rewind' || c.fn === 'forkAndSwitch' || c.fn === 'switchBranch',
+    ).length;
+    await (elements.get('btn-rewind')!.dispatch as (ev: string) => Promise<void>)('click');
+    assert.equal(
+      ipcCalls.filter(
+        (c) => c.fn === 'rewind' || c.fn === 'forkAndSwitch' || c.fn === 'switchBranch',
+      ).length,
+      transitionsBeforeStaleClick,
+      'Stale ProcessTree node selection must submit ZERO branch-transition IPC calls',
+    );
+  } finally {
+    tm.dispose();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+
+  // 4. Stage 5B Structural & Security Invariants (4-button topbar, guidebar pills, 0 innerHTML, 0 MCP ProcessTree exposure)
+  const glassHtml = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.html'), 'utf8');
+  const glassJs = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.js'), 'utf8');
+  const tlHtml = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'timeline.html'), 'utf8');
+  const tlJs = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'timeline.js'), 'utf8');
+  const vmMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'vm-manager.ts'), 'utf8');
+  const seatMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'seat-manager.ts'), 'utf8');
+  const tlPreload = fs.readFileSync(
+    path.join(appRoot, 'src', 'main', 'preload', 'timeline-preload.cts'),
+    'utf8',
+  );
+
+  const actionsMatch = glassHtml.match(/<div class="macos-tb-actions">([\s\S]*?)<\/div>/);
+  assert.ok(actionsMatch);
+  const topBtnIds = [...actionsMatch![1]!.matchAll(/<button[^>]+id="([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(
+    topBtnIds,
+    ['btn-macos-process-tree', 'btn-macos-spatial-steer', 'btn-macos-more', 'btn-vm-takeover', 'btn-vm-handoff'],
+    'macOS topbar .macos-tb-actions MUST remain strictly the 5 core buttons',
+  );
+  assert.match(glassHtml, /id="macos-live-phase-chip"/);
+  assert.match(glassHtml, /id="btn-guide-mark-here"/);
+  assert.match(glassHtml, /id="btn-guide-process-tree"/);
+  assert.ok(!/innerHTML|outerHTML|insertAdjacentHTML|window\.blur/i.test(glassJs));
+  assert.ok(!/innerHTML|outerHTML|insertAdjacentHTML|window\.blur/i.test(tlJs));
+  assert.match(tlHtml, /id="tl-positions-strip"/);
+  assert.match(tlHtml, /id="tl-tree-svg"/);
+  assert.match(tlHtml, /id="btn-view-episodes"/);
+
+  for (const action of [
+    'mark_here',
+    'select_view_node',
+    'fork_branch',
+    'compare_nodes',
+    'toggle_star',
+    'toggle_reject',
+    'takeover_live',
+  ]) {
+    assert.match(vmMgrSrc, new RegExp(`case '${action}':`));
+    assert.match(tlPreload, new RegExp(`action:\\s*'${action}'`));
+  }
+  assert.match(vmMgrSrc, /new ProcessTreeStore\(/);
+  assert.match(vmMgrSrc, /this\.processTree\.getProtectedSnapshotIdsByGrant\(\)/);
+  assert.match(vmMgrSrc, /scan\.status === 'unknown'/);
+  assert.ok(
+    !/ProcessTreeStore|fork_branch|compare_nodes|select_view_node|toggle_star|toggle_reject|takeover_live/.test(
+      seatMgrSrc,
+    ),
+    'SeatManager / MCP backend MUST have ZERO ProcessTreeStore or process-tree IPC exposure',
+  );
+
+  // Verify ⋯ menu exposes mark_here cleanly
+  const moreMenu = buildVmMoreMenuItems({
+    state: 'running',
+    docked: true,
+    guestConnected: true,
+    guestPermsReady: true,
+    spatialTool: 'none',
+    spatialFenceCount: 0,
+    spatialDirectiveCount: 0,
+    membraneDropCount: 0,
+    activeFolderCount: 1,
+    folderChangedCount: 0,
+  });
+  const markHereItem = moreMenu.find(
+    (i) => (i.type === 'normal' || i.type === 'checkbox') && i.action === 'mark_here',
+  );
+  assert.ok(markHereItem && markHereItem.type === 'normal' && markHereItem.enabled === true);
+  assert.match(markHereItem.label, /标在这里/);
+});
+
+test('Stage 5B-UX (#315): compactCard top-right live layout, transactional fork_and_switch / switch_branch (auto-save + fail-closed unknown + commit-first), and live glass.js inline card-based Process Tree UI', async () => {
+  // 1. computeCompactLiveCardRect + buildVmDockFramePayload({ processTreeOpen }) + exit_process_tree NDJSON parsing
+  const smallCard = computeCompactLiveCardRect({ x: 100, y: 120, width: 600, height: 500 });
+  assert.deepEqual(smallCard, { x: 464, y: 136, width: 220, height: 140 }); // clamped to min 220x140
+
+  const midCard = computeCompactLiveCardRect({ x: 50, y: 80, width: 1000, height: 700 });
+  assert.deepEqual(midCard, { x: 754, y: 96, width: 280, height: 175 });
+
+  const largeCard = computeCompactLiveCardRect({ x: 0, y: 0, width: 1600, height: 1000 });
+  assert.deepEqual(largeCard, { x: 1272, y: 16, width: 312, height: 195 }); // clamped to max 312
+
+  const compactDock = buildVmDockFramePayload({
+    docked: true,
+    activeSurface: 'macos',
+    displayMode: 'full',
+    viewport: { x: 50, y: 80, width: 1000, height: 700 },
+    pinnedOnTop: true,
+    processTreeOpen: true,
+  });
+  assert.deepEqual(compactDock, {
+    docked: true,
+    visible: true,
+    x: 754,
+    y: 96,
+    width: 280,
+    height: 175,
+    pinnedOnTop: true,
+    compactCard: true,
+  });
+
+  const fullDock = buildVmDockFramePayload({
+    docked: true,
+    activeSurface: 'macos',
+    displayMode: 'full',
+    viewport: { x: 50, y: 80, width: 1000, height: 700 },
+    pinnedOnTop: true,
+    processTreeOpen: false,
+  });
+  assert.equal(fullDock.compactCard, false);
+  assert.equal(fullDock.width, 1000);
+  assert.equal(fullDock.height, 700);
+
+  const webTabDock = buildVmDockFramePayload({
+    docked: true,
+    activeSurface: 'web',
+    displayMode: 'full',
+    viewport: { x: 50, y: 80, width: 1000, height: 700 },
+    pinnedOnTop: true,
+    processTreeOpen: true,
+  });
+  assert.equal(webTabDock.visible, false);
+  assert.equal(webTabDock.compactCard, false);
+
+  const exitEv = parseVmHostNdjsonLine(JSON.stringify({ event: 'ui_action', action: 'exit_process_tree' }));
+  assert.deepEqual(exitEv, { event: 'ui_action', action: 'exit_process_tree' });
+
+  // 2. Real-disk transactional executeProcessTreeBranchTransition: fail-closed unknown, auto-save dirty branch A,
+  //    commit-first restore before activating branch B, zero redundant drafts/ copy, and seamless B -> A switchback!
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-stage5b-ux-'));
+  fs.chmodSync(tmpRoot, 0o700);
+  const fakeHome = path.join(tmpRoot, 'home');
+  const workDir = path.join(fakeHome, 'Work', 'pitch-deck');
+  const draftsDir = path.join(tmpRoot, 'drafts');
+  const tm = new ApfsFolderTimeMachine({
+    snapshotsDir: path.join(tmpRoot, 'snaps'),
+    maxSnapshotsPerGrant: 2, // Aggressive N=2 pruning to prove saved branch snapshots remain protected!
+    homeDir: fakeHome,
+  });
+  try {
+    fs.mkdirSync(workDir, { recursive: true });
+    fs.writeFileSync(path.join(workDir, 'summary.md'), '# V1 Original\n', 'utf8');
+
+    const grant = {
+      id: 'g-pitch',
+      hostPath: workDir,
+      mountName: 'pitch-deck',
+      mode: 'rw' as 'ro' | 'rw',
+      enabled: true,
+      addedAt: 1000,
+    };
+    const pt = new ProcessTreeStore({
+      storePath: path.join(tmpRoot, 'state', 'process-tree.json'),
+      draftsDir,
+    });
+    const coord = new WorkspaceCoordinator({
+      timeMachine: tm,
+      resolveGrant: (id) => (id === grant.id ? grant : null),
+      getProtectedSnapshotIds: (id, extra = []) => {
+        const set = new Set<string>(extra);
+        for (const sid of pt.getProtectedSnapshotIdsByGrant().get(id) ?? []) set.add(sid);
+        return [...set];
+      },
+      journalPath: path.join(tmpRoot, 'state', 'restore-journal.json'),
+    });
+
+    const snap1 = await coord.createSnapshot(grant.id, 'v1-clean');
+    const node1 = pt.recordSealedCheckpoint(
+      {
+        checkpointId: 'cp_v1',
+        seq: 1,
+        timestamp: 1000,
+        label: '初版方案 V1',
+        trigger: 'baseline',
+        sharedFolderSnapshots: [
+          {
+            grantId: grant.id,
+            mountName: grant.mountName,
+            guestPath: '/Volumes/My Shared Files/pitch-deck',
+            snapshotId: snap1.snapshotId,
+            fileCount: snap1.fileCount,
+            method: snap1.method,
+          },
+        ],
+        changedFileCount: 0,
+      },
+      { kind: 'sealed' },
+    );
+
+    // Marker node on branch A -> must be rejected honestly for fork_and_switch
+    const markerA = pt.recordBookmark({ label: '灵感书签', seq: 2, sealOnNextSave: false });
+    await assert.rejects(
+      () =>
+        executeProcessTreeBranchTransition({
+          mode: 'fork_and_switch',
+          nodeId: markerA.nodeId,
+          processTree: pt,
+          workspaceCoordinator: coord,
+          timeMachine: tm,
+          resolveGrant: (id) => (id === grant.id ? grant : null),
+          inspectDirty: async () => ({
+            status: 'clean',
+            dirty: false,
+            totalChanged: 0,
+            changes: [],
+            unknownGrants: [],
+          }),
+          capturePreSwitchCheckpoint: async () => {
+            throw new Error('should not run');
+          },
+        }),
+      /轻量书签/,
+    );
+
+    // Mutate workDir to V2 (unsaved on branch A)
+    fs.writeFileSync(path.join(workDir, 'summary.md'), '# V2 Unsaved On Branch A\n', 'utf8');
+
+    // 2a. Fail-closed on 'unknown' dirty scan -> MUST refuse transition without touching disk or tree!
+    await assert.rejects(
+      () =>
+        executeProcessTreeBranchTransition({
+          mode: 'fork_and_switch',
+          nodeId: node1.nodeId,
+          processTree: pt,
+          workspaceCoordinator: coord,
+          timeMachine: tm,
+          resolveGrant: (id) => (id === grant.id ? grant : null),
+          inspectDirty: async () => ({
+            status: 'unknown',
+            dirty: false,
+            totalChanged: 0,
+            changes: [],
+            unknownGrants: [{ grantId: grant.id, mountName: grant.mountName, reason: 'scan_error' }],
+          }),
+          capturePreSwitchCheckpoint: async () => {
+            throw new Error('should not capture on unknown');
+          },
+        }),
+      /差异状态未知/,
+    );
+    assert.equal(pt.getPositions().liveBranchId, 'br_main');
+    assert.equal(fs.readFileSync(path.join(workDir, 'summary.md'), 'utf8'), '# V2 Unsaved On Branch A\n');
+
+    // 2b. Successful fork_and_switch from node1 while Branch A is dirty:
+    //     auto-seals Branch A V2 first -> restores disk to V1 -> forks Branch B (materializeDraft: false -> 0 drafts/ copy!) -> activates Branch B!
+    let autoSavedNodeId: string | null = null;
+    const forkSwitchRes = await executeProcessTreeBranchTransition({
+      mode: 'fork_and_switch',
+      nodeId: node1.nodeId,
+      label: '方案 B',
+      instruction: '改用更精简的标题',
+      processTree: pt,
+      workspaceCoordinator: coord,
+      timeMachine: tm,
+      resolveGrant: (id) => (id === grant.id ? grant : null),
+      inspectDirty: async () => ({
+        status: 'dirty',
+        dirty: true,
+        totalChanged: 1,
+        changes: [
+          {
+            mountName: grant.mountName,
+            diff: { added: [], modified: ['summary.md'], deleted: [], skippedGit: true },
+          },
+        ],
+        unknownGrants: [],
+      }),
+      capturePreSwitchCheckpoint: async (label, changedFileCount) => {
+        const preSnap = await coord.createSnapshot(grant.id, label);
+        const cp = {
+          checkpointId: 'cp_autosave_a_v2',
+          seq: 3,
+          timestamp: 2000,
+          label,
+          trigger: 'pre_rewind' as const,
+          sharedFolderSnapshots: [
+            {
+              grantId: grant.id,
+              mountName: grant.mountName,
+              guestPath: '/Volumes/My Shared Files/pitch-deck',
+              snapshotId: preSnap.snapshotId,
+              fileCount: preSnap.fileCount,
+              method: preSnap.method,
+            },
+          ],
+          changedFileCount,
+        };
+        const savedNode = pt.recordSealedCheckpoint(cp, { kind: 'sealed' });
+        autoSavedNodeId = savedNode.nodeId;
+        return cp;
+      },
+    });
+
+    assert.equal(forkSwitchRes.autoSavedPreviousBranch, true);
+    assert.ok(autoSavedNodeId, 'Dirty work on Branch A MUST be auto-sealed before switching');
+    assert.equal(forkSwitchRes.branch.status, 'active');
+    assert.equal(pt.getBranch('br_main')?.status, 'saved', 'Previous main branch MUST transition to saved');
+    assert.equal(pt.getPositions().liveBranchId, forkSwitchRes.branch.branchId);
+    assert.equal(fs.readFileSync(path.join(workDir, 'summary.md'), 'utf8'), '# V1 Original\n');
+    assert.equal(
+      fs.existsSync(draftsDir),
+      false,
+      'fork_and_switch uses materializeDraft: false for 0 redundant drafts/ disk copy',
+    );
+
+    // 2c. Commit-first invariant: if WorkspaceCoordinator fails (grant switched RO -> skipped_only),
+    //     liveBranchId MUST stay strictly on Branch B (NEVER activate Branch A prematurely!)
+    grant.mode = 'ro';
+    await assert.rejects(
+      () =>
+        executeProcessTreeBranchTransition({
+          mode: 'switch_branch',
+          branchId: 'br_main',
+          nodeId: autoSavedNodeId!,
+          processTree: pt,
+          workspaceCoordinator: coord,
+          timeMachine: tm,
+          resolveGrant: (id) => (id === grant.id ? grant : null),
+          inspectDirty: async () => ({
+            status: 'clean',
+            dirty: false,
+            totalChanged: 0,
+            changes: [],
+            unknownGrants: [],
+          }),
+          capturePreSwitchCheckpoint: async () => {
+            throw new Error('clean');
+          },
+        }),
+      /不可恢复|skipped|只读/i,
+    );
+    assert.equal(
+      pt.getPositions().liveBranchId,
+      forkSwitchRes.branch.branchId,
+      'Failed restore MUST NOT flip active branch in ProcessTreeStore',
+    );
+    grant.mode = 'rw';
+
+    // 2d. Switch cleanly from Branch B back to saved Branch A -> restores Branch A's auto-saved V2 contents!
+    const switchBackRes = await executeProcessTreeBranchTransition({
+      mode: 'switch_branch',
+      branchId: 'br_main',
+      nodeId: autoSavedNodeId!,
+      processTree: pt,
+      workspaceCoordinator: coord,
+      timeMachine: tm,
+      resolveGrant: (id) => (id === grant.id ? grant : null),
+      inspectDirty: async () => ({
+        status: 'clean',
+        dirty: false,
+        totalChanged: 0,
+        changes: [],
+        unknownGrants: [],
+      }),
+      capturePreSwitchCheckpoint: async () => {
+        throw new Error('clean');
+      },
+    });
+    assert.equal(switchBackRes.branch.branchId, 'br_main');
+    assert.equal(pt.getBranch('br_main')?.status, 'active');
+    assert.equal(pt.getBranch(forkSwitchRes.branch.branchId)?.status, 'saved');
+    assert.equal(
+      fs.readFileSync(path.join(workDir, 'summary.md'), 'utf8'),
+      '# V2 Unsaved On Branch A\n',
+      'Switching back to Branch A MUST restore its auto-saved V2 contents intact',
+    );
+
+    // 3. Live execution of apps/batonpass/src/ui/glass.js inline Card-Based Process Tree UI (node:vm)
+    const ptState = pt.toSanitizedState({
+      workspaceGeneration: 4,
+      controlOwner: 'Agent',
+      steps: [
+        {
+          id: 's1',
+          seq: 1,
+          timestamp: 950,
+          source: 'agent',
+          kind: 'click',
+          appName: 'Keynote',
+          summary: '创建首页封面',
+        },
+        {
+          id: 's2',
+          seq: 3,
+          timestamp: 1950,
+          source: 'human',
+          kind: 'file_change',
+          appName: 'TextEdit',
+          summary: '修改 summary.md 内容',
+        },
+      ],
+    });
+    const branchBNode = ptState.nodes.find((n) => n.branchId === forkSwitchRes.branch.branchId)!;
+    assert.ok(branchBNode);
+
+    const makeMockEl = (tag = 'div', id = '') => {
+      const classes = new Set<string>();
+      const listeners = new Map<string, Array<(ev: unknown) => void>>();
+      const attrs = new Map<string, string>();
+      const styles: Record<string, string> & { setProperty?: (k: string, v: string) => void } = {};
+      styles.setProperty = (k: string, v: string) => {
+        styles[k] = String(v);
+      };
+      const el: Record<string, unknown> = {
+        tagName: tag.toUpperCase(),
+        id,
+        value: '',
+        disabled: false,
+        title: '',
+        type: '',
+        src: '',
+        clientWidth: 1000,
+        clientHeight: 620,
+        scrollLeft: 0,
+        scrollTop: 0,
+        style: styles,
+        dataset: {} as Record<string, string>,
+        childNodes: [] as unknown[],
+        classList: {
+          add: (...names: string[]) => names.forEach((n) => classes.add(n)),
+          remove: (...names: string[]) => names.forEach((n) => classes.delete(n)),
+          toggle: (name: string, force?: boolean) => {
+            if (force === undefined) {
+              if (classes.has(name)) classes.delete(name);
+              else classes.add(name);
+            } else if (force) {
+              classes.add(name);
+            } else {
+              classes.delete(name);
+            }
+          },
+          contains: (name: string) => classes.has(name),
+        },
+        set className(v: string) {
+          classes.clear();
+          for (const p of String(v).split(/\s+/).filter(Boolean)) classes.add(p);
+        },
+        get className() {
+          return [...classes].join(' ');
+        },
+        setAttribute: (k: string, v: string) => attrs.set(k, String(v)),
+        getAttribute: (k: string) => attrs.get(k) ?? null,
+        removeAttribute: (k: string) => {
+          attrs.delete(k);
+          if (k === 'src') el.src = '';
+        },
+        getBoundingClientRect: () => ({ left: 100, bottom: 70, top: 40, right: 160 }),
+        appendChild: (child: unknown) => {
+          (el.childNodes as unknown[]).push(child);
+          return child;
+        },
+        append: (...children: unknown[]) => {
+          (el.childNodes as unknown[]).push(...children);
+        },
+        addEventListener: (ev: string, fn: (e: unknown) => void) => {
+          const list = listeners.get(ev) ?? [];
+          list.push(fn);
+          listeners.set(ev, list);
+        },
+        dispatch: async (ev: string, payload: unknown = {}) => {
+          for (const fn of listeners.get(ev) ?? []) {
+            await fn(payload);
+          }
+        },
+      };
+      let _text = '';
+      Object.defineProperty(el, 'textContent', {
+        get: () => _text,
+        set: (v: string) => {
+          _text = String(v);
+          (el.childNodes as unknown[]).length = 0;
+        },
+      });
+      return el;
+    };
+
+    const glassHtml = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.html'), 'utf8');
+    const allGlassIds = [...glassHtml.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]!);
+    const gEls = new Map<string, ReturnType<typeof makeMockEl>>();
+    for (const id of allGlassIds) {
+      gEls.set(id, makeMockEl('div', id));
+    }
+
+    let onGlassState: ((snap: unknown) => void) | null = null;
+    const glassVmActions: string[] = [];
+    const glassTreeCalls: Array<{ fn: string; args: unknown[] }> = [];
+    const docListeners = new Map<string, Array<(ev: unknown) => void>>();
+
+    const glassBridge = {
+      vmAction: (act: string) => glassVmActions.push(act),
+      openVmMoreMenu: () => {},
+      selectSurface: () => {},
+      onState: (cb: (s: unknown) => void) => {
+        onGlassState = cb;
+      },
+      vmTreeCompareNodes: async (nodeId: string, target: string) => {
+        glassTreeCalls.push({ fn: 'compare', args: [nodeId, target] });
+        return {
+          ok: true,
+          diff: {
+            fromNodeId: nodeId,
+            toNodeId: target,
+            comparedAt: 5000,
+            totalAdded: 0,
+            totalModified: 1,
+            totalDeleted: 0,
+            totalChanged: 1,
+            folders: [
+              {
+                grantId: grant.id,
+                mountName: grant.mountName,
+                guestPath: '/Volumes/My Shared Files/pitch-deck',
+                added: [],
+                modified: ['summary.md'],
+                deleted: [],
+                skippedGit: true,
+              },
+            ],
+          },
+        };
+      },
+      vmTreeSelectViewNode: async (nodeId: string | null) => {
+        glassTreeCalls.push({ fn: 'selectViewNode', args: [nodeId] });
+        return { ok: true };
+      },
+      vmTreeForkAndSwitch: async (nodeId: string, opts: unknown) => {
+        glassTreeCalls.push({ fn: 'forkAndSwitch', args: [nodeId, opts] });
+        return { ok: true, branch: { label: '草稿分支 (C)' }, activeNode: { nodeId: 'node_c' } };
+      },
+      vmTreeSwitchBranch: async (branchId: string, opts: unknown) => {
+        glassTreeCalls.push({ fn: 'switchBranch', args: [branchId, opts] });
+        return { ok: true, branch: { label: '方案 B' }, activeNode: { nodeId: branchBNode.nodeId } };
+      },
+      vmTreeMarkHere: async () => {
+        glassTreeCalls.push({ fn: 'markHere', args: [] });
+        return { ok: true, node: { label: '阶段书签' } };
+      },
+      vmTreeToggleStar: async (nodeId: string) => {
+        glassTreeCalls.push({ fn: 'toggleStar', args: [nodeId] });
+        return { ok: true, node: { starred: true } };
+      },
+      vmTreeToggleReject: async (nodeId: string) => {
+        glassTreeCalls.push({ fn: 'toggleReject', args: [nodeId] });
+        return { ok: true, node: { rejected: true } };
+      },
+      vmTreeCreateCheckpoint: async () => ({ ok: true }),
+      vmTreeSetRecording: async () => ({ ok: true }),
+      vmTreeExportJsonl: async () => ({ ok: true, lineCount: 2 }),
+      vmTreeAcknowledgeRecovery: async () => ({ ok: true }),
+    };
+
+    const glassJsSrc = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.js'), 'utf8');
+    const mockBody = makeMockEl('body');
+    vm.runInNewContext(glassJsSrc, {
+      setTimeout,
+      clearTimeout,
+      document: {
+        body: mockBody,
+        activeElement: null,
+        getElementById: (id: string) => gEls.get(id) ?? null,
+        createElement: (tag: string) => makeMockEl(tag),
+        createElementNS: (_ns: string, tag: string) => makeMockEl(tag),
+        addEventListener: (ev: string, fn: (e: unknown) => void) => {
+          const list = docListeners.get(ev) ?? [];
+          list.push(fn);
+          docListeners.set(ev, list);
+        },
+      },
+      window: {
+        __batonpassGlass: glassBridge,
+        addEventListener: () => {},
+      },
+    });
+
+    assert.ok(onGlassState, 'glass.js must register onState listener');
+    onGlassState!({
+      activeSurface: 'macos',
+      state: 'Agent',
+      epoch: 2,
+      tabs: [],
+      vm: {
+        state: 'running',
+        installed: true,
+        hasSavedState: false,
+        docked: true,
+        humanTakeover: false,
+        guestConnected: true,
+        guestPermissions: { accessibility: true, screenRecording: true },
+        activeFolderCount: 1,
+        folderChangedCount: 0,
+        processTreeOpen: true,
+        processTree: ptState,
+        processTreeNodeCount: ptState.nodes.length,
+        processTreeBranchCount: ptState.branches.length,
+        liveAction: {
+          actionId: 'la1',
+          phase: 'preview',
+          kind: 'click',
+          label: '点击「导出」',
+          source: 'agent',
+          cancellable: true,
+          startedAt: 4000,
+          updatedAt: 4000,
+        },
+      },
+    });
+
+    // Inline Process Tree stage is open, topbar button flipped to `← 返回桌面`, live card anchor synced
+    assert.equal(
+      (gEls.get('macos-tree-stage')!.classList as { contains: (c: string) => boolean }).contains('hidden'),
+      false,
+    );
+    assert.equal(gEls.get('btn-macos-process-tree')!.textContent, '← 返回桌面');
+    assert.match(String(gEls.get('tree-live-status-text')!.textContent), /主分支 \(A\).*预览/);
+
+    // Visual cards & SVG curves rendered
+    const cardsLayerChildren = gEls.get('tree-cards-layer')!.childNodes as Array<
+      ReturnType<typeof makeMockEl>
+    >;
+    const cardEls = cardsLayerChildren.filter((el) =>
+      (el.classList as { contains: (c: string) => boolean }).contains('tree-node-card'),
+    );
+    assert.equal(cardEls.length, ptState.nodes.length);
+    assert.ok((gEls.get('tree-svg')!.childNodes as unknown[]).length >= 2);
+
+    // Initially selected live head (autoSavedNodeId on br_main) -> single primary button is `⤢ 返回桌面继续工作`
+    assert.equal(gEls.get('btn-tree-primary-action')!.textContent, '⤢ 返回桌面继续工作');
+
+    // Hovering node1 card shows floating core-event popover with coreEventSummary & keyFiles
+    const node1Card = cardEls.find(
+      (c) => (c.dataset as Record<string, string>)?.nodeId === node1.nodeId,
+    )!;
+    assert.ok(node1Card);
+    await (node1Card.dispatch as (ev: string) => Promise<void>)('mouseenter');
+    assert.equal(
+      (gEls.get('tree-hover-popover')!.classList as { contains: (c: string) => boolean }).contains('hidden'),
+      false,
+    );
+    assert.ok(String(gEls.get('tree-hover-summary')!.textContent).length > 0);
+    await (node1Card.dispatch as (ev: string) => Promise<void>)('mouseleave');
+    assert.equal(
+      (gEls.get('tree-hover-popover')!.classList as { contains: (c: string) => boolean }).contains('hidden'),
+      true,
+    );
+
+    // Clicking earlier sealed node1 on live branch -> auto-fetches diff & shows single primary button `🌿 从这里开新分支继续做`
+    await (node1Card.dispatch as (ev: string) => Promise<void>)('click');
+    await new Promise((r) => setImmediate(r));
+    assert.ok(glassTreeCalls.some((c) => c.fn === 'compare' && c.args[0] === node1.nodeId));
+    assert.match(String(gEls.get('tree-action-diff')!.textContent), /~ summary\.md/);
+    assert.equal(gEls.get('btn-tree-primary-action')!.textContent, '🌿 从这里开新分支继续做');
+
+    // Fill optional AI instruction & click primary button -> calls vmTreeForkAndSwitch(..., { instruction, returnToDesktop: true })
+    gEls.get('tree-ai-instruction')!.value = '试试更简洁的方案';
+    await (gEls.get('btn-tree-primary-action')!.dispatch as (ev: string) => Promise<void>)('click');
+    assert.ok(
+      glassTreeCalls.some(
+        (c) =>
+          c.fn === 'forkAndSwitch' &&
+          c.args[0] === node1.nodeId &&
+          (c.args[1] as { returnToDesktop?: boolean; instruction?: string })?.returnToDesktop === true &&
+          (c.args[1] as { instruction?: string })?.instruction === '试试更简洁的方案',
+      ),
+    );
+
+    // Clicking sealed node on saved Branch B -> single primary button switches to `▶ 切到这一支继续做` -> calls vmTreeSwitchBranch
+    const latestCards = (
+      gEls.get('tree-cards-layer')!.childNodes as Array<ReturnType<typeof makeMockEl>>
+    ).filter((el) => (el.classList as { contains: (c: string) => boolean }).contains('tree-node-card'));
+    const branchBCard = latestCards.find(
+      (c) => (c.dataset as Record<string, string>)?.nodeId === branchBNode.nodeId,
+    )!;
+    assert.ok(branchBCard);
+    await (branchBCard.dispatch as (ev: string) => Promise<void>)('click');
+    await new Promise((r) => setImmediate(r));
+    assert.equal(gEls.get('btn-tree-primary-action')!.textContent, '▶ 切到这一支继续做');
+    await (gEls.get('btn-tree-primary-action')!.dispatch as (ev: string) => Promise<void>)('click');
+    assert.ok(
+      glassTreeCalls.some(
+        (c) =>
+          c.fn === 'switchBranch' &&
+          c.args[0] === forkSwitchRes.branch.branchId &&
+          (c.args[1] as { nodeId?: string; returnToDesktop?: boolean })?.nodeId === branchBNode.nodeId &&
+          (c.args[1] as { returnToDesktop?: boolean })?.returnToDesktop === true,
+      ),
+    );
+
+    // Clicking marker node -> honest message + `↪ 跳到最近可分叉节点`
+    const cardsNow = (
+      gEls.get('tree-cards-layer')!.childNodes as Array<ReturnType<typeof makeMockEl>>
+    ).filter((el) => (el.classList as { contains: (c: string) => boolean }).contains('tree-node-card'));
+    const markerCard = cardsNow.find(
+      (c) => (c.dataset as Record<string, string>)?.nodeId === markerA.nodeId,
+    )!;
+    assert.ok(markerCard);
+    await (markerCard.dispatch as (ev: string) => Promise<void>)('click');
+    assert.equal(gEls.get('btn-tree-primary-action')!.textContent, '↪ 跳到最近可分叉节点');
+    await (gEls.get('btn-tree-primary-action')!.dispatch as (ev: string) => Promise<void>)('click');
+    assert.equal(gEls.get('btn-tree-primary-action')!.textContent, '🌿 从这里开新分支继续做');
+
+    // Pressing Escape exits inline Process Tree cleanly
+    for (const fn of docListeners.get('keydown') ?? []) {
+      fn({ key: 'Escape' });
+    }
+    assert.ok(glassVmActions.includes('exit_process_tree'));
+  } finally {
+    tm.dispose();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+
+  // 4. Structural & Security Invariants for Stage 5B-UX (compactCard RPC, fork_and_switch/switch_branch, 0 MCP exposure)
+  const vmMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'vm-manager.ts'), 'utf8');
+  const seatMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'seat-manager.ts'), 'utf8');
+  const glassPreload = fs.readFileSync(
+    path.join(appRoot, 'src', 'main', 'preload', 'glass-preload.cts'),
+    'utf8',
+  );
+  const glassJs = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.js'), 'utf8');
+  const tlJs = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'timeline.js'), 'utf8');
+
+  assert.match(vmMgrSrc, /compactCard:\s*Boolean\(next\.compactCard\)/);
+  assert.match(vmMgrSrc, /ev\.action === 'exit_process_tree'/);
+  assert.match(vmMgrSrc, /case 'fork_and_switch':/);
+  assert.match(vmMgrSrc, /case 'switch_branch':/);
+  assert.match(vmMgrSrc, /case 'toggle_process_tree':/);
+  assert.match(glassPreload, /action:\s*'fork_and_switch'/);
+  assert.match(glassPreload, /action:\s*'switch_branch'/);
+  assert.ok(!/innerHTML|outerHTML|insertAdjacentHTML|window\.blur/i.test(glassJs));
+  assert.ok(!/innerHTML|outerHTML|insertAdjacentHTML|window\.blur/i.test(tlJs));
+  assert.ok(
+    !/ProcessTreeStore|fork_and_switch|switch_branch|fork_branch|compare_nodes|select_view_node|toggle_star|toggle_reject|takeover_live/.test(
+      seatMgrSrc,
+    ),
+    'SeatManager / MCP backend MUST have ZERO ProcessTreeStore or branch-switch IPC exposure',
+  );
+});
+
+test('Stage 5B-UX2 (#321): decoupled host-local tree thumbnails (98304 cap, redaction, 0 MCP/JSONL leak) + strict two-column zero-occlusion Process Tree & 16:10 thumbnail cards', async () => {
+  assert.equal(MAX_HOST_TREE_THUMBNAIL_B64, 98_304);
+
+  // 1. captureHostTreeThumbnailWithDeps works even when passive trajectory recording is OFF (strictly decoupled)
+  const valid80kB64 = 'A'.repeat(80_000);
+  const oversized100kB64 = 'B'.repeat(100_000);
+
+  let thumbsEnabled = true;
+  let seatId = 'seat-inst-1';
+  let wsRev = 7;
+
+  const okShot = await captureHostTreeThumbnailWithDeps({
+    treeThumbnailsEnabled: () => thumbsEnabled,
+    isShuttingDown: () => false,
+    isVmRunning: () => true,
+    isGuestScreenReady: () => true,
+    getSeatInstanceId: () => seatId,
+    getWorkspaceRevision: () => wsRev,
+    getActiveApp: () => 'Keynote',
+    observeGuestScreenshot: async () => ({
+      activeApp: 'Keynote',
+      focused: { role: 'AXTextArea', isSecure: false },
+      screenshot: { base64: valid80kB64, mimeType: 'image/jpeg', width: 320, height: 200 },
+    }),
+    shouldRedact: shouldRedactCheckpointThumbnail,
+  });
+  assert.equal(okShot.thumbnailBase64, valid80kB64);
+  assert.equal(okShot.privacyRedacted, undefined);
+
+  // Rejects > 98,304 base64 payload safely
+  const oversizedShot = await captureHostTreeThumbnailWithDeps({
+    treeThumbnailsEnabled: () => true,
+    isShuttingDown: () => false,
+    isVmRunning: () => true,
+    isGuestScreenReady: () => true,
+    getSeatInstanceId: () => seatId,
+    getWorkspaceRevision: () => wsRev,
+    getActiveApp: () => 'Keynote',
+    observeGuestScreenshot: async () => ({
+      activeApp: 'Keynote',
+      screenshot: { base64: oversized100kB64 },
+    }),
+    shouldRedact: shouldRedactCheckpointThumbnail,
+  });
+  assert.equal(oversizedShot.thumbnailBase64, undefined);
+  assert.equal(oversizedShot.privacyRedacted, undefined);
+
+  // Fail-closed redaction on sensitive app (1Password) -> privacyRedacted: true, zero thumbnail
+  const redactedShot = await captureHostTreeThumbnailWithDeps({
+    treeThumbnailsEnabled: () => true,
+    isShuttingDown: () => false,
+    isVmRunning: () => true,
+    isGuestScreenReady: () => true,
+    getSeatInstanceId: () => seatId,
+    getWorkspaceRevision: () => wsRev,
+    getActiveApp: () => '1Password',
+    observeGuestScreenshot: async () => ({
+      activeApp: '1Password',
+      screenshot: { base64: valid80kB64 },
+    }),
+    shouldRedact: shouldRedactCheckpointThumbnail,
+  });
+  assert.equal(redactedShot.thumbnailBase64, undefined);
+  assert.equal(redactedShot.privacyRedacted, true);
+
+  // Mid-flight seatInstanceId / workspaceRevision / toggle change discards capture cleanly
+  const seatChangedShot = await captureHostTreeThumbnailWithDeps({
+    treeThumbnailsEnabled: () => thumbsEnabled,
+    isShuttingDown: () => false,
+    isVmRunning: () => true,
+    isGuestScreenReady: () => true,
+    getSeatInstanceId: () => seatId,
+    getWorkspaceRevision: () => wsRev,
+    getActiveApp: () => 'Keynote',
+    observeGuestScreenshot: async () => {
+      seatId = 'seat-inst-2';
+      return { screenshot: { base64: valid80kB64 } };
+    },
+    shouldRedact: shouldRedactCheckpointThumbnail,
+  });
+  assert.deepEqual(seatChangedShot, {});
+
+  const revChangedShot = await captureHostTreeThumbnailWithDeps({
+    treeThumbnailsEnabled: () => thumbsEnabled,
+    isShuttingDown: () => false,
+    isVmRunning: () => true,
+    isGuestScreenReady: () => true,
+    getSeatInstanceId: () => seatId,
+    getWorkspaceRevision: () => wsRev,
+    getActiveApp: () => 'Keynote',
+    observeGuestScreenshot: async () => {
+      wsRev = 8;
+      return { screenshot: { base64: valid80kB64 } };
+    },
+    shouldRedact: shouldRedactCheckpointThumbnail,
+  });
+  assert.deepEqual(revChangedShot, {});
+
+  thumbsEnabled = false;
+  const disabledShot = await captureHostTreeThumbnailWithDeps({
+    treeThumbnailsEnabled: () => thumbsEnabled,
+    isShuttingDown: () => false,
+    isVmRunning: () => true,
+    isGuestScreenReady: () => true,
+    getSeatInstanceId: () => seatId,
+    getWorkspaceRevision: () => wsRev,
+    getActiveApp: () => 'Keynote',
+    observeGuestScreenshot: async () => {
+      throw new Error('must not call observeGuestScreenshot when treeThumbnailsEnabled is false');
+    },
+    shouldRedact: shouldRedactCheckpointThumbnail,
+  });
+  assert.deepEqual(disabledShot, {});
+
+  // 2. TrajectoryStore & ProcessTreeStore: 80k thumbnail stored locally, ZERO leak in MCP public summary or JSONL export
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'batonpass-5bux2-'));
+  try {
+    const traj = new TrajectoryStore({
+      storePath: path.join(tmpRoot, 'traj.json'),
+      recordingEnabled: false,
+    });
+    const cp = traj.recordCheckpoint({
+      label: '封面完成',
+      trigger: 'manual',
+      sharedFolderSnapshots: [],
+      changedFileCount: 1,
+      thumbnailBase64: valid80kB64,
+    });
+    assert.equal(cp.thumbnailBase64, valid80kB64);
+
+    const publicSummary = JSON.stringify(traj.getPublicSummary());
+    assert.ok(!publicSummary.includes('thumbnailBase64'), 'MCP public summary must NEVER include thumbnailBase64');
+    assert.ok(!publicSummary.includes(valid80kB64.slice(0, 64)), 'MCP public summary must NEVER leak image bytes');
+
+    const jsonl = traj.exportJsonl();
+    assert.ok(!jsonl.includes('thumbnailBase64'), 'JSONL export must NEVER include thumbnailBase64');
+    assert.ok(!jsonl.includes(valid80kB64.slice(0, 64)), 'JSONL export must NEVER leak image bytes');
+
+    const pt = new ProcessTreeStore({ storePath: path.join(tmpRoot, 'pt.json') });
+    const sealedNode = pt.recordSealedCheckpoint(cp, { kind: 'sealed' });
+    assert.equal(sealedNode.thumbnailBase64, valid80kB64);
+
+    const bmNode = pt.recordBookmark({ label: '书签节点', seq: 2 });
+    pt.setNodeThumbnail(bmNode.nodeId, undefined, { privacyRedacted: true });
+    assert.equal(pt.getNode(bmNode.nodeId)?.privacyRedacted, true);
+    assert.equal(pt.getNode(bmNode.nodeId)?.thumbnailBase64, undefined);
+
+    const ptState = pt.toSanitizedState({
+      workspaceGeneration: 1,
+      controlOwner: 'Agent',
+      steps: [],
+    });
+
+    // 3. Live node:vm execution of glass.js verifying 16:10 thumbnail cards, right-column selected preview, and thumbnail toggle
+    const makeMockEl = (tag = 'div', id = '') => {
+      const classes = new Set<string>();
+      const listeners = new Map<string, Array<(ev: unknown) => void>>();
+      const attrs = new Map<string, string>();
+      const styles: Record<string, string> & { setProperty?: (k: string, v: string) => void } = {};
+      styles.setProperty = (k: string, v: string) => {
+        styles[k] = String(v);
+      };
+      const el: Record<string, unknown> = {
+        tagName: tag.toUpperCase(),
+        id,
+        value: '',
+        disabled: false,
+        title: '',
+        type: '',
+        src: '',
+        alt: '',
+        clientWidth: 1000,
+        clientHeight: 620,
+        scrollLeft: 0,
+        scrollTop: 0,
+        style: styles,
+        dataset: {} as Record<string, string>,
+        childNodes: [] as unknown[],
+        classList: {
+          add: (...names: string[]) => names.forEach((n) => classes.add(n)),
+          remove: (...names: string[]) => names.forEach((n) => classes.delete(n)),
+          toggle: (name: string, force?: boolean) => {
+            if (force === undefined) {
+              if (classes.has(name)) classes.delete(name);
+              else classes.add(name);
+            } else if (force) {
+              classes.add(name);
+            } else {
+              classes.delete(name);
+            }
+          },
+          contains: (name: string) => classes.has(name),
+        },
+        set className(v: string) {
+          classes.clear();
+          for (const p of String(v).split(/\s+/).filter(Boolean)) classes.add(p);
+        },
+        get className() {
+          return [...classes].join(' ');
+        },
+        setAttribute: (k: string, v: string) => attrs.set(k, String(v)),
+        getAttribute: (k: string) => attrs.get(k) ?? null,
+        removeAttribute: (k: string) => {
+          attrs.delete(k);
+          if (k === 'src') el.src = '';
+        },
+        getBoundingClientRect: () => ({ left: 100, bottom: 70, top: 40, right: 160 }),
+        appendChild: (child: unknown) => {
+          (el.childNodes as unknown[]).push(child);
+          return child;
+        },
+        append: (...children: unknown[]) => {
+          (el.childNodes as unknown[]).push(...children);
+        },
+        addEventListener: (ev: string, fn: (e: unknown) => void) => {
+          const list = listeners.get(ev) ?? [];
+          list.push(fn);
+          listeners.set(ev, list);
+        },
+        dispatch: async (ev: string, payload: unknown = {}) => {
+          for (const fn of listeners.get(ev) ?? []) {
+            await fn(payload);
+          }
+        },
+      };
+      let _text = '';
+      Object.defineProperty(el, 'textContent', {
+        get: () => _text,
+        set: (v: string) => {
+          _text = String(v);
+          (el.childNodes as unknown[]).length = 0;
+        },
+      });
+      return el;
+    };
+
+    const glassHtml = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.html'), 'utf8');
+    const allGlassIds = [...glassHtml.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]!);
+    const gEls = new Map<string, ReturnType<typeof makeMockEl>>();
+    for (const id of allGlassIds) {
+      gEls.set(id, makeMockEl('div', id));
+    }
+
+    let onGlassState: ((snap: unknown) => void) | null = null;
+    const setThumbCalls: boolean[] = [];
+
+    const glassJsSrc = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.js'), 'utf8');
+    vm.runInNewContext(glassJsSrc, {
+      setTimeout,
+      clearTimeout,
+      document: {
+        body: makeMockEl('body'),
+        activeElement: null,
+        getElementById: (id: string) => gEls.get(id) ?? null,
+        createElement: (tag: string) => makeMockEl(tag),
+        createElementNS: (_ns: string, tag: string) => makeMockEl(tag),
+        addEventListener: () => {},
+      },
+      window: {
+        __batonpassGlass: {
+          vmAction: () => {},
+          openVmMoreMenu: () => {},
+          selectSurface: () => {},
+          onState: (cb: (s: unknown) => void) => {
+            onGlassState = cb;
+          },
+          vmTreeSetThumbnails: async (enabled: boolean) => {
+            setThumbCalls.push(enabled);
+            return { ok: true, treeThumbnailsEnabled: enabled };
+          },
+          vmTreeSelectViewNode: async () => ({ ok: true }),
+          vmTreeCompareNodes: async () => ({ ok: true, diff: { totalChanged: 0, folders: [] } }),
+        },
+        addEventListener: () => {},
+      },
+    });
+
+    assert.ok(onGlassState);
+    onGlassState!({
+      activeSurface: 'macos',
+      state: 'Agent',
+      epoch: 1,
+      tabs: [],
+      vm: {
+        state: 'running',
+        installed: true,
+        hasSavedState: false,
+        docked: true,
+        humanTakeover: false,
+        guestConnected: true,
+        guestPermissions: { accessibility: true, screenRecording: true },
+        activeFolderCount: 0,
+        folderChangedCount: 0,
+        processTreeOpen: true,
+        treeThumbnailsEnabled: true,
+        processTree: ptState,
+        processTreeNodeCount: ptState.nodes.length,
+        processTreeBranchCount: ptState.branches.length,
+      },
+    });
+
+    // Dynamic CSS vars for strict two-column alignment set on #macos-tree-stage
+    const stageStyles = gEls.get('macos-tree-stage')!.style as Record<string, string>;
+    assert.equal(stageStyles['--tree-live-card-w'], '280px');
+    assert.equal(stageStyles['--tree-live-card-h'], '175px');
+
+    // Collect rendered node cards
+    const cardEls = (gEls.get('tree-cards-layer')!.childNodes as Array<ReturnType<typeof makeMockEl>>).filter(
+      (el) => (el.classList as { contains: (c: string) => boolean }).contains('tree-node-card'),
+    );
+    assert.equal(cardEls.length, 2);
+
+    // Helper to recursively find descendant elements by class
+    const findByClass = (
+      root: ReturnType<typeof makeMockEl>,
+      cls: string,
+    ): Array<ReturnType<typeof makeMockEl>> => {
+      const out: Array<ReturnType<typeof makeMockEl>> = [];
+      for (const ch of (root.childNodes as Array<ReturnType<typeof makeMockEl>>) ?? []) {
+        if ((ch.classList as { contains: (c: string) => boolean })?.contains(cls)) out.push(ch);
+        out.push(...findByClass(ch, cls));
+      }
+      return out;
+    };
+
+    const sealedCard = cardEls.find((c) => (c.dataset as Record<string, string>).nodeId === sealedNode.nodeId)!;
+    const bmCard = cardEls.find((c) => (c.dataset as Record<string, string>).nodeId === bmNode.nodeId)!;
+    assert.ok(sealedCard && bmCard);
+
+    // 80k base64 thumbnail renders inside .tree-card-thumb with ZERO overlaid .tree-card-files-row!
+    const sealedThumbs = findByClass(sealedCard, 'tree-card-thumb');
+    assert.equal(sealedThumbs.length, 1);
+    assert.equal(sealedThumbs[0]!.src, `data:image/jpeg;base64,${valid80kB64}`);
+    assert.equal(findByClass(sealedCard, 'tree-card-files-row').length, 0);
+
+    // Redacted bookmark card renders clean privacy placeholder (no img, no files overlay)
+    assert.equal(findByClass(bmCard, 'tree-card-thumb').length, 0);
+    const bmPlaceholders = findByClass(bmCard, 'tree-card-placeholder');
+    assert.equal(bmPlaceholders.length, 1);
+    assert.match(String(bmPlaceholders[0]!.textContent), /敏感画面已隐藏/);
+
+    // Clicking sealedCard populates right-column #tree-selected-thumb-img for vertical live comparison!
+    await (sealedCard.dispatch as (ev: string) => Promise<void>)('click');
+    const previewImg = gEls.get('tree-selected-thumb-img')!;
+    assert.equal(previewImg.src, `data:image/jpeg;base64,${valid80kB64}`);
+    assert.equal((previewImg.classList as { contains: (c: string) => boolean }).contains('hidden'), false);
+    assert.equal(
+      (gEls.get('tree-selected-thumb-empty')!.classList as { contains: (c: string) => boolean }).contains('hidden'),
+      true,
+    );
+
+    // Clicking redacted bmCard hides #tree-selected-thumb-img and shows privacy notice
+    await (bmCard.dispatch as (ev: string) => Promise<void>)('click');
+    assert.equal((previewImg.classList as { contains: (c: string) => boolean }).contains('hidden'), true);
+    assert.match(String(gEls.get('tree-selected-thumb-empty')!.textContent), /敏感画面已隐藏/);
+
+    // Toggle #btn-tree-toggle-thumbs calls vmTreeSetThumbnails(false) & updates menu text
+    const toggleBtn = gEls.get('btn-tree-toggle-thumbs')!;
+    assert.equal(toggleBtn.textContent, '🖼 节点桌面缩略图：已开');
+    await (toggleBtn.dispatch as (ev: string) => Promise<void>)('click');
+    assert.deepEqual(setThumbCalls, [false]);
+    assert.equal(toggleBtn.textContent, '🖼 节点桌面缩略图：已关');
+
+    // Mouse-wheel zoom on #tree-graph-scroll scales #tree-graph-canvas and updates #btn-tree-zoom-reset
+    const scrollEl = gEls.get('tree-graph-scroll')!;
+    const canvasEl = gEls.get('tree-graph-canvas')!;
+    const resetZoomBtn = gEls.get('btn-tree-zoom-reset')!;
+    assert.equal(resetZoomBtn.textContent, '100%');
+    let prevented = false;
+    await (scrollEl.dispatch as (ev: string, payload?: unknown) => Promise<void>)('wheel', {
+      deltaX: 0,
+      deltaY: -120,
+      ctrlKey: false,
+      clientX: 200,
+      clientY: 160,
+      preventDefault: () => {
+        prevented = true;
+      },
+    });
+    assert.equal(prevented, true);
+    assert.match(String((canvasEl.style as Record<string, string>).transform), /^scale\(1\./);
+    assert.notEqual(resetZoomBtn.textContent, '100%');
+    await (resetZoomBtn.dispatch as (ev: string) => Promise<void>)('click');
+    assert.equal(resetZoomBtn.textContent, '100%');
+    assert.equal((canvasEl.style as Record<string, string>).transform, '');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+
+  // 4. Strict Two-Column Zero-Occlusion DOM/CSS & 98304 Cap & Security Invariants
+  const glassHtml = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.html'), 'utf8');
+  const glassCss = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.css'), 'utf8');
+  const glassJs = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.js'), 'utf8');
+  const tlJs = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'timeline.js'), 'utf8');
+  const vmMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'vm-manager.ts'), 'utf8');
+  const seatMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'seat-manager.ts'), 'utf8');
+
+  assert.match(glassHtml, /id="tree-main-col"/);
+  assert.match(glassHtml, /id="tree-live-col"/);
+  assert.match(glassHtml, /id="tree-selected-preview"/);
+  assert.match(glassHtml, /id="btn-tree-toggle-thumbs"/);
+  assert.match(glassHtml, /id="tree-graph-zoom-stage"/);
+  assert.match(glassHtml, /id="btn-tree-zoom-reset"/);
+  assert.doesNotMatch(glassHtml, /tree-live-anchor/);
+  assert.match(glassCss, /\.macos-tree-stage\s*\{[\s\S]*flex-direction:\s*row;/);
+  assert.match(glassCss, /\.tree-live-col\s*\{[\s\S]*width:\s*calc\(var\(--tree-live-card-w,\s*280px\)\s*\+\s*33px\)/);
+  assert.match(glassCss, /\.tree-node-card\s*\{[\s\S]*width:\s*196px;[\s\S]*height:\s*148px;/);
+  assert.match(glassCss, /\.tree-card-preview\s*\{[\s\S]*height:\s*108px;/);
+  assert.doesNotMatch(glassCss, /\.tree-live-anchor\b/);
+  assert.doesNotMatch(glassCss, /\.tree-card-files-row\b/);
+  assert.match(glassJs, /MAX_THUMBNAIL_B64\s*=\s*98304/);
+  assert.match(tlJs, /MAX_THUMBNAIL_B64\s*=\s*98304/);
+  assert.match(vmMgrSrc, /case 'set_tree_thumbnails':/);
+  assert.match(vmMgrSrc, /attachAsyncThumbnailToTreeNode/);
+  assert.ok(!/innerHTML|outerHTML|insertAdjacentHTML|window\.blur/i.test(glassJs));
+  assert.ok(!/innerHTML|outerHTML|insertAdjacentHTML|window\.blur/i.test(tlJs));
+  assert.ok(
+    !/set_tree_thumbnails|captureHostTreeThumbnail|attachAsyncThumbnailToTreeNode/.test(seatMgrSrc),
+    'SeatManager / MCP backend must have ZERO thumbnail-toggle or host thumbnail capture exposure',
+  );
+});
+
+test('Stage 6A (#326): NDJSON 17-method guest_call/guest_cancel whitelist, live baton-ask.js + Glass ask/relay pills, non-intrusive showInactive card & zero MCP expansion', async () => {
+  // 1. parseVmHostNdjsonLine accepts all 17 whitelisted bp.* methods & guest_cancel, rejects unknown/host methods
+  const expected17 = [
+    'bp.ping',
+    'bp.status',
+    'bp.context',
+    'bp.observe',
+    'bp.act',
+    'bp.exec',
+    'bp.ack',
+    'bp.ask',
+    'bp.need_human',
+    'bp.tree',
+    'bp.milestone',
+    'bp.relay.create',
+    'bp.relay.list',
+    'bp.relay.inspect',
+    'bp.relay.claim',
+    'bp.relay.complete',
+    'bp.relay.cancel',
+  ];
+  for (const method of expected17) {
+    const parsed = parseVmHostNdjsonLine(
+      JSON.stringify({
+        event: 'guest_call',
+        connId: 3,
+        guestReqId: `req_${method}`,
+        method,
+        params: { ok: 1 },
+        agent: { agentId: 'dsh-1', harness: 'dsh', model: 'deepseek-4-flash' },
+      }),
+    );
+    assert.ok(parsed && parsed.event === 'guest_call', `Must parse whitelisted ${method}`);
+    assert.equal(parsed.method, method);
+    assert.equal(parsed.connId, 3);
+    assert.equal(parsed.agent?.harness, 'dsh');
+  }
+
+  for (const forbidden of ['vm.stop', 'bp.switch_branch', 'bp.delete_branch', 'host.eval', '']) {
+    const rejected = parseVmHostNdjsonLine(
+      JSON.stringify({ event: 'guest_call', connId: 1, guestReqId: 'r1', method: forbidden, params: {} }),
+    );
+    assert.equal(rejected, null, `Must reject non-whitelisted guest_call method "${forbidden}"`);
+  }
+  assert.equal(
+    parseVmHostNdjsonLine(JSON.stringify({ event: 'guest_call', connId: 0, guestReqId: 'r1', method: 'bp.ping' })),
+    null,
+  );
+  assert.equal(
+    parseVmHostNdjsonLine(JSON.stringify({ event: 'guest_call', connId: 1, guestReqId: 'bad\nid', method: 'bp.ping' })),
+    null,
+  );
+
+  const parsedCancel = parseVmHostNdjsonLine(
+    JSON.stringify({ event: 'guest_cancel', connId: 4, guestReqId: 'req_cancel_1' }),
+  );
+  assert.deepEqual(parsedCancel, { event: 'guest_cancel', connId: 4, guestReqId: 'req_cancel_1' });
+
+  // 2. Live node:vm execution of baton-ask.js (choice card, raster PNG preview, SVG rejection, custom text, takeover, need_human, 0 innerHTML)
+  const makeMockEl = (tag = 'div', id = '') => {
+    const classes = new Set<string>();
+    const listeners = new Map<string, Array<(ev: unknown) => void>>();
+    const attrs = new Map<string, string>();
+    const styles: Record<string, string> & { setProperty?: (k: string, v: string) => void } = {};
+    styles.setProperty = (k: string, v: string) => {
+      styles[k] = String(v);
+    };
+    const el: Record<string, unknown> = {
+      tagName: tag.toUpperCase(),
+      id,
+      value: '',
+      disabled: false,
+      title: '',
+      type: '',
+      src: '',
+      alt: '',
+      clientWidth: 1000,
+      clientHeight: 620,
+      scrollLeft: 0,
+      scrollTop: 0,
+      style: styles,
+      dataset: {} as Record<string, string>,
+      childNodes: [] as unknown[],
+      classList: {
+        add: (...names: string[]) => names.forEach((n) => classes.add(n)),
+        remove: (...names: string[]) => names.forEach((n) => classes.delete(n)),
+        toggle: (name: string, force?: boolean) => {
+          if (force === undefined) {
+            if (classes.has(name)) classes.delete(name);
+            else classes.add(name);
+          } else if (force) classes.add(name);
+          else classes.delete(name);
+        },
+        contains: (name: string) => classes.has(name),
+      },
+      set className(v: string) {
+        classes.clear();
+        for (const p of String(v).split(/\s+/).filter(Boolean)) classes.add(p);
+      },
+      get className() {
+        return [...classes].join(' ');
+      },
+      setAttribute: (k: string, v: string) => attrs.set(k, String(v)),
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+      removeAttribute: (k: string) => {
+        attrs.delete(k);
+        if (k === 'src') el.src = '';
+      },
+      getBoundingClientRect: () => ({ left: 100, bottom: 70, top: 40, right: 160 }),
+      appendChild: (child: unknown) => {
+        (el.childNodes as unknown[]).push(child);
+        return child;
+      },
+      append: (...children: unknown[]) => {
+        (el.childNodes as unknown[]).push(...children);
+      },
+      addEventListener: (ev: string, fn: (e: unknown) => void) => {
+        const list = listeners.get(ev) ?? [];
+        list.push(fn);
+        listeners.set(ev, list);
+      },
+      dispatch: async (ev: string, payload: unknown = {}) => {
+        for (const fn of listeners.get(ev) ?? []) {
+          await fn(payload);
+        }
+      },
+    };
+    let _text = '';
+    Object.defineProperty(el, 'textContent', {
+      get: () => _text,
+      set: (v: string) => {
+        _text = String(v);
+        (el.childNodes as unknown[]).length = 0;
+      },
+    });
+    return el;
+  };
+
+  const askHtml = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'baton-ask.html'), 'utf8');
+  const askJs = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'baton-ask.js'), 'utf8');
+  const askEls = new Map<string, ReturnType<typeof makeMockEl>>();
+  for (const m of askHtml.matchAll(/\bid="([^"]+)"/g)) {
+    askEls.set(m[1]!, makeMockEl('div', m[1]!));
+  }
+  const askDecisions: unknown[] = [];
+  let onAskState: ((payload: unknown) => void) | null = null;
+  let askReadyCalled = false;
+  const activeIntervals = new Set<ReturnType<typeof setInterval>>();
+
+  vm.runInNewContext(askJs, {
+    Date,
+    setInterval: (fn: () => void, ms: number) => {
+      const id = setInterval(fn, ms);
+      id.unref?.();
+      activeIntervals.add(id);
+      return id;
+    },
+    clearInterval: (id: ReturnType<typeof setInterval>) => {
+      activeIntervals.delete(id);
+      clearInterval(id);
+    },
+    document: {
+      getElementById: (id: string) => askEls.get(id) ?? null,
+      createElement: (tag: string) => makeMockEl(tag),
+    },
+    window: {
+      __batonpassAsk: {
+        decide: (d: unknown) => askDecisions.push(JSON.parse(JSON.stringify(d))),
+        ready: () => {
+          askReadyCalled = true;
+        },
+        onState: (cb: (p: unknown) => void) => {
+          onAskState = cb;
+        },
+      },
+    },
+  });
+
+  try {
+    assert.equal(askReadyCalled, true);
+    assert.ok(onAskState);
+
+    // Choice card with valid PNG preview + disallowed SVG preview (must be skipped!)
+    onAskState!({
+      queuedCount: 2,
+      ask: {
+        askId: 'ask_1',
+        guestReqId: 'greq_1',
+        kind: 'choice',
+        question: '是否使用极简风配色？',
+        detail: '已准备好两套预览图',
+        options: [
+          { id: 'opt_1', label: '方案 A（极简深蓝）', description: '高对比度' },
+          { id: 'opt_2', label: '方案 B（暖白）' },
+        ],
+        allowCustomText: true,
+        previews: [
+          { label: '方案 A', mimeType: 'image/png', base64: 'iVBORw0KGgoAAAANSUhEUg==' },
+          { label: 'evil', mimeType: 'image/svg+xml', base64: 'PHN2Zz48L3N2Zz4=' },
+        ],
+        agent: { agentId: 'dsh-1', harness: 'dsh', model: 'deepseek-4-flash' },
+        timeoutMs: 300_000,
+        createdAt: Date.now(),
+        expiresAt: Date.now() + 60_000,
+        trustedUiNonce: 'nonce-111',
+      },
+    });
+
+    assert.equal(askEls.get('ask-agent-pill')!.textContent, '🤖 dsh · deepseek-4-flash');
+    assert.equal(askEls.get('ask-queue-pill')!.textContent, '+2 排队');
+    assert.equal((askEls.get('ask-previews')!.childNodes as unknown[]).length, 1, 'SVG preview must be stripped');
+    const optBtns = askEls.get('ask-options')!.childNodes as Array<ReturnType<typeof makeMockEl>>;
+    assert.equal(optBtns.length, 2);
+
+    // Click option 1 (second click is guarded against double submit)
+    await (optBtns[0]!.dispatch as (ev: string) => Promise<void>)('click');
+    await (optBtns[1]!.dispatch as (ev: string) => Promise<void>)('click');
+    assert.equal(askDecisions.length, 1);
+    assert.deepEqual(askDecisions[0], {
+      askId: 'ask_1',
+      trustedUiNonce: 'nonce-111',
+      status: 'answered',
+      selectedOptionId: 'opt_1',
+    });
+
+    // Second choice card -> custom text submission
+    onAskState!({
+      queuedCount: 0,
+      ask: {
+        askId: 'ask_2',
+        guestReqId: 'greq_2',
+        kind: 'choice',
+        question: '补充说明？',
+        options: [],
+        allowCustomText: true,
+        previews: [],
+        timeoutMs: 300_000,
+        createdAt: Date.now(),
+        expiresAt: Date.now() + 60_000,
+        trustedUiNonce: 'nonce-222',
+      },
+    });
+    askEls.get('ask-custom-input')!.value = '  标题改短一点  ';
+    await (askEls.get('ask-custom-form')!.dispatch as (ev: string, p?: unknown) => Promise<void>)('submit', {
+      preventDefault: () => {},
+    });
+    assert.deepEqual(askDecisions[1], {
+      askId: 'ask_2',
+      trustedUiNonce: 'nonce-222',
+      status: 'answered',
+      customText: '标题改短一点',
+    });
+
+    // Third card: need_human -> hides options & custom form, flips button to `✋ 立即接管`
+    onAskState!({
+      queuedCount: 0,
+      ask: {
+        askId: 'ask_3',
+        guestReqId: 'greq_3',
+        kind: 'need_human',
+        question: '请手动完成 2FA 验证',
+        options: [],
+        allowCustomText: true,
+        previews: [],
+        timeoutMs: 600_000,
+        createdAt: Date.now(),
+        expiresAt: Date.now() + 60_000,
+        trustedUiNonce: 'nonce-333',
+      },
+    });
+    assert.equal(askEls.get('btn-ask-takeover')!.textContent, '✋ 立即接管');
+    assert.equal(askEls.get('btn-ask-decline')!.textContent, '暂不接管');
+    assert.equal(
+      (askEls.get('ask-custom-form')!.classList as { contains: (c: string) => boolean }).contains('hidden'),
+      true,
+    );
+    await (askEls.get('btn-ask-takeover')!.dispatch as (ev: string) => Promise<void>)('click');
+    assert.deepEqual(askDecisions[2], {
+      askId: 'ask_3',
+      trustedUiNonce: 'nonce-333',
+      status: 'takeover',
+    });
+  } finally {
+    for (const id of activeIntervals) clearInterval(id);
+  }
+
+  // 3. Live glass.js test: bottom Ask pill (`focus_active_ask`) & lightweight Relay pill render without adding topbar buttons
+  const glassHtml = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.html'), 'utf8');
+  const glassJs = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.js'), 'utf8');
+  const gEls = new Map<string, ReturnType<typeof makeMockEl>>();
+  for (const m of glassHtml.matchAll(/\bid="([^"]+)"/g)) {
+    gEls.set(m[1]!, makeMockEl('div', m[1]!));
+  }
+  const vmActions: string[] = [];
+  let onGlassState: ((s: unknown) => void) | null = null;
+  vm.runInNewContext(glassJs, {
+    setTimeout,
+    clearTimeout,
+    document: {
+      body: makeMockEl('body'),
+      activeElement: null,
+      getElementById: (id: string) => gEls.get(id) ?? null,
+      createElement: (tag: string) => makeMockEl(tag),
+      createElementNS: (_ns: string, tag: string) => makeMockEl(tag),
+      addEventListener: () => {},
+    },
+    window: {
+      __batonpassGlass: {
+        vmAction: (act: string) => vmActions.push(act),
+        openVmMoreMenu: () => {},
+        selectSurface: () => {},
+        onState: (cb: (s: unknown) => void) => {
+          onGlassState = cb;
+        },
+      },
+      addEventListener: () => {},
+    },
+  });
+  onGlassState!({
+    activeSurface: 'macos',
+    state: 'Agent',
+    epoch: 1,
+    tabs: [],
+    vm: {
+      state: 'running',
+      installed: true,
+      hasSavedState: false,
+      docked: true,
+      humanTakeover: false,
+      guestConnected: true,
+      guestPermissions: { accessibility: true, screenRecording: true },
+      activeFolderCount: 0,
+      folderChangedCount: 0,
+      pendingAskCount: 2,
+      activeAskSummary: { askId: 'ask_1', kind: 'choice', question: '选风格', agentLabel: 'dsh' },
+      openRelayCount: 1,
+      claimedRelayCount: 0,
+    },
+  });
+  const askPill = gEls.get('btn-guide-active-ask')!;
+  assert.equal((askPill.classList as { contains: (c: string) => boolean }).contains('hidden'), false);
+  assert.equal(askPill.textContent, '💬 待回复 (2)');
+  await (askPill.dispatch as (ev: string) => Promise<void>)('click');
+  assert.ok(vmActions.includes('focus_active_ask'));
+  assert.equal(gEls.get('macos-relay-pill')!.textContent, '🤝 1 交棒');
+
+  // 4. Structural & security invariants across protocol-scheme, baton-ask-card, vm-manager, and seat-manager
+  const protoSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'protocol-scheme.ts'), 'utf8');
+  const askCardSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'baton-ask-card.ts'), 'utf8');
+  const vmMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'vm-manager.ts'), 'utf8');
+  const seatMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'seat-manager.ts'), 'utf8');
+
+  for (const asset of ['/baton-ask.html', '/baton-ask.css', '/baton-ask.js']) {
+    assert.ok(protoSrc.includes(`'${asset}'`), `protocol-scheme.ts ALLOWED_FILES missing ${asset}`);
+  }
+  assert.match(askCardSrc, /win\.showInactive\(\)/);
+  assert.match(askCardSrc, /setAlwaysOnTop\(true,\s*'modal-panel'\)/);
+  assert.match(askCardSrc, /timingSafeEqual/);
+  assert.match(askCardSrc, /sandbox:\s*true/);
+  assert.match(askCardSrc, /baton-ask-preload\.cjs/);
+  assert.match(vmMgrSrc, /ev\.event === 'guest_call'/);
+  assert.match(vmMgrSrc, /ev\.event === 'guest_cancel'/);
+  assert.match(vmMgrSrc, /'vm\.guest_call_reply'/);
+  assert.match(vmMgrSrc, /guestCallRouter\.cancelAll/);
+  assert.ok(!/innerHTML|outerHTML|insertAdjacentHTML|window\.blur/i.test(askJs));
+  assert.ok(!/innerHTML|outerHTML|insertAdjacentHTML|window\.blur/i.test(glassJs));
+  assert.ok(
+    !/BatonAskManager|BatonRelayStore|VmGuestCallRouter|vm\.guest_call_reply|batonpass:ask:/.test(
+      seatMgrSrc,
+    ),
+    'SeatManager / MCP backend must have ZERO BatonAsk / Relay / reverse-RPC exposure',
+  );
 });

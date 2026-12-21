@@ -16,15 +16,20 @@ import {
   type MenuItemConstructorOptions,
 } from 'electron';
 import type {
+  AgentSessionIdentity,
   FolderAccessMode,
   FolderChangeWatchItem,
   FolderHandoffBrief,
+  ProcessTreeBranchDiffSummary,
+  ProcessTreeNode,
+  ProcessTreeState,
   SharedFolderGrant,
   VmAutoPlan,
   VmCheckpointFolderSnapshotRef,
   VmDiskSnapshotMeta,
   VmHostProfile,
   VmLifecycleState,
+  VmLiveActionState,
   VmProgressInfo,
   VmRestoreImageInfo,
   VmRewindDirective,
@@ -36,6 +41,8 @@ import type {
 } from '@batonpass/protocol';
 import {
   ApfsFolderTimeMachine,
+  BatonAskManager,
+  BatonRelayStore,
   buildFolderHandoffBrief,
   buildMultiFolderHandoffBrief,
   CoEditMembraneTracker,
@@ -45,6 +52,7 @@ import {
   FolderGrantStore,
   ingestHostPathsIntoMembraneInbox,
   MEMBRANE_INBOX_MOUNT_NAME,
+  ProcessTreeStore,
   resolveMembraneInboxDir,
   SharedFolderChangeRadar,
   VmDiskSnapshotManager,
@@ -68,17 +76,21 @@ import {
   type VmAgentOverlayPayload,
   type VmSpatialOverlayPayload,
 } from './vm-agent-controller.js';
+import { BatonAskCardHost } from './baton-ask-card.js';
 import { VmCommitCardHost } from './vm-commit-card.js';
+import { VmGuestCallRouter } from './vm-guest-call-router.js';
 import {
   buildInitialVmFolders,
   buildVmConfigOptions,
   buildVmDockFramePayload,
   buildVmMoreMenuItems,
   buildVmRpcRequestLine,
+  captureHostTreeThumbnailWithDeps,
   computeAllowedVmStorageDirs,
   computeDiskExpandOptions,
   computeVmActionAvailability,
   computeVmConfigEditMode,
+  executeProcessTreeBranchTransition,
   expandVmSparseDiskOnDisk,
   formatFileChangeCheckpointLabel,
   getVmDiskWarning,
@@ -88,7 +100,7 @@ import {
   isNoisyAutoCheckpointPath,
   isTimelineSenderAllowed,
   isVmStudioSenderAllowed,
-  type ContentDirtyFolderChange,
+  type InspectDirtySharedFoldersResult,
   matchVmConfigPreset,
   MAX_DISK_GB,
   MIN_DISK_GB,
@@ -107,6 +119,7 @@ import {
   type VmPresetKey,
   type VmSelectedConfig,
   type VmSpatialToolKind,
+  type ProcessTreeBranchTransitionResult,
 } from './vm-studio-state.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -171,6 +184,7 @@ export interface VmManagerOptions {
   onDisplaySnapshotChange?: (snapshot: GlassVmDisplaySnapshot) => void;
   onRequestActivateMacosSurface?: () => void;
   onRequestRestoreHostFocus?: () => void;
+  isTrustedGlassSender?: (senderId: number, senderFrame: unknown) => boolean;
 }
 
 function preloadPath(filename: string): string {
@@ -223,16 +237,22 @@ export class VmManager {
   private readonly binaries: VmBinaryPaths;
   private readonly folderStore: FolderGrantStore;
   private readonly timeMachine: ApfsFolderTimeMachine;
+  private readonly processTree: ProcessTreeStore;
   private readonly workspaceCoordinator: WorkspaceCoordinator;
   private readonly vmDiskSnapshots: VmDiskSnapshotManager;
   private readonly folderRadar: SharedFolderChangeRadar;
   private readonly coEditTracker: CoEditMembraneTracker;
   private readonly agentController: VmAgentController;
   private readonly commitCardHost: VmCommitCardHost;
+  private readonly batonAskManager: BatonAskManager;
+  private readonly batonAskCardHost: BatonAskCardHost;
+  private readonly batonRelayStore: BatonRelayStore;
+  private readonly guestCallRouter: VmGuestCallRouter;
   private readonly onSummaryChange?: (summary: VmSummaryForTray) => void;
   private readonly onDisplaySnapshotChange?: (snapshot: GlassVmDisplaySnapshot) => void;
   private readonly onRequestActivateMacosSurface?: () => void;
   private readonly onRequestRestoreHostFocus?: () => void;
+  private readonly isTrustedGlassSender?: (senderId: number, senderFrame: unknown) => boolean;
 
   private studioWindow: BrowserWindow | null = null;
   private timelineWindow: BrowserWindow | null = null;
@@ -250,6 +270,7 @@ export class VmManager {
   private state: VmLifecycleState = 'not_installed';
   private windowMode: VmWindowMode = 'full';
   private vmDocked = true;
+  private vmProcessTreeOpen = false;
   private vmHumanTakeover = false;
   private vmHoverBrake = false;
   private vmSpatialTool: VmSpatialToolKind = 'none';
@@ -296,6 +317,8 @@ export class VmManager {
   private readonly lastCheckpointSnapshotByGrant = new Map<string, string>();
   private rewindBusy = false;
   private desiredRecordingEnabled = false;
+  /** Host-local visual card thumbnail toggle (default ON; decoupled from passive recordingEnabled, 0 MCP/JSONL exposure, #321). */
+  private treeThumbnailsEnabled = true;
   private trajectoryPollTimer: ReturnType<typeof setInterval> | null = null;
   private trajectoryPollInFlight = false;
   private guestTrajectoryRpcUnsupported = false;
@@ -311,10 +334,12 @@ export class VmManager {
     this.onDisplaySnapshotChange = opts.onDisplaySnapshotChange;
     this.onRequestActivateMacosSurface = opts.onRequestActivateMacosSurface;
     this.onRequestRestoreHostFocus = opts.onRequestRestoreHostFocus;
+    this.isTrustedGlassSender = opts.isTrustedGlassSender;
     this.folderStore = new FolderGrantStore();
     this.timeMachine = new ApfsFolderTimeMachine({
       cloneBinaryPath: this.binaries.cloneBin,
     });
+    this.processTree = new ProcessTreeStore();
     this.vmDiskSnapshots = new VmDiskSnapshotManager({
       cloneBinaryPath: this.binaries.cloneBin,
     });
@@ -419,6 +444,67 @@ export class VmManager {
         void this.takeoverVm();
       },
     });
+    this.batonAskManager = new BatonAskManager({
+      onChanged: () => {
+        if (this.shuttingDown) return;
+        this.batonAskCardHost.syncFromManager();
+        this.emitStateUpdate();
+      },
+    });
+    this.batonAskCardHost = new BatonAskCardHost({
+      askManager: this.batonAskManager,
+      onRequestRestoreHostFocus: () => {
+        this.onRequestRestoreHostFocus?.();
+      },
+      onTakeoverFromAsk: () => {
+        void this.ensureHumanTakeoverFromAsk();
+      },
+    });
+    this.batonRelayStore = new BatonRelayStore();
+    this.guestCallRouter = new VmGuestCallRouter({
+      agentController: this.agentController,
+      askManager: this.batonAskManager,
+      relayStore: this.batonRelayStore,
+      getVmState: () => this.state,
+      getProcessTreeSnapshot: () => this.buildSanitizedProcessTree(),
+      isRecoveryRequired: () => this.workspaceCoordinator.isRecoveryRequired(),
+      onRequestTakeover: async () => {
+        await this.ensureHumanTakeoverFromAsk();
+      },
+      captureMilestone: async ({ label, note, agent }) => {
+        const res = await this.workspaceCoordinator.runExclusive(async () => {
+          return await this.executeCaptureTimelineCheckpoint('agent_milestone', label, {
+            ...(note ? { note } : {}),
+            ...(agent ? { agent } : {}),
+          });
+        });
+        const node =
+          res.treeNode ??
+          this.processTree
+            .toSanitizedState({
+              steps: [],
+              workspaceGeneration: 1,
+              controlOwner: this.agentController.getFloorSnapshot().state,
+            })
+            .nodes.find((n) => n.checkpointId === res.checkpoint.checkpointId);
+        return {
+          nodeId: node?.nodeId ?? res.checkpoint.checkpointId,
+          branchId: node?.branchId ?? this.processTree.getPositions().liveBranchId,
+          kind: node?.kind ?? (res.checkpoint.sharedFolderSnapshots.length > 0 ? 'sealed' : 'partial'),
+          label: node?.label ?? res.checkpoint.label,
+          ...(node?.note ? { note: node.note } : {}),
+          seq: node?.seq ?? res.checkpoint.seq,
+          timestamp: node?.timestamp ?? res.checkpoint.timestamp,
+          changedFileCount: node?.changedFileCount ?? res.checkpoint.changedFileCount,
+          ...(node?.agent ? { agent: { ...node.agent } } : {}),
+        };
+      },
+      onStateChanged: () => {
+        if (!this.shuttingDown) {
+          this.emitStateUpdate();
+        }
+      },
+    });
     this.workspaceCoordinator = new WorkspaceCoordinator({
       timeMachine: this.timeMachine,
       resolveGrant: (id) => this.folderStore.get(id),
@@ -437,6 +523,7 @@ export class VmManager {
       );
     }
     this.refreshInstalledDiskState();
+    this.syncProcessTreeLiveContext();
     this.syncFolderRadar();
   }
 
@@ -492,7 +579,7 @@ export class VmManager {
     });
 
     ipcMain.handle('batonpass:timeline:invoke', async (event: IpcMainInvokeEvent, raw: unknown) => {
-      const allowed = isTimelineSenderAllowed({
+      const allowedTimeline = isTimelineSenderAllowed({
         senderId: event.sender.id,
         expectedSenderId:
           this.timelineWindow && !this.timelineWindow.isDestroyed()
@@ -506,7 +593,10 @@ export class VmManager {
         frameUrl: event.senderFrame?.url ?? '',
         trustedOrigin: BATONPASS_UI_ORIGIN,
       });
-      if (!allowed) {
+      const allowedGlass = Boolean(
+        this.isTrustedGlassSender?.(event.sender.id, event.senderFrame),
+      );
+      if (!allowedTimeline && !allowedGlass) {
         return { ok: false, error: 'Unauthorized Timeline IPC caller' };
       }
 
@@ -541,6 +631,18 @@ export class VmManager {
     }
   }
 
+  private buildSanitizedProcessTree(): ProcessTreeState {
+    const timeline = this.agentController.getTimelineState();
+    const counts = this.agentController.getTimelineCounts();
+    const floor = this.agentController.getFloorSnapshot();
+    const workspaceRevision = timeline.workspaceRevision ?? counts.workspaceRevision;
+    return this.processTree.toSanitizedState({
+      steps: timeline.recentSteps,
+      workspaceGeneration: Math.max(1, workspaceRevision + 1),
+      controlOwner: floor.state,
+    });
+  }
+
   getGlassVmDisplaySnapshot(): GlassVmDisplaySnapshot {
     const disk = inspectVmBundleOnDisk(this.getVmDir());
     const options = buildVmConfigOptions(this.profile, this.plan, this.restoreImage);
@@ -551,6 +653,11 @@ export class VmManager {
     const spatial = this.agentController.getSpatialSummary();
     const membrane = this.agentController.getMembraneSummary();
     const timelineCounts = this.agentController.getTimelineCounts();
+    const processTree = this.buildSanitizedProcessTree();
+    const ptPositions = processTree.positions;
+    const askSummary = this.batonAskManager.getPendingSummary();
+    const pendingAskCount = (askSummary.active ? 1 : 0) + askSummary.queuedCount;
+    const relaySummary = this.batonRelayStore.getSummary();
     return {
       state: this.state,
       installed: disk.installed,
@@ -569,7 +676,33 @@ export class VmManager {
       timelineCheckpointCount: timelineCounts.checkpointCount,
       trajectoryRecordingEnabled: timelineCounts.recordingEnabled,
       trajectoryRecordingStatus: timelineCounts.recordingStatus,
+      treeThumbnailsEnabled: this.treeThumbnailsEnabled,
+      pendingAskCount,
+      activeAskSummary: askSummary.active
+        ? {
+            askId: askSummary.active.askId,
+            kind: askSummary.active.kind,
+            question: askSummary.active.question,
+            ...(askSummary.active.agent
+              ? {
+                  agentLabel:
+                    askSummary.active.agent.label || askSummary.active.agent.harness,
+                }
+              : {}),
+          }
+        : null,
+      openRelayCount: relaySummary.openCount,
+      claimedRelayCount: relaySummary.claimedCount,
       recoveryRequired: timelineCounts.recoveryRequired,
+      recoveryReason: timelineCounts.recoveryReason,
+      liveAction: this.agentController.getLiveAction(),
+      processTreeOpen: this.vmProcessTreeOpen,
+      processTree,
+      processTreeNodeCount: processTree.nodes.length,
+      processTreeBranchCount: processTree.branches.filter((b) => b.status !== 'archived').length,
+      hasCandidateDraft: Boolean(
+        ptPositions.candidateBranchId && ptPositions.candidateStatus !== 'none',
+      ),
       pendingRewind: timelineCounts.pendingRewind
         ? {
             rewindId: timelineCounts.pendingRewind.rewindId,
@@ -634,7 +767,19 @@ export class VmManager {
     }
   }
 
+  private syncProcessTreeLiveContext(): void {
+    try {
+      const floor = this.agentController.getFloorSnapshot();
+      const workspaceGeneration = Math.max(1, this.agentController.getWorkspaceRevision() + 1);
+      this.processTree.setLiveExecutionContext({
+        controlOwner: floor.state,
+        workspaceGeneration,
+      });
+    } catch {}
+  }
+
   private emitStateUpdate(): void {
+    this.syncProcessTreeLiveContext();
     const payload = this.buildStudioPayload();
     if (this.studioWindow && !this.studioWindow.isDestroyed()) {
       try {
@@ -1362,6 +1507,9 @@ export class VmManager {
         } else if (ev.event === 'guest_agent') {
           const wasConnected = this.agentController.getGuestState().connected;
           this.agentController.handleGuestAgentEvent(ev);
+          if (!ev.connected && wasConnected) {
+            this.guestCallRouter.cancelAll('guest_disconnected');
+          }
           if (ev.connected && !wasConnected) {
             this.guestTrajectoryRpcUnsupported = false;
             void this.syncGuestRecordingOnConnect();
@@ -1375,6 +1523,11 @@ export class VmManager {
               });
             }
           }
+        } else if (ev.event === 'guest_call') {
+          // Stage 6A (#326): Non-blocking async dispatch of whitelisted Guest->Host bp.* reverse RPC
+          void this.handleIncomingGuestCall(ev);
+        } else if (ev.event === 'guest_cancel') {
+          this.guestCallRouter.handleCancel(ev.guestReqId);
         } else if (ev.event === 'ui_action') {
           if (ev.action === 'open_studio') {
             void this.openStudioWindow().catch((err) => {
@@ -1394,6 +1547,9 @@ export class VmManager {
             // Standalone popped-out VM expanded back to its own standalone full window (#159 #2)
             this.windowMode = 'full';
             this.emitStateUpdate();
+          } else if (ev.action === 'exit_process_tree') {
+            // Clicking the top-right compact live VM card exits inline Process Tree and restores full desktop (#315)
+            this.setVmProcessTreeOpen(false);
           } else if (ev.action === 'human_takeover_input') {
             // Direct click/wheel through the glass into VZVirtualMachineView (#199):
             // synchronously revoke Agent lease, cancel pending HOLDs, clear overlay, flip UI to amber ○ YOU!
@@ -1479,6 +1635,7 @@ export class VmManager {
               this.agentController.onVmResumedFromPause();
             }
           } else if (ev.state === 'stopped' || ev.state === 'suspended' || ev.state === 'error') {
+            this.vmProcessTreeOpen = false;
             this.vmHoverBrake = false;
             this.vmSpatialTool = 'none';
             this.membraneInboxMounted = false;
@@ -1487,12 +1644,14 @@ export class VmManager {
             this.lastCheckpointSnapshotByGrant.clear();
             this.stopTrajectoryPollLoop();
             this.coEditTracker.clear();
+            this.guestCallRouter.cancelAll(`vm_${ev.state}`);
             this.agentController.onVmStopped(`vm_${ev.state}`);
           }
           this.emitStateUpdate();
         } else if (ev.event === 'error') {
           this.errorMessage = ev.message;
           this.state = 'error';
+          this.vmProcessTreeOpen = false;
           this.vmHoverBrake = false;
           this.vmSpatialTool = 'none';
           this.membraneInboxMounted = false;
@@ -1501,6 +1660,7 @@ export class VmManager {
           this.lastCheckpointSnapshotByGrant.clear();
           this.stopTrajectoryPollLoop();
           this.coEditTracker.clear();
+          this.guestCallRouter.cancelAll('vm_error');
           this.agentController.onVmStopped('vm_error');
           this.emitStateUpdate();
         }
@@ -1516,6 +1676,7 @@ export class VmManager {
         this.vmProc = null;
       }
       this.vmHumanTakeover = false;
+      this.vmProcessTreeOpen = false;
       this.vmHoverBrake = false;
       this.vmSpatialTool = 'none';
       this.membraneInboxMounted = false;
@@ -1530,6 +1691,7 @@ export class VmManager {
       this.pendingMembraneHudPayload = null;
       this.stopTrajectoryPollLoop();
       this.coEditTracker.clear();
+      this.guestCallRouter.cancelAll('vm_stopped');
       this.cleanupControlSockDir();
       if (!this.shuttingDown && code !== 0 && code !== null && this.state !== 'error') {
         this.errorMessage = stderrTail.trim() || `batonpass-vmhost 异常退出 (code=${code})`;
@@ -1700,6 +1862,7 @@ export class VmManager {
   }
 
   async suspendVm(): Promise<VmStudioPayload> {
+    this.vmProcessTreeOpen = false;
     if (this.vmHumanTakeover) {
       this.vmHumanTakeover = false;
       await this.setVmHumanControlRpc(false);
@@ -1715,6 +1878,7 @@ export class VmManager {
   }
 
   async stopVm(force = false): Promise<VmStudioPayload> {
+    this.vmProcessTreeOpen = false;
     if (this.vmHumanTakeover) {
       this.vmHumanTakeover = false;
       await this.setVmHumanControlRpc(false);
@@ -1783,9 +1947,16 @@ export class VmManager {
       return;
     }
 
+    // Auto-exit inline Process Tree when switching away from macOS tab or leaving full mode (#315)
+    if (this.vmProcessTreeOpen && (ctx.activeSurface !== 'macos' || ctx.displayMode !== 'full')) {
+      this.vmProcessTreeOpen = false;
+      this.emitStateUpdate();
+    }
+
     // Automatically release human keyboard capture & pause floor fail-closed when switching away (#164/#181)
     if (this.vmHumanTakeover && (ctx.activeSurface !== 'macos' || ctx.displayMode !== 'full')) {
       this.vmHumanTakeover = false;
+      this.vmProcessTreeOpen = false;
       this.vmHoverBrake = false;
       this.vmSpatialTool = 'none';
       this.agentController.pauseHumanOnSurfaceSwitch();
@@ -1830,8 +2001,45 @@ export class VmManager {
       displayMode: ctx.displayMode,
       viewport: ctx.viewport,
       pinnedOnTop: ctx.pinnedOnTop,
+      processTreeOpen: this.vmProcessTreeOpen,
     });
     this.enqueueDockFrame(payload, Boolean(ctx.forceOrderFront));
+  }
+
+  /**
+   * Toggles inline container Process Tree mode (#315):
+   * - Opening shrinks the docked `GlassPanel` cleanly to the top-right live card (`compactCard: true`)
+   *   without Guest display reconfiguration, releasing keyboard capture if human held takeover.
+   * - Closing restores full viewport docking (`compactCard: false`).
+   */
+  setVmProcessTreeOpen(open: boolean): void {
+    const next = Boolean(open);
+    if (next && !this.vmDocked && this.vmProc && (this.state === 'running' || this.state === 'paused')) {
+      // Allow inspecting process tree even when VM is popped out; docked compactCard only applies while docked
+    }
+    this.vmProcessTreeOpen = next;
+    if (next) {
+      if (this.vmHumanTakeover) {
+        this.vmHumanTakeover = false;
+        this.vmHoverBrake = false;
+        this.vmSpatialTool = 'none';
+        this.agentController.pauseHumanOnSurfaceSwitch();
+        void this.setVmHumanControlRpc(false);
+      } else if (this.vmSpatialTool !== 'none') {
+        void this.setVmSpatialTool('none');
+      }
+    }
+    if (this.lastHostDockCtx && this.vmProc && (this.state === 'running' || this.state === 'paused')) {
+      this.lastSentDockKey = null;
+      this.syncDockFrameFromHost({ ...this.lastHostDockCtx, forceOrderFront: true });
+    }
+    this.emitStateUpdate();
+    if (next && this.treeThumbnailsEnabled) {
+      const liveHeadId = this.processTree.getPositions().liveHeadNodeId;
+      if (liveHeadId) {
+        void this.attachAsyncThumbnailToTreeNode(liveHeadId);
+      }
+    }
   }
 
   private forceRaiseDockedVmIfVisible(): void {
@@ -1899,6 +2107,7 @@ export class VmManager {
               width: next.width,
               height: next.height,
               pinnedOnTop: next.pinnedOnTop,
+              compactCard: Boolean(next.compactCard),
             },
             2_500,
           );
@@ -1916,6 +2125,7 @@ export class VmManager {
   /** Detaches running virtual macOS into its own standalone floating window with 36px native HUD (#154). */
   async detachVmToStandalone(): Promise<void> {
     this.vmDocked = false;
+    this.vmProcessTreeOpen = false;
     this.lastSentDockKey = null;
     this.pendingDockPayload = null;
     if (this.vmProc && (this.state === 'running' || this.state === 'paused')) {
@@ -2250,17 +2460,24 @@ export class VmManager {
       return;
     }
     const wasHuman = this.vmHumanTakeover;
+    const wasTreeOpen = this.vmProcessTreeOpen;
     this.setVmHandoffNotice(null);
+    this.vmProcessTreeOpen = false;
     this.vmHoverBrake = false;
     this.vmSpatialTool = 'none';
     this.vmHumanTakeover = true;
     this.clearAutoFileCheckpointTimer();
+    if (wasTreeOpen && this.lastHostDockCtx) {
+      this.lastSentDockKey = null;
+      this.syncDockFrameFromHost({ ...this.lastHostDockCtx, forceOrderFront: true });
+    }
     // Always bump epoch via beginHumanTakeover when transitioning from !wasHuman (e.g. interrupting in-flight handoffVm, #202 #1)
     if (!wasHuman || this.agentController.getFloorSnapshot().state !== 'Human') {
       this.agentController.beginHumanTakeover();
     } else {
       this.enqueueAgentOverlay({ visible: false, clear: true, kind: 'clear' });
     }
+    this.resolveActiveNeedHumanOnTakeover();
     this.emitStateUpdate();
     void this.ensureRwTakeoverBaselines().catch((err) => {
       console.error(
@@ -2305,6 +2522,61 @@ export class VmManager {
    * Releases `vmTakeoverOpBusy` immediately once spatial tool & human-control RPC complete, then fires
    * `ensureRwTakeoverBaselines()` asynchronously so slow APFS snapshots never block human takeover responsiveness.
    */
+  private resolveActiveNeedHumanOnTakeover(): void {
+    const active = this.batonAskManager.getActiveAsk();
+    if (active && active.kind === 'need_human' && active.trustedUiNonce) {
+      try {
+        this.batonAskManager.resolveAsk(active.askId, {
+          trustedUiNonce: active.trustedUiNonce,
+          status: 'takeover',
+        });
+      } catch {}
+    }
+  }
+
+  private async ensureHumanTakeoverFromAsk(): Promise<void> {
+    if (!this.vmHumanTakeover && this.agentController.getFloorSnapshot().state !== 'Human') {
+      await this.takeoverVm();
+    }
+    this.forceRaiseDockedVmIfVisible();
+  }
+
+  private async handleIncomingGuestCall(ev: {
+    connId: number;
+    guestReqId: string;
+    method: import('@batonpass/protocol').GuestCallMethod;
+    params: Record<string, unknown>;
+    agent?: AgentSessionIdentity;
+  }): Promise<void> {
+    const reply = await this.guestCallRouter.handleCall(ev);
+    if (this.shuttingDown || !this.vmProc || !this.vmControlSockPath) return;
+    try {
+      await this.sendVmRpc(
+        'vm.guest_call_reply',
+        reply.ok
+          ? {
+              connId: ev.connId,
+              guestReqId: ev.guestReqId,
+              ok: true,
+              result: reply.result,
+            }
+          : {
+              connId: ev.connId,
+              guestReqId: ev.guestReqId,
+              ok: false,
+              code: reply.code,
+              error: reply.error,
+            },
+        10_000,
+      );
+    } catch (err) {
+      console.error(
+        `[batonpass:vm] vm.guest_call_reply failed (${ev.method} / ${ev.guestReqId}):`,
+        err instanceof Error ? err.message : err,
+      );
+    }
+  }
+
   async takeoverVm(): Promise<void> {
     await runDecoupledHumanTakeover({
       isBusy: () => this.vmTakeoverOpBusy,
@@ -2313,13 +2585,20 @@ export class VmManager {
       },
       canTakeover: () => Boolean(this.vmProc && (this.state === 'running' || this.state === 'paused')),
       beginSyncState: () => {
+        const wasTreeOpen = this.vmProcessTreeOpen;
         this.setVmHandoffNotice(null);
+        this.vmProcessTreeOpen = false;
         this.vmHoverBrake = false;
         this.vmSpatialTool = 'none';
         this.vmHumanTakeover = true;
         this.clearAutoFileCheckpointTimer();
         // Synchronously revoke Agent observe/act lease, cancel pending VM Commit Card HOLDs & clear overlay (#181/#199/#211)
         this.agentController.beginHumanTakeover();
+        this.resolveActiveNeedHumanOnTakeover();
+        if (wasTreeOpen && this.lastHostDockCtx) {
+          this.lastSentDockKey = null;
+          this.syncDockFrameFromHost({ ...this.lastHostDockCtx, forceOrderFront: true });
+        }
         this.emitStateUpdate();
       },
       clearSpatialTool: () => this.setVmSpatialTool('none'),
@@ -2350,6 +2629,7 @@ export class VmManager {
     const handoffStartEpoch = this.agentController.getFloorSnapshot().epoch;
     try {
       this.vmHumanTakeover = false;
+      this.vmProcessTreeOpen = false;
       this.vmHoverBrake = false;
       this.agentController.setHoverBrake(false);
       await this.setVmHumanControlRpc(false);
@@ -2484,6 +2764,9 @@ export class VmManager {
         case 'show_guest_agent_guide':
           await this.openStudioWindow({ showGuestAgentGuide: true });
           break;
+        case 'focus_active_ask':
+          this.batonAskCardHost.focusActiveAsk();
+          break;
         case 'send_clipboard':
           await this.sendClipboardToGuest();
           this.forceRaiseDockedVmIfVisible();
@@ -2546,6 +2829,20 @@ export class VmManager {
         case 'open_timeline':
           await this.openTimelineWindow();
           break;
+        case 'toggle_process_tree':
+          this.setVmProcessTreeOpen(!this.vmProcessTreeOpen);
+          break;
+        case 'open_process_tree':
+          this.setVmProcessTreeOpen(true);
+          break;
+        case 'exit_process_tree':
+          this.setVmProcessTreeOpen(false);
+          break;
+        case 'mark_here': {
+          this.markProcessTreeBookmark();
+          this.forceRaiseDockedVmIfVisible();
+          break;
+        }
         case 'create_checkpoint': {
           const cp = await this.captureTimelineCheckpoint('manual', '手动检查点');
           this.setVmHandoffNotice(`📸 已记录时间轴检查点「${cp.label}」(#${cp.seq})`);
@@ -3146,6 +3443,7 @@ export class VmManager {
     guestConnected: boolean;
     recordingEnabled: boolean;
     recordingStatus: VmTrajectoryRecordingStatus;
+    treeThumbnailsEnabled: boolean;
     workspaceRevision: number;
     recoveryRequired: boolean;
     recoveryReason: string | null;
@@ -3153,24 +3451,117 @@ export class VmManager {
     steps: ReturnType<VmAgentController['getTimelineState']>['recentSteps'];
     checkpoints: VmTimelineCheckpoint[];
     pendingRewind: VmRewindDirective | null;
+    liveAction: VmLiveActionState | null;
+    processTree: ProcessTreeState;
   } {
     const timeline = this.agentController.getTimelineState();
     const counts = this.agentController.getTimelineCounts();
     const guest = this.agentController.getGuestState();
+    const workspaceRevision = timeline.workspaceRevision ?? counts.workspaceRevision;
+    const processTree = this.buildSanitizedProcessTree();
     return {
       vmState: this.state,
       humanTakeover: this.vmHumanTakeover,
       guestConnected: guest.connected,
       recordingEnabled: timeline.recordingEnabled,
       recordingStatus: timeline.recordingStatus ?? counts.recordingStatus,
-      workspaceRevision: timeline.workspaceRevision ?? counts.workspaceRevision,
+      treeThumbnailsEnabled: this.treeThumbnailsEnabled,
+      workspaceRevision,
       recoveryRequired: Boolean(timeline.recoveryRequired ?? counts.recoveryRequired),
       recoveryReason: counts.recoveryReason,
       totalSteps: timeline.totalSteps,
       steps: timeline.recentSteps,
       checkpoints: timeline.checkpoints,
       pendingRewind: timeline.pendingRewind ?? null,
+      liveAction: this.agentController.getLiveAction(),
+      processTree,
     };
+  }
+
+  /**
+   * Non-blocking "标在这里" zero-pause bookmark (Stage 5B #310; strictly host-only, 0 MCP exposure):
+   * inserts a lightweight `'marker'` node on the active branch anchored to the nearest `'sealed'`
+   * ancestor (`fileBaseNodeId`), without pausing the VM, revoking Agent floor, or stalling I/O.
+   */
+  private markProcessTreeBookmark(opts?: {
+    label?: string;
+    note?: string;
+    sealOnNextSave?: boolean;
+  }) {
+    const liveAction = this.agentController.getLiveAction();
+    const guest = this.agentController.getGuestState();
+    const defaultLabel = liveAction?.label
+      ? `标记 · ${sanitizeOverlayText(liveAction.label, 36)}`
+      : guest.activeApp
+        ? `标记 · ${sanitizeOverlayText(guest.activeApp, 36)}`
+        : '阶段书签';
+    const cleanLabel =
+      typeof opts?.label === 'string' && opts.label.trim()
+        ? sanitizeOverlayText(opts.label.trim(), 80)
+        : defaultLabel;
+    const cleanNote =
+      typeof opts?.note === 'string' && opts.note.trim()
+        ? sanitizeOverlayText(opts.note.trim(), 240)
+        : undefined;
+    const node = this.processTree.recordBookmark({
+      label: cleanLabel || '阶段书签',
+      ...(cleanNote ? { note: cleanNote } : {}),
+      seq: this.agentController.getTimelineState().totalSteps,
+      sealOnNextSave: opts?.sealOnNextSave !== false,
+    });
+    this.setVmHandoffNotice(`📍 已标记「${node.label}」（零暂停 · 不中断虚拟机）`, 5_500);
+    this.emitStateUpdate();
+    void this.attachAsyncThumbnailToTreeNode(node.nodeId);
+    return node;
+  }
+
+  /**
+   * Captures a host-local 320px JPEG desktop thumbnail for visual Process Tree cards, strictly
+   * decoupled from passive `recordingEnabled`, fail-closed on sensitive apps/password fields,
+   * and NEVER exposed to MCP `getPublicSummary` or JSONL export (#321).
+   */
+  private async captureHostTreeThumbnailAsync(): Promise<{
+    thumbnailBase64?: string;
+    privacyRedacted?: boolean;
+  }> {
+    return await captureHostTreeThumbnailWithDeps({
+      treeThumbnailsEnabled: () => this.treeThumbnailsEnabled,
+      isShuttingDown: () => this.shuttingDown,
+      isVmRunning: () => Boolean(this.vmProc && this.state === 'running'),
+      isGuestScreenReady: () => {
+        const guest = this.agentController.getGuestState();
+        return Boolean(guest.connected && guest.permissions.screenRecording);
+      },
+      getSeatInstanceId: () => this.agentController.getFloorSnapshot().seatInstanceId,
+      getWorkspaceRevision: () => this.agentController.getTimelineState().workspaceRevision,
+      getActiveApp: () => this.agentController.getGuestState().activeApp,
+      observeGuestScreenshot: () =>
+        this.sendVmRpc(
+          'vm.guest_rpc',
+          {
+            method: 'guest.observe',
+            params: { want: ['screenshot', 'focused'], maxWidth: 320 },
+            timeoutMs: 2_500,
+          },
+          5_000,
+        ),
+      shouldRedact: (obs, activeApp) => shouldRedactCheckpointThumbnail(obs, activeApp),
+    });
+  }
+
+  private async attachAsyncThumbnailToTreeNode(nodeId: string): Promise<void> {
+    if (!this.treeThumbnailsEnabled || this.shuttingDown) return;
+    const existing = this.processTree.getNode(nodeId);
+    if (!existing || existing.thumbnailBase64 || existing.privacyRedacted) return;
+    const shot = await this.captureHostTreeThumbnailAsync();
+    if (this.shuttingDown) return;
+    if (shot.privacyRedacted) {
+      this.processTree.setNodeThumbnail(nodeId, undefined, { privacyRedacted: true });
+      this.emitStateUpdate();
+    } else if (shot.thumbnailBase64) {
+      this.processTree.setNodeThumbnail(nodeId, shot.thumbnailBase64);
+      this.emitStateUpdate();
+    }
   }
 
   /**
@@ -3275,6 +3666,16 @@ export class VmManager {
         return { ok: true, recordingStatus: status, payload: this.buildTimelineWindowPayload() };
       }
 
+      case 'set_tree_thumbnails': {
+        this.treeThumbnailsEnabled = Boolean(req?.enabled);
+        this.emitStateUpdate();
+        return {
+          ok: true,
+          treeThumbnailsEnabled: this.treeThumbnailsEnabled,
+          payload: this.buildTimelineWindowPayload(),
+        };
+      }
+
       case 'rewind': {
         if (typeof req?.checkpointId !== 'string' || !req.checkpointId.trim()) {
           return { ok: false, error: 'Missing checkpointId' };
@@ -3303,6 +3704,178 @@ export class VmManager {
         return await this.exportTrajectoryJsonlWithDialog(this.timelineWindow ?? undefined);
       }
 
+      case 'mark_here': {
+        const node = this.markProcessTreeBookmark({
+          ...(typeof req?.label === 'string' ? { label: req.label.slice(0, 80) } : {}),
+          ...(typeof req?.note === 'string' ? { note: req.note.slice(0, 240) } : {}),
+          ...(typeof req?.sealOnNextSave === 'boolean'
+            ? { sealOnNextSave: req.sealOnNextSave }
+            : {}),
+        });
+        return { ok: true, node, payload: this.buildTimelineWindowPayload() };
+      }
+
+      case 'select_view_node': {
+        const nodeId =
+          typeof req?.nodeId === 'string' && req.nodeId.trim() ? req.nodeId.trim() : null;
+        const positions = this.processTree.setViewNode(nodeId);
+        this.emitStateUpdate();
+        return { ok: true, positions, payload: this.buildTimelineWindowPayload() };
+      }
+
+      case 'fork_and_switch': {
+        if (typeof req?.nodeId !== 'string' || !req.nodeId.trim()) {
+          return { ok: false, error: 'Missing nodeId' };
+        }
+        const label =
+          typeof req?.label === 'string' && req.label.trim()
+            ? req.label.trim().slice(0, 80)
+            : undefined;
+        const instruction =
+          typeof req?.instruction === 'string' && req.instruction.trim()
+            ? req.instruction.trim().slice(0, 200)
+            : undefined;
+        const returnToDesktop = Boolean(req?.returnToDesktop);
+        const result = await this.runProcessTreeBranchTransition({
+          mode: 'fork_and_switch',
+          nodeId: req.nodeId.trim(),
+          ...(label ? { label } : {}),
+          ...(instruction ? { instruction } : {}),
+          returnToDesktop,
+        });
+        return {
+          ok: true,
+          branch: result.branch,
+          activeNode: result.activeNode,
+          previousBranchLabel: result.previousBranchLabel,
+          autoSavedPreviousBranch: result.autoSavedPreviousBranch,
+          restoredMountNames: result.restoredMountNames,
+          skippedMountNames: result.skippedMountNames,
+          positions: result.positions,
+          ...(result.directive ? { directive: result.directive } : {}),
+          payload: this.buildTimelineWindowPayload(),
+        };
+      }
+
+      case 'switch_branch': {
+        if (typeof req?.branchId !== 'string' || !req.branchId.trim()) {
+          return { ok: false, error: 'Missing branchId' };
+        }
+        const nodeId =
+          typeof req?.nodeId === 'string' && req.nodeId.trim() ? req.nodeId.trim() : undefined;
+        const instruction =
+          typeof req?.instruction === 'string' && req.instruction.trim()
+            ? req.instruction.trim().slice(0, 200)
+            : undefined;
+        const returnToDesktop = Boolean(req?.returnToDesktop);
+        const result = await this.runProcessTreeBranchTransition({
+          mode: 'switch_branch',
+          branchId: req.branchId.trim(),
+          ...(nodeId ? { nodeId } : {}),
+          ...(instruction ? { instruction } : {}),
+          returnToDesktop,
+        });
+        return {
+          ok: true,
+          branch: result.branch,
+          activeNode: result.activeNode,
+          previousBranchLabel: result.previousBranchLabel,
+          autoSavedPreviousBranch: result.autoSavedPreviousBranch,
+          restoredMountNames: result.restoredMountNames,
+          skippedMountNames: result.skippedMountNames,
+          positions: result.positions,
+          ...(result.directive ? { directive: result.directive } : {}),
+          payload: this.buildTimelineWindowPayload(),
+        };
+      }
+
+      case 'fork_branch': {
+        if (typeof req?.nodeId !== 'string' || !req.nodeId.trim()) {
+          return { ok: false, error: 'Missing nodeId' };
+        }
+        const label =
+          typeof req?.label === 'string' && req.label.trim()
+            ? req.label.trim().slice(0, 80)
+            : undefined;
+        const forked = await this.workspaceCoordinator.runExclusive(() =>
+          this.processTree.forkBranchFromNode({
+            nodeId: (req.nodeId as string).trim(),
+            ...(label ? { label } : {}),
+            timeMachine: this.timeMachine,
+            resolveGrant: (id) => this.folderStore.get(id),
+          }),
+        );
+        // Strictly strip host-internal `draftPath` before returning over IPC (0 hostPath/draftRootPath leak!)
+        const materializedFolders = forked.materializedFolders.map((f) => ({
+          grantId: f.grantId,
+          mountName: f.mountName,
+          guestPath: f.guestPath,
+          snapshotId: f.snapshotId,
+          fileCount: f.fileCount,
+          method: f.method,
+        }));
+        this.setVmHandoffNotice(
+          `🌿 已创建独立候选分支「${forked.branch.label}」（独立副本 · 原件未改）`,
+        );
+        this.emitStateUpdate();
+        return {
+          ok: true,
+          branch: forked.branch,
+          rootNode: forked.rootNode,
+          materializedFolders,
+          positions: forked.positions,
+          payload: this.buildTimelineWindowPayload(),
+        };
+      }
+
+      case 'compare_nodes': {
+        if (typeof req?.nodeId !== 'string' || !req.nodeId.trim()) {
+          return { ok: false, error: 'Missing nodeId' };
+        }
+        const fromNodeId = req.nodeId.trim();
+        const rawTarget =
+          typeof req?.targetNodeId === 'string' && req.targetNodeId.trim()
+            ? req.targetNodeId.trim()
+            : 'live';
+        const diff: ProcessTreeBranchDiffSummary =
+          rawTarget === 'live'
+            ? await this.processTree.compareNodeWithLiveAsync({
+                nodeId: fromNodeId,
+                timeMachine: this.timeMachine,
+                resolveGrant: (id) => this.folderStore.get(id),
+              })
+            : await this.processTree.compareNodesAsync({
+                fromNodeId,
+                toNodeId: rawTarget,
+                timeMachine: this.timeMachine,
+              });
+        return { ok: true, diff };
+      }
+
+      case 'toggle_star': {
+        if (typeof req?.nodeId !== 'string' || !req.nodeId.trim()) {
+          return { ok: false, error: 'Missing nodeId' };
+        }
+        const node = this.processTree.toggleStar(req.nodeId.trim());
+        this.emitStateUpdate();
+        return { ok: true, node, payload: this.buildTimelineWindowPayload() };
+      }
+
+      case 'toggle_reject': {
+        if (typeof req?.nodeId !== 'string' || !req.nodeId.trim()) {
+          return { ok: false, error: 'Missing nodeId' };
+        }
+        const node = this.processTree.toggleReject(req.nodeId.trim());
+        this.emitStateUpdate();
+        return { ok: true, node, payload: this.buildTimelineWindowPayload() };
+      }
+
+      case 'takeover_live': {
+        await this.takeoverVm();
+        this.forceRaiseDockedVmIfVisible();
+        return { ok: true, payload: this.buildTimelineWindowPayload() };
+      }
+
       default:
         return { ok: false, error: `Unknown Timeline action: "${action}"` };
     }
@@ -3316,6 +3889,10 @@ export class VmManager {
     const active = this.agentController.listActiveCheckpointSnapshotIdsByGrant().get(grantId);
     if (active) {
       for (const id of active) set.add(id);
+    }
+    const treeProtected = this.processTree.getProtectedSnapshotIdsByGrant().get(grantId);
+    if (treeProtected) {
+      for (const id of treeProtected) set.add(id);
     }
     const lastId = this.folderStore.get(grantId)?.lastSnapshotId;
     if (lastId) set.add(lastId);
@@ -3406,11 +3983,7 @@ export class VmManager {
    * folder's last timeline checkpoint baseline (falls back to `grant.lastSnapshotId`), strictly non-blocking
    * via `ApfsFolderTimeMachine.previewDiffAsync` (or reusing a verified-fresh `folderRadar.getCachedDiff`, Stage 5A #299).
    */
-  private async inspectDirtySharedFoldersSinceLastCheckpointAsync(): Promise<{
-    dirty: boolean;
-    totalChanged: number;
-    changes: ContentDirtyFolderChange[];
-  }> {
+  private async inspectDirtySharedFoldersSinceLastCheckpointAsync(): Promise<InspectDirtySharedFoldersResult> {
     return await inspectDirtySharedFoldersAsync({
       grants: this.folderStore.list(),
       lastCheckpointSnapshotByGrant: this.lastCheckpointSnapshotByGrant,
@@ -3429,8 +4002,13 @@ export class VmManager {
   private async executeCaptureTimelineCheckpoint(
     trigger: VmTimelineCheckpointTrigger,
     label: string,
-    opts?: { changedFileCount?: number },
-  ): Promise<VmTimelineCheckpoint> {
+    opts?: {
+      changedFileCount?: number;
+      hasUnknownFolders?: boolean;
+      note?: string;
+      agent?: AgentSessionIdentity;
+    },
+  ): Promise<{ checkpoint: VmTimelineCheckpoint; treeNode: ProcessTreeNode | null }> {
     if (this.workspaceCoordinator.isRecoveryRequired()) {
       throw new Error('工作区处于待恢复核对锁定状态，请先核对工作区并解除写锁后再创建检查点');
     }
@@ -3438,6 +4016,7 @@ export class VmManager {
     const rwGrants = this.folderStore.list().filter((g) => g.enabled && g.mode === 'rw');
     const folderSnaps: VmCheckpointFolderSnapshotRef[] = [];
     let recordedNewFolderBaseline = false;
+    let failedFolderCount = 0;
 
     for (const grant of rwGrants) {
       try {
@@ -3459,6 +4038,7 @@ export class VmManager {
           method: snap.method,
         });
       } catch (err) {
+        failedFolderCount += 1;
         console.error(
           `[batonpass:vm] timeline checkpoint APFS snapshot skipped for ${grant.mountName}:`,
           err instanceof Error ? err.message : err,
@@ -3469,58 +4049,11 @@ export class VmManager {
       this.syncFolderRadar();
     }
 
-    // P0-5: capture checkpoint thumbnail ONLY when recordingEnabled === true AND pre/post epoch + seatInstanceId + workspaceRevision match identically!
-    let thumbnailBase64: string | undefined;
-    let privacyRedacted = false;
-    const timelineBefore = this.agentController.getTimelineCounts();
-    const floorBefore = this.agentController.getFloorSnapshot();
-    const guest = this.agentController.getGuestState();
-    if (
-      timelineBefore.recordingEnabled === true &&
-      !this.shuttingDown &&
-      this.vmProc &&
-      this.state === 'running' &&
-      !this.vmHumanTakeover &&
-      floorBefore.canAgentObserve &&
-      guest.connected &&
-      guest.permissions.screenRecording
-    ) {
-      try {
-        const obs = await this.sendVmRpc(
-          'vm.guest_rpc',
-          {
-            method: 'guest.observe',
-            params: { want: ['screenshot', 'focused'], maxWidth: 320 },
-            timeoutMs: 2_500,
-          },
-          5_000,
-        );
-        const floorAfter = this.agentController.getFloorSnapshot();
-        const timelineAfter = this.agentController.getTimelineCounts();
-        const redactedByObs = shouldRedactCheckpointThumbnail(
-          obs,
-          this.agentController.getGuestState().activeApp,
-        );
-        const sameGeneration =
-          !this.vmHumanTakeover &&
-          floorAfter.canAgentObserve &&
-          floorAfter.epoch === floorBefore.epoch &&
-          floorAfter.seatInstanceId === floorBefore.seatInstanceId &&
-          timelineAfter.workspaceRevision === timelineBefore.workspaceRevision &&
-          timelineAfter.recordingEnabled === true;
-        if (redactedByObs || !sameGeneration) {
-          privacyRedacted = redactedByObs;
-        } else if (obs.screenshot && typeof obs.screenshot === 'object') {
-          const shot = obs.screenshot as Record<string, unknown>;
-          const rawB64 = typeof shot.base64 === 'string' ? shot.base64 : undefined;
-          if (rawB64 && rawB64.length <= 65_536) {
-            thumbnailBase64 = rawB64;
-          }
-        }
-      } catch {
-        // Best-effort thumbnail; never fail checkpoint creation if screenshot capture fails
-      }
-    }
+    // Stage 5B-UX2 (#321): capture host-local visual Process Tree desktop thumbnail decoupled from passive recordingEnabled
+    // (fail-closed on Keychain/1Password/password fields; strictly stripped from MCP getPublicSummary & JSONL export!)
+    const thumbCapture = await this.captureHostTreeThumbnailAsync();
+    const thumbnailBase64 = thumbCapture.thumbnailBase64;
+    const privacyRedacted = Boolean(thumbCapture.privacyRedacted);
 
     const cp = this.agentController.recordCheckpoint({
       label: safeLabel,
@@ -3534,16 +4067,40 @@ export class VmManager {
       ...(privacyRedacted ? { privacyRedacted: true } : {}),
       recordAsStep: true,
     });
+    const isPartial =
+      failedFolderCount > 0 ||
+      Boolean(opts?.hasUnknownFolders) ||
+      (rwGrants.length > 0 && folderSnaps.length < rwGrants.length) ||
+      folderSnaps.length === 0;
+    let treeNode: ProcessTreeNode | null = null;
+    try {
+      const noteText =
+        failedFolderCount > 0
+          ? `有 ${failedFolderCount} 个共享目录快照未成功封存，已诚实标记为部分节点`
+          : opts?.hasUnknownFolders
+            ? '部分共享目录差异状态未知，已诚实标记为部分节点'
+            : opts?.note;
+      treeNode = this.processTree.recordSealedCheckpoint(cp, {
+        kind: isPartial ? 'partial' : 'sealed',
+        ...(noteText ? { note: noteText } : {}),
+        ...(opts?.agent ? { agent: opts.agent } : {}),
+      });
+    } catch (err) {
+      console.error(
+        '[batonpass:vm] processTree.recordSealedCheckpoint failed:',
+        err instanceof Error ? err.message : err,
+      );
+    }
     if (!this.shuttingDown) {
       this.emitStateUpdate();
     }
-    return cp;
+    return { checkpoint: cp, treeNode };
   }
 
   /**
    * Serialized content-dirty checkpoint capture via unified `WorkspaceCoordinator.runExclusive`:
-   * checks exact APFS diff against the last checkpoint baseline and ONLY creates a snapshot when
-   * at least one non-noisy file actually changed.
+   * uses tri-state detection (`clean | dirty | unknown`, Codex P1-3) so missing snapshots or scan
+   * errors NEVER silently masquerade as `'clean'`.
    */
   captureContentDirtyCheckpointIfNeeded(
     trigger: 'file_change' | 'handoff',
@@ -3563,16 +4120,25 @@ export class VmManager {
       } else if (this.state !== 'running' && this.state !== 'paused') {
         return null;
       }
-      const { dirty, totalChanged, changes } =
-        await this.inspectDirtySharedFoldersSinceLastCheckpointAsync();
-      if (!dirty) {
+      const scan = await this.inspectDirtySharedFoldersSinceLastCheckpointAsync();
+      if (scan.status === 'clean') {
+        return null;
+      }
+      if (scan.status === 'unknown' && !scan.dirty) {
+        const names = scan.unknownGrants.map((u) => u.mountName).join('、') || '共享目录';
+        this.setVmHandoffNotice(
+          `⚠️ 共享目录（${names}）差异状态未知（快照缺失或扫描异常），未误判为干净，请核对或手动创建检查点`,
+        );
+        this.emitStateUpdate();
         return null;
       }
       const prefix = trigger === 'handoff' ? '人类交还' : '文件变化';
-      const label = formatFileChangeCheckpointLabel(changes, prefix);
-      return await this.executeCaptureTimelineCheckpoint(trigger, label, {
-        changedFileCount: totalChanged,
+      const label = formatFileChangeCheckpointLabel(scan.changes, prefix);
+      const res = await this.executeCaptureTimelineCheckpoint(trigger, label, {
+        changedFileCount: scan.totalChanged,
+        hasUnknownFolders: scan.unknownGrants.length > 0,
       });
+      return res.checkpoint;
     });
   }
 
@@ -3585,7 +4151,8 @@ export class VmManager {
     label: string,
   ): Promise<VmTimelineCheckpoint> {
     return this.workspaceCoordinator.runExclusive(async () => {
-      return await this.executeCaptureTimelineCheckpoint(trigger, label);
+      const res = await this.executeCaptureTimelineCheckpoint(trigger, label);
+      return res.checkpoint;
     });
   }
 
@@ -3701,6 +4268,97 @@ export class VmManager {
   }
 
   /**
+   * Stage 5B-UX (#315): Transactional "fork & switch" (`fork_and_switch`) and "switch branch"
+   * (`switch_branch`) orchestrator. Strictly preserves the previous branch (auto-seals dirty files
+   * before leaving, fail-closes on `unknown` diff), executes unified `WorkspaceCoordinator.executeRestore`
+   * BEFORE activating the target branch in `ProcessTreeStore`, syncs radar/HUD/Agent rewind directive,
+   * and optionally exits Process Tree mode cleanly back to full desktop.
+   */
+  async runProcessTreeBranchTransition(opts: {
+    mode: 'fork_and_switch' | 'switch_branch';
+    nodeId?: string;
+    branchId?: string;
+    label?: string;
+    instruction?: string;
+    returnToDesktop?: boolean;
+  }): Promise<ProcessTreeBranchTransitionResult> {
+    if (this.rewindBusy) {
+      throw new Error('正在执行分支切换或时间轴倒带，请稍候');
+    }
+    this.clearAutoFileCheckpointTimer();
+    this.rewindBusy = true;
+    this.suppressAutoFileCheckpointUntil = Date.now() + REWIND_FSEVENT_SUPPRESS_MS;
+    this.agentController.setRewindInProgress(true);
+    try {
+      const result = await executeProcessTreeBranchTransition({
+        mode: opts.mode,
+        ...(opts.nodeId ? { nodeId: opts.nodeId } : {}),
+        ...(opts.branchId ? { branchId: opts.branchId } : {}),
+        ...(opts.label ? { label: opts.label } : {}),
+        ...(opts.instruction ? { instruction: opts.instruction } : {}),
+        processTree: this.processTree,
+        workspaceCoordinator: this.workspaceCoordinator,
+        timeMachine: this.timeMachine,
+        resolveGrant: (id) => this.folderStore.get(id),
+        inspectDirty: () => this.inspectDirtySharedFoldersSinceLastCheckpointAsync(),
+        capturePreSwitchCheckpoint: (label, changedFileCount) =>
+          this.workspaceCoordinator.runExclusive(async () => {
+            const res = await this.executeCaptureTimelineCheckpoint('pre_rewind', label, {
+              changedFileCount,
+            });
+            return res.checkpoint;
+          }),
+        assertWritersQuiescent: () => this.assertGuestWritersQuiescentForRestore(),
+        onRecoveryRequired: (reason) => {
+          this.agentController.setRecoveryRequired(true, reason);
+          this.emitStateUpdate();
+        },
+        onTargetRestored: (grantId, snapshotId, timestamp) => {
+          this.folderStore.recordSnapshot(grantId, snapshotId, timestamp);
+          this.lastCheckpointSnapshotByGrant.set(grantId, snapshotId);
+        },
+        onCommitRewind: (info) => this.agentController.commitRewind(info),
+      });
+
+      this.suppressAutoFileCheckpointUntil = Date.now() + REWIND_FSEVENT_SUPPRESS_MS;
+      this.schedulePostSuppressionRescan();
+
+      if (result.restoredMountNames.length > 0) {
+        this.syncFolderRadar();
+        await this.folderRadar.refreshNowAsync();
+        this.lastRadarRefreshAt = Date.now();
+        await this.syncHudInfoToRunningVm();
+      }
+
+      const verb = result.mode === 'fork_and_switch' ? '🌿 已分叉并切到' : '▶ 已切到';
+      const savedPart = result.autoSavedPreviousBranch
+        ? `原「${result.previousBranchLabel}」未存改动已自动封存保留`
+        : `原「${result.previousBranchLabel}」已保留随时可切回`;
+      this.setVmHandoffNotice(
+        `${verb}「${result.branch.label}」（${savedPart}；若虚拟机内开着旧文档窗口请留意刷新）`,
+        11_000,
+      );
+
+      if (opts.returnToDesktop) {
+        this.setVmProcessTreeOpen(false);
+      } else {
+        this.emitStateUpdate();
+      }
+      return result;
+    } catch (err) {
+      this.syncFolderRadar();
+      await this.folderRadar.refreshNowAsync().catch(() => {});
+      this.lastRadarRefreshAt = Date.now();
+      await this.syncHudInfoToRunningVm().catch(() => {});
+      this.emitStateUpdate();
+      throw err;
+    } finally {
+      this.agentController.setRewindInProgress(false);
+      this.rewindBusy = false;
+    }
+  }
+
+  /**
    * Executes a synchronized timeline rewind via unified `WorkspaceCoordinator.executeRestore` (P0-2/P0-3):
    * 1. Holds `setRewindInProgress(true)` and enforces Guest writer quiescence before mutating disk.
    * 2. Optionally captures a `pre_rewind` checkpoint when uncheckpointed dirty edits exist.
@@ -3727,16 +4385,23 @@ export class VmManager {
     this.suppressAutoFileCheckpointUntil = Date.now() + REWIND_FSEVENT_SUPPRESS_MS;
     this.agentController.setRewindInProgress(true);
     try {
-      // Capture a pre_rewind checkpoint only when current RW folders contain uncheckpointed dirty changes
+      // Capture a pre_rewind checkpoint when RW folders have uncheckpointed dirty edits OR unknown diff status (Codex P1-3)
       if (target.sharedFolderSnapshots.length > 0 && target.trigger !== 'pre_rewind') {
         const preDirty = await this.inspectDirtySharedFoldersSinceLastCheckpointAsync();
-        if (preDirty.dirty) {
-          await this.captureTimelineCheckpoint(
-            'pre_rewind',
-            formatFileChangeCheckpointLabel(preDirty.changes, '倒带前未存改动'),
-          ).catch((err) => {
-            if (this.workspaceCoordinator.isRecoveryRequired()) throw err;
-          });
+        if (preDirty.dirty || preDirty.status === 'unknown') {
+          const preLabel = preDirty.dirty
+            ? formatFileChangeCheckpointLabel(preDirty.changes, '倒带前未存改动')
+            : `倒带前状态未知安全备份（${preDirty.unknownGrants.map((u) => u.mountName).join('、') || '共享目录'}）`;
+          await this.workspaceCoordinator
+            .runExclusive(() =>
+              this.executeCaptureTimelineCheckpoint('pre_rewind', preLabel, {
+                changedFileCount: preDirty.totalChanged,
+                hasUnknownFolders: preDirty.unknownGrants.length > 0,
+              }),
+            )
+            .catch((err) => {
+              if (this.workspaceCoordinator.isRecoveryRequired()) throw err;
+            });
         }
       }
 
@@ -4123,6 +4788,9 @@ export class VmManager {
     this.stopTrajectoryPollLoop();
     this.setVmHandoffNotice(null);
     this.agentController.onVmStopped('shutdown');
+    this.guestCallRouter.cancelAll('shutdown');
+    this.batonAskManager.dispose();
+    this.batonAskCardHost.destroy();
     this.commitCardHost.destroy();
     try {
       this.coEditTracker.dispose();

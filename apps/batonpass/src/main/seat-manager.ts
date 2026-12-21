@@ -19,6 +19,7 @@ import type {
   OutboxGetResult,
   OutboxListParams,
   OutboxListResult,
+  ProcessTreeState,
   SeatCloseParams,
   SeatCloseResult,
   SeatOpenParams,
@@ -34,6 +35,7 @@ import type {
   VmFloorAckDeltaParams,
   VmFloorAckDeltaResult,
   VmLifecycleState,
+  VmLiveActionState,
   VmObserveParams,
   VmObserveResult,
 } from '@batonpass/protocol';
@@ -123,7 +125,24 @@ export interface GlassVmDisplaySnapshot {
   timelineCheckpointCount?: number;
   trajectoryRecordingEnabled?: boolean;
   trajectoryRecordingStatus?: 'off' | 'on' | 'pending_stop' | 'unknown';
+  treeThumbnailsEnabled?: boolean;
+  pendingAskCount?: number;
+  activeAskSummary?: {
+    askId: string;
+    kind: 'choice' | 'need_human';
+    question: string;
+    agentLabel?: string;
+  } | null;
+  openRelayCount?: number;
+  claimedRelayCount?: number;
   recoveryRequired?: boolean;
+  recoveryReason?: string | null;
+  liveAction?: VmLiveActionState | null;
+  processTreeOpen?: boolean;
+  processTree?: ProcessTreeState | null;
+  processTreeNodeCount?: number;
+  processTreeBranchCount?: number;
+  hasCandidateDraft?: boolean;
   pendingRewind?: {
     rewindId: string;
     targetLabel: string;
@@ -152,6 +171,7 @@ export type GlassVmUiActionKind =
   | 'open_studio'
   | 'open_handoff'
   | 'show_guest_agent_guide'
+  | 'focus_active_ask'
   | 'send_clipboard'
   | 'start_vm'
   | 'pause_vm'
@@ -168,6 +188,10 @@ export type GlassVmUiActionKind =
   | 'spatial_clear'
   | 'membrane_drop_picker'
   | 'open_timeline'
+  | 'toggle_process_tree'
+  | 'open_process_tree'
+  | 'exit_process_tree'
+  | 'mark_here'
   | 'create_checkpoint'
   | 'toggle_trajectory_recording'
   | 'export_trajectory_jsonl';
@@ -202,6 +226,7 @@ const VALID_GLASS_VM_UI_ACTIONS = new Set<GlassVmUiActionKind>([
   'open_studio',
   'open_handoff',
   'show_guest_agent_guide',
+  'focus_active_ask',
   'send_clipboard',
   'start_vm',
   'pause_vm',
@@ -218,6 +243,10 @@ const VALID_GLASS_VM_UI_ACTIONS = new Set<GlassVmUiActionKind>([
   'spatial_clear',
   'membrane_drop_picker',
   'open_timeline',
+  'toggle_process_tree',
+  'open_process_tree',
+  'exit_process_tree',
+  'mark_here',
   'create_checkpoint',
   'toggle_trajectory_recording',
   'export_trajectory_jsonl',
@@ -723,6 +752,16 @@ export class SeatManager implements BatonPassBackend {
 
   getActiveSurface(): GlassSurfaceKind {
     return this.activeSurface;
+  }
+
+  /** Verifies that an incoming Electron IPC event originates strictly from the trusted Glass mainFrame (`glass.html`). */
+  isTrustedGlassMainFrame(senderId: number, senderFrame: unknown): boolean {
+    if (this.displayMode !== 'full') return false;
+    const host = this.hostByGlassWcId.get(senderId);
+    if (!host || host.closed || host.window.isDestroyed()) return false;
+    const frame = senderFrame as { url?: string } | null | undefined;
+    if (!frame || frame !== (host.window.webContents.mainFrame as unknown)) return false;
+    return typeof frame.url === 'string' && frame.url.startsWith(`${BATONPASS_UI_ORIGIN}/glass.html`);
   }
 
   private isVmActiveRunning(): boolean {

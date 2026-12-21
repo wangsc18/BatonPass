@@ -403,6 +403,12 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
         "action": "expand_from_mini",
       ])
 
+    case .exitProcessTree:
+      JsonEmitter.shared.emit([
+        "event": "ui_action",
+        "action": "exit_process_tree",
+      ])
+
     case .humanTakeoverInput(let trigger):
       JsonEmitter.shared.emit([
         "event": "ui_action",
@@ -701,62 +707,23 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
       ])
 
     case "vm.set_dock_frame":
-      guard let docked = ControlServer.parseJsonBool(params["docked"]) else {
-        return .failure(code: -32602, message: "vm.set_dock_frame requires boolean params.docked")
-      }
-      var visible = true
-      if let rawVis = params["visible"], !(rawVis is NSNull) {
-        guard let parsedVis = ControlServer.parseJsonBool(rawVis) else {
-          return .failure(code: -32602, message: "vm.set_dock_frame params.visible must be boolean")
-        }
-        visible = parsedVis
-      }
-      var pinnedOnTop: Bool?
-      if let rawPin = params["pinnedOnTop"], !(rawPin is NSNull) {
-        guard let parsedPin = ControlServer.parseJsonBool(rawPin) else {
-          return .failure(code: -32602, message: "vm.set_dock_frame params.pinnedOnTop must be boolean")
-        }
-        pinnedOnTop = parsedPin
-      }
-
-      let hasAnyCoord =
-        (params["x"] != nil && !(params["x"] is NSNull)) ||
-        (params["y"] != nil && !(params["y"] is NSNull)) ||
-        (params["width"] != nil && !(params["width"] is NSNull)) ||
-        (params["height"] != nil && !(params["height"] is NSNull))
-
-      var dipRect: ElectronDipRect?
-      if (docked && visible) || hasAnyCoord {
-        guard let x = ControlServer.parseJsonFiniteDouble(params["x"]),
-              let y = ControlServer.parseJsonFiniteDouble(params["y"]),
-              let width = ControlServer.parseJsonFiniteDouble(params["width"]),
-              let height = ControlServer.parseJsonFiniteDouble(params["height"])
-        else {
-          return .failure(code: -32602, message: "vm.set_dock_frame requires finite numeric x, y, width, height")
-        }
-        guard abs(x) <= GlassPanelController.maxCoordMagnitude,
-              abs(y) <= GlassPanelController.maxCoordMagnitude,
-              width >= GlassPanelController.minDockWidth,
-              width <= GlassPanelController.maxDockDimension,
-              height >= GlassPanelController.minDockHeight,
-              height <= GlassPanelController.maxDockDimension
-        else {
-          return .failure(
-            code: -32602,
-            message: "vm.set_dock_frame bounds out of range (require width >= 160, height >= 120)"
-          )
-        }
-        dipRect = ElectronDipRect(x: x, y: y, width: width, height: height)
+      let dockReq: DockFrameRequest
+      switch DockFrameRequest.parse(from: params) {
+      case .valid(let parsed):
+        dockReq = parsed
+      case .invalid(let errMsg):
+        return .failure(code: -32602, message: errMsg)
       }
 
       guard let panelCtrl = panel else {
         return .failure(code: -32001, message: "VM panel not initialized")
       }
       let nextState = panelCtrl.applyDockFrame(
-        docked: docked,
-        visible: visible,
-        dipRect: dipRect,
-        pinnedOnTop: pinnedOnTop
+        docked: dockReq.docked,
+        visible: dockReq.visible,
+        dipRect: dockReq.dipRect,
+        pinnedOnTop: dockReq.pinnedOnTop,
+        compactCard: dockReq.compactCard
       )
       vmQueue.sync {
         self.isDocked = nextState.docked
@@ -770,6 +737,7 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
         "visible": nextState.visible,
         "windowMode": nextState.windowMode.rawValue,
         "pinned": nextState.pinned,
+        "compactCard": nextState.compactCard,
       ])
 
     case "vm.set_hud_info":
@@ -953,6 +921,35 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
         timeoutMs = parsed
       }
       return vsockBridge.callGuest(method: guestMethod, params: guestParams, timeoutMs: timeoutMs)
+
+    case "vm.guest_call_reply":
+      guard let guestReqId = params["guestReqId"] as? String,
+            !guestReqId.isEmpty,
+            guestReqId.count <= 128
+      else {
+        return .failure(code: -32602, message: "vm.guest_call_reply requires non-empty string params.guestReqId")
+      }
+      guard let ok = ControlServer.parseJsonBool(params["ok"]) else {
+        return .failure(code: -32602, message: "vm.guest_call_reply requires boolean params.ok")
+      }
+      var connId: UInt64? = nil
+      if let rawConnId = params["connId"], !(rawConnId is NSNull) {
+        guard let parsedConnId = ControlServer.parseJsonNonNegativeInt(rawConnId, maxValue: 9_007_199_254_740_991) else {
+          return .failure(code: -32602, message: "vm.guest_call_reply params.connId must be a non-negative integer")
+        }
+        connId = UInt64(parsedConnId)
+      }
+      let replyResult = params["result"]
+      let replyCode = params["code"] as? String
+      let replyError = params["error"] as? String
+      return vsockBridge.sendGuestCallReply(
+        connId: connId,
+        guestReqId: guestReqId,
+        ok: ok,
+        result: replyResult,
+        code: replyCode,
+        error: replyError
+      )
 
     default:
       return .failure(code: -32601, message: "Method not found: \(method)")

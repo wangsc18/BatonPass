@@ -3,7 +3,7 @@
  *
  * Security & privacy invariants (strictly enforced, fail-closed):
  * - Bounded ring buffers (`MAX_STEPS = 200`, `MAX_CHECKPOINTS = 16`, `MAX_PUBLIC_RECENT_STEPS = 24`,
- *   `MAX_DEMONSTRATION_STEPS = 24`, `MAX_THUMBNAIL_BASE64_CHARS = 65_536`).
+ *   `MAX_DEMONSTRATION_STEPS = 24`, `MAX_THUMBNAIL_BASE64_CHARS = 98_304`).
  * - NEVER stores typed plaintext characters, keycodes, raw AX values, or host paths (`hostPath`).
  * - Privacy-redacted steps (password fields / `AXSecureTextField` / sensitive apps) strictly force
  *   `charCount = 0` (zero password-length side-channel) and strip `windowTitle`, `targetLabel`,
@@ -14,6 +14,7 @@
 
 import crypto from 'node:crypto';
 import type {
+  AgentSessionIdentity,
   VmCheckpointFolderSnapshotRef,
   VmRecordedStep,
   VmRewindDirective,
@@ -31,7 +32,7 @@ export const MAX_CHECKPOINTS = 16;
 export const MAX_TRAJECTORY_CHECKPOINTS = MAX_CHECKPOINTS;
 export const MAX_PUBLIC_RECENT_STEPS = 24;
 export const MAX_DEMONSTRATION_STEPS = 24;
-export const MAX_THUMBNAIL_BASE64_CHARS = 65_536;
+export const MAX_THUMBNAIL_BASE64_CHARS = 98_304;
 export const DEFAULT_AGENT_ATTRIBUTION_WINDOW_MS = 400;
 export const DEFAULT_AGENT_POINT_TOLERANCE_PT = 28;
 
@@ -157,6 +158,26 @@ export function sanitizeThumbnailBase64(raw: unknown): string | undefined {
   return cleaned;
 }
 
+/**
+ * Sanitizes an optional `AgentSessionIdentity` (`agentId`, `harness`, optional `model`, `label`),
+ * stripping NUL/control characters, host paths, and secrets while enforcing bounded field lengths.
+ */
+export function sanitizeAgentSessionIdentity(raw: unknown): AgentSessionIdentity | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const agentId = sanitizeTrajectoryText(rec.agentId, 80);
+  const harness = sanitizeTrajectoryText(rec.harness, 60);
+  if (!agentId || !harness) return undefined;
+  const model = sanitizeTrajectoryText(rec.model, 80) || undefined;
+  const label = sanitizeTrajectoryText(rec.label, 80) || undefined;
+  return {
+    agentId,
+    harness,
+    ...(model ? { model } : {}),
+    ...(label ? { label } : {}),
+  };
+}
+
 function sanitizePoint(raw: unknown): { x: number; y: number } | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const rec = raw as Record<string, unknown>;
@@ -260,6 +281,7 @@ export interface RecordStepInput {
   commandPreview?: string;
   summary?: string;
   privacyRedacted?: boolean;
+  agent?: AgentSessionIdentity;
 }
 
 export interface RawGuestTrajectoryEvent {
@@ -276,6 +298,7 @@ export interface RawGuestTrajectoryEvent {
   charCount?: number;
   summary?: string;
   privacyRedacted?: boolean;
+  agent?: AgentSessionIdentity;
   [extra: string]: unknown;
 }
 
@@ -417,6 +440,7 @@ export function sanitizeRecordedStep(
 
   const safePoint = sanitizePoint(raw.point);
   const safeToPoint = sanitizePoint(raw.toPoint);
+  const safeAgent = sanitizeAgentSessionIdentity(raw.agent);
 
   if (redacted) {
     // Ironclad privacy redaction: ZERO password length side-channel (charCount=0),
@@ -432,6 +456,7 @@ export function sanitizeRecordedStep(
       ...(kind === 'type_summary' ? { charCount: 0 } : {}),
       summary: kind === 'type_summary' ? '隐私输入已致盲' : '隐私操作已致盲',
       privacyRedacted: true,
+      ...(safeAgent ? { agent: safeAgent } : {}),
     };
     return step;
   }
@@ -498,6 +523,7 @@ export function sanitizeRecordedStep(
     ...(safeCharCount !== undefined ? { charCount: safeCharCount } : {}),
     ...(safeCommandPreview ? { commandPreview: safeCommandPreview } : {}),
     summary,
+    ...(safeAgent ? { agent: safeAgent } : {}),
   };
 }
 
@@ -637,6 +663,7 @@ function cloneStep(step: VmRecordedStep): VmRecordedStep {
     ...step,
     ...(step.point ? { point: { ...step.point } } : {}),
     ...(step.toPoint ? { toPoint: { ...step.toPoint } } : {}),
+    ...(step.agent ? { agent: { ...step.agent } } : {}),
   };
 }
 
@@ -896,6 +923,7 @@ export class TrajectoryStore {
         charCount: typeof ev.charCount === 'number' ? ev.charCount : undefined,
         summary: typeof ev.summary === 'string' ? ev.summary : undefined,
         privacyRedacted: ev.privacyRedacted === true,
+        ...(ev.agent ? { agent: ev.agent } : {}),
       });
       recorded.push(step);
     }

@@ -483,6 +483,7 @@ func parseCliFlags(_ args: [String]) throws -> (flags: Set<String>, options: [St
         let valueOptions: Set<String> = [
           "--vm-dir", "--cpu", "--memory-mb", "--disk-gb", "--ipsw",
           "--control-sock", "--window-mode", "--folders-json", "--tools-dir", "--name", "--vm-id",
+          "--payload-bytes", "--in-flight",
         ]
         if valueOptions.contains(a) {
           options[a] = args[i + 1]
@@ -509,9 +510,11 @@ func printUsage() {
     batonpass-vmhost run --vm-dir <dir> --control-sock <udsPath> [--window-mode full|mini|hidden] [--tools-dir <dir>]
     batonpass-vmhost check-folder <path>
     batonpass-vmhost check-overlay <json>
+    batonpass-vmhost check-dock <json>
     batonpass-vmhost check-spatial <json>
     batonpass-vmhost check-membrane <json>
     batonpass-vmhost check-dragout-name <rawName>
+    batonpass-vmhost check-guest-call <json|-> [--payload-bytes <n>] [--in-flight <n>]
   """
   fputs(text + "\n", stderr)
 }
@@ -567,6 +570,7 @@ do {
       ]
       if let hb = parsedUpdate.hoverBrake { resp["hoverBrake"] = hb }
       if let k = parsedUpdate.kind { resp["kind"] = k }
+      if let ap = parsedUpdate.actionPhase { resp["actionPhase"] = ap }
       if let b = parsedUpdate.badge { resp["badge"] = b }
       if let nx = parsedUpdate.nx, let ny = parsedUpdate.ny {
         resp["nx"] = nx
@@ -578,6 +582,33 @@ do {
       }
       if let tr = parsedUpdate.targetRect {
         resp["targetRect"] = ["nx": tr.nx, "ny": tr.ny, "nw": tr.nw, "nh": tr.nh]
+      }
+      JsonEmitter.shared.emit(resp)
+      exit(0)
+    case .invalid(let errMsg):
+      JsonEmitter.shared.emit(["ok": false, "error": errMsg])
+      exit(1)
+    }
+
+  case "check-dock":
+    guard let rawJson = parsed.positional.first, rawJson.utf8.count <= 65_536,
+          let data = rawJson.data(using: .utf8),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    else {
+      JsonEmitter.shared.emit(["ok": false, "error": "check-dock requires a valid JSON object argument (<= 64 KiB)"])
+      exit(1)
+    }
+    switch DockFrameRequest.parse(from: obj) {
+    case .valid(let req):
+      var resp: [String: Any] = [
+        "ok": true,
+        "docked": req.docked,
+        "visible": req.visible,
+        "compactCard": req.compactCard,
+      ]
+      if let pin = req.pinnedOnTop { resp["pinnedOnTop"] = pin }
+      if let rect = req.dipRect {
+        resp["rect"] = ["x": rect.x, "y": rect.y, "width": rect.width, "height": rect.height]
       }
       JsonEmitter.shared.emit(resp)
       exit(0)
@@ -658,6 +689,66 @@ do {
       "utf8Bytes": sanitized.utf8.count,
     ])
     exit(0)
+
+  case "check-guest-call", "--check-guest-call-policy":
+    let rawData: Data
+    if let arg = parsed.positional.first, arg != "-" {
+      guard arg.utf8.count <= 3 * 1024 * 1024, let d = arg.data(using: .utf8) else {
+        JsonEmitter.shared.emit(["ok": false, "code": "INVALID_JSON", "error": "check-guest-call requires a valid UTF-8 JSON object"])
+        exit(1)
+      }
+      rawData = d
+    } else {
+      let stdinData = FileHandle.standardInput.readData(ofLength: 3 * 1024 * 1024 + 1)
+      guard !stdinData.isEmpty, stdinData.count <= 3 * 1024 * 1024 else {
+        JsonEmitter.shared.emit(["ok": false, "code": "INVALID_JSON", "error": "check-guest-call requires JSON input via argument or stdin"])
+        exit(1)
+      }
+      rawData = stdinData
+    }
+    guard let obj = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any] else {
+      JsonEmitter.shared.emit(["ok": false, "code": "INVALID_JSON", "error": "check-guest-call input is not a JSON object"])
+      exit(1)
+    }
+    let byteCount: Int
+    if let overrideStr = parsed.options["--payload-bytes"], let overrideVal = Int(overrideStr) {
+      byteCount = overrideVal
+    } else {
+      byteCount = rawData.count
+    }
+    let inFlightCount: Int
+    if let inFlightStr = parsed.options["--in-flight"], let inFlightVal = Int(inFlightStr), inFlightVal >= 0 {
+      inFlightCount = inFlightVal
+    } else {
+      inFlightCount = 0
+    }
+    switch VsockBridge.validateGuestCallFrame(obj, rawByteCount: byteCount, currentInFlightCount: inFlightCount) {
+    case .valid(let reqId, let method, _, let agent, let maxPayloadBytes):
+      var resp: [String: Any] = [
+        "ok": true,
+        "guestReqId": reqId,
+        "method": method,
+        "allowedMethodsCount": VsockBridge.allowedGuestCallMethods.count,
+        "maxPayloadBytes": maxPayloadBytes,
+        "maxInFlight": VsockBridge.maxInFlightGuestCalls,
+      ]
+      if let a = agent {
+        resp["agent"] = a
+      }
+      JsonEmitter.shared.emit(resp)
+      exit(0)
+    case .invalid(let maybeReqId, let code, let errMsg):
+      var resp: [String: Any] = [
+        "ok": false,
+        "code": code,
+        "error": errMsg,
+      ]
+      if let reqId = maybeReqId {
+        resp["guestReqId"] = reqId
+      }
+      JsonEmitter.shared.emit(resp)
+      exit(1)
+    }
 
   case "install":
     guard let vmDir = parsed.options["--vm-dir"], !vmDir.isEmpty else {

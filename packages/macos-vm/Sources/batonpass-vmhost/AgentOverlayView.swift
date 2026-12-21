@@ -332,6 +332,13 @@ struct AgentOverlayUpdate {
     "clear",
   ]
 
+  static let allowedActionPhases: Set<String> = [
+    "preview",
+    "dispatched",
+    "observed",
+    "interrupted",
+  ]
+
   static let clearUpdate = AgentOverlayUpdate(
     visible: false,
     clear: true,
@@ -346,6 +353,7 @@ struct AgentOverlayUpdate {
     spotlight: false,
     targetRect: nil,
     kind: "clear",
+    actionPhase: nil,
     badge: nil,
     activity: []
   )
@@ -363,6 +371,7 @@ struct AgentOverlayUpdate {
   let spotlight: Bool
   let targetRect: NormalizedOverlayRect?
   let kind: String?
+  let actionPhase: String?
   let badge: String?
   let activity: [AgentActivityEntry]?
 
@@ -419,6 +428,14 @@ struct AgentOverlayUpdate {
         clear = true
         visible = false
       }
+    }
+
+    var actionPhase: String?
+    if let rawPhase = params["actionPhase"], !(rawPhase is NSNull) {
+      guard let phaseStr = rawPhase as? String, allowedActionPhases.contains(phaseStr) else {
+        return .invalid("vm.agent_overlay params.actionPhase must be 'preview' | 'dispatched' | 'observed' | 'interrupted'")
+      }
+      actionPhase = phaseStr
     }
 
     var nx: Double?
@@ -557,6 +574,7 @@ struct AgentOverlayUpdate {
       spotlight: spotlight,
       targetRect: targetRect,
       kind: kind,
+      actionPhase: actionPhase,
       badge: badge,
       activity: activity
     ))
@@ -575,11 +593,15 @@ final class AgentOverlayView: NSView {
 
   // Visual palette
   private static let cyanColor = NSColor(calibratedRed: 0.220, green: 0.741, blue: 0.973, alpha: 1.0) // #38bdf8
+  private static let dispatchBlueColor = NSColor(calibratedRed: 0.231, green: 0.510, blue: 0.965, alpha: 1.0) // #3b82f6
+  private static let observedEmeraldColor = NSColor(calibratedRed: 0.204, green: 0.827, blue: 0.600, alpha: 1.0) // #34d399
+  private static let interruptedAmberColor = NSColor(calibratedRed: 0.984, green: 0.749, blue: 0.141, alpha: 1.0) // #fbbf24
   private static let signalOrangeColor = NSColor(calibratedRed: 0.976, green: 0.451, blue: 0.086, alpha: 1.0) // #f97316
 
   private static let cursorSlideDuration: CFTimeInterval = 0.16
   private static let previewPulseDuration: CFTimeInterval = 0.25
   private static let inactivityFadeSeconds: TimeInterval = 6.0
+  private static let interruptedFadeSeconds: TimeInterval = 1.2
   private static let dragFadeSeconds: TimeInterval = 1.6
   private static let maxActiveRipples = 8
 
@@ -593,6 +615,7 @@ final class AgentOverlayView: NSView {
   private let cursorLayer = CAShapeLayer()
 
   private let badgeContainer = NSView()
+  private let badgeDashedBorderLayer = CAShapeLayer()
   private let badgeLabel = NSTextField(labelWithString: "")
 
   private let spotlightPromptContainer = NSView()
@@ -607,6 +630,7 @@ final class AgentOverlayView: NSView {
   private var spotlightActive: Bool = false
   private var spotlightNormRect: NormalizedOverlayRect?
   private var currentBadgeText: String?
+  private var currentActionPhase: String?
 
   /// Visible clip rect in this view's flipped coordinate space (non-nil in 1:1 Focus Loupe mode)
   /// so floating badges & spotlight prompts clamp inside the visible 380×128 strip.
@@ -761,6 +785,13 @@ final class AgentOverlayView: NSView {
     badgeContainer.layer?.shadowOffset = .zero
     badgeContainer.isHidden = true
 
+    badgeDashedBorderLayer.fillColor = NSColor.clear.cgColor
+    badgeDashedBorderLayer.strokeColor = Self.cyanColor.withAlphaComponent(0.95).cgColor
+    badgeDashedBorderLayer.lineWidth = 1.5
+    badgeDashedBorderLayer.lineDashPattern = [4, 3]
+    badgeDashedBorderLayer.opacity = 0
+    badgeContainer.layer?.addSublayer(badgeDashedBorderLayer)
+
     badgeLabel.isEditable = false
     badgeLabel.isSelectable = false
     badgeLabel.isBezeled = false
@@ -826,6 +857,7 @@ final class AgentOverlayView: NSView {
     spotlightActive = false
     spotlightNormRect = nil
     currentBadgeText = nil
+    currentActionPhase = nil
 
     CATransaction.begin()
     CATransaction.setDisableActions(true)
@@ -865,6 +897,8 @@ final class AgentOverlayView: NSView {
     badgeContainer.alphaValue = 0
     badgeContainer.isHidden = true
     badgeLabel.stringValue = ""
+    badgeDashedBorderLayer.opacity = 0
+    badgeDashedBorderLayer.path = nil
 
     spotlightPromptContainer.alphaValue = 0
     spotlightPromptContainer.isHidden = true
@@ -883,6 +917,7 @@ final class AgentOverlayView: NSView {
     if let badge = update.badge {
       currentBadgeText = badge
     }
+    currentActionPhase = update.actionPhase
 
     // 1. Update Stage A Spotlight cutout + signal-orange pulse
     if update.spotlight {
@@ -948,20 +983,25 @@ final class AgentOverlayView: NSView {
       }
     } else if previewActive, let rect = previewNormRect {
       renderPreviewBox(anchorPoint: pixelPoint(for: rect.center), animated: true)
-    } else if let badge = update.badge, !spotlightActive {
-      currentBadgeText = badge
+    } else if (update.badge != nil || update.actionPhase != nil), !spotlightActive {
+      if let badge = update.badge {
+        currentBadgeText = badge
+      }
       if let norm = cursorNormPoint, cursorLayer.opacity > 0.05 {
         updateBadge(near: pixelPoint(for: norm), animated: true)
       }
     }
 
-    // 4. Schedule 6-second inactivity auto-fade (never auto-fade an active Stage A spotlight HOLD!)
+    // 4. Schedule inactivity auto-fade (fast 1.2s fade for "interrupted"; never auto-fade Stage A spotlight HOLD!)
     if !spotlightActive {
+      let fadeDelay = (currentActionPhase == "interrupted")
+        ? Self.interruptedFadeSeconds
+        : Self.inactivityFadeSeconds
       let fadeWork = DispatchWorkItem { [weak self] in
         self?.fadeOutIdleVisuals()
       }
       inactivityFadeWorkItem = fadeWork
-      DispatchQueue.main.asyncAfter(deadline: .now() + Self.inactivityFadeSeconds, execute: fadeWork)
+      DispatchQueue.main.asyncAfter(deadline: .now() + fadeDelay, execute: fadeWork)
     }
   }
 
@@ -1389,6 +1429,7 @@ final class AgentOverlayView: NSView {
     by = max(clamp.minY + margin, min(clamp.maxY - pillH - margin, by))
 
     let targetFrame = NSRect(x: round(bx), y: round(by), width: pillW, height: pillH)
+    applyBadgePhaseStyle(for: targetFrame.size)
     let wasHidden = badgeContainer.isHidden || badgeContainer.alphaValue < 0.05
     badgeContainer.isHidden = false
 
@@ -1403,6 +1444,77 @@ final class AgentOverlayView: NSView {
       badgeContainer.frame = targetFrame
       badgeContainer.alphaValue = 1.0
     }
+  }
+
+  private func applyBadgePhaseStyle(for size: NSSize) {
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    switch currentActionPhase {
+    case "preview":
+      // Distinct cyan dashed border signaling an interruptible preview stage
+      badgeContainer.layer?.backgroundColor = NSColor(
+        calibratedRed: 0.039, green: 0.114, blue: 0.196, alpha: 0.92
+      ).cgColor
+      badgeContainer.layer?.borderColor = NSColor.clear.cgColor
+      badgeContainer.layer?.borderWidth = 0.0
+      badgeLabel.textColor = NSColor(calibratedRed: 0.84, green: 0.97, blue: 1.0, alpha: 0.99)
+
+      let insetRect = CGRect(origin: .zero, size: size).insetBy(dx: 0.75, dy: 0.75)
+      if insetRect.width > 2, insetRect.height > 2 {
+        badgeDashedBorderLayer.frame = CGRect(origin: .zero, size: size)
+        badgeDashedBorderLayer.path = CGPath(
+          roundedRect: insetRect,
+          cornerWidth: 8.5,
+          cornerHeight: 8.5,
+          transform: nil
+        )
+        badgeDashedBorderLayer.strokeColor = Self.cyanColor.withAlphaComponent(0.95).cgColor
+        badgeDashedBorderLayer.lineWidth = 1.5
+        badgeDashedBorderLayer.lineDashPattern = [4, 3]
+        badgeDashedBorderLayer.opacity = 1.0
+      }
+
+    case "dispatched":
+      // Solid royal blue executing state
+      badgeContainer.layer?.backgroundColor = NSColor(
+        calibratedRed: 0.055, green: 0.118, blue: 0.255, alpha: 0.94
+      ).cgColor
+      badgeContainer.layer?.borderColor = Self.dispatchBlueColor.withAlphaComponent(0.92).cgColor
+      badgeContainer.layer?.borderWidth = 1.4
+      badgeLabel.textColor = NSColor(calibratedRed: 0.90, green: 0.95, blue: 1.0, alpha: 0.99)
+      badgeDashedBorderLayer.opacity = 0.0
+
+    case "observed":
+      // Calm emerald/teal completion confirmed state
+      badgeContainer.layer?.backgroundColor = NSColor(
+        calibratedRed: 0.035, green: 0.145, blue: 0.125, alpha: 0.92
+      ).cgColor
+      badgeContainer.layer?.borderColor = Self.observedEmeraldColor.withAlphaComponent(0.78).cgColor
+      badgeContainer.layer?.borderWidth = 1.2
+      badgeLabel.textColor = NSColor(calibratedRed: 0.84, green: 0.98, blue: 0.92, alpha: 0.98)
+      badgeDashedBorderLayer.opacity = 0.0
+
+    case "interrupted":
+      // Warm amber interruption indicator (paired with fast 1.2s auto-fade)
+      badgeContainer.layer?.backgroundColor = NSColor(
+        calibratedRed: 0.180, green: 0.114, blue: 0.024, alpha: 0.94
+      ).cgColor
+      badgeContainer.layer?.borderColor = Self.interruptedAmberColor.withAlphaComponent(0.92).cgColor
+      badgeContainer.layer?.borderWidth = 1.4
+      badgeLabel.textColor = NSColor(calibratedRed: 1.0, green: 0.94, blue: 0.78, alpha: 0.99)
+      badgeDashedBorderLayer.opacity = 0.0
+
+    default:
+      // Backwards-compatible default appearance when actionPhase is nil
+      badgeContainer.layer?.backgroundColor = NSColor(
+        calibratedRed: 0.047, green: 0.094, blue: 0.176, alpha: 0.90
+      ).cgColor
+      badgeContainer.layer?.borderColor = Self.cyanColor.withAlphaComponent(0.55).cgColor
+      badgeContainer.layer?.borderWidth = 1.0
+      badgeLabel.textColor = NSColor(calibratedRed: 0.88, green: 0.95, blue: 1.0, alpha: 0.98)
+      badgeDashedBorderLayer.opacity = 0.0
+    }
+    CATransaction.commit()
   }
 
   private func fadeOutIdleVisuals() {

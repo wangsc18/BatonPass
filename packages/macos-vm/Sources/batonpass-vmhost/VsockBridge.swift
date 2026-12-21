@@ -46,6 +46,118 @@ final class VsockBridge: NSObject, VZVirtioSocketListenerDelegate {
     "guest.read_file_chunk",
   ]
 
+  /// Exact 17 whitelisted Guest->Host reverse RPC methods (`GUEST_CALL_METHODS`).
+  static let allowedGuestCallMethods: Set<String> = [
+    "bp.ping",
+    "bp.status",
+    "bp.context",
+    "bp.observe",
+    "bp.act",
+    "bp.exec",
+    "bp.ack",
+    "bp.ask",
+    "bp.need_human",
+    "bp.tree",
+    "bp.milestone",
+    "bp.relay.create",
+    "bp.relay.list",
+    "bp.relay.inspect",
+    "bp.relay.claim",
+    "bp.relay.complete",
+    "bp.relay.cancel",
+  ]
+  static let maxInFlightGuestCalls: Int = 16
+  static let maxGuestCallPayloadBytesDefault: Int = 256 * 1024        // 256 KiB
+  static let maxGuestCallPayloadBytesAsk: Int = 2 * 1024 * 1024       // 2 MiB
+
+  enum GuestCallValidationResult {
+    case valid(guestReqId: String, method: String, params: [String: Any], agent: [String: Any]?, maxPayloadBytes: Int)
+    case invalid(guestReqId: String?, code: String, error: String)
+  }
+
+  private static func sanitizeShortString(_ value: Any?, maxLen: Int) -> String? {
+    guard let raw = value as? String else { return nil }
+    let cleaned = raw.unicodeScalars.filter { scalar in
+      scalar.value >= 0x20 && scalar.value != 0x7F
+    }
+    let str = String(String.UnicodeScalarView(cleaned)).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !str.isEmpty else { return nil }
+    if str.count <= maxLen { return str }
+    return String(str.prefix(maxLen))
+  }
+
+  /// Pure fail-closed validation of an incoming Guest->Host `guest_call` frame.
+  /// Shared identically by live VSOCK `readLoop` and `batonpass-vmhost check-guest-call`.
+  static func validateGuestCallFrame(
+    _ rawObj: [String: Any],
+    rawByteCount: Int,
+    currentInFlightCount: Int = 0
+  ) -> GuestCallValidationResult {
+    if let frameType = rawObj["type"] as? String, frameType != "guest_call" {
+      return .invalid(guestReqId: nil, code: "INVALID_FRAME_TYPE", error: "Expected type \"guest_call\", got \"\(frameType)\"")
+    }
+    guard let rawReqId = rawObj["guestReqId"] as? String,
+          !rawReqId.isEmpty,
+          rawReqId.count <= 128,
+          !rawReqId.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F })
+    else {
+      return .invalid(guestReqId: nil, code: "INVALID_GUEST_REQ_ID", error: "guest_call requires clean non-empty string guestReqId (<= 128 chars)")
+    }
+    guard let method = rawObj["method"] as? String, !method.isEmpty else {
+      return .invalid(guestReqId: rawReqId, code: "INVALID_METHOD", error: "guest_call requires non-empty string method")
+    }
+    guard allowedGuestCallMethods.contains(method) else {
+      return .invalid(guestReqId: rawReqId, code: "METHOD_NOT_ALLOWED", error: "Disallowed guest_call method: \(method)")
+    }
+    let maxBytes = (method == "bp.ask") ? maxGuestCallPayloadBytesAsk : maxGuestCallPayloadBytesDefault
+    if rawByteCount < 0 || rawByteCount > maxBytes {
+      return .invalid(
+        guestReqId: rawReqId,
+        code: "PAYLOAD_TOO_LARGE",
+        error: "guest_call \(method) payload (\(rawByteCount) bytes) exceeds limit (\(maxBytes) bytes)"
+      )
+    }
+    if currentInFlightCount >= maxInFlightGuestCalls {
+      return .invalid(
+        guestReqId: rawReqId,
+        code: "TOO_MANY_IN_FLIGHT",
+        error: "Too many concurrent guest_call requests (limit \(maxInFlightGuestCalls))"
+      )
+    }
+    let params: [String: Any]
+    if let rawParams = rawObj["params"], !(rawParams is NSNull) {
+      guard let dict = rawParams as? [String: Any] else {
+        return .invalid(guestReqId: rawReqId, code: "INVALID_PARAMS", error: "guest_call params must be a JSON object")
+      }
+      params = dict
+    } else {
+      params = [:]
+    }
+
+    var sanitizedAgent: [String: Any]? = nil
+    if let rawAgent = rawObj["agent"], !(rawAgent is NSNull) {
+      guard let agentDict = rawAgent as? [String: Any] else {
+        return .invalid(guestReqId: rawReqId, code: "INVALID_AGENT", error: "guest_call agent must be a JSON object")
+      }
+      var clean: [String: Any] = [:]
+      if let aid = sanitizeShortString(agentDict["agentId"], maxLen: 128) { clean["agentId"] = aid }
+      if let harness = sanitizeShortString(agentDict["harness"], maxLen: 64) { clean["harness"] = harness }
+      if let model = sanitizeShortString(agentDict["model"], maxLen: 128) { clean["model"] = model }
+      if let label = sanitizeShortString(agentDict["label"], maxLen: 128) { clean["label"] = label }
+      if !clean.isEmpty {
+        sanitizedAgent = clean
+      }
+    }
+
+    return .valid(
+      guestReqId: rawReqId,
+      method: method,
+      params: params,
+      agent: sanitizedAgent,
+      maxPayloadBytes: maxBytes
+    )
+  }
+
   /// Holds strong ownership of `VZVirtioSocketConnection` and guarantees `close()` is called
   /// at most once, strictly serialized on `writeQueue` so `write(fd, ...)` can NEVER race with `close(fd)`.
   private final class ConnectionHandle {
@@ -80,6 +192,7 @@ final class VsockBridge: NSObject, VZVirtioSocketListenerDelegate {
   private var activeConnId: UInt64 = 0
   private var nextReqId: Int = 1
   private var pendingCalls: [Int: PendingCall] = [:]
+  private var inFlightGuestCalls: [String: UInt64] = [:]
   private var guestState = GuestAgentState()
   private var stopped = false
   var onDisplaySizeChanged: ((CGSize) -> Void)?
@@ -108,6 +221,7 @@ final class VsockBridge: NSObject, VZVirtioSocketListenerDelegate {
   func stop() {
     var oldHandle: ConnectionHandle?
     var toFail: [PendingCall] = []
+    var orphanedGuestCalls: [(reqId: String, connId: UInt64)] = []
     stateQueue.sync {
       stopped = true
       oldHandle = activeHandle
@@ -115,11 +229,16 @@ final class VsockBridge: NSObject, VZVirtioSocketListenerDelegate {
       activeConnId &+= 1
       toFail = Array(pendingCalls.values)
       pendingCalls.removeAll()
+      orphanedGuestCalls = inFlightGuestCalls.map { ($0.key, $0.value) }
+      inFlightGuestCalls.removeAll()
       guestState = GuestAgentState()
     }
     for call in toFail {
       call.response = .failure(code: -32020, message: "GUEST_DISCONNECTED: VM host shutting down")
       call.sem.signal()
+    }
+    for orphan in orphanedGuestCalls {
+      emitGuestCancelEvent(connId: orphan.connId, guestReqId: orphan.reqId)
     }
     if let h = oldHandle {
       shutdownHandle(h)
@@ -136,6 +255,7 @@ final class VsockBridge: NSObject, VZVirtioSocketListenerDelegate {
   ) -> Bool {
     var replacedHandle: ConnectionHandle?
     var failedCalls: [PendingCall] = []
+    var orphanedGuestCalls: [(reqId: String, connId: UInt64)] = []
     var acceptedHandle: ConnectionHandle?
 
     stateQueue.sync {
@@ -151,6 +271,12 @@ final class VsockBridge: NSObject, VZVirtioSocketListenerDelegate {
         failedCalls.append(call)
         pendingCalls.removeValue(forKey: reqId)
       }
+      if let oldConnId = replacedHandle?.connId {
+        for (gReqId, gConnId) in inFlightGuestCalls where gConnId == oldConnId {
+          orphanedGuestCalls.append((gReqId, gConnId))
+          inFlightGuestCalls.removeValue(forKey: gReqId)
+        }
+      }
     }
 
     guard let newHandle = acceptedHandle else { return false }
@@ -158,6 +284,9 @@ final class VsockBridge: NSObject, VZVirtioSocketListenerDelegate {
     for call in failedCalls {
       call.response = .failure(code: -32020, message: "GUEST_RECONNECTED: Previous guest agent session replaced")
       call.sem.signal()
+    }
+    for orphan in orphanedGuestCalls {
+      emitGuestCancelEvent(connId: orphan.connId, guestReqId: orphan.reqId)
     }
     if let old = replacedHandle {
       // Shutdown old socket immediately to wake its readLoop; its single close() runs serialized on writeQueue
@@ -268,6 +397,126 @@ final class VsockBridge: NSObject, VZVirtioSocketListenerDelegate {
     return resp
   }
 
+  /// Sends a `host_reply` frame back to the guest over AF_VSOCK for an in-flight `guest_call`.
+  /// Invoked from UDS `vm.guest_call_reply`; NEVER acquires `vmQueue` and NEVER blocks `readLoop`.
+  func sendGuestCallReply(
+    connId: UInt64?,
+    guestReqId: String,
+    ok: Bool,
+    result: Any?,
+    code: String?,
+    error: String?
+  ) -> RpcResponse {
+    guard !guestReqId.isEmpty, guestReqId.count <= 128 else {
+      return .failure(code: -32602, message: "vm.guest_call_reply requires non-empty guestReqId (<= 128 chars)")
+    }
+
+    var targetHandle: ConnectionHandle?
+    var staleConnection = false
+    stateQueue.sync {
+      if let trackedConnId = inFlightGuestCalls[guestReqId] {
+        if connId == nil || trackedConnId == connId {
+          inFlightGuestCalls.removeValue(forKey: guestReqId)
+        }
+      }
+      guard !stopped, let h = activeHandle, !h.closed else {
+        staleConnection = true
+        return
+      }
+      if let expectedConnId = connId, h.connId != expectedConnId {
+        staleConnection = true
+        return
+      }
+      targetHandle = h
+    }
+
+    guard let handle = targetHandle else {
+      return .success([
+        "ok": true,
+        "delivered": false,
+        "staleConnection": staleConnection,
+      ])
+    }
+
+    var replyObj: [String: Any] = [
+      "type": "host_reply",
+      "guestReqId": guestReqId,
+      "ok": ok,
+    ]
+    if ok {
+      replyObj["result"] = result ?? [String: Any]()
+    } else {
+      replyObj["code"] = (code?.isEmpty == false ? code! : "GUEST_CALL_FAILED")
+      replyObj["error"] = (error?.isEmpty == false ? error! : "Guest call failed")
+    }
+
+    guard JSONSerialization.isValidJSONObject(replyObj),
+          let payload = try? JSONSerialization.data(withJSONObject: replyObj, options: [])
+    else {
+      return .failure(code: -32602, message: "Invalid JSON payload for vm.guest_call_reply")
+    }
+    guard payload.count <= Self.maxFrameBytes else {
+      return .failure(code: -32602, message: "vm.guest_call_reply exceeds 12 MiB VSOCK frame limit")
+    }
+
+    let writeOk = writeQueue.sync { () -> Bool in
+      let stillUsable = stateQueue.sync {
+        !self.stopped && self.activeConnId == handle.connId && !handle.closed && !handle.shutdownIssued
+      }
+      guard stillUsable else { return false }
+      return Self.writeLengthPrefixedFrame(fd: handle.connection.fileDescriptor, payload: payload)
+    }
+
+    if !writeOk {
+      handleDisconnect(handle: handle)
+      return .success([
+        "ok": true,
+        "delivered": false,
+        "writeFailed": true,
+      ])
+    }
+
+    return .success([
+      "ok": true,
+      "delivered": true,
+      "connId": Int(handle.connId),
+      "guestReqId": guestReqId,
+    ])
+  }
+
+  /// Non-blocking inline `host_reply` writer used strictly by `readLoop` when rejecting malformed/disallowed
+  /// `guest_call` frames so `readLoop` NEVER blocks on `writeQueue`.
+  private func sendInlineGuestErrorAsync(
+    handle: ConnectionHandle,
+    guestReqId: String,
+    code: String,
+    error: String
+  ) {
+    let replyObj: [String: Any] = [
+      "type": "host_reply",
+      "guestReqId": guestReqId,
+      "ok": false,
+      "code": code,
+      "error": error,
+    ]
+    guard JSONSerialization.isValidJSONObject(replyObj),
+          let payload = try? JSONSerialization.data(withJSONObject: replyObj, options: []),
+          payload.count <= Self.maxFrameBytes
+    else {
+      return
+    }
+    writeQueue.async { [weak self] in
+      guard let self = self else { return }
+      let stillUsable = self.stateQueue.sync {
+        !self.stopped && self.activeConnId == handle.connId && !handle.closed && !handle.shutdownIssued
+      }
+      guard stillUsable else { return }
+      if !Self.writeLengthPrefixedFrame(fd: handle.connection.fileDescriptor, payload: payload) {
+        self.handleDisconnect(handle: handle)
+      }
+    }
+  }
+
   // MARK: - Reader Loop & Frame I/O
 
   private func readLoop(handle: ConnectionHandle) {
@@ -332,7 +581,72 @@ final class VsockBridge: NSObject, VZVirtioSocketListenerDelegate {
         continue
       }
 
-      // 2. Unsolicited guest status/hello push frame
+      // 2. Reverse Guest->Host RPC frame (`type == "guest_call"` / `type == "guest_cancel"`)
+      if let frameType = rawObj["type"] as? String {
+        if frameType == "guest_call" {
+          var validation: GuestCallValidationResult = .invalid(guestReqId: nil, code: "INTERNAL_ERROR", error: "Unchecked")
+          var duplicateReqId: String? = nil
+          stateQueue.sync {
+            let currentCount = inFlightGuestCalls.count
+            validation = Self.validateGuestCallFrame(rawObj, rawByteCount: payload.count, currentInFlightCount: currentCount)
+            if case .valid(let reqId, _, _, _, _) = validation {
+              if inFlightGuestCalls[reqId] != nil {
+                duplicateReqId = reqId
+              } else {
+                inFlightGuestCalls[reqId] = connId
+              }
+            }
+          }
+          if let dupId = duplicateReqId {
+            sendInlineGuestErrorAsync(
+              handle: handle,
+              guestReqId: dupId,
+              code: "DUPLICATE_GUEST_REQ_ID",
+              error: "Duplicate in-flight guestReqId: \(dupId)"
+            )
+            continue
+          }
+          switch validation {
+          case .valid(let reqId, let method, let params, let agent, _):
+            var ev: [String: Any] = [
+              "event": "guest_call",
+              "connId": Int(connId),
+              "guestReqId": reqId,
+              "method": method,
+              "params": params,
+            ]
+            if let agentObj = agent {
+              ev["agent"] = agentObj
+            }
+            JsonEmitter.shared.emit(ev)
+          case .invalid(let maybeReqId, let code, let errMsg):
+            if let reqId = maybeReqId, !reqId.isEmpty {
+              sendInlineGuestErrorAsync(handle: handle, guestReqId: reqId, code: code, error: errMsg)
+            } else {
+              logStderr("VSOCK rejected guest_call without valid guestReqId: \(code): \(errMsg)")
+            }
+          }
+          continue
+        }
+
+        if frameType == "guest_cancel" {
+          if let reqId = rawObj["guestReqId"] as? String,
+             !reqId.isEmpty,
+             reqId.count <= 128,
+             !reqId.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F })
+          {
+            stateQueue.sync {
+              if inFlightGuestCalls[reqId] == connId {
+                inFlightGuestCalls.removeValue(forKey: reqId)
+              }
+            }
+            emitGuestCancelEvent(connId: connId, guestReqId: reqId)
+          }
+          continue
+        }
+      }
+
+      // 3. Unsolicited guest status/hello push frame
       if let ev = rawObj["event"] as? String, (ev == "hello" || ev == "permissions") {
         applyPermissionMetadata(from: rawObj, connId: connId, emitIfChanged: true)
       }
@@ -416,6 +730,7 @@ final class VsockBridge: NSObject, VZVirtioSocketListenerDelegate {
     let connId = handle.connId
     var didDisconnectActive = false
     var toFail: [PendingCall] = []
+    var orphanedGuestCalls: [String] = []
 
     stateQueue.sync {
       if activeConnId == connId && activeHandle === handle {
@@ -427,11 +742,18 @@ final class VsockBridge: NSObject, VZVirtioSocketListenerDelegate {
         toFail.append(call)
         pendingCalls.removeValue(forKey: reqId)
       }
+      for (gReqId, gConnId) in inFlightGuestCalls where gConnId == connId {
+        orphanedGuestCalls.append(gReqId)
+        inFlightGuestCalls.removeValue(forKey: gReqId)
+      }
     }
 
     for call in toFail {
       call.response = .failure(code: -32020, message: "GUEST_DISCONNECTED: Guest agent connection closed")
       call.sem.signal()
+    }
+    for gReqId in orphanedGuestCalls {
+      emitGuestCancelEvent(connId: connId, guestReqId: gReqId)
     }
     shutdownHandle(handle)
     closeHandleOnWriteQueue(handle, synchronous: false)
@@ -439,6 +761,14 @@ final class VsockBridge: NSObject, VZVirtioSocketListenerDelegate {
     if didDisconnectActive {
       emitGuestEvent(connected: false, accessibility: false, screenRecording: false, displaySize: nil)
     }
+  }
+
+  private func emitGuestCancelEvent(connId: UInt64, guestReqId: String) {
+    JsonEmitter.shared.emit([
+      "event": "guest_cancel",
+      "connId": Int(connId),
+      "guestReqId": guestReqId,
+    ])
   }
 
   private func emitGuestEvent(

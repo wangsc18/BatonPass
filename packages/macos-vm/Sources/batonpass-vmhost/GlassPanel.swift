@@ -14,6 +14,7 @@ enum VmHudAction {
   case openStudio
   case redock
   case expandFromMini
+  case exitProcessTree
   case togglePause
   case suspend
   case humanTakeoverInput(String)
@@ -31,6 +32,7 @@ struct DockFrameState {
   let visible: Bool
   let windowMode: VmWindowMode
   let pinned: Bool
+  let compactCard: Bool
 }
 
 struct ElectronDipRect {
@@ -40,11 +42,87 @@ struct ElectronDipRect {
   let height: Double
 }
 
+enum DockFrameParseResult {
+  case valid(DockFrameRequest)
+  case invalid(String)
+}
+
+struct DockFrameRequest {
+  let docked: Bool
+  let visible: Bool
+  let pinnedOnTop: Bool?
+  let compactCard: Bool
+  let dipRect: ElectronDipRect?
+
+  static func parse(from params: [String: Any]) -> DockFrameParseResult {
+    guard let docked = ControlServer.parseJsonBool(params["docked"]) else {
+      return .invalid("vm.set_dock_frame requires boolean params.docked")
+    }
+    var visible = true
+    if let rawVis = params["visible"], !(rawVis is NSNull) {
+      guard let parsedVis = ControlServer.parseJsonBool(rawVis) else {
+        return .invalid("vm.set_dock_frame params.visible must be boolean")
+      }
+      visible = parsedVis
+    }
+    var pinnedOnTop: Bool?
+    if let rawPin = params["pinnedOnTop"], !(rawPin is NSNull) {
+      guard let parsedPin = ControlServer.parseJsonBool(rawPin) else {
+        return .invalid("vm.set_dock_frame params.pinnedOnTop must be boolean")
+      }
+      pinnedOnTop = parsedPin
+    }
+    var compactCard = false
+    if let rawCompact = params["compactCard"], !(rawCompact is NSNull) {
+      guard let parsedCompact = ControlServer.parseJsonBool(rawCompact) else {
+        return .invalid("vm.set_dock_frame params.compactCard must be boolean")
+      }
+      compactCard = parsedCompact
+    }
+
+    let hasAnyCoord =
+      (params["x"] != nil && !(params["x"] is NSNull)) ||
+      (params["y"] != nil && !(params["y"] is NSNull)) ||
+      (params["width"] != nil && !(params["width"] is NSNull)) ||
+      (params["height"] != nil && !(params["height"] is NSNull))
+
+    var dipRect: ElectronDipRect?
+    if (docked && visible) || hasAnyCoord {
+      guard let x = ControlServer.parseJsonFiniteDouble(params["x"]),
+            let y = ControlServer.parseJsonFiniteDouble(params["y"]),
+            let width = ControlServer.parseJsonFiniteDouble(params["width"]),
+            let height = ControlServer.parseJsonFiniteDouble(params["height"])
+      else {
+        return .invalid("vm.set_dock_frame requires finite numeric x, y, width, height")
+      }
+      guard abs(x) <= GlassPanelController.maxCoordMagnitude,
+            abs(y) <= GlassPanelController.maxCoordMagnitude,
+            width >= GlassPanelController.minDockWidth,
+            width <= GlassPanelController.maxDockDimension,
+            height >= GlassPanelController.minDockHeight,
+            height <= GlassPanelController.maxDockDimension
+      else {
+        return .invalid("vm.set_dock_frame bounds out of range (require width >= 160, height >= 120)")
+      }
+      dipRect = ElectronDipRect(x: x, y: y, width: width, height: height)
+    }
+
+    return .valid(DockFrameRequest(
+      docked: docked,
+      visible: visible,
+      pinnedOnTop: pinnedOnTop,
+      compactCard: compactCard,
+      dipRect: dipRect
+    ))
+  }
+}
+
 /// Non-activating NSPanel that never steals host focus on programmatic show/update,
 /// while permitting human keyboard interaction inside `VZVirtualMachineView` when explicitly clicked
 /// in `full` (standalone or docked visible) mode.
 final class NonActivatingVmPanel: NSPanel {
   var allowKey: Bool = true
+  var onInterceptCompactCardEvent: ((NSEvent) -> Bool)?
   var onDirectMouseInput: ((NSEvent) -> Void)?
   var onInterceptSpatialEvent: ((NSEvent) -> Bool)?
   var onInterceptDragOutEvent: ((NSEvent) -> Bool)?
@@ -52,6 +130,9 @@ final class NonActivatingVmPanel: NSPanel {
   override var canBecomeMain: Bool { false }
 
   override func sendEvent(_ event: NSEvent) {
+    if let interceptCompact = onInterceptCompactCardEvent, interceptCompact(event) {
+      return
+    }
     if let intercept = onInterceptSpatialEvent, intercept(event) {
       return
     }
@@ -409,6 +490,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
   private(set) var isPinned: Bool = true
   private(set) var isDocked: Bool = false
   private(set) var isDockVisible: Bool = false
+  private(set) var isCompactCard: Bool = false
   private(set) var isHumanControl: Bool = false
   private(set) var activeSpatialTool: SpatialToolMode = .none
   private var spatialFenceCount: Int = 0
@@ -562,6 +644,9 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
     panel.minSize = NSSize(width: 160, height: 120)
     panel.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 1.0)
     panel.delegate = self
+    panel.onInterceptCompactCardEvent = { [weak self] event in
+      self?.interceptCompactCardEvent(event) ?? false
+    }
     panel.onInterceptSpatialEvent = { [weak self] event in
       self?.interceptSpatialEvent(event) ?? false
     }
@@ -795,24 +880,25 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
   }
 
   func setWindowMode(_ next: VmWindowMode) -> DockFrameState {
-    var result = DockFrameState(docked: false, visible: false, windowMode: next, pinned: true)
+    var result = DockFrameState(docked: false, visible: false, windowMode: next, pinned: true, compactCard: false)
     runOnMainSync {
       self.applyMode(next, notify: true)
       result = DockFrameState(
         docked: self.isDocked,
         visible: self.isDocked ? self.isDockVisible : (self.mode != .hidden),
         windowMode: self.mode,
-        pinned: self.isPinned
+        pinned: self.isPinned,
+        compactCard: self.isCompactCard
       )
     }
     return result
   }
 
   func reveal() -> DockFrameState {
-    var result = DockFrameState(docked: false, visible: true, windowMode: .full, pinned: true)
+    var result = DockFrameState(docked: false, visible: true, windowMode: .full, pinned: true, compactCard: false)
     runOnMainSync {
       if self.isDocked {
-        self.applyDockedVisibility(visible: true, cocoaRect: self.lastDockedCocoaRect)
+        self.applyDockedVisibility(visible: true, cocoaRect: self.lastDockedCocoaRect, compactCard: false)
         self.onWindowModeChanged(.full, true)
       } else {
         self.applyMode(.full, notify: true)
@@ -821,7 +907,8 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
         docked: self.isDocked,
         visible: self.isDocked ? self.isDockVisible : (self.mode != .hidden),
         windowMode: self.mode,
-        pinned: self.isPinned
+        pinned: self.isPinned,
+        compactCard: self.isCompactCard
       )
     }
     return result
@@ -883,19 +970,20 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
         self.clearHoverBrakeOnMain(emitIfChanged: true)
         self.viewportHudOverlay.clearDropSeamImmediate()
       } else if let explicitBrake = update.hoverBrake {
-        if explicitBrake && self.mode != .mini {
+        if explicitBrake && self.mode != .mini && !self.isCompactCard {
           self.viewportHudOverlay.setHoverBrake(true)
         } else {
           self.clearHoverBrakeOnMain(emitIfChanged: false)
         }
       }
 
+      let useCompactOverlays = (self.mode == .mini || self.isCompactCard)
       if let incomingActivity = update.activity {
-        self.viewportHudOverlay.setCompactMini(self.mode == .mini)
+        self.viewportHudOverlay.setCompactMini(useCompactOverlays)
         self.viewportHudOverlay.updateActivity(incomingActivity)
       }
 
-      self.overlayView.setCompactMini(self.mode == .mini)
+      self.overlayView.setCompactMini(useCompactOverlays)
       self.overlayView.apply(update)
       displayed = true
     }
@@ -952,6 +1040,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
     let currentlyVisible = isDocked ? isDockVisible : (mode != .hidden)
     return currentlyVisible
       && mode != .mini
+      && !isCompactCard
       && vmState == "running"
       && !isSpotlightHold
       && !isDragOutSessionActive
@@ -2075,6 +2164,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
     let currentlyVisible = isDocked ? isDockVisible : (mode != .hidden)
     guard currentlyVisible,
           mode != .mini,
+          !isCompactCard,
           vmState == "running",
           !isHumanControl,
           !isSpotlightHold,
@@ -2137,6 +2227,35 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
     }
   }
 
+  /// Intercepts ALL interactive pointer/scroll/keyboard events while docked in top-right live PiP
+  /// `compactCard` mode so accidental clicks NEVER leak into Guest macOS; left-click directly
+  /// emits `ui_action: "exit_process_tree"` to expand back to the full VM desktop.
+  private func interceptCompactCardEvent(_ event: NSEvent) -> Bool {
+    guard isCompactCard, isDocked, isDockVisible, panel.alphaValue > 0.01, !panel.ignoresMouseEvents else {
+      return false
+    }
+    switch event.type {
+    case .leftMouseDown:
+      onHudAction(.exitProcessTree)
+      return true
+    case .leftMouseUp,
+         .leftMouseDragged,
+         .rightMouseDown,
+         .rightMouseUp,
+         .rightMouseDragged,
+         .otherMouseDown,
+         .otherMouseUp,
+         .otherMouseDragged,
+         .scrollWheel,
+         .keyDown,
+         .keyUp,
+         .flagsChanged:
+      return true
+    default:
+      return false
+    }
+  }
+
   /// Synchronous click-through-the-glass takeover invoked from `NonActivatingVmPanel.sendEvent(_:)`
   /// BEFORE `super.sendEvent(event)` so the very first click/scroll lands inside the guest macOS
   /// with zero dropped input while immediately revoking Agent visibility and notifying Electron.
@@ -2148,6 +2267,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
     let currentlyVisible = isDocked ? isDockVisible : (mode != .hidden)
     guard currentlyVisible,
           mode != .mini,
+          !isCompactCard,
           vmState == "running",
           !isHumanControl,
           activeSpatialTool == .none,
@@ -2196,7 +2316,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
 
   private func applyHumanControlOnMain(_ active: Bool, notify: Bool) -> Bool {
     let currentlyVisible = self.isDocked ? self.isDockVisible : (self.mode != .hidden)
-    let nextActive = active && currentlyVisible && self.mode != .mini
+    let nextActive = active && currentlyVisible && self.mode != .mini && !self.isCompactCard
     let changed = (self.isHumanControl != nextActive)
     self.isHumanControl = nextActive
 
@@ -2232,9 +2352,10 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
     docked: Bool,
     visible: Bool,
     dipRect: ElectronDipRect?,
-    pinnedOnTop: Bool?
+    pinnedOnTop: Bool?,
+    compactCard: Bool = false
   ) -> DockFrameState {
-    var result = DockFrameState(docked: false, visible: false, windowMode: .full, pinned: true)
+    var result = DockFrameState(docked: false, visible: false, windowMode: .full, pinned: true, compactCard: false)
     runOnMainSync {
       if let pinned = pinnedOnTop {
         self.isPinned = pinned
@@ -2247,7 +2368,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
         } else {
           cocoaRect = self.lastDockedCocoaRect
         }
-        if let validRect = cocoaRect {
+        if let validRect = cocoaRect, !compactCard {
           self.lastDockedCocoaRect = validRect
         }
         if !self.isDocked && self.mode == .full && !self.isBorderlessChrome && self.panel.frame.width >= 600 {
@@ -2256,18 +2377,20 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
 
         self.isDocked = true
         self.wasDockedBeforeMini = true
-        self.applyDockedVisibility(visible: visible, cocoaRect: cocoaRect)
+        self.applyDockedVisibility(visible: visible, cocoaRect: cocoaRect, compactCard: compactCard)
         result = DockFrameState(
           docked: true,
           visible: self.isDockVisible,
           windowMode: self.mode,
-          pinned: self.isPinned
+          pinned: self.isPinned,
+          compactCard: self.isCompactCard
         )
       } else {
         // Undock back to standalone floating panel with native HUD topbar & shadow
         self.isDocked = false
         self.isDockVisible = false
         self.wasDockedBeforeMini = false
+        self.resetCompactCardChromeOnMain()
 
         if let dip = dipRect,
            let baseCocoa = Self.electronDipToCocoaRect(dip, primaryScreenHeight: Self.primaryDisplayHeight())
@@ -2287,7 +2410,8 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
           docked: false,
           visible: targetMode != .hidden,
           windowMode: self.mode,
-          pinned: self.isPinned
+          pinned: self.isPinned,
+          compactCard: false
         )
       }
     }
@@ -2389,12 +2513,75 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
     }
   }
 
-  private func applyDockedVisibility(visible: Bool, cocoaRect: NSRect?) {
+  private func applyCompactCardChromeOnMain() {
+    panel.isOpaque = false
+    panel.backgroundColor = NSColor.clear
+    panel.hasShadow = true
+    if let contentView = panel.contentView {
+      contentView.wantsLayer = true
+      contentView.layer?.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 1.0).cgColor
+      contentView.layer?.cornerRadius = 12.0
+      contentView.layer?.masksToBounds = true
+      contentView.layer?.borderWidth = 1.5
+      contentView.layer?.borderColor = NSColor(calibratedRed: 0.220, green: 0.741, blue: 0.973, alpha: 0.88).cgColor
+    }
+    panel.invalidateShadow()
+  }
+
+  private func resetCompactCardChromeOnMain() {
+    isCompactCard = false
+    panel.isOpaque = true
+    panel.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 1.0)
+    panel.hasShadow = !isBorderlessChrome
+    if let contentView = panel.contentView {
+      contentView.layer?.cornerRadius = 0.0
+      contentView.layer?.masksToBounds = false
+      contentView.layer?.borderWidth = 0.0
+      contentView.layer?.borderColor = nil
+    }
+  }
+
+  private func applyDockedVisibility(visible: Bool, cocoaRect: NSRect?, compactCard: Bool = false) {
     setBorderlessChrome(true, resizable: false)
 
-    if visible {
+    if visible && compactCard {
+      // CRITICAL: Disable guest display auto-reconfiguration BEFORE shrinking frame into top-right PiP card
+      // so Guest macOS resolution never thrashes while Process Tree view is open!
+      if #available(macOS 14.0, *) {
+        vmView.automaticallyReconfiguresDisplay = false
+      }
+      isDockVisible = true
+      isCompactCard = true
+      mode = .full
+      dragOutCandidate = nil
+      cancelSpatialInteractionOnMain(resetTool: true)
+      clearHoverBrakeOnMain(emitIfChanged: true)
+      viewportHudOverlay.clearDropSeamImmediate()
+      spatialOverlayView.setCompactMini(true)
+      overlayView.setCompactMini(true)
+      viewportHudOverlay.setCompactMini(true)
+      _ = applyHumanControlOnMain(false, notify: true)
+      panel.allowKey = false
+      vmView.capturesSystemKeys = false
+      panel.ignoresMouseEvents = false
+      applyCompactCardChromeOnMain()
+      if let rect = cocoaRect, panel.frame != rect {
+        panel.setFrame(rect, display: true, animate: false)
+      }
+      layoutViewportContent(animated: false)
+      panel.invalidateShadow()
+      let desiredLevel = isPinned ? Self.dockedPinnedWindowLevel : .normal
+      if panel.level != desiredLevel {
+        panel.level = desiredLevel
+      }
+      if panel.alphaValue != 1.0 {
+        panel.alphaValue = 1.0
+      }
+      panel.orderFrontRegardless()
+    } else if visible {
       isDockVisible = true
       mode = .full
+      resetCompactCardChromeOnMain()
       spatialOverlayView.setCompactMini(false)
       overlayView.setCompactMini(false)
       viewportHudOverlay.setCompactMini(false)
@@ -2408,7 +2595,6 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
       panel.allowKey = isHumanControl
       vmView.capturesSystemKeys = isHumanControl
       panel.ignoresMouseEvents = false
-      panel.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 1.0)
       let desiredLevel = isPinned ? Self.dockedPinnedWindowLevel : .normal
       if panel.level != desiredLevel {
         panel.level = desiredLevel
@@ -2421,6 +2607,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
       // Invisible background parking while docked (e.g. Web tab active or main window hidden):
       // keeps macOS guest rendering & executing with zero freeze and zero click/focus interference.
       isDockVisible = false
+      resetCompactCardChromeOnMain()
       mode = .hidden
       dragOutCandidate = nil
       isSpotlightHold = false
@@ -2466,10 +2653,11 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
     switch next {
     case .full:
       if isDocked {
-        applyDockedVisibility(visible: true, cocoaRect: lastDockedCocoaRect)
+        applyDockedVisibility(visible: true, cocoaRect: lastDockedCocoaRect, compactCard: false)
       } else {
         mode = .full
         setBorderlessChrome(false, resizable: true)
+        resetCompactCardChromeOnMain()
         spatialOverlayView.setCompactMini(false)
         overlayView.setCompactMini(false)
         viewportHudOverlay.setCompactMini(false)
@@ -2498,6 +2686,7 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
         vmView.automaticallyReconfiguresDisplay = false
       }
       mode = .mini
+      resetCompactCardChromeOnMain()
       dragOutCandidate = nil
       cancelSpatialInteractionOnMain(resetTool: true)
       clearHoverBrakeOnMain(emitIfChanged: true)
@@ -2522,10 +2711,11 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
 
     case .hidden:
       if isDocked {
-        applyDockedVisibility(visible: false, cocoaRect: lastDockedCocoaRect)
+        applyDockedVisibility(visible: false, cocoaRect: lastDockedCocoaRect, compactCard: false)
       } else {
         // Invisible background parking: keeps VM display active & unthrottled without stealing clicks or focus
         mode = .hidden
+        resetCompactCardChromeOnMain()
         dragOutCandidate = nil
         isSpotlightHold = false
         cancelSpatialInteractionOnMain(resetTool: true)

@@ -1,0 +1,787 @@
+/**
+ * Stage 6A (#326): Host-Side 17-Method Reverse RPC Router (`VmGuestCallRouter`)
+ * for Guest-Inside Agent Enablement (`bp` CLI & `bp mcp`) over `AF_VSOCK:52910`.
+ *
+ * Security invariants:
+ * - Strictly dispatches ONLY the 17 whitelisted `GUEST_CALL_METHODS` (`bp.*`).
+ * - Enforces FloorArbiter privacy blinding (`Human` / `TakingOver` / `Paused`) across
+ *   `bp.status`, `bp.context`, `bp.observe`, `bp.tree`, `bp.act`, `bp.exec`, `bp.ack`, `bp.milestone`.
+ * - Strictly strips `thumbnailBase64`, `hostPath`, `draftRootPath`, and `trustedUiNonce` from all Guest responses.
+ * - Never grants Guest agents branch-switch/delete rights, host approval rights, or force-cancel of other agents' batons.
+ */
+
+import type {
+  AgentSessionIdentity,
+  BatonArtifactRef,
+  BatonAskOption,
+  BatonAskPreviewItem,
+  BatonHandoffStatus,
+  BatonRelayTarget,
+  BpContextPayload,
+  GuestCallMethod,
+  GuestCallReplyPayload,
+  ProcessTreeNode,
+  ProcessTreeState,
+  VmActAction,
+  VmActParams,
+  VmExecParams,
+  VmLifecycleState,
+  VmObserveChannel,
+  VmObserveParams,
+} from '@batonpass/protocol';
+import {
+  BatonAskError,
+  BatonAskManager,
+  BatonPassIpcErrorResponse,
+  BatonRelayError,
+  BatonRelayStore,
+  sanitizeAgentSessionIdentity,
+  sanitizeTrajectoryText,
+} from '@batonpass/core';
+import {
+  sanitizeOverlayText,
+  type GuestAckParams,
+  type VmAgentController,
+} from './vm-agent-controller.js';
+
+export const GUEST_MILESTONE_MIN_INTERVAL_MS = 5_000;
+
+export interface GuestSanitizedTreeNode {
+  nodeId: string;
+  branchId: string;
+  parentNodeId: string | null;
+  kind: ProcessTreeNode['kind'];
+  label: string;
+  note?: string;
+  trigger: ProcessTreeNode['trigger'];
+  seq: number;
+  timestamp: number;
+  changedFileCount: number;
+  coreEventSummary?: string;
+  keyFiles?: string[];
+  agent?: AgentSessionIdentity;
+}
+
+export interface GuestSanitizedTreeBranch {
+  branchId: string;
+  label: string;
+  parentBranchId: string | null;
+  forkedFromNodeId: string | null;
+  headNodeId: string | null;
+  status: string;
+  createdAt: number;
+}
+
+export interface GuestSanitizedTreeView {
+  liveBranchId: string;
+  liveBranchLabel: string;
+  liveHeadNodeId: string | null;
+  branches: GuestSanitizedTreeBranch[];
+  recentNodes: GuestSanitizedTreeNode[];
+}
+
+/**
+ * Produces a strictly sanitized read-only Process Tree projection for Guest agents:
+ * strips `thumbnailBase64`, `sharedFolderSnapshots`, `hostPath`, and `draftRootPath`.
+ */
+export function sanitizeProcessTreeForGuest(pt: ProcessTreeState): GuestSanitizedTreeView {
+  const activeBranches = pt.branches.filter((b) => b.status !== 'archived');
+  const liveBranch = activeBranches.find((b) => b.branchId === pt.positions.liveBranchId);
+  const branches: GuestSanitizedTreeBranch[] = activeBranches.map((b) => ({
+    branchId: b.branchId,
+    label: b.label,
+    parentBranchId: b.parentBranchId,
+    forkedFromNodeId: b.forkedFromNodeId,
+    headNodeId: b.headNodeId,
+    status: b.status,
+    createdAt: b.createdAt,
+  }));
+  const recentNodes: GuestSanitizedTreeNode[] = pt.nodes.slice(-20).map((n) => ({
+    nodeId: n.nodeId,
+    branchId: n.branchId,
+    parentNodeId: n.parentNodeId,
+    kind: n.kind,
+    label: n.label,
+    ...(n.note ? { note: n.note } : {}),
+    trigger: n.trigger,
+    seq: n.seq,
+    timestamp: n.timestamp,
+    changedFileCount: n.changedFileCount,
+    ...(n.coreEventSummary ? { coreEventSummary: n.coreEventSummary } : {}),
+    ...(Array.isArray(n.keyFiles) && n.keyFiles.length > 0 ? { keyFiles: [...n.keyFiles] } : {}),
+    ...(n.agent ? { agent: { ...n.agent } } : {}),
+  }));
+  return {
+    liveBranchId: pt.positions.liveBranchId,
+    liveBranchLabel: liveBranch?.label ?? pt.positions.liveBranchId,
+    liveHeadNodeId: pt.positions.liveHeadNodeId,
+    branches,
+    recentNodes,
+  };
+}
+
+export interface GuestMilestoneResult {
+  nodeId: string;
+  branchId: string;
+  kind: ProcessTreeNode['kind'];
+  label: string;
+  note?: string;
+  seq: number;
+  timestamp: number;
+  changedFileCount: number;
+  agent?: AgentSessionIdentity;
+}
+
+export interface VmGuestCallRouterDeps {
+  agentController: VmAgentController;
+  askManager: BatonAskManager;
+  relayStore: BatonRelayStore;
+  getVmState: () => VmLifecycleState;
+  getProcessTreeSnapshot: () => ProcessTreeState;
+  isRecoveryRequired: () => boolean;
+  onRequestTakeover: () => Promise<void> | void;
+  captureMilestone: (opts: {
+    label: string;
+    note?: string;
+    agent?: AgentSessionIdentity;
+  }) => Promise<GuestMilestoneResult>;
+  onStateChanged?: () => void;
+  now?: () => number;
+  milestoneMinIntervalMs?: number;
+}
+
+export interface IncomingGuestCall {
+  connId: number;
+  guestReqId: string;
+  method: GuestCallMethod;
+  params: Record<string, unknown>;
+  agent?: AgentSessionIdentity;
+}
+
+function asString(v: unknown): string | undefined {
+  return typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined;
+}
+
+function asNumber(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+}
+
+function asStringArray(v: unknown): string[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const out = v
+    .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    .map((s) => s.trim());
+  return out.length > 0 ? out : undefined;
+}
+
+function parseTimeoutMs(params: Record<string, unknown>): number | undefined {
+  const direct = asNumber(params.timeoutMs);
+  if (direct !== undefined) return Math.floor(direct);
+  const secs = asNumber(params.timeoutSec) ?? asNumber(params.timeoutSeconds) ?? asNumber(params.timeout);
+  if (secs !== undefined) {
+    // CLI flags like `--timeout 300` pass seconds; values > 3600 treated as ms defensively
+    return secs > 3_600 ? Math.floor(secs) : Math.floor(secs * 1_000);
+  }
+  return undefined;
+}
+
+function resolveCallerAgent(
+  params: Record<string, unknown>,
+  frameAgent: AgentSessionIdentity | undefined,
+  fallbackId = 'guest-cli',
+): AgentSessionIdentity {
+  const fromParam =
+    params.agent && typeof params.agent === 'object' && !Array.isArray(params.agent)
+      ? sanitizeAgentSessionIdentity(params.agent as Partial<AgentSessionIdentity>)
+      : params.fromAgent && typeof params.fromAgent === 'object' && !Array.isArray(params.fromAgent)
+        ? sanitizeAgentSessionIdentity(params.fromAgent as Partial<AgentSessionIdentity>)
+        : undefined;
+  return (
+    fromParam ??
+    sanitizeAgentSessionIdentity(frameAgent) ?? {
+      agentId: fallbackId,
+      harness: 'guest',
+    }
+  );
+}
+
+function parseRelayTarget(params: Record<string, unknown>): BatonRelayTarget | undefined {
+  const rawObj =
+    params.target && typeof params.target === 'object' && !Array.isArray(params.target)
+      ? (params.target as Record<string, unknown>)
+      : {};
+  const harness = asString(rawObj.harness) ?? asString(params.toHarness) ?? asString(params.targetHarness);
+  const role = asString(rawObj.role) ?? asString(params.toRole) ?? asString(params.targetRole);
+  const agentId = asString(rawObj.agentId) ?? asString(params.toAgent) ?? asString(params.targetAgentId);
+  const model = asString(rawObj.model) ?? asString(params.toModel) ?? asString(params.targetModel);
+  if (!harness && !role && !agentId && !model) return undefined;
+  return {
+    ...(harness ? { harness } : {}),
+    ...(role ? { role } : {}),
+    ...(agentId ? { agentId } : {}),
+    ...(model ? { model } : {}),
+  };
+}
+
+function parseArtifactsInput(
+  raw: unknown,
+): ReadonlyArray<string | (Partial<BatonArtifactRef> & { hostPath?: unknown })> | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw as ReadonlyArray<string | (Partial<BatonArtifactRef> & { hostPath?: unknown })>;
+}
+
+function mergeUniqueStrings(primary: readonly string[], secondary: readonly string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const list of [primary, secondary]) {
+    for (const raw of list) {
+      const clean = sanitizeTrajectoryText(raw, 240);
+      if (!clean || seen.has(clean)) continue;
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
+function mapDispatchError(err: unknown): { code: string; error: string } {
+  if (err instanceof BatonAskError) {
+    return { code: err.code, error: err.message };
+  }
+  if (err instanceof BatonRelayError) {
+    return { code: err.code, error: err.message };
+  }
+  if (err instanceof BatonPassIpcErrorResponse) {
+    return {
+      code: typeof err.errorCode === 'string' && err.errorCode ? err.errorCode : 'IPC_ERROR',
+      error: err.message,
+    };
+  }
+  if (err && typeof err === 'object') {
+    const obj = err as { code?: unknown; message?: unknown };
+    return {
+      code: typeof obj.code === 'string' && obj.code ? obj.code : 'INTERNAL_ERROR',
+      error: typeof obj.message === 'string' && obj.message ? obj.message : String(err),
+    };
+  }
+  return { code: 'INTERNAL_ERROR', error: String(err) };
+}
+
+export class VmGuestCallRouter {
+  private readonly deps: VmGuestCallRouterDeps;
+  private readonly now: () => number;
+  private readonly milestoneMinIntervalMs: number;
+  private lastMilestoneAt = 0;
+  private readonly needHumanAborts = new Map<string, AbortController>();
+
+  constructor(deps: VmGuestCallRouterDeps) {
+    this.deps = deps;
+    this.now = deps.now ?? (() => Date.now());
+    this.milestoneMinIntervalMs =
+      typeof deps.milestoneMinIntervalMs === 'number' && deps.milestoneMinIntervalMs >= 0
+        ? deps.milestoneMinIntervalMs
+        : GUEST_MILESTONE_MIN_INTERVAL_MS;
+  }
+
+  handleCancel(guestReqId: string): boolean {
+    if (!guestReqId) return false;
+    let cancelled = this.deps.askManager.cancelByGuestReqId(guestReqId, 'guest_cancel');
+    const abortCtrl = this.needHumanAborts.get(guestReqId);
+    if (abortCtrl) {
+      this.needHumanAborts.delete(guestReqId);
+      abortCtrl.abort();
+      cancelled = true;
+    }
+    return cancelled;
+  }
+
+  cancelAll(reason = 'vm_stopped'): void {
+    this.deps.askManager.cancelAll(reason);
+    for (const ctrl of this.needHumanAborts.values()) {
+      try {
+        ctrl.abort();
+      } catch {}
+    }
+    this.needHumanAborts.clear();
+  }
+
+  async handleCall(call: IncomingGuestCall): Promise<GuestCallReplyPayload> {
+    const { connId, guestReqId } = call;
+    try {
+      const result = await this.dispatchMethod(call);
+      return {
+        connId,
+        guestReqId,
+        ok: true,
+        result,
+      };
+    } catch (err) {
+      const mapped = mapDispatchError(err);
+      return {
+        connId,
+        guestReqId,
+        ok: false,
+        code: mapped.code,
+        error: mapped.error,
+      };
+    }
+  }
+
+  private async dispatchMethod(call: IncomingGuestCall): Promise<unknown> {
+    const { method, params, guestReqId } = call;
+    const cleanAgent = sanitizeAgentSessionIdentity(call.agent);
+
+    switch (method) {
+      case 'bp.ping': {
+        const floor = this.deps.agentController.getFloorSnapshot();
+        return {
+          ok: true,
+          pong: true,
+          hostPid: process.pid,
+          vmState: this.deps.getVmState(),
+          floorState: floor.state,
+        };
+      }
+
+      case 'bp.status': {
+        return await this.deps.agentController.handleGuestStatus(cleanAgent);
+      }
+
+      case 'bp.context': {
+        const pt = this.deps.getProcessTreeSnapshot();
+        const guestTree = sanitizeProcessTreeForGuest(pt);
+        const pendingAsk = this.deps.askManager.getPendingSummary().active;
+        const relays = this.deps.relayStore.getSummary();
+        const treeForCtx: BpContextPayload['processTree'] = {
+          liveBranchId: guestTree.liveBranchId,
+          liveBranchLabel: guestTree.liveBranchLabel,
+          liveHeadNodeId: guestTree.liveHeadNodeId,
+          recentNodes: pt.nodes.slice(-20).map((n) => ({
+            ...n,
+            thumbnailBase64: undefined,
+            sharedFolderSnapshots: [],
+          })),
+        };
+        return this.deps.agentController.handleGuestContext({
+          processTree: treeForCtx,
+          activeAsk: pendingAsk
+            ? {
+                askId: pendingAsk.askId,
+                kind: pendingAsk.kind,
+                question: pendingAsk.question,
+                createdAt: pendingAsk.createdAt,
+              }
+            : null,
+          relays,
+        });
+      }
+
+      case 'bp.observe': {
+        const want = Array.isArray(params.want)
+          ? (params.want.filter((w): w is VmObserveChannel => typeof w === 'string') as VmObserveChannel[])
+          : undefined;
+        const ackDirectiveIds = asStringArray(params.ackDirectiveIds ?? params.directiveIds);
+        const ackDropIds = asStringArray(params.ackDropIds ?? params.dropIds);
+        const ackCoEditIds = asStringArray(params.ackCoEditIds ?? params.coEditIds);
+        const ackRewindId = asString(params.ackRewindId ?? params.rewindId);
+        const obsParams: VmObserveParams = {
+          ...(want !== undefined ? { want } : {}),
+          ...(asNumber(params.maxWidth) !== undefined ? { maxWidth: asNumber(params.maxWidth) } : {}),
+          ...(ackDirectiveIds ? { ackDirectiveIds } : {}),
+          ...(ackDropIds ? { ackDropIds } : {}),
+          ...(ackCoEditIds ? { ackCoEditIds } : {}),
+          ...(ackRewindId ? { ackRewindId } : {}),
+        };
+        return await this.deps.agentController.handleGuestObserve(obsParams, cleanAgent);
+      }
+
+      case 'bp.act': {
+        const actionCandidate =
+          params.action && typeof params.action === 'object' && !Array.isArray(params.action)
+            ? (params.action as VmActAction)
+            : typeof params.kind === 'string'
+              ? (params as unknown as VmActAction)
+              : null;
+        if (!actionCandidate) {
+          throw Object.assign(new Error('Missing action object for bp.act'), {
+            code: 'INVALID_TARGET',
+          });
+        }
+        const ackDirectiveIds = asStringArray(params.ackDirectiveIds ?? params.directiveIds);
+        const ackRewindId = asString(params.ackRewindId ?? params.rewindId);
+        const actParams: Partial<VmActParams> & { action: VmActAction } = {
+          action: actionCandidate,
+          ...(asNumber(params.epoch) !== undefined ? { epoch: asNumber(params.epoch) } : {}),
+          ...(asString(params.seatInstanceId) ? { seatInstanceId: asString(params.seatInstanceId) } : {}),
+          ...(asNumber(params.workspaceRevision) !== undefined
+            ? { workspaceRevision: asNumber(params.workspaceRevision) }
+            : {}),
+          ...(asString(params.idempotencyKey) ? { idempotencyKey: asString(params.idempotencyKey) } : {}),
+          ...(ackDirectiveIds ? { ackDirectiveIds } : {}),
+          ...(ackRewindId ? { ackRewindId } : {}),
+        };
+        return await this.deps.agentController.handleGuestAct(actParams, cleanAgent);
+      }
+
+      case 'bp.exec': {
+        const command = asString(params.command) ?? '';
+        const ackRewindId = asString(params.ackRewindId ?? params.rewindId);
+        const execParams: Partial<VmExecParams> & { command: string } = {
+          command,
+          ...(asString(params.cwd) ? { cwd: asString(params.cwd) } : {}),
+          ...(asNumber(params.timeoutMs) !== undefined ? { timeoutMs: asNumber(params.timeoutMs) } : {}),
+          ...(asNumber(params.epoch) !== undefined ? { epoch: asNumber(params.epoch) } : {}),
+          ...(asString(params.seatInstanceId) ? { seatInstanceId: asString(params.seatInstanceId) } : {}),
+          ...(asNumber(params.workspaceRevision) !== undefined
+            ? { workspaceRevision: asNumber(params.workspaceRevision) }
+            : {}),
+          ...(asString(params.idempotencyKey) ? { idempotencyKey: asString(params.idempotencyKey) } : {}),
+          ...(ackRewindId ? { ackRewindId } : {}),
+        };
+        return await this.deps.agentController.handleGuestExec(execParams, cleanAgent);
+      }
+
+      case 'bp.ack': {
+        const ackParams: GuestAckParams = {
+          ...(params.all === true ? { all: true } : {}),
+          ...(asNumber(params.deltaVersion) !== undefined
+            ? { deltaVersion: asNumber(params.deltaVersion) }
+            : {}),
+          ...(asNumber(params.delta) !== undefined ? { delta: asNumber(params.delta) } : {}),
+          ...(asString(params.seatInstanceId) ? { seatInstanceId: asString(params.seatInstanceId) } : {}),
+          ...(asStringArray(params.directiveIds) ? { directiveIds: asStringArray(params.directiveIds) } : {}),
+          ...(asStringArray(params.ackDirectiveIds)
+            ? { ackDirectiveIds: asStringArray(params.ackDirectiveIds) }
+            : {}),
+          ...(asStringArray(params.dropIds) ? { dropIds: asStringArray(params.dropIds) } : {}),
+          ...(asStringArray(params.ackDropIds) ? { ackDropIds: asStringArray(params.ackDropIds) } : {}),
+          ...(asStringArray(params.coEditIds) ? { coEditIds: asStringArray(params.coEditIds) } : {}),
+          ...(asStringArray(params.ackCoEditIds) ? { ackCoEditIds: asStringArray(params.ackCoEditIds) } : {}),
+          ...(asString(params.rewindId) ? { rewindId: asString(params.rewindId) } : {}),
+          ...(asString(params.ackRewindId) ? { ackRewindId: asString(params.ackRewindId) } : {}),
+        };
+        return await this.deps.agentController.handleGuestAck(ackParams);
+      }
+
+      case 'bp.ask': {
+        const vmState = this.deps.getVmState();
+        const floor = this.deps.agentController.getFloorSnapshot();
+        if (vmState !== 'running') {
+          throw Object.assign(new Error(`Isolated macOS VM is not running (state=${vmState})`), {
+            code: 'VM_UNAVAILABLE',
+          });
+        }
+        if (floor.state === 'Paused') {
+          throw Object.assign(new Error('Cannot ask human while VM floor is Paused'), {
+            code: 'VM_PAUSED',
+          });
+        }
+        const question = asString(params.question) ?? asString(params.prompt) ?? asString(params.reason) ?? '';
+        const detail = asString(params.detail) ?? asString(params.description) ?? asString(params.context);
+        const options = Array.isArray(params.options)
+          ? (params.options as ReadonlyArray<string | Partial<BatonAskOption>>)
+          : undefined;
+        const allowCustomRaw =
+          typeof params.allowCustomText === 'boolean'
+            ? params.allowCustomText
+            : typeof params.allowCustom === 'boolean'
+              ? params.allowCustom
+              : undefined;
+        const previews = Array.isArray(params.previews)
+          ? (params.previews as ReadonlyArray<Partial<BatonAskPreviewItem>>)
+          : undefined;
+        const timeoutMs = parseTimeoutMs(params);
+
+        const { promise } = this.deps.askManager.enqueueAsk({
+          guestReqId,
+          kind: 'choice',
+          question,
+          ...(detail ? { detail } : {}),
+          ...(options ? { options } : {}),
+          ...(allowCustomRaw !== undefined ? { allowCustomText: allowCustomRaw } : {}),
+          ...(previews ? { previews } : {}),
+          ...(cleanAgent ? { agent: cleanAgent } : {}),
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        });
+        const response = await promise;
+        if (response.status === 'takeover') {
+          await this.deps.onRequestTakeover();
+        }
+        return response;
+      }
+
+      case 'bp.need_human': {
+        const vmState = this.deps.getVmState();
+        const floor = this.deps.agentController.getFloorSnapshot();
+        if (vmState !== 'running') {
+          throw Object.assign(new Error(`Isolated macOS VM is not running (state=${vmState})`), {
+            code: 'VM_UNAVAILABLE',
+          });
+        }
+        if (floor.state === 'Paused') {
+          throw Object.assign(new Error('Cannot request human takeover while VM floor is Paused'), {
+            code: 'VM_PAUSED',
+          });
+        }
+        const reason = asString(params.reason) ?? asString(params.question) ?? '';
+        const detail = asString(params.detail) ?? asString(params.description);
+        const timeoutMs = parseTimeoutMs(params);
+
+        const abortCtrl = new AbortController();
+        this.needHumanAborts.set(guestReqId, abortCtrl);
+        try {
+          const { ask, promise } = this.deps.askManager.enqueueAsk({
+            guestReqId,
+            kind: 'need_human',
+            question: reason,
+            ...(detail ? { detail } : {}),
+            ...(cleanAgent ? { agent: cleanAgent } : {}),
+            ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          });
+          const askRes = await promise;
+          if (askRes.status !== 'takeover') {
+            return askRes;
+          }
+          if (abortCtrl.signal.aborted) {
+            return {
+              askId: askRes.askId,
+              status: 'cancelled',
+              answeredAt: this.now(),
+            };
+          }
+          await this.deps.onRequestTakeover();
+          const remainingMs = Math.max(1_000, ask.expiresAt - this.now());
+          const hb = await this.deps.agentController.waitForHumanHandback(
+            remainingMs,
+            abortCtrl.signal,
+          );
+          if (hb.status === 'handback') {
+            return {
+              askId: askRes.askId,
+              status: 'answered',
+              delta: hb.delta,
+              answeredAt: this.now(),
+            };
+          }
+          return {
+            askId: askRes.askId,
+            status: hb.status === 'timeout' ? 'timeout' : 'cancelled',
+            answeredAt: this.now(),
+          };
+        } finally {
+          this.needHumanAborts.delete(guestReqId);
+        }
+      }
+
+      case 'bp.tree': {
+        const floor = this.deps.agentController.getFloorSnapshot();
+        if (!floor.canAgentObserve) {
+          throw Object.assign(
+            new Error(`Process tree observation blocked while floor is "${floor.state}"`),
+            { code: 'OBSERVATION_BLOCKED' },
+          );
+        }
+        return sanitizeProcessTreeForGuest(this.deps.getProcessTreeSnapshot());
+      }
+
+      case 'bp.milestone': {
+        const label = sanitizeOverlayText(asString(params.label) ?? '', 80);
+        if (!label) {
+          throw Object.assign(new Error('Milestone label must be non-empty'), {
+            code: 'INVALID_TARGET',
+          });
+        }
+        const note = asString(params.note) ? sanitizeOverlayText(asString(params.note)!, 240) : undefined;
+        return await this.createRateLimitedMilestone(label, note, cleanAgent);
+      }
+
+      case 'bp.relay.create': {
+        const fromAgent = resolveCallerAgent(params, cleanAgent);
+        const taskGoal = asString(params.taskGoal) ?? asString(params.goal) ?? '';
+        const handoffSummary = asString(params.handoffSummary) ?? asString(params.summary) ?? '';
+        const target = parseRelayTarget(params);
+        const artifacts = parseArtifactsInput(params.artifacts);
+        const callerDecisions = asStringArray(params.humanDecisions) ?? [];
+        const pinnedDecisions = this.deps.agentController.getSessionPinnedHumanEdits();
+        const mergedDecisions = mergeUniqueStrings(pinnedDecisions, callerDecisions);
+        const constraints = asStringArray(params.constraints);
+        const openQuestions = asStringArray(params.openQuestions);
+        const acceptanceCriteria = asStringArray(params.acceptanceCriteria);
+        const ttlMs = asNumber(params.ttlMs);
+
+        const pt = this.deps.getProcessTreeSnapshot();
+        let anchorNodeId = asString(params.anchorNodeId);
+        if (params.sealMilestone === true) {
+          const milestoneLabel = sanitizeOverlayText(`交棒节点 · ${taskGoal || 'Relay'}`, 80);
+          const sealed = await this.createRateLimitedMilestone(
+            milestoneLabel,
+            handoffSummary ? sanitizeOverlayText(handoffSummary, 240) : undefined,
+            fromAgent,
+          );
+          anchorNodeId = sealed.nodeId;
+        }
+
+        const baton = this.deps.relayStore.createBaton({
+          taskGoal,
+          handoffSummary,
+          fromAgent,
+          branchId: pt.positions.liveBranchId,
+          ...(anchorNodeId ? { anchorNodeId } : {}),
+          ...(target ? { target } : {}),
+          ...(artifacts ? { artifacts } : {}),
+          ...(mergedDecisions.length > 0 ? { humanDecisions: mergedDecisions } : {}),
+          ...(constraints ? { constraints } : {}),
+          ...(openQuestions ? { openQuestions } : {}),
+          ...(acceptanceCriteria ? { acceptanceCriteria } : {}),
+          ...(params.humanApprovalRequired === true ? { humanApprovalRequired: true } : {}),
+          ...(ttlMs !== undefined ? { ttlMs } : {}),
+        });
+        this.deps.onStateChanged?.();
+        return { baton };
+      }
+
+      case 'bp.relay.list': {
+        const statusRaw = asString(params.status) as BatonHandoffStatus | undefined;
+        const harness = asString(params.harness);
+        const branchId = asString(params.branchId);
+        const limit = asNumber(params.limit);
+        const batons = this.deps.relayStore.listBatons({
+          ...(statusRaw ? { status: statusRaw } : {}),
+          ...(harness ? { harness } : {}),
+          ...(branchId ? { branchId } : {}),
+          ...(limit !== undefined ? { limit: Math.floor(limit) } : {}),
+        });
+        return {
+          batons,
+          summary: this.deps.relayStore.getSummary(),
+        };
+      }
+
+      case 'bp.relay.inspect': {
+        const batonId = asString(params.batonId) ?? asString(params.id) ?? '';
+        if (!batonId) {
+          throw new BatonRelayError('INVALID_BATON', 'batonId is required');
+        }
+        const baton = this.deps.relayStore.getBaton(batonId);
+        if (!baton) {
+          throw new BatonRelayError('BATON_NOT_FOUND', `Baton "${batonId}" not found`);
+        }
+        return { baton };
+      }
+
+      case 'bp.relay.claim': {
+        const batonId = asString(params.batonId) ?? asString(params.id) ?? '';
+        if (!batonId) {
+          throw new BatonRelayError('INVALID_BATON', 'batonId is required');
+        }
+        const agent = resolveCallerAgent(params, cleanAgent);
+        const baton = this.deps.relayStore.claimBaton({
+          batonId,
+          agent,
+          force: params.force === true,
+        });
+        this.deps.onStateChanged?.();
+        return { baton };
+      }
+
+      case 'bp.relay.complete': {
+        const batonId = asString(params.batonId) ?? asString(params.id) ?? '';
+        if (!batonId) {
+          throw new BatonRelayError('INVALID_BATON', 'batonId is required');
+        }
+        const agent = resolveCallerAgent(params, cleanAgent);
+        const completionSummary =
+          asString(params.completionSummary) ?? asString(params.summary) ?? '';
+        const completionArtifacts = parseArtifactsInput(
+          params.completionArtifacts ?? params.artifacts,
+        );
+        const baton = this.deps.relayStore.completeBaton({
+          batonId,
+          agent,
+          completionSummary,
+          ...(completionArtifacts ? { completionArtifacts } : {}),
+        });
+        this.deps.onStateChanged?.();
+        return { baton };
+      }
+
+      case 'bp.relay.cancel': {
+        const batonId = asString(params.batonId) ?? asString(params.id) ?? '';
+        if (!batonId) {
+          throw new BatonRelayError('INVALID_BATON', 'batonId is required');
+        }
+        const agent = resolveCallerAgent(params, cleanAgent);
+        const reason = asString(params.reason);
+        // Security invariant: Guest agents NEVER get `force: true` to cancel another agent's baton!
+        const baton = this.deps.relayStore.cancelBaton({
+          batonId,
+          agent,
+          ...(reason ? { reason } : {}),
+          force: false,
+        });
+        this.deps.onStateChanged?.();
+        return { baton };
+      }
+
+      default: {
+        const _exhaustive: never = method;
+        throw Object.assign(new Error(`Unsupported guest call method: ${String(_exhaustive)}`), {
+          code: 'METHOD_NOT_ALLOWED',
+        });
+      }
+    }
+  }
+
+  private async createRateLimitedMilestone(
+    label: string,
+    note: string | undefined,
+    agent: AgentSessionIdentity | undefined,
+  ): Promise<GuestMilestoneResult> {
+    const vmState = this.deps.getVmState();
+    if (vmState !== 'running') {
+      throw Object.assign(new Error(`Isolated macOS VM is not running (state=${vmState})`), {
+        code: 'VM_UNAVAILABLE',
+      });
+    }
+    const floor = this.deps.agentController.getFloorSnapshot();
+    if (!floor.canAgentAct) {
+      throw Object.assign(
+        new Error(`Milestone creation blocked while floor is "${floor.state}"`),
+        {
+          code:
+            floor.state === 'Human' || floor.state === 'TakingOver'
+              ? 'HUMAN_TAKEOVER_ACTIVE'
+              : 'FLOOR_PREEMPTED',
+        },
+      );
+    }
+    if (this.deps.isRecoveryRequired()) {
+      throw Object.assign(
+        new Error('Workspace restore requires human recovery acknowledgment before sealing milestones'),
+        { code: 'RECOVERY_REQUIRED' },
+      );
+    }
+    const nowMs = this.now();
+    if (this.lastMilestoneAt > 0 && nowMs - this.lastMilestoneAt < this.milestoneMinIntervalMs) {
+      const waitMs = this.milestoneMinIntervalMs - (nowMs - this.lastMilestoneAt);
+      throw Object.assign(
+        new Error(`Milestone rate limit: wait ${Math.ceil(waitMs / 1_000)}s before sealing another milestone`),
+        { code: 'RATE_LIMITED' },
+      );
+    }
+    this.lastMilestoneAt = nowMs;
+    const node = await this.deps.captureMilestone({ label, note, agent });
+    this.deps.onStateChanged?.();
+    return {
+      nodeId: node.nodeId,
+      branchId: node.branchId,
+      kind: node.kind,
+      label: node.label,
+      ...(node.note ? { note: node.note } : {}),
+      seq: node.seq,
+      timestamp: node.timestamp,
+      changedFileCount: node.changedFileCount,
+      ...(node.agent ? { agent: { ...node.agent } } : {}),
+    };
+  }
+}

@@ -259,6 +259,8 @@ export interface VmRecordedStep {
   commandPreview?: string;
   summary: string;
   privacyRedacted?: boolean;
+  /** Optional sanitized identity of the Guest/Host agent session that emitted this step (Stage 6A). */
+  agent?: AgentSessionIdentity;
 }
 
 /** Sanitized APFS shared-folder snapshot reference bound to a timeline checkpoint (NEVER exposes hostPath). */
@@ -557,4 +559,386 @@ export interface VmFloorAckDeltaResult {
   code?: LeaseCheckErrorCode | 'DELTA_VERSION_MISMATCH' | 'NOT_RECONCILING' | 'VM_UNAVAILABLE';
   message?: string;
   floor: FloorSnapshot;
+}
+
+// ---- Wave 5 · Stage 5B: Live Action Phase & Three-Position Collaborative Process Tree ----
+
+/** Live execution phase of an active VM action shown on the host glass overlay & process tree. */
+export type VmLiveActionPhase =
+  | 'idle'
+  | 'preview'
+  | 'dispatched'
+  | 'observed'
+  | 'interrupted'
+  | 'unknown';
+
+/** Authoritative host-side live action telemetry reflecting interruptible preview vs dispatched execution. */
+export interface VmLiveActionState {
+  actionId: string;
+  phase: VmLiveActionPhase;
+  kind: string;
+  label: string;
+  source: VmTrajectorySource;
+  cancellable: boolean;
+  startedAt: number;
+  updatedAt: number;
+  appName?: string | null;
+  /** Optional sanitized identity of the agent performing this live action (Stage 6A). */
+  agent?: AgentSessionIdentity;
+}
+
+/**
+ * Node durability & forkability classification in the collaborative process tree:
+ * - `'marker'`: zero-pause, zero-disk-snapshot bookmark anchored to nearest sealed ancestor (`fileBaseNodeId`).
+ * - `'sealed'`: verified APFS snapshot set across all active RW folders; safe to fork or diff directly.
+ * - `'partial'`: incomplete/degraded checkpoint (cannot be forked directly; points to `fileBaseNodeId`).
+ */
+export type ProcessTreeNodeKind = 'marker' | 'sealed' | 'partial';
+
+export type ProcessTreeNodeTrigger = VmTimelineCheckpointTrigger | 'bookmark' | 'fork';
+
+export interface ProcessTreeNode {
+  nodeId: string;
+  branchId: string;
+  parentNodeId: string | null;
+  /** Nearest forkable `'sealed'` ancestor (or self when `kind === 'sealed'`), null if none yet. */
+  fileBaseNodeId: string | null;
+  kind: ProcessTreeNodeKind;
+  seq: number;
+  timestamp: number;
+  label: string;
+  note?: string;
+  trigger: ProcessTreeNodeTrigger;
+  checkpointId?: string;
+  sharedFolderSnapshots: VmCheckpointFolderSnapshotRef[];
+  changedFileCount: number;
+  starred?: boolean;
+  rejected?: boolean;
+  pendingSealOnNextSave?: boolean;
+  thumbnailBase64?: string;
+  privacyRedacted?: boolean;
+  /** Concise single-sentence human-readable summary of core events for hover preview (strictly sanitized). */
+  coreEventSummary?: string;
+  /** Up to 3 concise sanitized key event lines for hover card preview (zero host paths). */
+  coreEvents?: string[];
+  /** Up to 3 representative sanitized file or mount names for card preview badges. */
+  keyFiles?: string[];
+  /** Optional sanitized identity of the agent session attributed to this node (Stage 6A). */
+  agent?: AgentSessionIdentity;
+}
+
+export type ProcessTreeBranchStatus = 'active' | 'draft' | 'saved' | 'archived';
+
+export interface ProcessTreeBranch {
+  branchId: string;
+  label: string;
+  parentBranchId: string | null;
+  forkedFromNodeId: string | null;
+  headNodeId: string | null;
+  workspacePathSlug: string;
+  /** Host-internal isolated CoW draft root directory; strictly stripped in sanitized exports. */
+  draftRootPath?: string;
+  status: ProcessTreeBranchStatus;
+  createdAt: number;
+}
+
+/** Semantic chapter aggregating raw trajectory steps without mutating historical `step.id` values. */
+export interface ProcessTreeEpisode {
+  episodeId: string;
+  branchId: string;
+  source: VmTrajectorySource;
+  appName?: string | null;
+  title: string;
+  startSeq: number;
+  endSeq: number;
+  startedAt: number;
+  endedAt: number;
+  stepCount: number;
+  steps: VmRecordedStep[];
+  nodeIds: string[];
+}
+
+export type ProcessTreeCandidateStatus = 'none' | 'draft_ready' | 'preview_ready';
+
+/**
+ * Decoupled three-position model separating:
+ * 1. Inspection focus (`viewNodeId` / `viewBranchId`) — read-only, never interrupts live execution.
+ * 2. Live execution head (`liveBranchId` / `liveHeadNodeId`) — authoritative VM workspace state.
+ * 3. Candidate CoW draft (`candidateBranchId` / `candidateNodeId`) — isolated draft for comparison/forking.
+ */
+export interface ProcessTreeThreePositions {
+  viewNodeId: string | null;
+  viewBranchId: string | null;
+  liveBranchId: string;
+  liveHeadNodeId: string | null;
+  workspaceGeneration: number;
+  controlOwner: FloorSnapshot['state'];
+  candidateBranchId: string | null;
+  candidateNodeId: string | null;
+  candidateStatus: ProcessTreeCandidateStatus;
+}
+
+/** Sanitized per-folder diff item inside a process tree comparison (strictly zero `hostPath`). */
+export interface ProcessTreeFolderDiffItem {
+  grantId: string;
+  mountName: string;
+  guestPath: string;
+  added: string[];
+  modified: string[];
+  deleted: string[];
+  skippedGit: boolean;
+  unavailableReason?: string;
+}
+
+/** Sanitized cross-node or node-vs-live diff summary (strictly zero `hostPath`). */
+export interface ProcessTreeBranchDiffSummary {
+  fromNodeId: string;
+  toNodeId: string | 'live';
+  comparedAt: number;
+  totalAdded: number;
+  totalModified: number;
+  totalDeleted: number;
+  totalChanged: number;
+  folders: ProcessTreeFolderDiffItem[];
+}
+
+/** Sanitized host-UI snapshot of the collaborative process tree (strictly zero `hostPath` / `draftRootPath`). */
+export interface ProcessTreeState {
+  version: 1;
+  branches: ProcessTreeBranch[];
+  nodes: ProcessTreeNode[];
+  episodes: ProcessTreeEpisode[];
+  positions: ProcessTreeThreePositions;
+}
+
+// ---- Stage 6A: Guest-Inside Agent Enablement (`bp` CLI / `bp mcp`), Baton Ask & Cross-Harness Relay ----
+
+/** Sanitized session identity for an in-VM or external agent harness (e.g., `dsh`, `claude-code`, `codex`). */
+export interface AgentSessionIdentity {
+  agentId: string;
+  harness: string;
+  model?: string;
+  label?: string;
+}
+
+/** Exact 17 whitelisted Guest->Host reverse RPC methods over full-duplex `AF_VSOCK:52910`. */
+export const GUEST_CALL_METHODS = [
+  'bp.ping',
+  'bp.status',
+  'bp.context',
+  'bp.observe',
+  'bp.act',
+  'bp.exec',
+  'bp.ack',
+  'bp.ask',
+  'bp.need_human',
+  'bp.tree',
+  'bp.milestone',
+  'bp.relay.create',
+  'bp.relay.list',
+  'bp.relay.inspect',
+  'bp.relay.claim',
+  'bp.relay.complete',
+  'bp.relay.cancel',
+] as const;
+
+export type GuestCallMethod = (typeof GUEST_CALL_METHODS)[number];
+
+/** Guest->Host reverse RPC request frame (`AF_VSOCK` & vmhost->Electron NDJSON bridge). */
+export interface GuestCallRequestFrame {
+  type: 'guest_call';
+  guestReqId: string;
+  method: GuestCallMethod;
+  params?: Record<string, unknown>;
+  agent?: AgentSessionIdentity;
+  /** Connection identifier attached by `batonpass-vmhost` when forwarding to Electron. */
+  connId?: number;
+}
+
+/** Guest->Host cancellation frame emitted when the local `bp` client disconnects or Ctrl+Cs. */
+export interface GuestCallCancelFrame {
+  type: 'guest_cancel';
+  guestReqId: string;
+  connId?: number;
+}
+
+/** Host->Guest reply payload (`vm.guest_call_reply` UDS RPC & `host_reply` VSOCK frame). */
+export type GuestCallReplyPayload =
+  | {
+      type?: 'host_reply';
+      connId?: number;
+      guestReqId: string;
+      ok: true;
+      result: unknown;
+    }
+  | {
+      type?: 'host_reply';
+      connId?: number;
+      guestReqId: string;
+      ok: false;
+      code: string;
+      error: string;
+    };
+
+export type BatonAskPreviewMimeType = 'image/png' | 'image/jpeg' | 'image/webp';
+
+/** Sanitized inline image preview attached to a `bp.ask` human choice card (strictly raster, never SVG). */
+export interface BatonAskPreviewItem {
+  label?: string;
+  mimeType: BatonAskPreviewMimeType;
+  base64: string;
+}
+
+export interface BatonAskOption {
+  id: string;
+  label: string;
+  description?: string;
+}
+
+export type BatonAskKind = 'choice' | 'need_human';
+
+export interface BatonAskRequest {
+  askId: string;
+  guestReqId: string;
+  kind: BatonAskKind;
+  question: string;
+  detail?: string;
+  options: BatonAskOption[];
+  allowCustomText: boolean;
+  previews: BatonAskPreviewItem[];
+  agent?: AgentSessionIdentity;
+  timeoutMs: number;
+  createdAt: number;
+  expiresAt: number;
+  /** Host-only opaque nonce required to resolve the ask from trusted host UI (never sent to Guest). */
+  trustedUiNonce?: string;
+}
+
+export type BatonAskResponseStatus =
+  | 'answered'
+  | 'takeover'
+  | 'declined'
+  | 'cancelled'
+  | 'timeout';
+
+export interface BatonAskResponse {
+  askId: string;
+  status: BatonAskResponseStatus;
+  selectedOptionId?: string;
+  selectedOptionLabel?: string;
+  customText?: string;
+  delta?: VmHumanDelta | null;
+  answeredAt: number;
+}
+
+/** Sanitized file/directory reference inside a cross-harness relay baton (strictly guestPath, NEVER hostPath). */
+export interface BatonArtifactRef {
+  guestPath: string;
+  label?: string;
+  kind?: 'file' | 'directory' | 'note';
+}
+
+export type BatonHandoffStatus = 'open' | 'claimed' | 'completed' | 'cancelled' | 'expired';
+
+export interface BatonRelayTarget {
+  harness?: string;
+  role?: string;
+  agentId?: string;
+  model?: string;
+}
+
+/** Persistent cross-harness relay handoff baton (stored host-side `0o600`, strictly 0 `hostPath`). */
+export interface BatonHandoffPackage {
+  version: 1;
+  batonId: string;
+  status: BatonHandoffStatus;
+  taskGoal: string;
+  handoffSummary: string;
+  branchId?: string;
+  anchorNodeId?: string;
+  fromAgent: AgentSessionIdentity;
+  target?: BatonRelayTarget;
+  claimedBy?: AgentSessionIdentity;
+  artifacts: BatonArtifactRef[];
+  humanDecisions: string[];
+  constraints: string[];
+  openQuestions: string[];
+  acceptanceCriteria: string[];
+  completionSummary?: string;
+  completionArtifacts?: BatonArtifactRef[];
+  cancelReason?: string;
+  humanApprovalRequired?: boolean;
+  createdAt: number;
+  updatedAt: number;
+  claimedAt?: number;
+  completedAt?: number;
+  cancelledAt?: number;
+  expiresAt?: number;
+}
+
+export interface BatonRelaySummary {
+  total: number;
+  openCount: number;
+  claimedCount: number;
+  completedCount: number;
+  cancelledCount: number;
+  expiredCount: number;
+  openBatons: BatonHandoffPackage[];
+  claimedBatons: BatonHandoffPackage[];
+}
+
+/** Reserved for Stage 6B cross-harness relay launcher adapters. */
+export interface BatonRelayAdapterDescriptor {
+  adapterId: string;
+  harness: string;
+  displayName: string;
+  capabilities: Array<'cli' | 'mcp' | 'spawn' | 'attach' | 'resume'>;
+  defaultCommand?: string;
+  notes?: string;
+}
+
+/** Reserved for Stage 6B scoped sub-lease state when delegating work to another harness. */
+export interface BatonSubLeaseState {
+  subLeaseId: string;
+  batonId: string;
+  holder: AgentSessionIdentity;
+  parentEpoch: number;
+  branchId?: string;
+  allowedGuestRoots?: string[];
+  status: 'active' | 'released' | 'revoked' | 'expired';
+  grantedAt: number;
+  expiresAt?: number;
+}
+
+/** Complete sanitized context payload returned by `bp.context` (+ ready-to-read `markdown` summary). */
+export interface BpContextPayload {
+  generatedAt: number;
+  seatId: string;
+  seatInstanceId: string;
+  vmState: VmLifecycleState;
+  guestConnected: boolean;
+  guestPermissions: VmGuestPermissions;
+  activeApp?: string | null;
+  floor: FloorSnapshot;
+  sharedFolders: VmSharedFolderPublicView[];
+  pendingDelta?: VmHumanDelta | null;
+  pendingRewind?: VmRewindDirective | null;
+  spatialFences: VmSpatialFence[];
+  activeDirectives: VmSpatialDirective[];
+  membrane?: VmMembraneState;
+  recentSteps: VmRecordedStep[];
+  processTree?: {
+    liveBranchId: string;
+    liveBranchLabel?: string;
+    liveHeadNodeId: string | null;
+    recentNodes: ProcessTreeNode[];
+  };
+  activeAsk?: {
+    askId: string;
+    kind: BatonAskKind;
+    question: string;
+    createdAt: number;
+  } | null;
+  relays: BatonRelaySummary;
+  markdown: string;
 }
