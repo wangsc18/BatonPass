@@ -465,6 +465,12 @@ html, body {
   color: #ede9fe;
 }
 
+.tl-trigger-pill[data-trigger="stale"] {
+  background: rgba(239, 68, 68, 0.24);
+  border-color: rgba(248, 113, 113, 0.65);
+  color: #fecaca;
+}
+
 .tl-cp-label {
   font-size: 13.5px;
   font-weight: 700;
@@ -505,6 +511,12 @@ html, body {
 .tl-snap-chip.empty {
   border-color: rgba(148, 163, 184, 0.22);
   color: var(--muted);
+}
+
+.tl-snap-chip.stale {
+  background: rgba(127, 29, 29, 0.35);
+  border-color: rgba(248, 113, 113, 0.55);
+  color: #fecaca;
 }
 
 .tl-rewind-controls {

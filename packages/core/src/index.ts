@@ -5,6 +5,7 @@ export * from './l4-gate-worker.js';
 export * from './live-state.js';
 export * from './folder-sandbox.js';
 export * from './vm-planner.js';
+export * from './fast-fs-client.js';
 export * from './apfs-clone.js';
 export * from './workspace-coordinator.js';
 export * from './vm-disk-snapshot.js';

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1636,4 +1637,625 @@ test('Wave 4: Passive TrajectoryRecorder (zero-length password blinding, listenO
   assert.deepEqual(normJson.events[5].toPoint, { x: 220, y: 200 });
   assert.equal(normJson.events[6].targetLabel, '报告.pdf');
   assert.equal(normJson.events[7].targetLabel, '文件夹');
+});
+
+test('Stage 5A Turbo Core: batonpass-clone --scan, --hash-batch, --clone-batch, --diff, --cas-seal, --diff-manifest, --daemon (#297)', { skip: !isDarwinArm64 }, async () => {
+  const splitNul = (buf) => {
+    const str = buf.toString('utf8');
+    if (str.length === 0) return [];
+    assert.equal(str.charCodeAt(str.length - 1), 0, 'NUL-delimited output must end with NUL byte');
+    return str.slice(0, -1).split('\0');
+  };
+
+  const splitTabsLimit = (s, maxFields) => {
+    const out = [];
+    let start = 0;
+    while (out.length + 1 < maxFields) {
+      const idx = s.indexOf('\t', start);
+      if (idx === -1) break;
+      out.push(s.slice(start, idx));
+      start = idx + 1;
+    }
+    out.push(s.slice(start));
+    return out;
+  };
+
+  const sha256Hex = (data) => crypto.createHash('sha256').update(data).digest('hex');
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-turbo-clone-'));
+  try {
+    const liveDir = path.join(tmp, 'live');
+    fs.mkdirSync(path.join(liveDir, 'nested', 'sub'), { recursive: true });
+    fs.mkdirSync(path.join(liveDir, '.git', 'objects'), { recursive: true });
+    fs.mkdirSync(path.join(liveDir, 'nested', '.GIT'), { recursive: true });
+    fs.writeFileSync(path.join(liveDir, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+    fs.writeFileSync(path.join(liveDir, 'nested', '.GIT', 'config'), '[core]\n');
+
+    // Regular files including executable, read-only, empty, spaces/tabs/newlines/Unicode, and 32 KiB payload
+    const fileSpecs = [
+      { rel: '.gitignore', data: Buffer.from('node_modules/\n'), mode: 0o644 },
+      { rel: 'empty.txt', data: Buffer.alloc(0), mode: 0o644 },
+      { rel: 'run.sh', data: Buffer.from('#!/bin/sh\necho ok\n'), mode: 0o755 },
+      { rel: 'readonly.txt', data: Buffer.from('immutable-ish'), mode: 0o444 },
+      { rel: 'nested/中文 名称\twith\nnewline.txt', data: Buffer.from('unicode-binary-safe-content'), mode: 0o640 },
+      { rel: 'nested/sub/big32k.bin', data: Buffer.alloc(32768, 0x41), mode: 0o644 },
+    ];
+    for (const f of fileSpecs) {
+      const abs = path.join(liveDir, f.rel);
+      fs.writeFileSync(abs, f.data);
+      fs.chmodSync(abs, f.mode);
+    }
+    // Internal symlink (including target with space/tab)
+    fs.symlinkSync('../run.sh', path.join(liveDir, 'nested', 'link-to-run'));
+
+    // 1. `--scan`: exact field-by-field parity with lstatSync({ bigint: true }) + `.git`/`.GIT` skip
+    const scanOut = execFileSync(cloneBin, ['--scan', liveDir]);
+    const tokens = splitNul(scanOut);
+    const scannedFiles = new Map();
+    const scannedLinks = new Map();
+    let summary = null;
+    for (let i = 0; i < tokens.length; i += 1) {
+      const t = tokens[i];
+      if (t.startsWith('F\t')) {
+        const parts = splitTabsLimit(t, 10);
+        assert.equal(parts.length, 10);
+        scannedFiles.set(parts[9], {
+          dev: BigInt(parts[1]),
+          ino: BigInt(parts[2]),
+          size: BigInt(parts[3]),
+          mode: parseInt(parts[4], 8),
+          mtimeSec: BigInt(parts[5]),
+          mtimeNsec: BigInt(parts[6]),
+          ctimeSec: BigInt(parts[7]),
+          ctimeNsec: BigInt(parts[8]),
+        });
+      } else if (t.startsWith('L\t')) {
+        const parts = splitTabsLimit(t, 3);
+        assert.equal(parts.length, 3);
+        const target = tokens[++i];
+        assert.notEqual(target, undefined);
+        scannedLinks.set(parts[2], { mode: parseInt(parts[1], 8), target });
+      } else if (t.startsWith('S\t')) {
+        const parts = t.split('\t');
+        assert.equal(parts.length, 5);
+        summary = {
+          fileCount: Number(parts[1]),
+          totalBytes: Number(parts[2]),
+          nowSec: BigInt(parts[3]),
+          nowNsec: BigInt(parts[4]),
+        };
+      } else {
+        assert.fail(`Unexpected --scan record: ${t}`);
+      }
+    }
+
+    assert.equal(scannedFiles.size, fileSpecs.length);
+    assert.equal(scannedLinks.size, 1);
+    for (const rel of [...scannedFiles.keys(), ...scannedLinks.keys()]) {
+      assert.ok(!rel.toLowerCase().split('/').includes('.git'), `Must skip .git/.GIT: ${rel}`);
+    }
+    assert.ok(scannedFiles.has('.gitignore'), '.gitignore must NOT be skipped');
+
+    let expectedBytes = 0;
+    for (const f of fileSpecs) {
+      const got = scannedFiles.get(f.rel);
+      assert.ok(got, `Missing scanned file: ${f.rel}`);
+      const st = fs.lstatSync(path.join(liveDir, f.rel), { bigint: true });
+      assert.equal(got.dev, st.dev, `dev mismatch for ${f.rel}`);
+      assert.equal(got.ino, st.ino, `ino mismatch for ${f.rel}`);
+      assert.equal(got.size, st.size, `size mismatch for ${f.rel}`);
+      assert.equal(got.mode, Number(st.mode & 0o7777n), `mode mismatch for ${f.rel}`);
+      assert.equal(got.mtimeSec, st.mtimeNs / 1_000_000_000n, `mtimeSec mismatch for ${f.rel}`);
+      assert.equal(got.mtimeNsec, st.mtimeNs % 1_000_000_000n, `mtimeNsec mismatch for ${f.rel}`);
+      assert.equal(got.ctimeSec, st.ctimeNs / 1_000_000_000n, `ctimeSec mismatch for ${f.rel}`);
+      assert.equal(got.ctimeNsec, st.ctimeNs % 1_000_000_000n, `ctimeNsec mismatch for ${f.rel}`);
+      expectedBytes += f.data.length;
+    }
+    const linkInfo = scannedLinks.get('nested/link-to-run');
+    assert.ok(linkInfo);
+    assert.equal(linkInfo.target, '../run.sh');
+    assert.ok(summary);
+    assert.equal(summary.fileCount, fileSpecs.length + 1);
+    assert.equal(summary.totalBytes, expectedBytes);
+    assert.ok(summary.nowSec > 1_700_000_000n);
+
+    // Fail-closed on top-level symlink directory
+    const symRoot = path.join(tmp, 'live-sym');
+    fs.symlinkSync(liveDir, symRoot);
+    const badScan = spawnSync(cloneBin, ['--scan', symRoot], { encoding: 'utf8' });
+    assert.notEqual(badScan.status, 0, '--scan MUST reject symlink rootDir (O_NOFOLLOW)');
+
+    // 2. `--hash-batch`: regular + empty + symlink(O_NOFOLLOW) + dir + missing
+    const hashInput = Buffer.from(
+      [
+        path.join(liveDir, 'run.sh'),
+        path.join(liveDir, 'empty.txt'),
+        path.join(liveDir, 'nested', 'link-to-run'),
+        path.join(liveDir, 'nested'),
+        path.join(liveDir, 'does-not-exist'),
+      ].join('\0') + '\0',
+      'utf8',
+    );
+    const hashOut = splitNul(execFileSync(cloneBin, ['--hash-batch'], { input: hashInput }));
+    assert.equal(hashOut.length, 5);
+    assert.equal(hashOut[0], `H\t${sha256Hex(fileSpecs[2].data)}\t${fileSpecs[2].data.length}`);
+    assert.equal(hashOut[1], `H\t${sha256Hex(Buffer.alloc(0))}\t0`);
+    assert.match(hashOut[2], /^E\t\d+$/, 'Symlink must fail O_NOFOLLOW in --hash-batch');
+    assert.match(hashOut[3], /^E\t\d+$/, 'Directory must fail S_ISREG in --hash-batch');
+    assert.match(hashOut[4], /^E\t\d+$/, 'Missing file must return E\\t<errno>');
+
+    // 3. `--clone-batch` & `--clone-batch --skip-existing`
+    const batchDstDir = path.join(tmp, 'batch-dst');
+    fs.mkdirSync(batchDstDir);
+    const clonePairs1 = Buffer.from(
+      [
+        path.join(liveDir, 'run.sh'),
+        path.join(batchDstDir, 'run.sh'),
+        path.join(liveDir, 'nested', 'link-to-run'),
+        path.join(batchDstDir, 'refused-link'),
+      ].join('\0') + '\0',
+      'utf8',
+    );
+    const cloneRes1 = splitNul(execFileSync(cloneBin, ['--clone-batch'], { input: clonePairs1 }));
+    assert.equal(cloneRes1[0], 'OK');
+    assert.match(cloneRes1[1], /^ERR\t\d+$/, 'Top-level symlink src MUST be refused in --clone-batch');
+    assert.equal(fs.existsSync(path.join(batchDstDir, 'refused-link')), false);
+
+    const clonePairs2 = Buffer.from(
+      [
+        path.join(liveDir, 'run.sh'),
+        path.join(batchDstDir, 'run.sh'),
+        path.join(liveDir, 'empty.txt'),
+        path.join(batchDstDir, 'empty.txt'),
+      ].join('\0') + '\0',
+      'utf8',
+    );
+    const cloneResNoSkip = splitNul(execFileSync(cloneBin, ['--clone-batch'], { input: clonePairs2 }));
+    assert.match(cloneResNoSkip[0], /^ERR\t17$/, 'Existing dst without --skip-existing must return EEXIST (17)');
+    assert.equal(cloneResNoSkip[1], 'OK');
+
+    const cloneResSkip = splitNul(execFileSync(cloneBin, ['--clone-batch', '--skip-existing'], { input: clonePairs2 }));
+    assert.deepEqual(cloneResSkip, ['EXISTS', 'EXISTS']);
+
+    // 4. `--diff` & `--diff --strict-hash` with APFS F_LOG2PHYS_EXT CoW detection
+    const snapMat = path.join(tmp, 'snap-mat');
+    execFileSync(cloneBin, [liveDir, snapMat]);
+    assert.deepEqual(splitNul(execFileSync(cloneBin, ['--diff', liveDir, snapMat])), ['END']);
+
+    // Mutate `.git` -> MUST be ignored by `--diff`
+    fs.writeFileSync(path.join(liveDir, '.git', 'HEAD'), 'ref: refs/heads/other\n');
+    assert.deepEqual(splitNul(execFileSync(cloneBin, ['--diff', liveDir, snapMat])), ['END']);
+
+    // Rewrite `run.sh` with IDENTICAL bytes on a brand-new inode (different physical block, same content)
+    // F_LOG2PHYS_EXT diverges -> falls back to CC_SHA256 -> MUST NOT false-positive as modified!
+    const tmpRewrite = path.join(tmp, 'run-rewrite.sh');
+    fs.writeFileSync(tmpRewrite, fileSpecs[2].data, { mode: 0o755 });
+    fs.renameSync(tmpRewrite, path.join(liveDir, 'run.sh'));
+    assert.deepEqual(splitNul(execFileSync(cloneBin, ['--diff', liveDir, snapMat])), ['END']);
+
+    // In-place 1-byte CoW overwrite in middle of 32 KiB file (offset 16384, SAME exact size!)
+    const bigPath = path.join(liveDir, 'nested', 'sub', 'big32k.bin');
+    const bigFd = fs.openSync(bigPath, 'r+');
+    fs.writeSync(bigFd, Buffer.from([0x5a]), 0, 1, 16384);
+    fs.closeSync(bigFd);
+    // Add one file, delete one file, retarget symlink
+    fs.writeFileSync(path.join(liveDir, 'added.txt'), 'new-file');
+    fs.unlinkSync(path.join(liveDir, 'readonly.txt'));
+    fs.unlinkSync(path.join(liveDir, 'nested', 'link-to-run'));
+    fs.symlinkSync('../empty.txt', path.join(liveDir, 'nested', 'link-to-run'));
+
+    const expectedDiff = [
+      'A\tadded.txt',
+      'M\tnested/link-to-run',
+      'M\tnested/sub/big32k.bin',
+      'D\treadonly.txt',
+      'END',
+    ];
+    assert.deepEqual(splitNul(execFileSync(cloneBin, ['--diff', liveDir, snapMat])), expectedDiff);
+    assert.deepEqual(splitNul(execFileSync(cloneBin, ['--diff', liveDir, snapMat, '--strict-hash'])), expectedDiff);
+
+    // 5. `--cas-seal` (cold -> incremental 0-mod reuse -> 1-mod reuse -> racy guard) & `--diff-manifest`
+    const objDir = path.join(tmp, '_objects');
+    const m1 = path.join(tmp, 'm1.nul');
+    await new Promise((r) => setTimeout(r, 25));
+
+    const seal1 = splitNul(execFileSync(cloneBin, ['--cas-seal', liveDir, objDir, '-', m1]));
+    assert.equal(seal1.length, 1);
+    const s1Parts = seal1[0].split('\t');
+    assert.equal(s1Parts[0], 'S');
+    assert.equal(Number(s1Parts[1]), 7); // 6 regular files + 1 symlink
+    assert.equal(Number(s1Parts[3]), 0); // reusedCount = 0 on cold seal
+    assert.equal(Number(s1Parts[4]), 6); // clonedCount = 6 unique blobs
+    assert.equal(s1Parts[5], 'apfs_clonefile');
+    assert.equal(fs.lstatSync(m1).mode & 0o777, 0o600, 'Manifest must be written with 0600 permissions');
+
+    // Verify CAS blob is 0400 read-only & content matches SHA-256
+    const addedSha = sha256Hex(Buffer.from('new-file'));
+    const addedBlob = path.join(objDir, addedSha.slice(0, 2), addedSha);
+    assert.equal(fs.lstatSync(addedBlob).mode & 0o777, 0o400, 'CAS blob must be 0400 immutable');
+    assert.equal(fs.readFileSync(addedBlob, 'utf8'), 'new-file');
+
+    // Wait > 20ms so all existing ctimes are strictly < m1.snapStart - 10ms? Wait:
+    // files were written BEFORE m1.snapStart - 25ms, so they are already non-racy!
+    const m2 = path.join(tmp, 'm2.nul');
+    const seal2 = splitNul(execFileSync(cloneBin, ['--cas-seal', liveDir, objDir, m1, m2]))[0].split('\t');
+    assert.equal(Number(seal2[3]), 6, 'All 6 unchanged non-racy files MUST be reused (0 open/read/clonefile)');
+    assert.equal(Number(seal2[4]), 0, 'Zero new blobs cloned when nothing changed');
+
+    // `--diff-manifest` against clean liveDir -> END
+    assert.deepEqual(splitNul(execFileSync(cloneBin, ['--diff-manifest', liveDir, m2, objDir])), ['END']);
+    assert.deepEqual(splitNul(execFileSync(cloneBin, ['--diff-manifest', liveDir, m2, objDir, '--strict-hash'])), ['END']);
+
+    // Modify 1 file (same length!) -> incremental seal reuses 5 & clones 1; `--diff-manifest` detects M
+    fs.writeFileSync(path.join(liveDir, 'added.txt'), 'NEW-FILE');
+    const m3 = path.join(tmp, 'm3.nul');
+    const seal3 = splitNul(execFileSync(cloneBin, ['--cas-seal', liveDir, objDir, m2, m3]))[0].split('\t');
+    assert.equal(Number(seal3[3]), 5, 'Incremental seal MUST reuse 5 unchanged files');
+    assert.equal(Number(seal3[4]), 1, 'Incremental seal MUST clone only the 1 modified file');
+    assert.deepEqual(
+      splitNul(execFileSync(cloneBin, ['--diff-manifest', liveDir, m2, objDir])),
+      ['M\tadded.txt', 'END'],
+    );
+
+    // Racy-window guard test: rewrite manifest header snapStart to match file's exact ctime (within 10ms window),
+    // verify `--cas-seal` refuses stale reuse (reusedCount < 6) and re-hashes safely!
+    const m3Raw = fs.readFileSync(m3, 'utf8');
+    const addedSt = fs.lstatSync(path.join(liveDir, 'added.txt'), { bigint: true });
+    const cSec = addedSt.ctimeNs / 1_000_000_000n;
+    const cNsec = addedSt.ctimeNs % 1_000_000_000n;
+    const firstNul = m3Raw.indexOf('\0');
+    const racyManifest = path.join(tmp, 'm-racy.nul');
+    fs.writeFileSync(racyManifest, `V1\t${cSec}\t${cNsec}${m3Raw.slice(firstNul)}`, 'utf8');
+    const m4 = path.join(tmp, 'm4.nul');
+    const sealRacy = splitNul(execFileSync(cloneBin, ['--cas-seal', liveDir, objDir, racyManifest, m4]))[0].split('\t');
+    assert.ok(Number(sealRacy[3]) <= 5, `Racy file at exact snapStart MUST NOT be blindly reused (got reused=${sealRacy[3]})`);
+
+    // Missing blob guard: unlink one CAS blob and verify incremental seal re-materializes it instead of reusing broken ref
+    fs.chmodSync(addedBlob, 0o600);
+    fs.unlinkSync(addedBlob);
+    fs.writeFileSync(path.join(liveDir, 'added.txt'), 'new-file'); // restore original bytes
+    await new Promise((r) => setTimeout(r, 25));
+    const m5 = path.join(tmp, 'm5.nul');
+    execFileSync(cloneBin, ['--cas-seal', liveDir, objDir, m1, m5]);
+    assert.ok(fs.existsSync(addedBlob), 'Missing CAS blob MUST be re-sealed, never blindly reused');
+
+    // 6. `--daemon`: sequential multi-command framing + error recovery + QUIT + stdin EOF clean exit
+    const spawnDaemon = () => {
+      const proc = spawn(cloneBin, ['--daemon'], { stdio: ['pipe', 'pipe', 'pipe'] });
+      let rxBuf = Buffer.alloc(0);
+      const waiters = [];
+      const tryDeliver = () => {
+        while (waiters.length > 0) {
+          const nl = rxBuf.indexOf(0x0a);
+          if (nl === -1) return;
+          const hdr = rxBuf.subarray(0, nl).toString('utf8');
+          const tab = hdr.indexOf('\t');
+          const status = hdr.slice(0, tab);
+          const bodyLen = Number(hdr.slice(tab + 1));
+          if (rxBuf.length < nl + 1 + bodyLen) return;
+          const body = Buffer.from(rxBuf.subarray(nl + 1, nl + 1 + bodyLen));
+          rxBuf = rxBuf.subarray(nl + 1 + bodyLen);
+          waiters.shift().resolve({ status, body });
+        }
+      };
+      proc.stdout.on('data', (chunk) => {
+        rxBuf = Buffer.concat([rxBuf, chunk]);
+        tryDeliver();
+      });
+      const call = (cmd, args = []) =>
+        new Promise((resolve, reject) => {
+          waiters.push({ resolve, reject });
+          const frame = Buffer.concat(
+            [cmd, String(args.length), ...args].map((s) => Buffer.from(`${s}\0`, 'utf8')),
+          );
+          proc.stdin.write(frame);
+        });
+      return { proc, call };
+    };
+
+    const d1 = spawnDaemon();
+    const rScan = await d1.call('SCAN', [liveDir]);
+    assert.equal(rScan.status, 'OK');
+    assert.ok(splitNul(rScan.body).some((line) => line.startsWith('S\t7\t')));
+
+    const rDiffM = await d1.call('DIFF_MANIFEST', [liveDir, m5, objDir]);
+    assert.equal(rDiffM.status, 'OK');
+    assert.deepEqual(splitNul(rDiffM.body), ['END']);
+
+    const rDiff = await d1.call('DIFF', [liveDir, snapMat]);
+    assert.equal(rDiff.status, 'OK');
+    assert.ok(splitNul(rDiff.body).includes('A\tadded.txt'));
+
+    const rHash = await d1.call('HASH_BATCH', [path.join(liveDir, 'added.txt'), path.join(liveDir, 'missing')]);
+    assert.equal(rHash.status, 'OK');
+    const rHashLines = splitNul(rHash.body);
+    assert.equal(rHashLines[0], `H\t${addedSha}\t8`);
+    assert.match(rHashLines[1], /^E\t\d+$/);
+
+    const dCloneDst = path.join(tmp, 'daemon-cloned.txt');
+    const rClone1 = await d1.call('CLONE_BATCH', ['--skip-existing', path.join(liveDir, 'added.txt'), dCloneDst]);
+    assert.equal(rClone1.status, 'OK');
+    assert.deepEqual(splitNul(rClone1.body), ['OK']);
+    const rClone2 = await d1.call('CLONE_BATCH', ['--skip-existing', path.join(liveDir, 'added.txt'), dCloneDst]);
+    assert.equal(rClone2.status, 'OK');
+    assert.deepEqual(splitNul(rClone2.body), ['EXISTS']);
+
+    const m6 = path.join(tmp, 'm6.nul');
+    const rSeal = await d1.call('CAS_SEAL', [liveDir, objDir, m5, m6]);
+    assert.equal(rSeal.status, 'OK');
+    assert.match(splitNul(rSeal.body)[0], /^S\t7\t/);
+
+    // Unknown command returns ERR without crashing daemon; subsequent SCAN still returns OK!
+    const rErr = await d1.call('BOGUS_CMD', []);
+    assert.equal(rErr.status, 'ERR');
+    assert.match(rErr.body.toString('utf8'), /unknown daemon command/);
+    const rAfterErr = await d1.call('SCAN', [liveDir]);
+    assert.equal(rAfterErr.status, 'OK');
+
+    const rQuit = await d1.call('QUIT', []);
+    assert.equal(rQuit.status, 'OK');
+    assert.equal(rQuit.body.length, 0);
+    const exitCode1 = await new Promise((resolve) => d1.proc.once('exit', (code) => resolve(code)));
+    assert.equal(exitCode1, 0, '--daemon QUIT must exit 0');
+
+    // Second daemon: closing stdin (EOF) without QUIT must cleanly exit 0 (zero orphan processes)
+    const d2 = spawnDaemon();
+    const rProbe = await d2.call('SCAN', [liveDir]);
+    assert.equal(rProbe.status, 'OK');
+    d2.proc.stdin.end();
+    const exitCode2 = await new Promise((resolve) => d2.proc.once('exit', (code) => resolve(code)));
+    assert.equal(exitCode2, 0, '--daemon stdin EOF must exit 0 immediately');
+  } finally {
+    // Make 0400 CAS blobs writable before recursive cleanup
+    try {
+      const objRoot = path.join(tmp, '_objects');
+      if (fs.existsSync(objRoot)) {
+        for (const shard of fs.readdirSync(objRoot)) {
+          const sp = path.join(objRoot, shard);
+          if (fs.lstatSync(sp).isDirectory()) {
+            for (const f of fs.readdirSync(sp)) {
+              try { fs.chmodSync(path.join(sp, f), 0o600); } catch {}
+            }
+          }
+        }
+      }
+    } catch {}
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Stage 5A Turbo-v2: --diff-paths, daemon 4-slot LRU ManifestCache, and >=256-file bulk _objects/ index (#302)', { skip: !isDarwinArm64 }, async () => {
+  const splitNul = (buf) => {
+    const str = buf.toString('utf8');
+    if (str.length === 0) return [];
+    assert.equal(str.charCodeAt(str.length - 1), 0, 'NUL-delimited output must end with NUL byte');
+    return str.slice(0, -1).split('\0');
+  };
+
+  const spawnDaemon = () => {
+    const proc = spawn(cloneBin, ['--daemon'], { stdio: ['pipe', 'pipe', 'pipe'] });
+    let rxBuf = Buffer.alloc(0);
+    const waiters = [];
+    const tryDeliver = () => {
+      while (waiters.length > 0) {
+        const nl = rxBuf.indexOf(0x0a);
+        if (nl === -1) return;
+        const hdr = rxBuf.subarray(0, nl).toString('utf8');
+        const tab = hdr.indexOf('\t');
+        const status = hdr.slice(0, tab);
+        const bodyLen = Number(hdr.slice(tab + 1));
+        if (rxBuf.length < nl + 1 + bodyLen) return;
+        const body = Buffer.from(rxBuf.subarray(nl + 1, nl + 1 + bodyLen));
+        rxBuf = rxBuf.subarray(nl + 1 + bodyLen);
+        waiters.shift().resolve({ status, body });
+      }
+    };
+    proc.stdout.on('data', (chunk) => {
+      rxBuf = Buffer.concat([rxBuf, chunk]);
+      tryDeliver();
+    });
+    const call = (cmd, args = []) =>
+      new Promise((resolve, reject) => {
+        waiters.push({ resolve, reject });
+        const frame = Buffer.concat(
+          [cmd, String(args.length), ...args].map((s) => Buffer.from(`${s}\0`, 'utf8')),
+        );
+        proc.stdin.write(frame);
+      });
+    return { proc, call };
+  };
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-turbo-v2-'));
+  try {
+    const liveDir = path.join(tmp, 'live');
+    const objDir = path.join(tmp, '_objects');
+    fs.mkdirSync(path.join(liveDir, 'dir_a', 'deep'), { recursive: true });
+    fs.mkdirSync(path.join(liveDir, 'dir_b'), { recursive: true });
+    fs.mkdirSync(path.join(liveDir, '.git'), { recursive: true });
+    fs.writeFileSync(path.join(liveDir, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+
+    // Populate 300 unique files (>= 256 threshold to trigger bulk `_objects/` getattrlistbulk hash table!)
+    for (let i = 0; i < 300; i += 1) {
+      const sub = i < 150 ? 'dir_a' : 'dir_b';
+      fs.writeFileSync(
+        path.join(liveDir, sub, `item_${String(i).padStart(3, '0')}.txt`),
+        `unique-payload-${i}-${'z'.repeat(32)}`,
+      );
+    }
+    fs.writeFileSync(path.join(liveDir, 'dir_a', 'deep', 'nested.txt'), 'nested-v1');
+    fs.symlinkSync('item_000.txt', path.join(liveDir, 'dir_a', 'link_a'));
+
+    await new Promise((r) => setTimeout(r, 25));
+
+    const daemon = spawnDaemon();
+    try {
+      // 1. Cold CAS_SEAL (301 regular files + 1 symlink = 302 entries); populates daemon LRU ManifestCache directly!
+      const m1 = path.join(tmp, 'm1.nul');
+      const rSeal1 = await daemon.call('CAS_SEAL', [liveDir, objDir, '-', m1]);
+      assert.equal(rSeal1.status, 'OK');
+      const s1 = splitNul(rSeal1.body)[0].split('\t');
+      assert.equal(Number(s1[1]), 302);
+      assert.equal(Number(s1[3]), 0);
+      assert.equal(Number(s1[4]), 301);
+
+      await new Promise((r) => setTimeout(r, 25));
+
+      // 2. Bulk `_objects/` index (>= 256 files):
+      //    - Modify 2 files (one different length, one same-length overwrite)
+      //    - Unlink 1 existing CAS blob to prove ObjIndex catches missing blob & re-seals instead of stale reuse
+      const mod1Rel = 'dir_a/item_010.txt';
+      const mod2Rel = 'dir_b/item_200.txt';
+      const unlinkedRel = 'dir_a/item_005.txt';
+      const unlinkedContent = fs.readFileSync(path.join(liveDir, unlinkedRel));
+      const unlinkedSha = crypto.createHash('sha256').update(unlinkedContent).digest('hex');
+      const unlinkedBlob = path.join(objDir, unlinkedSha.slice(0, 2), unlinkedSha);
+      assert.ok(fs.existsSync(unlinkedBlob));
+      fs.chmodSync(unlinkedBlob, 0o600);
+      fs.unlinkSync(unlinkedBlob);
+
+      // Plant a stray symlink inside an existing shard dir -> ObjIndex MUST ignore non-VREG entries
+      const bogusSha = 'f'.repeat(64);
+      fs.mkdirSync(path.join(objDir, 'ff'), { recursive: true });
+      fs.symlinkSync('/etc/hosts', path.join(objDir, 'ff', bogusSha));
+
+      const origMod2 = fs.readFileSync(path.join(liveDir, mod2Rel), 'utf8');
+      fs.writeFileSync(path.join(liveDir, mod1Rel), 'modified-longer-content-v2');
+      fs.writeFileSync(path.join(liveDir, mod2Rel), 'X' + origMod2.slice(1)); // exact same length
+
+      const m2 = path.join(tmp, 'm2.nul');
+      const rSeal2 = await daemon.call('CAS_SEAL', [liveDir, objDir, m1, m2]);
+      assert.equal(rSeal2.status, 'OK', `Bulk CAS_SEAL failed: ${rSeal2.body.toString('utf8')}`);
+      const s2 = splitNul(rSeal2.body)[0].split('\t');
+      assert.equal(Number(s2[1]), 302);
+      assert.equal(Number(s2[3]), 298, 'Should reuse 298/301 unchanged non-racy files via bulk ObjIndex');
+      assert.equal(Number(s2[4]), 3, 'Should clone 2 modified + 1 re-sealed missing blob');
+      assert.ok(fs.existsSync(unlinkedBlob), 'Deleted CAS blob must be re-sealed');
+      assert.equal(fs.lstatSync(unlinkedBlob).mode & 0o777, 0o400);
+
+      // 3. DIFF_PATHS (daemon + CLI): A, M, D, U, symlink, same-content rewrite, `.git` ignore, FULL escalations
+      fs.writeFileSync(path.join(liveDir, 'dir_b', 'brand_new.txt'), 'added');
+      fs.unlinkSync(path.join(liveDir, 'dir_b', 'item_250.txt'));
+      fs.unlinkSync(path.join(liveDir, 'dir_a', 'link_a'));
+      fs.symlinkSync('item_001.txt', path.join(liveDir, 'dir_a', 'link_a'));
+      // Rewrite item_020 with IDENTICAL bytes on a new inode -> must report U (not M!)
+      const sameRel = 'dir_a/item_020.txt';
+      const sameData = fs.readFileSync(path.join(liveDir, sameRel));
+      const sameTmp = path.join(tmp, 'same-rewrite.txt');
+      fs.writeFileSync(sameTmp, sameData);
+      fs.renameSync(sameTmp, path.join(liveDir, sameRel));
+
+      const rDp1 = await daemon.call('DIFF_PATHS', [
+        liveDir,
+        m1,
+        objDir,
+        'dir_b/brand_new.txt',
+        mod1Rel,
+        mod2Rel,
+        'dir_b/item_250.txt',
+        'dir_a/item_000.txt',
+        sameRel,
+        'dir_a/link_a',
+        'nonexistent/both.txt',
+        '.git/HEAD',
+        'dir_a/.GIT/config',
+      ]);
+      assert.equal(rDp1.status, 'OK', `DIFF_PATHS failed: ${rDp1.body.toString('utf8')}`);
+      assert.deepEqual(splitNul(rDp1.body), [
+        'A\tdir_b/brand_new.txt',
+        `M\t${mod1Rel}`,
+        `M\t${mod2Rel}`,
+        'D\tdir_b/item_250.txt',
+        'U\tdir_a/item_000.txt',
+        `U\t${sameRel}`,
+        'M\tdir_a/link_a',
+        'U\tnonexistent/both.txt',
+        'END',
+      ]);
+
+      // CLI `--diff-paths` parity check
+      const cliDp = splitNul(
+        execFileSync(cloneBin, ['--diff-paths', liveDir, m1, objDir, 'dir_b/brand_new.txt', mod1Rel, 'dir_a/item_000.txt']),
+      );
+      assert.deepEqual(cliDp, [
+        'A\tdir_b/brand_new.txt',
+        `M\t${mod1Rel}`,
+        'U\tdir_a/item_000.txt',
+        'END',
+      ]);
+
+      // Escalation to FULL: (a) existing live directory, (b) deleted directory present as prefix in manifest, (c) symlink ancestor
+      const rFullDir = await daemon.call('DIFF_PATHS', [liveDir, m1, objDir, 'dir_a']);
+      assert.equal(rFullDir.status, 'OK');
+      assert.deepEqual(splitNul(rFullDir.body), ['FULL', 'END']);
+
+      fs.rmSync(path.join(liveDir, 'dir_a', 'deep'), { recursive: true, force: true });
+      const rFullDelDir = await daemon.call('DIFF_PATHS', [liveDir, m1, objDir, 'dir_a/deep']);
+      assert.equal(rFullDelDir.status, 'OK');
+      assert.deepEqual(splitNul(rFullDelDir.body), ['FULL', 'END']);
+
+      fs.symlinkSync('dir_b', path.join(liveDir, 'sym_parent'));
+      const rFullSym = await daemon.call('DIFF_PATHS', [liveDir, m1, objDir, 'sym_parent/item_200.txt']);
+      assert.equal(rFullSym.status, 'OK');
+      assert.deepEqual(splitNul(rFullSym.body), ['FULL', 'END']);
+
+      // Unsafe paths (`..` / leading `/`) MUST be rejected fail-closed (ERR / non-zero exit)
+      const rUnsafe1 = await daemon.call('DIFF_PATHS', [liveDir, m1, objDir, '../escape']);
+      assert.equal(rUnsafe1.status, 'ERR');
+      const rUnsafe2 = await daemon.call('DIFF_PATHS', [liveDir, m1, objDir, '/etc/passwd']);
+      assert.equal(rUnsafe2.status, 'ERR');
+      const cliUnsafe = spawnSync(cloneBin, ['--diff-paths', liveDir, m1, objDir, 'dir_a/../dir_b/item_200.txt'], { encoding: 'utf8' });
+      assert.notEqual(cliUnsafe.status, 0);
+
+      // 4. Daemon 4-slot LRU ManifestCache eviction & invalidation on disk update/delete
+      const extraManifests = [];
+      for (let k = 3; k <= 7; k += 1) {
+        const mk = path.join(tmp, `m${k}.nul`);
+        const rs = await daemon.call('CAS_SEAL', [liveDir, objDir, m2, mk]);
+        assert.equal(rs.status, 'OK');
+        extraManifests.push(mk);
+      }
+      // Query evicted m1 again -> cleanly reloads from disk and works
+      const rEvicted = await daemon.call('DIFF_PATHS', [liveDir, m1, objDir, mod1Rel]);
+      assert.equal(rEvicted.status, 'OK');
+      assert.deepEqual(splitNul(rEvicted.body), [`M\t${mod1Rel}`, 'END']);
+
+      // Overwrite m7 on disk with m1 content -> stat change invalidates cache immediately!
+      const m7 = extraManifests[extraManifests.length - 1];
+      const beforeReplace = await daemon.call('DIFF_PATHS', [liveDir, m7, objDir, mod1Rel]);
+      assert.deepEqual(splitNul(beforeReplace.body), [`U\t${mod1Rel}`, 'END']);
+      fs.copyFileSync(m1, m7); // new content + size/mtime
+      const afterReplace = await daemon.call('DIFF_PATHS', [liveDir, m7, objDir, mod1Rel]);
+      assert.deepEqual(splitNul(afterReplace.body), [`M\t${mod1Rel}`, 'END']);
+
+      // Unlink m7 -> cache MUST fail-closed (never serve deleted manifest)
+      fs.unlinkSync(m7);
+      const afterDelete = await daemon.call('DIFF_PATHS', [liveDir, m7, objDir, mod1Rel]);
+      assert.equal(afterDelete.status, 'ERR');
+
+      const rQuit = await daemon.call('QUIT', []);
+      assert.equal(rQuit.status, 'OK');
+      const code = await new Promise((resolve) => daemon.proc.once('exit', (c) => resolve(c)));
+      assert.equal(code, 0);
+    } finally {
+      try { daemon.proc.kill('SIGKILL'); } catch {}
+    }
+  } finally {
+    try {
+      const objRoot = path.join(tmp, '_objects');
+      if (fs.existsSync(objRoot)) {
+        for (const shard of fs.readdirSync(objRoot)) {
+          const sp = path.join(objRoot, shard);
+          if (fs.lstatSync(sp).isDirectory()) {
+            for (const f of fs.readdirSync(sp)) {
+              const fp = path.join(sp, f);
+              try {
+                if (!fs.lstatSync(fp).isSymbolicLink()) fs.chmodSync(fp, 0o600);
+              } catch {}
+            }
+          }
+        }
+      }
+    } catch {}
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

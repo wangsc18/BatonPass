@@ -6,6 +6,7 @@ import type {
   FolderHandoffFileEntry,
   SharedFolderGrant,
 } from '@batonpass/protocol';
+import { resolveSnapshotFile } from './apfs-clone.js';
 
 export const GUEST_SHARED_FILES_ROOT = '/Volumes/My Shared Files';
 export const MAX_HANDOFF_TEXT_READ_BYTES = 64 * 1024;
@@ -239,37 +240,10 @@ type SafeReadResult =
   | { status: 'binary'; sizeBytes: number }
   | { status: 'text'; sizeBytes: number; text: string };
 
-/**
- * Safely reads a regular UTF-8 file under `rootDir` without following ANY symlinks along
- * intermediate segments or at the leaf (`lstatSync` chain + `openSync(..., O_NOFOLLOW)`).
- */
-function safeReadRegularTextFile(rootDir: string, relSegs: readonly string[]): SafeReadResult {
-  let rootSt: fs.Stats;
-  try {
-    rootSt = fs.lstatSync(rootDir);
-  } catch {
-    return { status: 'missing' };
-  }
-  if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) {
-    return { status: 'symlink' };
-  }
-
-  let cur = rootDir;
-  for (let i = 0; i < relSegs.length - 1; i += 1) {
-    cur = path.join(cur, relSegs[i]!);
-    try {
-      const st = fs.lstatSync(cur);
-      if (st.isSymbolicLink()) return { status: 'symlink' };
-      if (!st.isDirectory()) return { status: 'missing' };
-    } catch {
-      return { status: 'missing' };
-    }
-  }
-
-  const leafPath = path.join(cur, relSegs[relSegs.length - 1]!);
+function safeReadVerifiedRegularFilePath(absPath: string, logicalRelPath: string): SafeReadResult {
   let leafSt: fs.Stats;
   try {
-    leafSt = fs.lstatSync(leafPath);
+    leafSt = fs.lstatSync(absPath);
   } catch {
     return { status: 'missing' };
   }
@@ -280,7 +254,7 @@ function safeReadRegularTextFile(rootDir: string, relSegs: readonly string[]): S
     return { status: 'missing' };
   }
 
-  const extKind = classifyExtBinaryKind(leafPath);
+  const extKind = classifyExtBinaryKind(logicalRelPath);
   if (extKind !== null) {
     return { status: 'binary', sizeBytes: leafSt.size };
   }
@@ -290,7 +264,7 @@ function safeReadRegularTextFile(rootDir: string, relSegs: readonly string[]): S
 
   let fd: number | null = null;
   try {
-    fd = fs.openSync(leafPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    fd = fs.openSync(absPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
     const st = fs.fstatSync(fd);
     if (!st.isFile()) return { status: 'missing' };
     if (st.size > MAX_HANDOFF_TEXT_READ_BYTES) {
@@ -328,6 +302,48 @@ function safeReadRegularTextFile(rootDir: string, relSegs: readonly string[]): S
       }
     }
   }
+}
+
+/**
+ * Safely reads a regular UTF-8 file from EITHER a materialized `data/` snapshot OR a CAS
+ * `manifest.nul` + `_objects/<aa>/<sha256>` snapshot via `resolveSnapshotFile`.
+ */
+function safeReadSnapshotRegularTextFile(snapshotPath: string, normalizedRel: string): SafeReadResult {
+  const resolved = resolveSnapshotFile(snapshotPath, normalizedRel);
+  if (resolved.kind === 'symlink') return { status: 'symlink' };
+  if (resolved.kind !== 'file') return { status: 'missing' };
+  return safeReadVerifiedRegularFilePath(resolved.absPath, normalizedRel);
+}
+
+/**
+ * Safely reads a regular UTF-8 file under `rootDir` without following ANY symlinks along
+ * intermediate segments or at the leaf (`lstatSync` chain + `openSync(..., O_NOFOLLOW)`).
+ */
+function safeReadRegularTextFile(rootDir: string, relSegs: readonly string[]): SafeReadResult {
+  let rootSt: fs.Stats;
+  try {
+    rootSt = fs.lstatSync(rootDir);
+  } catch {
+    return { status: 'missing' };
+  }
+  if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) {
+    return { status: 'symlink' };
+  }
+
+  let cur = rootDir;
+  for (let i = 0; i < relSegs.length - 1; i += 1) {
+    cur = path.join(cur, relSegs[i]!);
+    try {
+      const st = fs.lstatSync(cur);
+      if (st.isSymbolicLink()) return { status: 'symlink' };
+      if (!st.isDirectory()) return { status: 'missing' };
+    } catch {
+      return { status: 'missing' };
+    }
+  }
+
+  const leafPath = path.join(cur, relSegs[relSegs.length - 1]!);
+  return safeReadVerifiedRegularFilePath(leafPath, relSegs.join('/'));
 }
 
 function isBinaryBuffer(buf: Buffer): boolean {
@@ -519,11 +535,11 @@ function buildEntry(
     };
   }
 
-  // 2. Read target file(s) safely via non-symlink lstat chain + O_NOFOLLOW
+  // 2. Read target file(s) safely via non-symlink lstat chain + O_NOFOLLOW (CAS & materialized snapshot aware)
   const curRead =
     kind === 'deleted' ? { status: 'missing' as const } : safeReadRegularTextFile(grant.hostPath, segs);
   const snapRead =
-    kind === 'added' ? { status: 'missing' as const } : safeReadRegularTextFile(snapshotPath, segs);
+    kind === 'added' ? { status: 'missing' as const } : safeReadSnapshotRegularTextFile(snapshotPath, normalizedRel);
 
   // Symlink guard: refuse to dereference symlinks
   if (curRead.status === 'symlink' || snapRead.status === 'symlink') {

@@ -4,6 +4,8 @@ import path from 'node:path';
 import type {
   ActiveVmFolderShare,
   FolderDiffSummary,
+  FolderSnapshotMeta,
+  SharedFolderGrant,
   VmAutoPlan,
   VmHostProfile,
   VmLifecycleState,
@@ -1930,4 +1932,113 @@ export function formatFileChangeCheckpointLabel(
     return `${prefix}：${verb} (${badgeStr})`;
   }
   return `${prefix}：${safeName} 等 ${total} 处 (${badgeStr})`;
+}
+
+export interface DecoupledHumanTakeoverDeps {
+  isBusy: () => boolean;
+  setBusy: (busy: boolean) => void;
+  canTakeover: () => boolean;
+  beginSyncState: () => void;
+  clearSpatialTool: () => Promise<void>;
+  enableHumanControl: () => Promise<void>;
+  triggerAsyncBaselines: () => Promise<void>;
+  onAsyncBaselineError?: (err: unknown) => void;
+}
+
+/**
+ * Stage 5A (#299): Executes human takeover control-plane handoff (`clearSpatialTool` + `enableHumanControl`),
+ * immediately releases `busy`, and fires `triggerAsyncBaselines()` asynchronously WITHOUT awaiting it so
+ * slow APFS baseline snapshots on large shared folders NEVER block human takeover responsiveness.
+ */
+export async function runDecoupledHumanTakeover(
+  deps: DecoupledHumanTakeoverDeps,
+): Promise<boolean> {
+  if (deps.isBusy() || !deps.canTakeover()) {
+    return false;
+  }
+  deps.setBusy(true);
+  let completed = false;
+  try {
+    deps.beginSyncState();
+    await deps.clearSpatialTool();
+    await deps.enableHumanControl();
+    completed = true;
+  } finally {
+    deps.setBusy(false);
+  }
+  if (completed) {
+    void deps.triggerAsyncBaselines().catch((err) => {
+      deps.onAsyncBaselineError?.(err);
+    });
+  }
+  return completed;
+}
+
+export interface InspectDirtySharedFoldersDeps {
+  grants: readonly SharedFolderGrant[];
+  lastCheckpointSnapshotByGrant: ReadonlyMap<string, string>;
+  listSnapshots: (grantId: string) => readonly FolderSnapshotMeta[];
+  getCachedDiff?: (grantId: string) => FolderDiffSummary | null;
+  canUseCachedDiff?: (grant: SharedFolderGrant, baselineSnapId: string) => boolean;
+  previewDiffAsync: (hostPath: string, snapshotPath: string) => Promise<FolderDiffSummary>;
+}
+
+/**
+ * Stage 5A (#299): Non-blocking content-dirty inspection across enabled RW shared folders.
+ * Reuses a fresh radar cached diff when `baselineSnapId === grant.lastSnapshotId` and
+ * `canUseCachedDiff` confirms freshness; otherwise awaits `previewDiffAsync` (0 ms main-thread block).
+ */
+export async function inspectDirtySharedFoldersAsync(
+  deps: InspectDirtySharedFoldersDeps,
+): Promise<{
+  dirty: boolean;
+  totalChanged: number;
+  changes: ContentDirtyFolderChange[];
+}> {
+  const rwGrants = deps.grants.filter((g) => g.enabled && g.mode === 'rw');
+  const changes: ContentDirtyFolderChange[] = [];
+  let totalChanged = 0;
+
+  for (const grant of rwGrants) {
+    const baselineSnapId =
+      deps.lastCheckpointSnapshotByGrant.get(grant.id) ?? grant.lastSnapshotId ?? null;
+    if (!baselineSnapId) {
+      // Brand-new RW folder without any snapshot yet: mark dirty so a baseline snapshot gets recorded
+      changes.push({
+        mountName: grant.mountName,
+        diff: { added: [grant.mountName], modified: [], deleted: [], skippedGit: true },
+      });
+      totalChanged += 1;
+      continue;
+    }
+    try {
+      const snapMeta = deps
+        .listSnapshots(grant.id)
+        .find((s) => s.snapshotId === baselineSnapId);
+      if (!snapMeta) continue;
+
+      let rawDiff: FolderDiffSummary | null = null;
+      if (
+        baselineSnapId === grant.lastSnapshotId &&
+        deps.getCachedDiff &&
+        (!deps.canUseCachedDiff || deps.canUseCachedDiff(grant, baselineSnapId))
+      ) {
+        rawDiff = deps.getCachedDiff(grant.id);
+      }
+      if (!rawDiff) {
+        rawDiff = await deps.previewDiffAsync(grant.hostPath, snapMeta.snapshotPath);
+      }
+
+      const filtered = filterMeaningfulFolderDiff(rawDiff);
+      const count = countFolderDiffEntries(filtered);
+      if (count > 0) {
+        changes.push({ mountName: grant.mountName, diff: filtered });
+        totalChanged += count;
+      }
+    } catch {
+      // Ignore transient races while a directory is mid-rename
+    }
+  }
+
+  return { dirty: changes.length > 0, totalChanged, changes };
 }

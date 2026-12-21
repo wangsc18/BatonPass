@@ -16,6 +16,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { VmCoEditDiffEvent, VmCoEditLockItem } from '@batonpass/protocol';
+import { resolveSnapshotFile } from './apfs-clone.js';
 import { MEMBRANE_INBOX_MOUNT_NAME } from './file-membrane.js';
 import {
   GUEST_SHARED_FILES_ROOT,
@@ -135,29 +136,7 @@ type SafeFileProbe =
   | { kind: 'binary'; sizeBytes: number }
   | { kind: 'text'; sizeBytes: number; text: string };
 
-function safeReadHostFile(rootDir: string, relPath: string): SafeFileProbe {
-  const segs = relPath.split('/').filter(Boolean);
-  if (segs.length === 0) return { kind: 'skip' };
-
-  let cur = path.resolve(rootDir);
-  try {
-    const rootSt = fs.lstatSync(cur);
-    if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) return { kind: 'skip' };
-  } catch {
-    return { kind: 'missing' };
-  }
-
-  for (let i = 0; i < segs.length - 1; i += 1) {
-    cur = path.join(cur, segs[i]!);
-    try {
-      const st = fs.lstatSync(cur);
-      if (st.isSymbolicLink() || !st.isDirectory()) return { kind: 'skip' };
-    } catch {
-      return { kind: 'missing' };
-    }
-  }
-
-  const target = path.join(cur, segs[segs.length - 1]!);
+function safeReadVerifiedFilePath(target: string, relPath: string): SafeFileProbe {
   let lst: fs.Stats;
   try {
     lst = fs.lstatSync(target);
@@ -194,6 +173,39 @@ function safeReadHostFile(rootDir: string, relPath: string): SafeFileProbe {
       } catch {}
     }
   }
+}
+
+function safeReadSnapshotFile(snapshotPath: string, relPath: string): SafeFileProbe {
+  const resolved = resolveSnapshotFile(snapshotPath, relPath);
+  if (resolved.kind === 'symlink') return { kind: 'skip' };
+  if (resolved.kind !== 'file') return { kind: 'missing' };
+  return safeReadVerifiedFilePath(resolved.absPath, relPath);
+}
+
+function safeReadHostFile(rootDir: string, relPath: string): SafeFileProbe {
+  const segs = relPath.split('/').filter(Boolean);
+  if (segs.length === 0) return { kind: 'skip' };
+
+  let cur = path.resolve(rootDir);
+  try {
+    const rootSt = fs.lstatSync(cur);
+    if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) return { kind: 'skip' };
+  } catch {
+    return { kind: 'missing' };
+  }
+
+  for (let i = 0; i < segs.length - 1; i += 1) {
+    cur = path.join(cur, segs[i]!);
+    try {
+      const st = fs.lstatSync(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) return { kind: 'skip' };
+    } catch {
+      return { kind: 'missing' };
+    }
+  }
+
+  const target = path.join(cur, segs[segs.length - 1]!);
+  return safeReadVerifiedFilePath(target, relPath);
 }
 
 function buildCompactDiffPreview(
@@ -507,7 +519,7 @@ export class CoEditMembraneTracker {
     let beforeText = this.textCache.get(key);
     let changeType: 'added' | 'modified' = beforeText !== undefined ? 'modified' : 'added';
     if (beforeText === undefined && ev.snapshotPath) {
-      const snapProbe = safeReadHostFile(ev.snapshotPath, relPath);
+      const snapProbe = safeReadSnapshotFile(ev.snapshotPath, relPath);
       if (snapProbe.kind === 'text') {
         beforeText = snapProbe.text;
         changeType = 'modified';

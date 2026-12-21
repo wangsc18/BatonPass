@@ -95,32 +95,46 @@
   }
 
   function resolveSelectedCheckpoint(checkpoints) {
-    if (checkpoints.length === 0) {
-      selectedCheckpointId = null;
-      return { cp: null, index: -1 };
+    // Stage 5A / Codex §4: if user already bound a checkpointId and it disappeared from
+    // the refreshed payload, NEVER silently jump to the latest checkpoint! Keep a stale
+    // placeholder and disable rewind until the user explicitly clicks a valid checkpoint.
+    if (selectedCheckpointId !== null) {
+      const idx = checkpoints.findIndex((c) => c && c.checkpointId === selectedCheckpointId);
+      if (idx >= 0) {
+        return { cp: checkpoints[idx] || null, index: idx, missingSelectedId: null };
+      }
+      return { cp: null, index: -1, missingSelectedId: selectedCheckpointId };
     }
-    const idx = selectedCheckpointId
-      ? checkpoints.findIndex((c) => c && c.checkpointId === selectedCheckpointId)
-      : -1;
-    const resolvedIndex = idx >= 0 ? idx : checkpoints.length - 1;
+    if (checkpoints.length === 0) {
+      return { cp: null, index: -1, missingSelectedId: null };
+    }
+    const resolvedIndex = checkpoints.length - 1;
     const cp = checkpoints[resolvedIndex] || null;
     selectedCheckpointId = cp ? cp.checkpointId : null;
-    return { cp, index: resolvedIndex };
+    return { cp, index: resolvedIndex, missingSelectedId: null };
   }
 
-  function renderCheckpointDetail(checkpoints, selectedIndex) {
+  function renderCheckpointDetail(checkpoints, selectedIndex, missingSelectedId) {
     const cp = selectedIndex >= 0 ? checkpoints[selectedIndex] : null;
+    const isStaleSelection = Boolean(missingSelectedId) && !cp;
     if (cpSliderEl) {
       cpSliderEl.disabled = checkpoints.length <= 1;
       cpSliderEl.min = '0';
       cpSliderEl.max = String(Math.max(0, checkpoints.length - 1));
-      cpSliderEl.value = String(Math.max(0, selectedIndex));
+      cpSliderEl.value = String(selectedIndex >= 0 ? selectedIndex : Math.max(0, checkpoints.length - 1));
     }
     if (cpPosEl) {
-      cpPosEl.textContent =
-        cp && checkpoints.length > 0
-          ? `第 ${selectedIndex + 1} / ${checkpoints.length} 个检查点 · seq #${cp.seq}`
-          : '尚无检查点 — VM 连通、人类交还或点击「📸 立即打点」将自动记录';
+      if (isStaleSelection) {
+        cpPosEl.textContent =
+          checkpoints.length > 0
+            ? `已选检查点已过期或不可用（共 ${checkpoints.length} 个可用检查点，请重新选择）`
+            : '已选检查点已过期或不可用（当前无可用检查点）';
+      } else {
+        cpPosEl.textContent =
+          cp && checkpoints.length > 0
+            ? `第 ${selectedIndex + 1} / ${checkpoints.length} 个检查点 · seq #${cp.seq}`
+            : '尚无检查点 — VM 连通、人类交还或点击「📸 立即打点」将自动记录';
+      }
     }
 
     if (cpTrackEl) {
@@ -148,16 +162,36 @@
       }
       if (thumbEmptyEl) {
         thumbEmptyEl.classList.remove('hidden');
-        thumbEmptyEl.textContent = '暂无检查点画面';
+        thumbEmptyEl.textContent = isStaleSelection
+          ? '⚠️ 该检查点已过期或不可用，请重新选择'
+          : '暂无检查点画面';
       }
       if (cpTriggerEl) {
-        cpTriggerEl.dataset.trigger = 'baseline';
-        cpTriggerEl.textContent = '待创建';
+        cpTriggerEl.dataset.trigger = isStaleSelection ? 'stale' : 'baseline';
+        cpTriggerEl.textContent = isStaleSelection ? '⚠️ 已失效' : '待创建';
       }
-      if (cpLabelEl) cpLabelEl.textContent = '尚无检查点';
+      if (cpLabelEl) {
+        cpLabelEl.textContent = isStaleSelection
+          ? '该检查点已过期或不可用，请重新选择'
+          : '尚无检查点';
+      }
       if (cpSeqEl) cpSeqEl.textContent = '';
-      if (cpTimeEl) cpTimeEl.textContent = '点击右上角「📸 立即打点」可记录当前可写共享目录与桌面快照。';
-      if (cpSnapsEl) cpSnapsEl.textContent = '';
+      if (cpTimeEl) {
+        cpTimeEl.textContent = isStaleSelection
+          ? checkpoints.length > 0
+            ? '原选中检查点已从当前时间轴移除，为防止误倒带至其他版本，已禁用倒带，请点击上方有效检查点重新选择。'
+            : '原选中检查点已不可用且当前时间轴为空，请先创建新的检查点。'
+          : '点击右上角「📸 立即打点」可记录当前可写共享目录与桌面快照。';
+      }
+      if (cpSnapsEl) {
+        cpSnapsEl.textContent = '';
+        if (isStaleSelection) {
+          const warnChip = document.createElement('span');
+          warnChip.className = 'tl-snap-chip stale';
+          warnChip.textContent = '⚠️ 该检查点已过期或不可用，请重新选择有效节点后再倒带';
+          cpSnapsEl.appendChild(warnChip);
+        }
+      }
       if (btnRewind) btnRewind.disabled = true;
       return;
     }
@@ -402,8 +436,8 @@
       }
     }
 
-    const { cp, index } = resolveSelectedCheckpoint(checkpoints);
-    renderCheckpointDetail(checkpoints, index);
+    const { cp, index, missingSelectedId } = resolveSelectedCheckpoint(checkpoints);
+    renderCheckpointDetail(checkpoints, index, missingSelectedId);
     renderSteps(cp);
   }
 
@@ -508,12 +542,20 @@
   });
 
   btnRewind?.addEventListener('click', async () => {
-    if (actionBusy || !selectedCheckpointId) return;
+    const resolved = resolveSelectedCheckpoint(getCheckpoints());
+    if (actionBusy || !resolved.cp || resolved.missingSelectedId || latestState?.recoveryRequired) {
+      if (resolved.missingSelectedId) {
+        setToast('⚠️ 该检查点已过期或不可用，请重新选择后再倒带', 'error');
+        renderAll();
+      }
+      return;
+    }
+    const targetCheckpointId = resolved.cp.checkpointId;
     actionBusy = true;
     renderAll();
     try {
       const instruction = (instructionInputEl?.value || '').trim();
-      const res = await window.__batonpassTimeline?.rewind(selectedCheckpointId, instruction || undefined);
+      const res = await window.__batonpassTimeline?.rewind(targetCheckpointId, instruction || undefined);
       if (res && res.ok && res.payload) {
         latestState = res.payload;
         if (instructionInputEl) instructionInputEl.value = '';

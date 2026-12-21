@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 import {
   buildInitialVmFolders,
   buildVmConfigOptions,
@@ -25,6 +26,7 @@ import {
   formatVmLifecycleLabel,
   getVmDiskWarning,
   GUEST_APFS_RESIZE_COMMAND,
+  inspectDirtySharedFoldersAsync,
   inspectVmBundleOnDisk,
   isNoisyAutoCheckpointPath,
   isTimelineSenderAllowed,
@@ -34,6 +36,7 @@ import {
   parseVmHostNdjsonLine,
   parseVmRpcResponseLine,
   resolveVmBinaryPaths,
+  runDecoupledHumanTakeover,
   toVmProgress,
   updateVmBundleConfigOnDisk,
   validateVmCustomConfig,
@@ -1075,7 +1078,7 @@ test('macOS tab Takeover / Handoff state machine, vm.set_human_control RPC, APFS
   assert.match(vmMgrSrc, /async takeoverVm\(\)/);
   assert.match(vmMgrSrc, /async handoffVm\(\)/);
   assert.match(vmMgrSrc, /workspaceCoordinator\.createSnapshot\(g\.id,\s*'接管基线'/);
-  assert.match(vmMgrSrc, /this\.folderRadar\.refreshNow\(\)/);
+  assert.match(vmMgrSrc, /this\.folderRadar\.refreshNowAsync\(\)/);
   assert.match(vmMgrSrc, /this\.onRequestRestoreHostFocus\?\.\(\)/);
   assert.match(vmMgrSrc, /case 'takeover':/);
   assert.match(vmMgrSrc, /case 'handoff':/);
@@ -1968,4 +1971,400 @@ test('P0-2 / P0-3 / P0-5 / §1.4: WorkspaceCoordinator multi-folder compensation
     ),
     'SeatManager / MCP backend must have ZERO WorkspaceCoordinator or recovery-unlock exposure',
   );
+});
+
+test('Stage 5A (#299): decoupled non-blocking takeoverVm, async previewDiffAsync/refreshNowAsync wiring, timeMachine.dispose, and live timeline.js stale-selection guard', async () => {
+  // 1. Decoupled takeoverVm: completes & releases vmTakeoverOpBusy immediately even while slow baseline snapshot is still pending
+  let busy = false;
+  const events: string[] = [];
+  let releaseSlowBaseline!: () => void;
+  let baselineStarted = false;
+  let busyWhenBaselineStarted: boolean | null = null;
+  const slowBaselinePromise = new Promise<void>((resolve) => {
+    releaseSlowBaseline = resolve;
+  });
+
+  const takeoverStart = Date.now();
+  const ok = await runDecoupledHumanTakeover({
+    isBusy: () => busy,
+    setBusy: (next) => {
+      busy = next;
+      events.push(next ? 'busy:on' : 'busy:off');
+    },
+    canTakeover: () => true,
+    beginSyncState: () => events.push('beginSync'),
+    clearSpatialTool: async () => {
+      events.push('clearSpatial');
+    },
+    enableHumanControl: async () => {
+      events.push('enableHumanControl');
+    },
+    triggerAsyncBaselines: async () => {
+      baselineStarted = true;
+      busyWhenBaselineStarted = busy;
+      events.push('baseline:start');
+      await slowBaselinePromise;
+      events.push('baseline:done');
+    },
+  });
+  const elapsedMs = Date.now() - takeoverStart;
+
+  assert.equal(ok, true);
+  assert.equal(busy, false, 'vmTakeoverOpBusy MUST be released immediately before slow baseline finishes');
+  assert.equal(baselineStarted, true, 'Async baseline snapshot must be triggered after control handoff');
+  assert.equal(busyWhenBaselineStarted, false, 'Baseline snapshot must start AFTER busy is released');
+  assert.ok(elapsedMs < 200, `Takeover must not wait for unresolved baseline snapshot (took ${elapsedMs}ms)`);
+  assert.deepEqual(events, [
+    'busy:on',
+    'beginSync',
+    'clearSpatial',
+    'enableHumanControl',
+    'busy:off',
+    'baseline:start',
+  ]);
+  releaseSlowBaseline();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(events.at(-1), 'baseline:done');
+
+  // Async baseline failure must be caught safely without rejecting takeover
+  const baselineErrors: string[] = [];
+  await runDecoupledHumanTakeover({
+    isBusy: () => false,
+    setBusy: () => {},
+    canTakeover: () => true,
+    beginSyncState: () => {},
+    clearSpatialTool: async () => {},
+    enableHumanControl: async () => {},
+    triggerAsyncBaselines: async () => {
+      throw new Error('simulated snapshot I/O error');
+    },
+    onAsyncBaselineError: (err) => {
+      baselineErrors.push(err instanceof Error ? err.message : String(err));
+    },
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(baselineErrors, ['simulated snapshot I/O error']);
+
+  // 2. inspectDirtySharedFoldersAsync reuses fresh radar cache when baseline matches, and calls non-blocking previewDiffAsync otherwise
+  const asyncDiffCalls: Array<{ hostPath: string; snapshotPath: string }> = [];
+  const grants = [
+    {
+      id: 'g-cached',
+      hostPath: '/tmp/work-cached',
+      mountName: 'work-cached',
+      mode: 'rw' as const,
+      enabled: true,
+      addedAt: 1,
+      lastSnapshotId: 'snap-c1',
+    },
+    {
+      id: 'g-advanced',
+      hostPath: '/tmp/work-adv',
+      mountName: 'work-adv',
+      mode: 'rw' as const,
+      enabled: true,
+      addedAt: 1,
+      lastSnapshotId: 'snap-a1',
+    },
+    {
+      id: 'g-stale-cache',
+      hostPath: '/tmp/work-stale',
+      mountName: 'work-stale',
+      mode: 'rw' as const,
+      enabled: true,
+      addedAt: 1,
+      lastSnapshotId: 'snap-s1',
+    },
+    {
+      id: 'g-ro-ignored',
+      hostPath: '/tmp/work-ro',
+      mountName: 'work-ro',
+      mode: 'ro' as const,
+      enabled: true,
+      addedAt: 1,
+      lastSnapshotId: 'snap-r1',
+    },
+  ];
+  const lastCpMap = new Map<string, string>([['g-advanced', 'snap-a2']]);
+  const snapMetaByGrant: Record<string, Array<{ snapshotId: string; grantId: string; hostPath: string; snapshotPath: string; createdAt: number; fileCount: number; method: 'apfs_clonefile' }>> = {
+    'g-cached': [{ snapshotId: 'snap-c1', grantId: 'g-cached', hostPath: '/tmp/work-cached', snapshotPath: '/tmp/snaps/c1', createdAt: 1, fileCount: 2, method: 'apfs_clonefile' }],
+    'g-advanced': [{ snapshotId: 'snap-a2', grantId: 'g-advanced', hostPath: '/tmp/work-adv', snapshotPath: '/tmp/snaps/a2', createdAt: 2, fileCount: 3, method: 'apfs_clonefile' }],
+    'g-stale-cache': [{ snapshotId: 'snap-s1', grantId: 'g-stale-cache', hostPath: '/tmp/work-stale', snapshotPath: '/tmp/snaps/s1', createdAt: 1, fileCount: 1, method: 'apfs_clonefile' }],
+  };
+
+  const dirtyRes = await inspectDirtySharedFoldersAsync({
+    grants,
+    lastCheckpointSnapshotByGrant: lastCpMap,
+    listSnapshots: (grantId) => snapMetaByGrant[grantId] ?? [],
+    getCachedDiff: (grantId) => {
+      if (grantId === 'g-cached') {
+        return { added: ['fresh-from-cache.ts', '.DS_Store'], modified: [], deleted: [], skippedGit: true };
+      }
+      if (grantId === 'g-stale-cache') {
+        return { added: [], modified: [], deleted: [], skippedGit: true };
+      }
+      return null;
+    },
+    canUseCachedDiff: (grant) => grant.id === 'g-cached',
+    previewDiffAsync: async (hostPath, snapshotPath) => {
+      asyncDiffCalls.push({ hostPath, snapshotPath });
+      if (hostPath === '/tmp/work-adv') {
+        return { added: [], modified: ['src/index.ts', 'notes.md.swp'], deleted: [], skippedGit: true };
+      }
+      if (hostPath === '/tmp/work-stale') {
+        return { added: ['after-fs-event.md'], modified: [], deleted: [], skippedGit: true };
+      }
+      return { added: [], modified: [], deleted: [], skippedGit: true };
+    },
+  });
+
+  assert.equal(dirtyRes.dirty, true);
+  assert.equal(dirtyRes.totalChanged, 3);
+  assert.deepEqual(
+    dirtyRes.changes.map((c) => c.mountName),
+    ['work-cached', 'work-adv', 'work-stale'],
+  );
+  // g-cached hit fresh radar cache (0 previewDiffAsync call); g-advanced and g-stale-cache used previewDiffAsync!
+  assert.deepEqual(asyncDiffCalls, [
+    { hostPath: '/tmp/work-adv', snapshotPath: '/tmp/snaps/a2' },
+    { hostPath: '/tmp/work-stale', snapshotPath: '/tmp/snaps/s1' },
+  ]);
+
+  // 3. Structural invariants in vm-manager.ts: ZERO sync previewDiff / refreshNow, decoupled takeover, daemon dispose
+  const vmMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'vm-manager.ts'), 'utf8');
+  assert.doesNotMatch(
+    vmMgrSrc,
+    /this\.timeMachine\.previewDiff\(/,
+    'vm-manager.ts MUST NOT call synchronous timeMachine.previewDiff on the Electron main thread',
+  );
+  assert.doesNotMatch(
+    vmMgrSrc,
+    /this\.folderRadar\.refreshNow\(/,
+    'vm-manager.ts async flows MUST use folderRadar.refreshNowAsync instead of blocking refreshNow',
+  );
+  assert.doesNotMatch(
+    vmMgrSrc,
+    /await\s+this\.ensureRwTakeoverBaselines\(/,
+    'takeoverVm() MUST NOT await ensureRwTakeoverBaselines() before releasing control',
+  );
+  assert.match(vmMgrSrc, /runDecoupledHumanTakeover\(/);
+  assert.match(vmMgrSrc, /inspectDirtySharedFoldersSinceLastCheckpointAsync\(\)/);
+  assert.match(vmMgrSrc, /case 'vm\.folder_diff':/);
+  assert.match(vmMgrSrc, /this\.timeMachine\.previewDiffAsync\(/);
+  assert.match(vmMgrSrc, /this\.timeMachine\.dispose\(\)/);
+
+  // 4. Live execution of apps/batonpass/src/ui/timeline.js (Codex §4 stale checkpoint selection trap)
+  const makeMockEl = (tag = 'div', id = '') => {
+    const classes = new Set<string>();
+    const listeners = new Map<string, Array<(ev: unknown) => void>>();
+    const attrs = new Map<string, string>();
+    const el: Record<string, unknown> = {
+      tagName: tag.toUpperCase(),
+      id,
+      textContent: '',
+      value: '',
+      min: '',
+      max: '',
+      disabled: false,
+      title: '',
+      type: '',
+      src: '',
+      dataset: {} as Record<string, string>,
+      childNodes: [] as unknown[],
+      classList: {
+        add: (...names: string[]) => names.forEach((n) => classes.add(n)),
+        remove: (...names: string[]) => names.forEach((n) => classes.delete(n)),
+        toggle: (name: string, force?: boolean) => {
+          if (force === undefined) {
+            if (classes.has(name)) classes.delete(name);
+            else classes.add(name);
+          } else if (force) {
+            classes.add(name);
+          } else {
+            classes.delete(name);
+          }
+        },
+        contains: (name: string) => classes.has(name),
+      },
+      set className(v: string) {
+        classes.clear();
+        for (const p of String(v).split(/\s+/).filter(Boolean)) classes.add(p);
+      },
+      get className() {
+        return [...classes].join(' ');
+      },
+      setAttribute: (k: string, v: string) => attrs.set(k, String(v)),
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+      removeAttribute: (k: string) => {
+        attrs.delete(k);
+        if (k === 'src') el.src = '';
+      },
+      appendChild: (child: unknown) => {
+        (el.childNodes as unknown[]).push(child);
+        return child;
+      },
+      append: (...children: unknown[]) => {
+        (el.childNodes as unknown[]).push(...children);
+      },
+      querySelectorAll: () => [],
+      addEventListener: (ev: string, fn: (e: unknown) => void) => {
+        const list = listeners.get(ev) ?? [];
+        list.push(fn);
+        listeners.set(ev, list);
+      },
+      dispatch: async (ev: string, payload: unknown = {}) => {
+        for (const fn of listeners.get(ev) ?? []) {
+          await fn(payload);
+        }
+      },
+    };
+    // Clear childNodes whenever textContent is reset to '' (matching real DOM)
+    let _text = '';
+    Object.defineProperty(el, 'textContent', {
+      get: () => _text,
+      set: (v: string) => {
+        _text = String(v);
+        (el.childNodes as unknown[]).length = 0;
+      },
+    });
+    return el;
+  };
+
+  const elements = new Map<string, ReturnType<typeof makeMockEl>>();
+  for (const id of [
+    'tl-vm-chip',
+    'btn-toggle-recording',
+    'btn-create-checkpoint',
+    'btn-export-jsonl',
+    'tl-recovery-banner',
+    'tl-recovery-text',
+    'btn-ack-recovery',
+    'tl-rewind-banner',
+    'tl-rewind-text',
+    'tl-rewind-hint',
+    'tl-cp-count',
+    'tl-cp-pos',
+    'tl-cp-slider',
+    'tl-cp-track',
+    'tl-thumb-img',
+    'tl-thumb-empty',
+    'tl-cp-trigger',
+    'tl-cp-label',
+    'tl-cp-seq',
+    'tl-cp-time',
+    'tl-cp-snaps',
+    'tl-rewind-instruction',
+    'btn-rewind',
+    'tl-step-count',
+    'tl-filter-group',
+    'tl-steps-list',
+    'tl-toast',
+  ]) {
+    elements.set(id, makeMockEl('div', id));
+  }
+
+  let onStateCb: ((payload: unknown) => void) | null = null;
+  const rewindCalls: Array<{ checkpointId: string; instruction?: string }> = [];
+  const makeState = (checkpoints: Array<Record<string, unknown>>) => ({
+    vmState: 'running',
+    humanTakeover: false,
+    guestConnected: true,
+    recordingEnabled: false,
+    recordingStatus: 'off',
+    recoveryRequired: false,
+    totalSteps: 3,
+    steps: [],
+    checkpoints,
+    pendingRewind: null,
+  });
+
+  const initialPayload = makeState([
+    { checkpointId: 'cp_1', seq: 1, timestamp: 1000, label: 'Initial Clean', trigger: 'baseline', sharedFolderSnapshots: [], changedFileCount: 0 },
+    { checkpointId: 'cp_2', seq: 2, timestamp: 2000, label: 'Draft A', trigger: 'file_change', sharedFolderSnapshots: [], changedFileCount: 1 },
+    { checkpointId: 'cp_3', seq: 3, timestamp: 3000, label: 'Draft B', trigger: 'manual', sharedFolderSnapshots: [], changedFileCount: 2 },
+  ]);
+
+  const timelineBridge = {
+    getState: async () => ({ ok: true, payload: initialPayload }),
+    onState: (cb: (payload: unknown) => void) => {
+      onStateCb = cb;
+    },
+    setRecording: async () => ({ ok: true, payload: initialPayload }),
+    acknowledgeRecovery: async () => ({ ok: true, payload: initialPayload }),
+    createCheckpoint: async () => ({ ok: true, payload: initialPayload }),
+    rewind: async (checkpointId: string, instruction?: string) => {
+      rewindCalls.push({ checkpointId, instruction });
+      return { ok: true, restoredMountNames: [], payload: initialPayload };
+    },
+    exportJsonl: async () => ({ ok: true, lineCount: 1 }),
+  };
+
+  class MockHTMLElement {}
+  const tlSrc = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'timeline.js'), 'utf8');
+  const sandbox: Record<string, unknown> = {
+    HTMLElement: MockHTMLElement,
+    document: {
+      getElementById: (id: string) => elements.get(id) ?? null,
+      createElement: (tag: string) => makeMockEl(tag),
+    },
+    window: {
+      __batonpassTimeline: timelineBridge,
+    },
+  };
+  vm.runInNewContext(tlSrc, sandbox);
+  // Wait for getState() promise microtask
+  await new Promise((r) => setImmediate(r));
+
+  const cpTrackEl = elements.get('tl-cp-track')!;
+  const cpLabelEl = elements.get('tl-cp-label')!;
+  const cpTriggerEl = elements.get('tl-cp-trigger')!;
+  const btnRewind = elements.get('btn-rewind')!;
+
+  // Initial load selects latest checkpoint (cp_3) and enables rewind
+  assert.equal(cpLabelEl.textContent, 'Draft B');
+  assert.equal(btnRewind.disabled, false);
+
+  // User explicitly clicks cp_1
+  const cp1Btn = (cpTrackEl.childNodes as Array<ReturnType<typeof makeMockEl>>)[0]!;
+  await (cp1Btn.dispatch as (ev: string) => Promise<void>)('click');
+  assert.equal(cpLabelEl.textContent, 'Initial Clean');
+  assert.equal(btnRewind.disabled, false);
+
+  // State refreshes and cp_1 is evicted (replaced by cp_2, cp_3, cp_4) -> MUST NOT jump to cp_4!
+  onStateCb!(
+    makeState([
+      { checkpointId: 'cp_2', seq: 2, timestamp: 2000, label: 'Draft A', trigger: 'file_change', sharedFolderSnapshots: [], changedFileCount: 1 },
+      { checkpointId: 'cp_3', seq: 3, timestamp: 3000, label: 'Draft B', trigger: 'manual', sharedFolderSnapshots: [], changedFileCount: 2 },
+      { checkpointId: 'cp_4', seq: 4, timestamp: 4000, label: 'Newest Draft C', trigger: 'manual', sharedFolderSnapshots: [], changedFileCount: 3 },
+    ]),
+  );
+
+  assert.notEqual(
+    cpLabelEl.textContent,
+    'Newest Draft C',
+    'Evicted selected checkpoint MUST NEVER silently switch target to newest checkpoint',
+  );
+  assert.match(String(cpLabelEl.textContent), /已过期或不可用/);
+  assert.equal((cpTriggerEl.dataset as Record<string, string>).trigger, 'stale');
+  assert.equal(btnRewind.disabled, true, 'Rewind button MUST be disabled when selected checkpoint disappeared');
+  for (const node of cpTrackEl.childNodes as Array<ReturnType<typeof makeMockEl>>) {
+    assert.equal(
+      (node.classList as { contains: (s: string) => boolean }).contains('selected'),
+      false,
+      'No checkpoint node should be highlighted as selected while previous selection is stale',
+    );
+  }
+
+  // Even a forced click on btnRewind while stale MUST NOT submit any rewind IPC call!
+  await (btnRewind.dispatch as (ev: string) => Promise<void>)('click');
+  assert.equal(rewindCalls.length, 0, 'Stale selection must submit ZERO rewind IPC calls');
+
+  // Once user explicitly clicks a valid checkpoint (cp_2), rewind re-enables and targets cp_2 cleanly
+  const cp2Btn = (cpTrackEl.childNodes as Array<ReturnType<typeof makeMockEl>>)[0]!;
+  await (cp2Btn.dispatch as (ev: string) => Promise<void>)('click');
+  assert.equal(cpLabelEl.textContent, 'Draft A');
+  assert.equal(btnRewind.disabled, false);
+  await (btnRewind.dispatch as (ev: string) => Promise<void>)('click');
+  assert.equal(rewindCalls.length, 1);
+  assert.equal(rewindCalls[0]!.checkpointId, 'cp_2');
 });

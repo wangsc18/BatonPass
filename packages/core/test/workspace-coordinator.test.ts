@@ -464,4 +464,164 @@ describe('P0-2: WorkspaceCoordinator unified transactions, 0o600 journal, revers
       assert.equal(onDisk.status, 'recovery_required');
     });
   });
+
+  it('Codex Appendix B: preserves concurrent external edit A3 during reverse compensation and enters persistent recovery_required', async () => {
+    await withTempWorkspace(async ({ homeDir, snapsDir, journalPath }) => {
+      const dirA = path.join(homeDir, 'Work', 'folderA');
+      const dirB = path.join(homeDir, 'Work', 'folderB');
+      fs.mkdirSync(dirA, { recursive: true });
+      fs.mkdirSync(dirB, { recursive: true });
+      fs.writeFileSync(path.join(dirA, 'a.txt'), 'A1-baseline\n', 'utf8');
+      fs.writeFileSync(path.join(dirB, 'b.txt'), 'B1-baseline\n', 'utf8');
+
+      const grants = new Map<string, SharedFolderGrant>([
+        ['gA', makeGrant('gA', dirA, 'FolderA')],
+        ['gB', makeGrant('gB', dirB, 'FolderB')],
+      ]);
+      const tm = new ApfsFolderTimeMachine({
+        snapshotsDir: snapsDir,
+        cloneBinaryPath: '/nonexistent/force-copy',
+        homeDir,
+      });
+      const coord = new WorkspaceCoordinator({
+        timeMachine: tm,
+        resolveGrant: (id) => grants.get(id),
+        journalPath,
+      });
+
+      const snapA1 = await coord.createSnapshot('gA', 'A1');
+      const snapB1 = await coord.createSnapshot('gB', 'B1');
+
+      // Advance both folders to A2 / B2
+      fs.writeFileSync(path.join(dirA, 'a.txt'), 'A2-before-rewind\n', 'utf8');
+      fs.writeFileSync(path.join(dirB, 'b.txt'), 'B2-before-rewind\n', 'utf8');
+
+      // Rewind [gA -> A1, gB -> B1]:
+      // 1. Folder A restores cleanly to A1.
+      // 2. Before Folder B mutates, external human edits BOTH Folder A -> A3 AND Folder B -> B3!
+      // 3. Folder B fails with RESTORE_DRIFT_CONFLICT (preserving B3).
+      // 4. Reverse compensation for Folder A checks expectedCurrentSnapshotId=snapA1, detects A3 !== A1,
+      //    refuses to overwrite A3 (COMPENSATION_DRIFT_CONFLICT), and locks persistent recovery_required!
+      const res = await coord.executeRestore({
+        kind: 'timeline_rewind',
+        checkpointId: 'cp-appendix-b',
+        targets: [
+          { grantId: 'gA', snapshotId: snapA1.snapshotId, mountName: 'FolderA' },
+          { grantId: 'gB', snapshotId: snapB1.snapshotId, mountName: 'FolderB' },
+        ],
+        beforeMutateTargetHook: (grantId) => {
+          if (grantId === 'gB') {
+            fs.writeFileSync(path.join(dirA, 'a.txt'), 'A3-EXTERNAL-NEW-EDIT-MUST-SURVIVE\n', 'utf8');
+            fs.writeFileSync(path.join(dirB, 'b.txt'), 'B3-EXTERNAL-NEW-EDIT-MUST-SURVIVE\n', 'utf8');
+          }
+        },
+      });
+
+      assert.equal(res.ok, false);
+      assert.equal(res.status, 'recovery_required');
+      assert.equal(res.recoveryRequired, true);
+      assert.equal(coord.isRecoveryRequired(), true);
+      assert.deepEqual(res.compensatedGrantIds, []);
+
+      // BOTH A3 and B3 MUST survive 100% untouched!
+      assert.equal(
+        fs.readFileSync(path.join(dirA, 'a.txt'), 'utf8'),
+        'A3-EXTERNAL-NEW-EDIT-MUST-SURVIVE\n',
+      );
+      assert.equal(
+        fs.readFileSync(path.join(dirB, 'b.txt'), 'utf8'),
+        'B3-EXTERNAL-NEW-EDIT-MUST-SURVIVE\n',
+      );
+
+      const persisted = JSON.parse(fs.readFileSync(journalPath, 'utf8')) as WorkspaceRestoreJournal;
+      assert.equal(persisted.status, 'recovery_required');
+      const recA = persisted.targets.find((t) => t.grantId === 'gA');
+      assert.equal(recA?.status, 'compensation_failed');
+      assert.equal(recA?.errorCode, 'COMPENSATION_DRIFT_CONFLICT');
+      tm.dispose();
+    });
+  });
+
+  it('Codex §7: refuses stale-grant fallback when grant is disabled/RO before compensation, and acknowledgeRecovery persists BEFORE clearing lock', async () => {
+    await withTempWorkspace(async ({ tmpRoot, homeDir, snapsDir, journalPath }) => {
+      const dirA = path.join(homeDir, 'Work', 'folderA');
+      const dirB = path.join(homeDir, 'Work', 'folderB');
+      fs.mkdirSync(dirA, { recursive: true });
+      fs.mkdirSync(dirB, { recursive: true });
+      fs.writeFileSync(path.join(dirA, 'a.txt'), 'A1\n', 'utf8');
+      fs.writeFileSync(path.join(dirB, 'b.txt'), 'B1\n', 'utf8');
+
+      const grants = new Map<string, SharedFolderGrant>([
+        ['gA', makeGrant('gA', dirA, 'FolderA')],
+        ['gB', makeGrant('gB', dirB, 'FolderB')],
+      ]);
+      const tm = new ApfsFolderTimeMachine({
+        snapshotsDir: snapsDir,
+        cloneBinaryPath: '/nonexistent/force-copy',
+        homeDir,
+      });
+      const coord = new WorkspaceCoordinator({
+        timeMachine: tm,
+        resolveGrant: (id) => grants.get(id),
+        journalPath,
+      });
+
+      const snapA1 = await coord.createSnapshot('gA', 'A1');
+      const snapB1 = await coord.createSnapshot('gB', 'B1');
+      fs.writeFileSync(path.join(dirA, 'a.txt'), 'A2\n', 'utf8');
+      fs.writeFileSync(path.join(dirB, 'b.txt'), 'B2\n', 'utf8');
+
+      // After Folder A restores to A1, disable grant gA AND inject drift on Folder B!
+      // Compensation MUST refuse to fall back to stale target.grant -> enters recovery_required!
+      const res = await coord.executeRestore({
+        kind: 'timeline_rewind',
+        targets: [
+          { grantId: 'gA', snapshotId: snapA1.snapshotId, mountName: 'FolderA' },
+          { grantId: 'gB', snapshotId: snapB1.snapshotId, mountName: 'FolderB' },
+        ],
+        beforeMutateTargetHook: (grantId) => {
+          if (grantId === 'gB') {
+            grants.set('gA', { ...grants.get('gA')!, enabled: false });
+            fs.writeFileSync(path.join(dirB, 'b.txt'), 'B3-drift\n', 'utf8');
+          }
+        },
+      });
+      assert.equal(res.ok, false);
+      assert.equal(res.status, 'recovery_required');
+      assert.equal(res.recoveryRequired, true);
+      assert.equal(coord.isRecoveryRequired(), true);
+      // Folder A stays at A1 (compensation refused to mutate a disabled grant!)
+      assert.equal(fs.readFileSync(path.join(dirA, 'a.txt'), 'utf8'), 'A1\n');
+
+      // Replace journalPath with a symlink so acknowledgeRecovery persistence fails -> memory lock MUST stay true!
+      const decoy = path.join(tmpRoot, 'decoy.json');
+      fs.writeFileSync(decoy, '{}', { mode: 0o600 });
+      fs.unlinkSync(journalPath);
+      fs.symlinkSync(decoy, journalPath);
+
+      await assert.rejects(
+        () => coord.acknowledgeRecovery({ resolution: 'reconciled', acknowledgedBy: 'human' }),
+        /symlink/i,
+      );
+      assert.equal(
+        coord.isRecoveryRequired(),
+        true,
+        'In-memory recoveryRequired MUST stay locked when journal persistence fails',
+      );
+
+      // Remove symlink -> valid acknowledgeRecovery persists resolution and clears lock
+      fs.unlinkSync(journalPath);
+      const cleared = await coord.acknowledgeRecovery({
+        resolution: 'reconciled',
+        acknowledgedBy: 'human-reviewer',
+        reason: 'Manually merged A1 and B3',
+      });
+      assert.equal(coord.isRecoveryRequired(), false);
+      assert.equal(cleared?.recoveryResolution, 'reconciled');
+      assert.equal(cleared?.recoveryAcknowledgedBy, 'human-reviewer');
+      const onDisk = JSON.parse(fs.readFileSync(journalPath, 'utf8')) as WorkspaceRestoreJournal;
+      assert.equal(onDisk.recoveryResolution, 'reconciled');
+      tm.dispose();
+    });
+  });
 });

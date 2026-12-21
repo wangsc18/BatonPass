@@ -79,12 +79,11 @@ import {
   computeDiskExpandOptions,
   computeVmActionAvailability,
   computeVmConfigEditMode,
-  countFolderDiffEntries,
   expandVmSparseDiskOnDisk,
-  filterMeaningfulFolderDiff,
   formatFileChangeCheckpointLabel,
   getVmDiskWarning,
   GUEST_APFS_RESIZE_COMMAND,
+  inspectDirtySharedFoldersAsync,
   inspectVmBundleOnDisk,
   isNoisyAutoCheckpointPath,
   isTimelineSenderAllowed,
@@ -96,6 +95,7 @@ import {
   parseVmHostNdjsonLine,
   parseVmRpcResponseLine,
   resolveVmBinaryPaths,
+  runDecoupledHumanTakeover,
   toVmProgress,
   updateVmBundleConfigOnDisk,
   validateVmCustomConfig,
@@ -291,6 +291,8 @@ export class VmManager {
   private autoFileCheckpointFirstDirtyAt = 0;
   private suppressRescanTimer: ReturnType<typeof setTimeout> | null = null;
   private suppressAutoFileCheckpointUntil = 0;
+  private lastRadarRefreshAt = 0;
+  private readonly lastRawFsEventAtByGrant = new Map<string, number>();
   private readonly lastCheckpointSnapshotByGrant = new Map<string, string>();
   private rewindBusy = false;
   private desiredRecordingEnabled = false;
@@ -340,6 +342,7 @@ export class VmManager {
         if (ev.grant.mountName.toLowerCase() === MEMBRANE_INBOX_MOUNT_NAME.toLowerCase()) {
           return;
         }
+        this.lastRawFsEventAtByGrant.set(ev.grant.id, Date.now());
         this.coEditTracker.handleFsEvent({
           mountName: ev.grant.mountName,
           hostRootDir: ev.grant.hostPath,
@@ -1331,6 +1334,8 @@ export class VmManager {
           this.clearAutoFileCheckpointTimer();
           this.clearSuppressRescanTimer();
           this.suppressAutoFileCheckpointUntil = 0;
+          this.lastRadarRefreshAt = 0;
+          this.lastRawFsEventAtByGrant.clear();
           this.lastCheckpointSnapshotByGrant.clear();
           this.guestTrajectoryRpcUnsupported = false;
           this.coEditTracker.clear();
@@ -2257,7 +2262,12 @@ export class VmManager {
       this.enqueueAgentOverlay({ visible: false, clear: true, kind: 'clear' });
     }
     this.emitStateUpdate();
-    void this.ensureRwTakeoverBaselines();
+    void this.ensureRwTakeoverBaselines().catch((err) => {
+      console.error(
+        '[batonpass:vm] async ensureRwTakeoverBaselines (direct glass) failed:',
+        err instanceof Error ? err.message : err,
+      );
+    });
   }
 
   private async ensureRwTakeoverBaselines(): Promise<void> {
@@ -2269,6 +2279,7 @@ export class VmManager {
         .filter((g) => g.enabled && g.mode === 'rw' && !g.lastSnapshotId);
       let createdBaseline = false;
       for (const g of rwGrantsMissingBaseline) {
+        if (this.shuttingDown) break;
         try {
           const snap = await this.workspaceCoordinator.createSnapshot(g.id, '接管基线');
           this.folderStore.recordSnapshot(g.id, snap.snapshotId, snap.createdAt);
@@ -2290,30 +2301,37 @@ export class VmManager {
   }
 
   /**
-   * Human takes over keyboard/mouse & system shortcut capture on the running/paused virtual macOS (#164).
-   * Automatically creates an APFS millisecond baseline snapshot for any enabled RW shared folder lacking one.
+   * Human takes over keyboard/mouse & system shortcut capture on the running/paused virtual macOS (#164 / Stage 5A #299).
+   * Releases `vmTakeoverOpBusy` immediately once spatial tool & human-control RPC complete, then fires
+   * `ensureRwTakeoverBaselines()` asynchronously so slow APFS snapshots never block human takeover responsiveness.
    */
   async takeoverVm(): Promise<void> {
-    if (this.vmTakeoverOpBusy) return;
-    if (!this.vmProc || (this.state !== 'running' && this.state !== 'paused')) {
-      return;
-    }
-    this.vmTakeoverOpBusy = true;
-    try {
-      this.setVmHandoffNotice(null);
-      this.vmHoverBrake = false;
-      this.vmSpatialTool = 'none';
-      this.vmHumanTakeover = true;
-      this.clearAutoFileCheckpointTimer();
-      // Synchronously revoke Agent observe/act lease, cancel pending VM Commit Card HOLDs & clear overlay (#181/#199/#211)
-      this.agentController.beginHumanTakeover();
-      this.emitStateUpdate();
-      await this.setVmSpatialTool('none');
-      await this.setVmHumanControlRpc(true);
-      await this.ensureRwTakeoverBaselines();
-    } finally {
-      this.vmTakeoverOpBusy = false;
-    }
+    await runDecoupledHumanTakeover({
+      isBusy: () => this.vmTakeoverOpBusy,
+      setBusy: (busy) => {
+        this.vmTakeoverOpBusy = busy;
+      },
+      canTakeover: () => Boolean(this.vmProc && (this.state === 'running' || this.state === 'paused')),
+      beginSyncState: () => {
+        this.setVmHandoffNotice(null);
+        this.vmHoverBrake = false;
+        this.vmSpatialTool = 'none';
+        this.vmHumanTakeover = true;
+        this.clearAutoFileCheckpointTimer();
+        // Synchronously revoke Agent observe/act lease, cancel pending VM Commit Card HOLDs & clear overlay (#181/#199/#211)
+        this.agentController.beginHumanTakeover();
+        this.emitStateUpdate();
+      },
+      clearSpatialTool: () => this.setVmSpatialTool('none'),
+      enableHumanControl: () => this.setVmHumanControlRpc(true),
+      triggerAsyncBaselines: () => this.ensureRwTakeoverBaselines(),
+      onAsyncBaselineError: (err) => {
+        console.error(
+          '[batonpass:vm] async ensureRwTakeoverBaselines failed:',
+          err instanceof Error ? err.message : err,
+        );
+      },
+    });
   }
 
   /**
@@ -2321,7 +2339,7 @@ export class VmManager {
    * - Releases keyboard capture without hiding or flickering the VM display;
    * - Auto-resumes VM if paused;
    * - Returns OS focus cleanly back to the user's prior foreground app;
-   * - Immediately scans shared folders via FSEvents radar and notifies if edits are ready for Handoff Brief.
+   * - Immediately scans shared folders via non-blocking async FSEvents radar and notifies if edits are ready for Handoff Brief.
    */
   async handoffVm(): Promise<void> {
     if (this.vmTakeoverOpBusy) return;
@@ -2348,7 +2366,9 @@ export class VmManager {
       if (this.vmHumanTakeover) return;
 
       this.syncFolderRadar();
-      this.folderRadar.refreshNow();
+      await this.folderRadar.refreshNowAsync();
+      this.lastRadarRefreshAt = Date.now();
+      if (this.vmHumanTakeover) return;
       const changed = this.folderRadar.getTotalChangedCount();
       await this.syncHudInfoToRunningVm();
       if (this.vmHumanTakeover) return;
@@ -2980,12 +3000,13 @@ export class VmManager {
         const snapshot = await this.workspaceCoordinator.createSnapshot(grant.id, label);
         this.folderStore.recordSnapshot(grant.id, snapshot.snapshotId, snapshot.createdAt);
         this.syncFolderRadar();
-        this.folderRadar.refreshNow(grant.id);
+        await this.folderRadar.refreshNowAsync(grant.id);
         await this.syncHudInfoToRunningVm();
         this.emitStateUpdate();
         return { ok: true, snapshot, payload: this.buildStudioPayload() };
       }
 
+      case 'vm.folder_diff':
       case 'preview_restore': {
         if (typeof req?.id !== 'string') {
           return { ok: false, error: 'Missing folder grant id' };
@@ -2999,7 +3020,7 @@ export class VmManager {
         if (!targetSnap) {
           return { ok: false, error: '尚未为该目录创建过 APFS 快照' };
         }
-        const diff = this.timeMachine.previewDiff(grant.hostPath, targetSnap.snapshotPath);
+        const diff = await this.timeMachine.previewDiffAsync(grant.hostPath, targetSnap.snapshotPath);
         return { ok: true, snapshotId: targetSnap.snapshotId, diff };
       }
 
@@ -3028,7 +3049,7 @@ export class VmManager {
       case 'vm.folder_handoff_brief': {
         const grantId =
           typeof req?.grantId === 'string' && req.grantId.trim() ? req.grantId.trim() : undefined;
-        const { brief } = this.computeFolderHandoffBrief(grantId);
+        const { brief } = await this.computeFolderHandoffBrief(grantId);
         return { ok: true, brief };
       }
 
@@ -3039,7 +3060,7 @@ export class VmManager {
         }
         const grantId =
           typeof req?.grantId === 'string' && req.grantId.trim() ? req.grantId.trim() : undefined;
-        const { brief, grantsToBaseline } = this.computeFolderHandoffBrief(grantId);
+        const { brief, grantsToBaseline } = await this.computeFolderHandoffBrief(grantId);
         // Strictly human-triggered Studio button copy of main-process redacted promptText (NEVER trusts raw renderer text)
         clipboard.writeText(brief.promptText);
 
@@ -3053,7 +3074,8 @@ export class VmManager {
               baselinedCount += 1;
             }
             this.syncFolderRadar();
-            this.folderRadar.refreshNow();
+            await this.folderRadar.refreshNowAsync();
+            this.lastRadarRefreshAt = Date.now();
             await this.syncHudInfoToRunningVm();
             this.emitStateUpdate();
           } finally {
@@ -3073,10 +3095,10 @@ export class VmManager {
     }
   }
 
-  private computeFolderHandoffBrief(grantId?: string): {
+  private async computeFolderHandoffBrief(grantId?: string): Promise<{
     brief: FolderHandoffBrief;
     grantsToBaseline: SharedFolderGrant[];
-  } {
+  }> {
     if (grantId) {
       const grant = this.requireRwGrant(grantId);
       const snaps = this.timeMachine.listSnapshots(grant.id);
@@ -3087,7 +3109,7 @@ export class VmManager {
       if (!targetSnap) {
         throw new Error(`目录「${grant.mountName}」尚未创建 APFS 快照，请先点击「📸 快照」建立基线`);
       }
-      const diff = this.timeMachine.previewDiff(grant.hostPath, targetSnap.snapshotPath);
+      const diff = await this.timeMachine.previewDiffAsync(grant.hostPath, targetSnap.snapshotPath);
       const brief = buildFolderHandoffBrief({
         grant,
         diff,
@@ -3103,7 +3125,7 @@ export class VmManager {
       const targetSnap =
         snaps.find((s) => s.snapshotId === grant.lastSnapshotId) ?? snaps[0] ?? null;
       if (!targetSnap) continue;
-      const diff = this.timeMachine.previewDiff(grant.hostPath, targetSnap.snapshotPath);
+      const diff = await this.timeMachine.previewDiffAsync(grant.hostPath, targetSnap.snapshotPath);
       const changedCount = diff.added.length + diff.modified.length + diff.deleted.length;
       if (changedCount > 0) {
         items.push({ grant, diff, snapshotPath: targetSnap.snapshotPath });
@@ -3381,47 +3403,27 @@ export class VmManager {
 
   /**
    * Computes exact non-noisy file mutations across all enabled RW shared folders relative to each
-   * folder's last timeline checkpoint baseline (falls back to `grant.lastSnapshotId`).
+   * folder's last timeline checkpoint baseline (falls back to `grant.lastSnapshotId`), strictly non-blocking
+   * via `ApfsFolderTimeMachine.previewDiffAsync` (or reusing a verified-fresh `folderRadar.getCachedDiff`, Stage 5A #299).
    */
-  private inspectDirtySharedFoldersSinceLastCheckpoint(): {
+  private async inspectDirtySharedFoldersSinceLastCheckpointAsync(): Promise<{
     dirty: boolean;
     totalChanged: number;
     changes: ContentDirtyFolderChange[];
-  } {
-    const rwGrants = this.folderStore.list().filter((g) => g.enabled && g.mode === 'rw');
-    const changes: ContentDirtyFolderChange[] = [];
-    let totalChanged = 0;
-
-    for (const grant of rwGrants) {
-      const baselineSnapId =
-        this.lastCheckpointSnapshotByGrant.get(grant.id) ?? grant.lastSnapshotId ?? null;
-      if (!baselineSnapId) {
-        // Brand-new RW folder without any snapshot yet: mark dirty so a baseline snapshot gets recorded
-        changes.push({
-          mountName: grant.mountName,
-          diff: { added: [grant.mountName], modified: [], deleted: [], skippedGit: true },
-        });
-        totalChanged += 1;
-        continue;
-      }
-      try {
-        const snapMeta = this.timeMachine
-          .listSnapshots(grant.id)
-          .find((s) => s.snapshotId === baselineSnapId);
-        if (!snapMeta) continue;
-        const rawDiff = this.timeMachine.previewDiff(grant.hostPath, snapMeta.snapshotPath);
-        const filtered = filterMeaningfulFolderDiff(rawDiff);
-        const count = countFolderDiffEntries(filtered);
-        if (count > 0) {
-          changes.push({ mountName: grant.mountName, diff: filtered });
-          totalChanged += count;
-        }
-      } catch {
-        // Ignore transient races while a directory is mid-rename
-      }
-    }
-
-    return { dirty: changes.length > 0, totalChanged, changes };
+  }> {
+    return await inspectDirtySharedFoldersAsync({
+      grants: this.folderStore.list(),
+      lastCheckpointSnapshotByGrant: this.lastCheckpointSnapshotByGrant,
+      listSnapshots: (grantId) => this.timeMachine.listSnapshots(grantId),
+      getCachedDiff: (grantId) => this.folderRadar.getCachedDiff(grantId),
+      canUseCachedDiff: (grant, baselineSnapId) =>
+        baselineSnapId === grant.lastSnapshotId &&
+        this.lastRadarRefreshAt > 0 &&
+        Date.now() - this.lastRadarRefreshAt <= 5_000 &&
+        (this.lastRawFsEventAtByGrant.get(grant.id) ?? 0) <= this.lastRadarRefreshAt,
+      previewDiffAsync: (hostPath, snapshotPath) =>
+        this.timeMachine.previewDiffAsync(hostPath, snapshotPath),
+    });
   }
 
   private async executeCaptureTimelineCheckpoint(
@@ -3561,7 +3563,8 @@ export class VmManager {
       } else if (this.state !== 'running' && this.state !== 'paused') {
         return null;
       }
-      const { dirty, totalChanged, changes } = this.inspectDirtySharedFoldersSinceLastCheckpoint();
+      const { dirty, totalChanged, changes } =
+        await this.inspectDirtySharedFoldersSinceLastCheckpointAsync();
       if (!dirty) {
         return null;
       }
@@ -3652,7 +3655,7 @@ export class VmManager {
 
       if (!res.ok || res.status !== 'committed' || res.restoredTargets.length === 0) {
         this.syncFolderRadar();
-        this.folderRadar.refreshNow(grant.id);
+        await this.folderRadar.refreshNowAsync(grant.id);
         await this.syncHudInfoToRunningVm();
         this.emitStateUpdate();
         throw new Error(res.errorMessage || '单目录快照恢复未完成，已保持原工作区或已自动回滚');
@@ -3672,7 +3675,7 @@ export class VmManager {
       this.schedulePostSuppressionRescan();
 
       this.syncFolderRadar();
-      this.folderRadar.refreshNow(grant.id);
+      await this.folderRadar.refreshNowAsync(grant.id);
       await this.syncHudInfoToRunningVm();
 
       this.agentController.commitRewind({
@@ -3726,7 +3729,7 @@ export class VmManager {
     try {
       // Capture a pre_rewind checkpoint only when current RW folders contain uncheckpointed dirty changes
       if (target.sharedFolderSnapshots.length > 0 && target.trigger !== 'pre_rewind') {
-        const preDirty = this.inspectDirtySharedFoldersSinceLastCheckpoint();
+        const preDirty = await this.inspectDirtySharedFoldersSinceLastCheckpointAsync();
         if (preDirty.dirty) {
           await this.captureTimelineCheckpoint(
             'pre_rewind',
@@ -3780,7 +3783,8 @@ export class VmManager {
 
         if (!res.ok || res.status !== 'committed') {
           this.syncFolderRadar();
-          this.folderRadar.refreshNow();
+          await this.folderRadar.refreshNowAsync();
+          this.lastRadarRefreshAt = Date.now();
           await this.syncHudInfoToRunningVm();
           this.emitStateUpdate();
           const compSuffix =
@@ -3806,7 +3810,8 @@ export class VmManager {
 
       if (restoredMountNames.length > 0) {
         this.syncFolderRadar();
-        this.folderRadar.refreshNow();
+        await this.folderRadar.refreshNowAsync();
+        this.lastRadarRefreshAt = Date.now();
         await this.syncHudInfoToRunningVm();
       }
 
@@ -3845,7 +3850,8 @@ export class VmManager {
     });
     this.agentController.setRecoveryRequired(false);
     this.syncFolderRadar();
-    this.folderRadar.refreshNow();
+    await this.folderRadar.refreshNowAsync();
+    this.lastRadarRefreshAt = Date.now();
     await this.syncHudInfoToRunningVm();
     this.setVmHandoffNotice('🔓 已完成人工工作区核对，已解除 Agent 恢复写锁');
     this.emitStateUpdate();
@@ -4111,6 +4117,8 @@ export class VmManager {
     this.pendingMembraneHudPayload = null;
     this.clearAutoFileCheckpointTimer();
     this.clearSuppressRescanTimer();
+    this.lastRadarRefreshAt = 0;
+    this.lastRawFsEventAtByGrant.clear();
     this.lastCheckpointSnapshotByGrant.clear();
     this.stopTrajectoryPollLoop();
     this.setVmHandoffNotice(null);
@@ -4121,6 +4129,9 @@ export class VmManager {
     } catch {}
     try {
       this.folderRadar.stopAll();
+    } catch {}
+    try {
+      this.timeMachine.dispose();
     } catch {}
 
     if (this.studioWindow && !this.studioWindow.isDestroyed()) {

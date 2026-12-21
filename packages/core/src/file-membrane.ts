@@ -29,9 +29,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { VmMembraneDropItem } from '@batonpass/protocol';
+import { writeAllFdSync } from './fast-fs-client.js';
 import { GUEST_SHARED_FILES_ROOT, isSensitiveHandoffFilename } from './folder-handoff.js';
 import { validateHostFolderForGrant } from './folder-sandbox.js';
 import { ensurePrivateUserDir } from './live-state.js';
+
+export { writeAllFdSync } from './fast-fs-client.js';
 
 export const MEMBRANE_INBOX_MOUNT_NAME = 'BatonPass Inbox';
 export const MEMBRANE_INBOX_GUEST_ROOT = `${GUEST_SHARED_FILES_ROOT}/${MEMBRANE_INBOX_MOUNT_NAME}`;
@@ -383,28 +386,7 @@ function validateHostFileRedlines(
   return { ok: true };
 }
 
-/**
- * Writes the full slice `[0, length)` of `buf` to `fd`, looping cleanly on POSIX short writes
- * and failing closed if the kernel returns `<= 0` bytes written.
- */
-export function writeAllFdSync(
-  fd: number,
-  buf: Buffer,
-  length: number,
-  writeSyncImpl: (fd: number, buf: Buffer, offset: number, length: number) => number = fs.writeSync,
-): void {
-  let offset = 0;
-  while (offset < length) {
-    const written = writeSyncImpl(fd, buf, offset, length - offset);
-    if (typeof written !== 'number' || !Number.isFinite(written) || written <= 0) {
-      throw makeMembraneError(
-        `Short/zero write while copying staged file (${offset}/${length} bytes written)`,
-        'INGEST_FAILED',
-      );
-    }
-    offset += written;
-  }
-}
+// `writeAllFdSync` is imported from `./fast-fs-client.js` (zero circular dependency) and re-exported above.
 
 interface CopyBudget {
   remainingBytes: number;

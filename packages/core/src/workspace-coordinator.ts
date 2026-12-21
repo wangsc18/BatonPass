@@ -78,6 +78,8 @@ export interface WorkspaceRestoreTargetRecord {
   updatedAt: number;
 }
 
+export type WorkspaceRecoveryResolution = 'reviewed' | 'reconciled' | 'abandoned';
+
 export interface WorkspaceRestoreJournal {
   version: 1;
   txId: string;
@@ -93,6 +95,7 @@ export interface WorkspaceRestoreJournal {
   recoveryReason?: string;
   recoveryAcknowledgedAt?: number;
   recoveryAcknowledgedBy?: string;
+  recoveryResolution?: WorkspaceRecoveryResolution;
 }
 
 export interface WorkspaceRestoreTargetInput {
@@ -550,15 +553,19 @@ export class WorkspaceCoordinator {
 
   /**
    * Explicitly acknowledges and clears persistent `recovery_required` state after human review.
+   * Persists the cleared journal to disk (`0o600` `fsync` + `rename`) BEFORE clearing in-memory
+   * `this.recoveryRequired` so a persistence failure stays fail-closed locked.
    * NEVER expose this method to MCP Agents.
    */
   acknowledgeRecovery(opts?: {
     reason?: string;
     acknowledgedBy?: string;
+    resolution?: WorkspaceRecoveryResolution;
   }): Promise<WorkspaceRestoreJournal | null> {
     return this.runExclusive(async () => {
       const ts = this.now();
-      this.recoveryRequired = false;
+      const resolution: WorkspaceRecoveryResolution = opts?.resolution ?? 'reviewed';
+      let persistedJournal: WorkspaceRestoreJournal | null = null;
       if (this.lastJournal) {
         const cleared: WorkspaceRestoreJournal = {
           ...cloneJournal(this.lastJournal),
@@ -567,16 +574,17 @@ export class WorkspaceCoordinator {
           completedAt: this.lastJournal.completedAt ?? ts,
           recoveryAcknowledgedAt: ts,
           recoveryAcknowledgedBy: opts?.acknowledgedBy ?? 'human',
+          recoveryResolution: resolution,
           ...(opts?.reason ? { recoveryReason: opts.reason } : {}),
         };
+        // Persist FIRST before clearing in-memory lock (fail-closed on I/O or symlink error!)
         writeJournalAtomic0600(this.journalPath, cleared);
         this.lastJournal = cleared;
+        persistedJournal = cloneJournal(cleared);
       }
-      this.onRecoveryStateChanged?.(
-        false,
-        this.lastJournal ? cloneJournal(this.lastJournal) : null,
-      );
-      return this.lastJournal ? cloneJournal(this.lastJournal) : null;
+      this.recoveryRequired = false;
+      this.onRecoveryStateChanged?.(false, persistedJournal);
+      return persistedJournal;
     });
   }
 
@@ -980,13 +988,39 @@ export class WorkspaceCoordinator {
         if (this.onBeforeCompensateTarget) {
           await this.onBeforeCompensateTarget(target.grant.id, undoSnap.snapshotId);
         }
-        const compGrant = this.resolveGrant(target.grant.id) ?? target.grant;
+        // Codex Appendix B + §7: NEVER fall back to stale `target.grant` — require live enabled RW grant at identical hostPath!
+        const compGrant = this.resolveGrant(target.grant.id);
+        if (!compGrant) {
+          throw new Error(
+            `Grant "${target.grant.mountName}" was removed before compensation; refusing unverified rollback`,
+          );
+        }
+        if (!compGrant.enabled) {
+          throw new Error(
+            `Grant "${compGrant.mountName}" is disabled before compensation; refusing rollback`,
+          );
+        }
+        if (compGrant.mode !== 'rw') {
+          throw new Error(
+            `Grant "${compGrant.mountName}" is read-only (RO) before compensation; refusing rollback`,
+          );
+        }
+        if (path.resolve(compGrant.hostPath) !== path.resolve(target.grant.hostPath)) {
+          throw new Error(
+            `Grant "${compGrant.mountName}" hostPath changed before compensation; refusing rollback`,
+          );
+        }
         const protectedIds = this.getProtectedSnapshotIds(compGrant.id, [
           undoSnap.snapshotId,
           target.snapshotId,
         ]);
+        // For any target that had completed `restored` -> verify live folder still matches `target.snapshotId`
+        // before rolling back to `undoSnap` so concurrent external edits (e.g. `A3`) are NEVER overwritten!
+        const expectedCurrentSnapshotId =
+          target.record.status === 'restored' ? target.snapshotId : undefined;
         const compRes = await this.timeMachine.restoreSnapshot(compGrant, undoSnap.snapshotId, {
           protectedSnapshotIds: protectedIds,
+          ...(expectedCurrentSnapshotId ? { expectedCurrentSnapshotId } : {}),
         });
         if (!compRes.verified) {
           throw new RestoreError(
@@ -1002,6 +1036,7 @@ export class WorkspaceCoordinator {
       } catch (compErr) {
         const compMsg = compErr instanceof Error ? compErr.message : String(compErr);
         target.record.status = 'compensation_failed';
+        target.record.errorCode = extractErrorCode(compErr);
         target.record.errorMessage = compMsg;
         target.record.updatedAt = this.now();
         compensationFailures.push(`${target.grant.mountName}: ${compMsg}`);

@@ -27,7 +27,9 @@ async function waitForCondition(
 describe('SharedFolderChangeRadar (FSEvents live diff radar, .git ignore & zero-leak disposal)', () => {
   it('classifies .git watch event paths accurately', () => {
     assert.equal(isGitWatchPath('.git'), true);
+    assert.equal(isGitWatchPath('.GIT'), true);
     assert.equal(isGitWatchPath('.git/HEAD'), true);
+    assert.equal(isGitWatchPath('nested/.Git/index'), true);
     assert.equal(isGitWatchPath('.git/objects/ab/cdef'), true);
     assert.equal(isGitWatchPath('nested/.git/index'), true);
     assert.equal(isGitWatchPath('src/git.ts'), false);
@@ -159,6 +161,78 @@ describe('SharedFolderChangeRadar (FSEvents live diff radar, .git ignore & zero-
       assert.equal(observedCallbacks.length, countBeforeStop);
     } finally {
       radar?.stopAll();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('supports Tier-1 incremental async refresh (refreshNowAsync + getCachedDiff) on CAS snapshots with zero main-thread blocking', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(process.cwd(), '.bp-radar-cas-'));
+    let radar: SharedFolderChangeRadar | null = null;
+    let tm: ApfsFolderTimeMachine | null = null;
+    try {
+      const fakeHome = path.join(tmpRoot, 'home');
+      const casDir = path.join(fakeHome, 'cas-project');
+      const snapsDir = path.join(tmpRoot, 'snapshots');
+      fs.mkdirSync(casDir, { recursive: true });
+      fs.writeFileSync(path.join(casDir, 'index.ts'), 'export const v = 1;\n', 'utf8');
+      fs.writeFileSync(path.join(casDir, 'util.ts'), 'export const u = 1;\n', 'utf8');
+
+      tm = new ApfsFolderTimeMachine({
+        snapshotsDir: snapsDir,
+        homeDir: fakeHome,
+        cloneBinaryPath: '/nonexistent/force-node-fallback',
+        defaultStorageMode: 'cas_manifest',
+      });
+      const grant: SharedFolderGrant = {
+        id: 'grant_cas_radar',
+        hostPath: casDir,
+        mountName: 'cas-project',
+        mode: 'rw',
+        enabled: true,
+        addedAt: Date.now(),
+      };
+      const snap = await tm.createSnapshot(grant, 'cas-base');
+      grant.lastSnapshotId = snap.snapshotId;
+      grant.lastSnapshotAt = snap.createdAt;
+
+      radar = new SharedFolderChangeRadar({ debounceMs: 50 });
+      radar.syncGrants([grant], tm);
+      await radar.refreshNowAsync(grant.id);
+      assert.deepEqual(radar.getCachedDiff(grant.id), {
+        added: [],
+        modified: [],
+        deleted: [],
+        skippedGit: true,
+      });
+
+      // Modify 1 file and add 1 file -> Tier-1 FSEvents + async refresh updates cachedDiff cleanly
+      fs.writeFileSync(path.join(casDir, 'index.ts'), 'export const v = 2;\n', 'utf8');
+      fs.writeFileSync(path.join(casDir, 'extra.ts'), 'export const e = 3;\n', 'utf8');
+
+      const caught = await waitForCondition(
+        () => radar!.getTotalChangedCount() === 2,
+        3000,
+      );
+      assert.equal(caught, true, 'Tier-1 incremental radar should detect CAS snapshot changes');
+
+      const cached = radar.getCachedDiff(grant.id);
+      assert.deepEqual(cached, {
+        added: ['extra.ts'],
+        modified: ['index.ts'],
+        deleted: [],
+        skippedGit: true,
+      });
+
+      // Delete util.ts -> refreshNowAsync reflects all 3
+      fs.unlinkSync(path.join(casDir, 'util.ts'));
+      const refreshed = await radar.refreshNowAsync(grant.id);
+      assert.equal(refreshed.length, 1);
+      assert.equal(refreshed[0]?.added, 1);
+      assert.equal(refreshed[0]?.modified, 1);
+      assert.equal(refreshed[0]?.deleted, 1);
+    } finally {
+      radar?.stopAll();
+      tm?.dispose();
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
