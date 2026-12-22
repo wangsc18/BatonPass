@@ -24,8 +24,10 @@ import type {
   BatonRelayAdapterDescriptor,
   BatonRelaySummary,
   BatonRelayTarget,
+  HumanDecisionRecord,
 } from '@batonpass/protocol';
 import { writeAllFdSync } from './fast-fs-client.js';
+import { sanitizeHumanDecisionRecord } from './human-decisions.js';
 import { DEFAULT_USER_STATE_DIR, ensurePrivateUserDir } from './live-state.js';
 import { sanitizeAgentSessionIdentity, sanitizeTrajectoryText } from './trajectory-store.js';
 
@@ -55,6 +57,7 @@ export type BatonRelayErrorCode =
   | 'BATON_ALREADY_CLAIMED'
   | 'BATON_NOT_OPEN'
   | 'BATON_NOT_ACTIVE'
+  | 'BATON_NOT_AWAITING_REVIEW'
   | 'BATON_TARGET_MISMATCH'
   | 'BATON_UNAUTHORIZED';
 
@@ -86,6 +89,10 @@ export interface CreateBatonInput {
   target?: BatonRelayTarget;
   artifacts?: ReadonlyArray<string | Partial<BatonArtifactRef> & { hostPath?: unknown }>;
   humanDecisions?: readonly string[];
+  /** First-class provenance-verified human decisions (strictly separated from `agentNotes`). */
+  verifiedDecisions?: readonly HumanDecisionRecord[];
+  /** Agent-reported contextual notes (strictly separated from verified human decisions). */
+  agentNotes?: readonly string[];
   constraints?: readonly string[];
   openQuestions?: readonly string[];
   acceptanceCriteria?: readonly string[];
@@ -204,6 +211,19 @@ function sanitizeRelayTarget(raw: BatonRelayTarget | undefined): BatonRelayTarge
   };
 }
 
+function sanitizeVerifiedDecisionList(
+  items: readonly HumanDecisionRecord[] | undefined,
+): HumanDecisionRecord[] {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const out: HumanDecisionRecord[] = [];
+  for (const item of items) {
+    if (out.length >= MAX_LIST_ITEMS) break;
+    const clean = sanitizeHumanDecisionRecord(item);
+    if (clean) out.push(clean);
+  }
+  return out;
+}
+
 function cloneBaton(b: BatonHandoffPackage): BatonHandoffPackage {
   return {
     version: 1,
@@ -218,6 +238,10 @@ function cloneBaton(b: BatonHandoffPackage): BatonHandoffPackage {
     ...(b.claimedBy ? { claimedBy: { ...b.claimedBy } } : {}),
     artifacts: b.artifacts.map((a) => ({ ...a })),
     humanDecisions: [...b.humanDecisions],
+    ...(b.verifiedDecisions && b.verifiedDecisions.length > 0
+      ? { verifiedDecisions: b.verifiedDecisions.map((d) => ({ ...d })) }
+      : {}),
+    ...(b.agentNotes && b.agentNotes.length > 0 ? { agentNotes: [...b.agentNotes] } : {}),
     constraints: [...b.constraints],
     openQuestions: [...b.openQuestions],
     acceptanceCriteria: [...b.acceptanceCriteria],
@@ -349,6 +373,7 @@ function readRelayStoreStrict0600(storePath: string): PersistedRelayFile | null 
 const VALID_STATUSES = new Set<BatonHandoffStatus>([
   'open',
   'claimed',
+  'awaiting_human_review',
   'completed',
   'cancelled',
   'expired',
@@ -396,6 +421,8 @@ export class BatonRelayStore {
         }
       }
 
+      const verifiedDecisions = sanitizeVerifiedDecisionList(raw.verifiedDecisions);
+      const agentNotes = sanitizeStringList(raw.agentNotes);
       const clean: BatonHandoffPackage = {
         version: 1,
         batonId: sanitizeTrajectoryText(raw.batonId, 96),
@@ -411,6 +438,8 @@ export class BatonRelayStore {
           : {}),
         artifacts: safeArtifacts,
         humanDecisions: sanitizeStringList(raw.humanDecisions),
+        ...(verifiedDecisions.length > 0 ? { verifiedDecisions } : {}),
+        ...(agentNotes.length > 0 ? { agentNotes } : {}),
         constraints: sanitizeStringList(raw.constraints),
         openQuestions: sanitizeStringList(raw.openQuestions),
         acceptanceCriteria: sanitizeStringList(raw.acceptanceCriteria),
@@ -436,25 +465,40 @@ export class BatonRelayStore {
     }
   }
 
-  private persist(): void {
+  /**
+   * Copy-on-Write persist-first commit (Codex P1-4 / Appendix E):
+   * writes and fsyncs the candidate state to disk BEFORE replacing in-memory maps so any I/O,
+   * permission, or symlink error leaves in-memory state 100% untouched!
+   */
+  private commitCandidateState(
+    nextBatons: Map<string, BatonHandoffPackage>,
+    nextOrder: string[],
+  ): void {
     const payload: PersistedRelayFile = {
       version: 1,
-      batons: this.order
-        .map((id) => this.batons.get(id))
+      batons: nextOrder
+        .map((id) => nextBatons.get(id))
         .filter((b): b is BatonHandoffPackage => Boolean(b))
         .map(cloneBaton),
     };
     writeRelayStoreAtomic0600(this.storePath, payload);
+    this.batons.clear();
+    for (const [k, v] of nextBatons.entries()) {
+      this.batons.set(k, v);
+    }
+    this.order.length = 0;
+    this.order.push(...nextOrder);
   }
 
   getStorePath(): string {
     return this.storePath;
   }
 
-  /** Marks any `'open'` or `'claimed'` batons whose `expiresAt <= now` as `'expired'`. */
+  /** Marks any `'open'` or `'claimed'` batons whose `expiresAt <= now` as `'expired'` (CoW persist-first). */
   pruneExpired(): number {
     const ts = this.now();
     let expiredCount = 0;
+    let nextBatons: Map<string, BatonHandoffPackage> | null = null;
     for (const id of this.order) {
       const baton = this.batons.get(id);
       if (!baton) continue;
@@ -463,21 +507,29 @@ export class BatonRelayStore {
         typeof baton.expiresAt === 'number' &&
         baton.expiresAt <= ts
       ) {
-        baton.status = 'expired';
-        baton.updatedAt = ts;
+        if (!nextBatons) {
+          nextBatons = new Map<string, BatonHandoffPackage>(this.batons);
+        }
+        const copy = cloneBaton(baton);
+        copy.status = 'expired';
+        copy.updatedAt = ts;
+        nextBatons.set(id, copy);
         expiredCount += 1;
       }
     }
-    if (expiredCount > 0) {
-      this.persist();
+    if (nextBatons && expiredCount > 0) {
+      this.commitCandidateState(nextBatons, [...this.order]);
     }
     return expiredCount;
   }
 
-  private evictOldestTerminalIfNeeded(): void {
-    while (this.order.length >= this.maxBatons) {
-      const idx = this.order.findIndex((id) => {
-        const b = this.batons.get(id);
+  private evictOldestTerminalInCandidate(
+    nextBatons: Map<string, BatonHandoffPackage>,
+    nextOrder: string[],
+  ): void {
+    while (nextOrder.length >= this.maxBatons) {
+      const idx = nextOrder.findIndex((id) => {
+        const b = nextBatons.get(id);
         return b && (b.status === 'expired' || b.status === 'completed' || b.status === 'cancelled');
       });
       if (idx === -1) {
@@ -486,8 +538,8 @@ export class BatonRelayStore {
           `Relay store reached capacity (${this.maxBatons} active batons); complete or cancel existing batons first`,
         );
       }
-      const [evictedId] = this.order.splice(idx, 1);
-      if (evictedId) this.batons.delete(evictedId);
+      const [evictedId] = nextOrder.splice(idx, 1);
+      if (evictedId) nextBatons.delete(evictedId);
     }
   }
 
@@ -516,7 +568,9 @@ export class BatonRelayStore {
       }
     }
 
-    this.evictOldestTerminalIfNeeded();
+    const nextBatons = new Map<string, BatonHandoffPackage>(this.batons);
+    const nextOrder = [...this.order];
+    this.evictOldestTerminalInCandidate(nextBatons, nextOrder);
 
     const ts = this.now();
     const requestedTtl =
@@ -529,6 +583,8 @@ export class BatonRelayStore {
     const target = sanitizeRelayTarget(input.target);
     const branchId = sanitizeTrajectoryText(input.branchId, 96) || undefined;
     const anchorNodeId = sanitizeTrajectoryText(input.anchorNodeId, 96) || undefined;
+    const verifiedDecisions = sanitizeVerifiedDecisionList(input.verifiedDecisions);
+    const agentNotes = sanitizeStringList(input.agentNotes);
 
     const pkg: BatonHandoffPackage = {
       version: 1,
@@ -542,6 +598,8 @@ export class BatonRelayStore {
       ...(target ? { target } : {}),
       artifacts,
       humanDecisions: sanitizeStringList(input.humanDecisions),
+      ...(verifiedDecisions.length > 0 ? { verifiedDecisions } : {}),
+      ...(agentNotes.length > 0 ? { agentNotes } : {}),
       constraints: sanitizeStringList(input.constraints),
       openQuestions: sanitizeStringList(input.openQuestions),
       acceptanceCriteria: sanitizeStringList(input.acceptanceCriteria),
@@ -551,9 +609,9 @@ export class BatonRelayStore {
       expiresAt: ts + ttlMs,
     };
 
-    this.batons.set(batonId, pkg);
-    this.order.push(batonId);
-    this.persist();
+    nextBatons.set(batonId, pkg);
+    nextOrder.push(batonId);
+    this.commitCandidateState(nextBatons, nextOrder);
     return cloneBaton(pkg);
   }
 
@@ -639,16 +697,21 @@ export class BatonRelayStore {
     }
 
     const ts = this.now();
-    baton.status = 'claimed';
-    baton.claimedBy = cleanAgent;
-    baton.claimedAt = ts;
-    baton.updatedAt = ts;
-    this.persist();
-    return cloneBaton(baton);
+    const updated = cloneBaton(baton);
+    updated.status = 'claimed';
+    updated.claimedBy = cleanAgent;
+    updated.claimedAt = ts;
+    updated.updatedAt = ts;
+    const nextBatons = new Map<string, BatonHandoffPackage>(this.batons);
+    nextBatons.set(updated.batonId, updated);
+    this.commitCandidateState(nextBatons, [...this.order]);
+    return cloneBaton(updated);
   }
 
   /**
-   * Marks a baton `'completed'` after verifying the caller is either the claimer or the original creator.
+   * Marks a baton completed (or `'awaiting_human_review'` when `humanApprovalRequired === true`!)
+   * after verifying the caller is either the claimer or the original creator.
+   * Uses Copy-on-Write persist-first so any write error leaves memory untouched.
    */
   completeBaton(params: CompleteBatonParams): BatonHandoffPackage {
     this.pruneExpired();
@@ -692,19 +755,60 @@ export class BatonRelayStore {
     }
 
     const ts = this.now();
-    baton.status = 'completed';
-    baton.completionSummary = completionSummary;
+    const updated = cloneBaton(baton);
+    updated.completionSummary = completionSummary;
     if (completionArtifacts.length > 0) {
-      baton.completionArtifacts = completionArtifacts;
+      updated.completionArtifacts = completionArtifacts;
     }
-    baton.completedAt = ts;
-    baton.updatedAt = ts;
-    this.persist();
-    return cloneBaton(baton);
+    // Codex P1-4: when `humanApprovalRequired === true`, Agents NEVER mark directly `'completed'`!
+    if (updated.humanApprovalRequired) {
+      updated.status = 'awaiting_human_review';
+    } else {
+      updated.status = 'completed';
+      updated.completedAt = ts;
+    }
+    updated.updatedAt = ts;
+
+    const nextBatons = new Map<string, BatonHandoffPackage>(this.batons);
+    nextBatons.set(updated.batonId, updated);
+    this.commitCandidateState(nextBatons, [...this.order]);
+    return cloneBaton(updated);
   }
 
   /**
-   * Cancels an `'open'` or `'claimed'` baton (verifying creator/claimer unless `force: true` from host).
+   * Host-human-only approval closing an `'awaiting_human_review'` baton -> `'completed'`.
+   * NEVER expose this method to Guest Agents.
+   */
+  approveBatonReview(batonId: string, note?: string): BatonHandoffPackage {
+    this.pruneExpired();
+    const baton = this.batons.get(batonId);
+    if (!baton) {
+      throw new BatonRelayError('BATON_NOT_FOUND', `Baton "${batonId}" not found`);
+    }
+    if (baton.status !== 'awaiting_human_review') {
+      throw new BatonRelayError(
+        'BATON_NOT_AWAITING_REVIEW',
+        `Baton "${batonId}" is in status "${baton.status}", not "awaiting_human_review"`,
+      );
+    }
+    const ts = this.now();
+    const updated = cloneBaton(baton);
+    updated.status = 'completed';
+    updated.completedAt = ts;
+    updated.updatedAt = ts;
+    const cleanNote = sanitizeTrajectoryText(note, 240);
+    if (cleanNote && updated.humanDecisions.length < MAX_LIST_ITEMS) {
+      updated.humanDecisions = [...updated.humanDecisions, cleanNote];
+    }
+
+    const nextBatons = new Map<string, BatonHandoffPackage>(this.batons);
+    nextBatons.set(updated.batonId, updated);
+    this.commitCandidateState(nextBatons, [...this.order]);
+    return cloneBaton(updated);
+  }
+
+  /**
+   * Cancels an `'open'`, `'claimed'`, or `'awaiting_human_review'` baton (verifying creator/claimer unless `force: true` from host).
    */
   cancelBaton(params: CancelBatonParams): BatonHandoffPackage {
     this.pruneExpired();
@@ -712,7 +816,11 @@ export class BatonRelayStore {
     if (!baton) {
       throw new BatonRelayError('BATON_NOT_FOUND', `Baton "${params.batonId}" not found`);
     }
-    if (baton.status !== 'open' && baton.status !== 'claimed') {
+    if (
+      baton.status !== 'open' &&
+      baton.status !== 'claimed' &&
+      baton.status !== 'awaiting_human_review'
+    ) {
       throw new BatonRelayError(
         'BATON_NOT_ACTIVE',
         `Baton "${params.batonId}" cannot be cancelled in status "${baton.status}"`,
@@ -738,24 +846,30 @@ export class BatonRelayStore {
     }
 
     const ts = this.now();
-    baton.status = 'cancelled';
+    const updated = cloneBaton(baton);
+    updated.status = 'cancelled';
     const cleanReason = sanitizeTrajectoryText(params.reason, 400);
-    if (cleanReason) baton.cancelReason = cleanReason;
-    baton.cancelledAt = ts;
-    baton.updatedAt = ts;
-    this.persist();
-    return cloneBaton(baton);
+    if (cleanReason) updated.cancelReason = cleanReason;
+    updated.cancelledAt = ts;
+    updated.updatedAt = ts;
+
+    const nextBatons = new Map<string, BatonHandoffPackage>(this.batons);
+    nextBatons.set(updated.batonId, updated);
+    this.commitCandidateState(nextBatons, [...this.order]);
+    return cloneBaton(updated);
   }
 
   getSummary(): BatonRelaySummary {
     this.pruneExpired();
     let openCount = 0;
     let claimedCount = 0;
+    let awaitingReviewCount = 0;
     let completedCount = 0;
     let cancelledCount = 0;
     let expiredCount = 0;
     const openBatons: BatonHandoffPackage[] = [];
     const claimedBatons: BatonHandoffPackage[] = [];
+    const awaitingReviewBatons: BatonHandoffPackage[] = [];
 
     for (let i = this.order.length - 1; i >= 0; i -= 1) {
       const b = this.batons.get(this.order[i]!);
@@ -768,6 +882,10 @@ export class BatonRelayStore {
         case 'claimed':
           claimedCount += 1;
           claimedBatons.push(cloneBaton(b));
+          break;
+        case 'awaiting_human_review':
+          awaitingReviewCount += 1;
+          awaitingReviewBatons.push(cloneBaton(b));
           break;
         case 'completed':
           completedCount += 1;
@@ -782,14 +900,22 @@ export class BatonRelayStore {
     }
 
     return {
-      total: openCount + claimedCount + completedCount + cancelledCount + expiredCount,
+      total:
+        openCount +
+        claimedCount +
+        awaitingReviewCount +
+        completedCount +
+        cancelledCount +
+        expiredCount,
       openCount,
       claimedCount,
+      awaitingReviewCount,
       completedCount,
       cancelledCount,
       expiredCount,
       openBatons,
       claimedBatons,
+      awaitingReviewBatons,
     };
   }
 }

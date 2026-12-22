@@ -20,11 +20,15 @@ import type {
   BatonAskPreviewMimeType,
   BatonAskRequest,
   BatonAskResponse,
+  BatonAskResponseStatus,
+  BatonContextAnchor,
   VmHumanDelta,
 } from '@batonpass/protocol';
 import { sanitizeAgentSessionIdentity, sanitizeTrajectoryText } from './trajectory-store.js';
 
 export const MAX_QUEUED_ASKS = 4;
+export const MAX_ASK_HISTORY_ENTRIES = 32;
+export const ASK_HISTORY_TTL_MS = 10 * 60 * 1_000; // 10 minutes
 export const MAX_ASK_QUESTION_CHARS = 400;
 export const MAX_ASK_DETAIL_CHARS = 1_200;
 export const MAX_ASK_CUSTOM_TEXT_CHARS = 1_200;
@@ -84,6 +88,8 @@ export interface EnqueueBatonAskInput {
   allowCustomText?: boolean;
   previews?: ReadonlyArray<Partial<BatonAskPreviewItem>>;
   agent?: AgentSessionIdentity;
+  /** Workspace branch/node/revision snapshot when the ask was submitted (Stage 6B P1-2). */
+  originContext?: BatonContextAnchor;
   timeoutMs?: number;
 }
 
@@ -93,7 +99,30 @@ export interface ResolveBatonAskDecision {
   selectedOptionId?: string;
   customText?: string;
   delta?: VmHumanDelta | null;
+  /** Live workspace branch/node/revision snapshot when resolved (auto-computes `contextChanged`). */
+  resolvedContext?: BatonContextAnchor;
 }
+
+export type BatonAskStatusResult =
+  | {
+      askId: string;
+      status: 'pending';
+      kind: BatonAskKind;
+      active: boolean;
+      queuePosition: number;
+      originContext?: BatonContextAnchor;
+      createdAt: number;
+      expiresAt: number;
+    }
+  | {
+      askId: string;
+      status: BatonAskResponseStatus;
+      response: BatonAskResponse;
+    }
+  | {
+      askId: string;
+      status: 'not_found';
+    };
 
 export interface BatonAskPendingSummaryItem {
   askId: string;
@@ -221,6 +250,62 @@ function sanitizeAskOptions(
   return out;
 }
 
+export function sanitizeContextAnchor(
+  raw: BatonContextAnchor | null | undefined,
+): BatonContextAnchor | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const branchId = sanitizeTrajectoryText(raw.branchId, 96);
+  if (!branchId) return undefined;
+  const anchorNodeId =
+    raw.anchorNodeId === null || raw.anchorNodeId === undefined
+      ? null
+      : sanitizeTrajectoryText(raw.anchorNodeId, 96) || null;
+  const workspaceRevision =
+    typeof raw.workspaceRevision === 'number' &&
+    Number.isFinite(raw.workspaceRevision) &&
+    raw.workspaceRevision >= 0
+      ? Math.floor(raw.workspaceRevision)
+      : 0;
+  const candidateDigest = sanitizeTrajectoryText(raw.candidateDigest, 128) || undefined;
+  return {
+    branchId,
+    anchorNodeId,
+    workspaceRevision,
+    ...(candidateDigest ? { candidateDigest } : {}),
+  };
+}
+
+function compareContextAnchors(
+  origin: BatonContextAnchor | undefined,
+  resolved: BatonContextAnchor | undefined,
+): { contextChanged?: boolean; staleReason?: string } {
+  if (!origin || !resolved) return {};
+  const diffs: string[] = [];
+  if (origin.branchId !== resolved.branchId) {
+    diffs.push(`branch ${origin.branchId} -> ${resolved.branchId}`);
+  }
+  if ((origin.anchorNodeId ?? null) !== (resolved.anchorNodeId ?? null)) {
+    diffs.push(`anchorNode ${origin.anchorNodeId ?? 'none'} -> ${resolved.anchorNodeId ?? 'none'}`);
+  }
+  if (origin.workspaceRevision !== resolved.workspaceRevision) {
+    diffs.push(`workspaceRevision ${origin.workspaceRevision} -> ${resolved.workspaceRevision}`);
+  }
+  if (
+    origin.candidateDigest !== undefined &&
+    resolved.candidateDigest !== undefined &&
+    origin.candidateDigest !== resolved.candidateDigest
+  ) {
+    diffs.push('candidateDigest changed');
+  }
+  if (diffs.length === 0) {
+    return { contextChanged: false };
+  }
+  return {
+    contextChanged: true,
+    staleReason: `Context changed while awaiting answer (${diffs.join('; ')})`,
+  };
+}
+
 function cloneAskRequest(ask: BatonAskRequest, includeNonce: boolean): BatonAskRequest {
   const out: BatonAskRequest = {
     askId: ask.askId,
@@ -232,6 +317,7 @@ function cloneAskRequest(ask: BatonAskRequest, includeNonce: boolean): BatonAskR
     allowCustomText: ask.allowCustomText,
     previews: ask.previews.map((p) => ({ ...p })),
     ...(ask.agent ? { agent: { ...ask.agent } } : {}),
+    ...(ask.originContext ? { originContext: { ...ask.originContext } } : {}),
     timeoutMs: ask.timeoutMs,
     createdAt: ask.createdAt,
     expiresAt: ask.expiresAt,
@@ -240,6 +326,14 @@ function cloneAskRequest(ask: BatonAskRequest, includeNonce: boolean): BatonAskR
     out.trustedUiNonce = ask.trustedUiNonce;
   }
   return out;
+}
+
+function cloneAskResponse(res: BatonAskResponse): BatonAskResponse {
+  return {
+    ...res,
+    ...(res.originContext ? { originContext: { ...res.originContext } } : {}),
+    ...(res.resolvedContext ? { resolvedContext: { ...res.resolvedContext } } : {}),
+  };
 }
 
 function toPendingSummaryItem(ask: BatonAskRequest): BatonAskPendingSummaryItem {
@@ -257,7 +351,14 @@ interface InternalAskEntry {
   ask: BatonAskRequest;
   settled: boolean;
   timer: ReturnType<typeof setTimeout> | null;
+  promise: Promise<BatonAskResponse>;
   resolve: (res: BatonAskResponse) => void;
+}
+
+interface CompletedAskRecord {
+  askId: string;
+  response: BatonAskResponse;
+  settledAt: number;
 }
 
 export class BatonAskManager {
@@ -268,6 +369,7 @@ export class BatonAskManager {
 
   private active: InternalAskEntry | null = null;
   private readonly queue: InternalAskEntry[] = [];
+  private readonly completedHistory = new Map<string, CompletedAskRecord>();
   private disposed = false;
 
   constructor(opts: BatonAskManagerOptions = {}) {
@@ -287,6 +389,30 @@ export class BatonAskManager {
     return this.queue.some((item) => item.ask.guestReqId === guestReqId);
   }
 
+  private pruneCompletedHistory(): void {
+    const cutoff = this.now() - ASK_HISTORY_TTL_MS;
+    for (const [id, rec] of this.completedHistory.entries()) {
+      if (rec.settledAt <= cutoff) {
+        this.completedHistory.delete(id);
+      }
+    }
+    while (this.completedHistory.size > MAX_ASK_HISTORY_ENTRIES) {
+      const oldest = this.completedHistory.keys().next().value;
+      if (oldest === undefined) break;
+      this.completedHistory.delete(oldest);
+    }
+  }
+
+  private recordCompletedHistory(response: BatonAskResponse): void {
+    this.completedHistory.delete(response.askId);
+    this.completedHistory.set(response.askId, {
+      askId: response.askId,
+      response: cloneAskResponse(response),
+      settledAt: response.answeredAt || this.now(),
+    });
+    this.pruneCompletedHistory();
+  }
+
   private settleEntry(entry: InternalAskEntry, response: BatonAskResponse): void {
     if (entry.settled) return;
     entry.settled = true;
@@ -294,7 +420,14 @@ export class BatonAskManager {
       clearTimeout(entry.timer);
       entry.timer = null;
     }
-    entry.resolve(response);
+    const enriched: BatonAskResponse = {
+      ...response,
+      ...(entry.ask.originContext && !response.originContext
+        ? { originContext: { ...entry.ask.originContext } }
+        : {}),
+    };
+    this.recordCompletedHistory(enriched);
+    entry.resolve(cloneAskResponse(enriched));
   }
 
   private promoteNextIfIdle(): void {
@@ -393,6 +526,7 @@ export class BatonAskManager {
     const askId = `ask_${createdAt}_${crypto.randomBytes(4).toString('hex')}`;
     const trustedUiNonce = crypto.randomBytes(16).toString('hex');
     const agent = sanitizeAgentSessionIdentity(input.agent);
+    const originContext = sanitizeContextAnchor(input.originContext);
 
     const ask: BatonAskRequest = {
       askId,
@@ -404,6 +538,7 @@ export class BatonAskManager {
       allowCustomText,
       previews,
       ...(agent ? { agent } : {}),
+      ...(originContext ? { originContext } : {}),
       timeoutMs,
       createdAt,
       expiresAt,
@@ -419,6 +554,7 @@ export class BatonAskManager {
       ask,
       settled: false,
       timer: null,
+      promise,
       resolve: resolvePromise,
     };
 
@@ -485,6 +621,8 @@ export class BatonAskManager {
       typeof decision.customText === 'string' && decision.customText.trim().length > 0
         ? sanitizeTrajectoryText(decision.customText, MAX_ASK_CUSTOM_TEXT_CHARS)
         : undefined;
+    const resolvedContext = sanitizeContextAnchor(decision.resolvedContext);
+    const contextCheck = compareContextAnchors(entry.ask.originContext, resolvedContext);
 
     const response: BatonAskResponse = {
       askId: entry.ask.askId,
@@ -492,13 +630,148 @@ export class BatonAskManager {
       ...(selectedOptionId ? { selectedOptionId, selectedOptionLabel } : {}),
       ...(customText ? { customText } : {}),
       ...(decision.delta !== undefined ? { delta: decision.delta } : {}),
+      ...(entry.ask.originContext ? { originContext: { ...entry.ask.originContext } } : {}),
+      ...(resolvedContext ? { resolvedContext } : {}),
+      ...(contextCheck.contextChanged !== undefined
+        ? { contextChanged: contextCheck.contextChanged }
+        : {}),
+      ...(contextCheck.staleReason ? { staleReason: contextCheck.staleReason } : {}),
       answeredAt: this.now(),
     };
 
     this.removeEntry(entry);
     this.settleEntry(entry, response);
     this.onChanged?.();
-    return { ...response };
+    return cloneAskResponse(response);
+  }
+
+  /**
+   * Cancels an active or queued ask by `askId` (supports non-blocking `bp.ask_cancel`),
+   * promoting the next queued ask and recording the cancellation in the bounded receipt history.
+   */
+  cancelAskById(askId: string, _reason?: string): boolean {
+    if (!askId) return false;
+    const entry =
+      this.active && this.active.ask.askId === askId
+        ? this.active
+        : this.queue.find((q) => q.ask.askId === askId);
+    if (!entry || entry.settled) return false;
+
+    this.removeEntry(entry);
+    this.settleEntry(entry, {
+      askId: entry.ask.askId,
+      status: 'cancelled',
+      answeredAt: this.now(),
+    });
+    this.onChanged?.();
+    return true;
+  }
+
+  /**
+   * Non-blocking status lookup for `bp.ask_status`: reports `'pending'` (with queue position &
+   * `originContext`), settled receipt from the bounded 32-entry / 10-minute history cache,
+   * or `'not_found'`.
+   */
+  getAskStatus(askId: string): BatonAskStatusResult {
+    if (!askId) return { askId: '', status: 'not_found' };
+    if (this.active && !this.active.settled && this.active.ask.askId === askId) {
+      return {
+        askId,
+        status: 'pending',
+        kind: this.active.ask.kind,
+        active: true,
+        queuePosition: 0,
+        ...(this.active.ask.originContext
+          ? { originContext: { ...this.active.ask.originContext } }
+          : {}),
+        createdAt: this.active.ask.createdAt,
+        expiresAt: this.active.ask.expiresAt,
+      };
+    }
+    const qIdx = this.queue.findIndex((q) => !q.settled && q.ask.askId === askId);
+    if (qIdx !== -1) {
+      const entry = this.queue[qIdx]!;
+      return {
+        askId,
+        status: 'pending',
+        kind: entry.ask.kind,
+        active: false,
+        queuePosition: qIdx + 1,
+        ...(entry.ask.originContext ? { originContext: { ...entry.ask.originContext } } : {}),
+        createdAt: entry.ask.createdAt,
+        expiresAt: entry.ask.expiresAt,
+      };
+    }
+    this.pruneCompletedHistory();
+    const hist = this.completedHistory.get(askId);
+    if (hist) {
+      return {
+        askId,
+        status: hist.response.status,
+        response: cloneAskResponse(hist.response),
+      };
+    }
+    return { askId, status: 'not_found' };
+  }
+
+  /**
+   * Awaits settlement of an existing `askId` up to `timeoutMs` or `abortSignal`, returning its
+   * settled receipt or current `pending` / `not_found` status WITHOUT cancelling the underlying ask.
+   */
+  async waitForAsk(
+    askId: string,
+    timeoutMs = 30_000,
+    abortSignal?: AbortSignal,
+  ): Promise<BatonAskStatusResult> {
+    const immediate = this.getAskStatus(askId);
+    if (immediate.status !== 'pending') {
+      return immediate;
+    }
+    const entry =
+      this.active && this.active.ask.askId === askId
+        ? this.active
+        : this.queue.find((q) => q.ask.askId === askId);
+    if (!entry || entry.settled) {
+      return this.getAskStatus(askId);
+    }
+    if (abortSignal?.aborted) {
+      return this.getAskStatus(askId);
+    }
+
+    const waitMs = Math.max(10, Math.min(MAX_ASK_TIMEOUT_MS, Math.floor(timeoutMs)));
+    return await new Promise<BatonAskStatusResult>((resolve) => {
+      let done = false;
+      let waitTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const finish = (result: BatonAskStatusResult) => {
+        if (done) return;
+        done = true;
+        if (waitTimer !== null) {
+          clearTimeout(waitTimer);
+          waitTimer = null;
+        }
+        if (abortSignal) {
+          abortSignal.removeEventListener('abort', onAbort);
+        }
+        resolve(result);
+      };
+
+      const onAbort = () => finish(this.getAskStatus(askId));
+      if (abortSignal) {
+        abortSignal.addEventListener('abort', onAbort, { once: true });
+      }
+      waitTimer = setTimeout(() => {
+        finish(this.getAskStatus(askId));
+      }, waitMs);
+
+      void entry.promise.then((response) => {
+        finish({
+          askId: response.askId,
+          status: response.status,
+          response: cloneAskResponse(response),
+        });
+      });
+    });
   }
 
   /**

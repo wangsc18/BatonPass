@@ -18,9 +18,10 @@ import {
   BatonPassIpcClient,
   BatonPassIpcServer,
   BatonRelayStore,
+  HumanDecisionStore,
   ProcessTreeStore,
 } from '@batonpass/core';
-import { VmGuestCallRouter } from '../src/main/vm-guest-call-router.js';
+import { GUEST_CALL_ACCESS_POLICY, VmGuestCallRouter } from '../src/main/vm-guest-call-router.js';
 import {
   diffVmTextSnapshots,
   formatVmActionSubtitle,
@@ -3600,6 +3601,7 @@ test('Stage 6A (#326): VmGuestCallRouter 17 bp.* methods — Human blinding, aut
   const processTree = new ProcessTreeStore({
     storePath: path.join(tmpRoot, 'pt.json'),
   });
+  let router: VmGuestCallRouter | null = null;
 
   try {
     h.controller.onVmStartedFresh();
@@ -3621,7 +3623,7 @@ test('Stage 6A (#326): VmGuestCallRouter 17 bp.* methods — Human blinding, aut
     });
     processTree.recordSealedCheckpoint(seedCp, { kind: 'sealed' });
 
-    const router = new VmGuestCallRouter({
+    router = new VmGuestCallRouter({
       agentController: h.controller,
       askManager,
       relayStore,
@@ -4002,6 +4004,7 @@ test('Stage 6A (#326): VmGuestCallRouter 17 bp.* methods — Human blinding, aut
         branchId?: string;
         anchorNodeId?: string;
         humanDecisions: string[];
+        agentNotes?: string[];
         target?: { harness?: string };
       };
     }).baton;
@@ -4013,7 +4016,14 @@ test('Stage 6A (#326): VmGuestCallRouter 17 bp.* methods — Human blinding, aut
       createdBaton.humanDecisions.some((d) => d.includes('Q4 Launch Final')),
       'bp.relay.create MUST automatically inherit session pinnedHumanEdits into humanDecisions',
     );
-    assert.ok(createdBaton.humanDecisions.includes('使用深蓝主色'));
+    assert.ok(
+      !createdBaton.humanDecisions.includes('使用深蓝主色'),
+      'Codex P1-3: Agent-reported strings MUST NOT be promoted into host-verified humanDecisions',
+    );
+    assert.ok(
+      Array.isArray(createdBaton.agentNotes) && createdBaton.agentNotes.includes('使用深蓝主色'),
+      'Codex P1-3: Agent-reported notes MUST be kept cleanly in agentNotes',
+    );
 
     const listRelays = await router.handleCall({
       connId: 1,
@@ -4066,6 +4076,300 @@ test('Stage 6A (#326): VmGuestCallRouter 17 bp.* methods — Human blinding, aut
     assert.equal(completeRelay.ok, true);
     assert.equal((completeRelay.result as { baton: { status: string } }).baton.status, 'completed');
   } finally {
+    router?.cancelAll('test_cleanup');
+    askManager.dispose();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('Stage 6B (#332): Codex P0-2 20-method control matrix (Human/Paused relay blinding), P1-2 context-bound Ask staleness, P1-3 HumanDecisionStore verifiedDecisions vs agentNotes, and P1-5 async bp.ask_submit/status/cancel', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'batonpass-stage6b-agent-'));
+  const h = makeTestHarness({
+    initialVmState: 'running',
+    holdTimeoutMs: 5_000,
+    ghostPreviewMs: 0,
+    callGuest: async () => ({ ok: true }),
+  });
+  const askManager = new BatonAskManager({ minTimeoutMsForTest: 50 });
+  const relayStore = new BatonRelayStore({ storePath: path.join(tmpRoot, 'relays.json') });
+  const decisionStore = new HumanDecisionStore({ storePath: path.join(tmpRoot, 'decisions.json') });
+  const processTree = new ProcessTreeStore({ storePath: path.join(tmpRoot, 'pt.json') });
+  let router: VmGuestCallRouter | null = null;
+
+  try {
+    h.controller.onVmStartedFresh();
+    h.controller.handleGuestAgentEvent({
+      connected: true,
+      permissions: { accessibility: true, screenRecording: true },
+      displaySize: { width: 1440, height: 900, scale: 2 },
+    });
+
+    // All 20 whitelisted bp.* methods must be governed by GUEST_CALL_ACCESS_POLICY
+    assert.equal(Object.keys(GUEST_CALL_ACCESS_POLICY).length, 20);
+    assert.equal(GUEST_CALL_ACCESS_POLICY['bp.ask_submit'], 'require_vm_unpaused');
+    assert.equal(GUEST_CALL_ACCESS_POLICY['bp.ask_status'], 'require_vm_unpaused');
+    assert.equal(GUEST_CALL_ACCESS_POLICY['bp.ask_cancel'], 'require_vm_unpaused');
+    assert.equal(GUEST_CALL_ACCESS_POLICY['bp.relay.list'], 'require_relay_read');
+    assert.equal(GUEST_CALL_ACCESS_POLICY['bp.relay.create'], 'require_relay_write');
+
+    const cp1 = h.controller.recordCheckpoint({
+      label: 'V1 Base',
+      trigger: 'baseline',
+      sharedFolderSnapshots: [
+        {
+          grantId: 'g-demo',
+          mountName: 'demo-repo',
+          guestPath: '/Volumes/My Shared Files/demo-repo',
+          snapshotId: 'snap_v1_demo',
+          fileCount: 2,
+          method: 'apfs_clonefile',
+        },
+      ],
+      changedFileCount: 0,
+      recordAsStep: false,
+    });
+    const node1 = processTree.recordSealedCheckpoint(cp1, { kind: 'sealed' });
+
+    router = new VmGuestCallRouter({
+      agentController: h.controller,
+      askManager,
+      relayStore,
+      humanDecisionStore: decisionStore,
+      getVmState: () => 'running',
+      getProcessTreeSnapshot: () =>
+        processTree.toSanitizedState({
+          steps: [],
+          workspaceGeneration: 1,
+          controlOwner: h.controller.getFloorSnapshot().state,
+        }),
+      isRecoveryRequired: () => false,
+      onRequestTakeover: () => {
+        if (h.controller.getFloorSnapshot().state !== 'Human') {
+          h.controller.beginHumanTakeover();
+        }
+      },
+      captureMilestone: async ({ label, note, agent }) => {
+        const cp = h.controller.recordCheckpoint({
+          label,
+          trigger: 'agent_milestone',
+          sharedFolderSnapshots: [],
+          changedFileCount: 0,
+          recordAsStep: false,
+        });
+        const node = processTree.recordSealedCheckpoint(cp, { kind: 'sealed', note, agent });
+        return {
+          nodeId: node.nodeId,
+          branchId: node.branchId,
+          kind: node.kind,
+          label: node.label,
+          seq: node.seq,
+          timestamp: node.timestamp,
+          changedFileCount: node.changedFileCount,
+          ...(node.agent ? { agent: node.agent } : {}),
+        };
+      },
+    });
+
+    const dshAgent = { agentId: 'dsh-1', harness: 'dsh', model: 'deepseek-4-flash' };
+    const miniAgent = { agentId: 'mini-1', harness: 'miniskydive', model: 'deepseek-v4.1-flash' };
+
+    // 1. P1-3: Host-verified HumanDecisionStore record stays strictly separate from Agent-reported strings
+    decisionStore.recordDecision({
+      source: 'human_ask',
+      provenance: 'human_verified',
+      summary: '封面时间改为 19:30',
+      branchId: 'br_main',
+      anchorNodeId: node1.nodeId,
+      scope: 'this_branch',
+    });
+
+    const createdRes = await router.handleCall({
+      connId: 1,
+      guestReqId: 'r6b-create',
+      method: 'bp.relay.create',
+      params: {
+        goal: '继续完成后续幻灯片',
+        summary: '封面时间已定稿',
+        toHarness: 'miniskydive',
+        humanDecisions: ['Agent 自行转述：建议加动画'],
+        agentNotes: ['注意字体对比度'],
+        humanApprovalRequired: true,
+      },
+      agent: dshAgent,
+    });
+    assert.equal(createdRes.ok, true);
+    const createdBaton = (createdRes.result as {
+      baton: {
+        batonId: string;
+        humanDecisions: string[];
+        verifiedDecisions?: Array<{ provenance: string; summary: string }>;
+        agentNotes?: string[];
+      };
+    }).baton;
+    assert.ok(
+      createdBaton.verifiedDecisions?.some(
+        (d) => d.provenance === 'human_verified' && d.summary === '封面时间改为 19:30',
+      ),
+      'bp.relay.create must carry host-verified HumanDecisionStore records in verifiedDecisions',
+    );
+    assert.ok(!createdBaton.humanDecisions.includes('Agent 自行转述：建议加动画'));
+    assert.ok(createdBaton.agentNotes?.includes('Agent 自行转述：建议加动画'));
+    assert.ok(createdBaton.agentNotes?.includes('注意字体对比度'));
+
+    // P1-4: humanApprovalRequired baton transitions to awaiting_human_review on complete, NOT completed
+    const claimedRes = await router.handleCall({
+      connId: 1,
+      guestReqId: 'r6b-claim',
+      method: 'bp.relay.claim',
+      params: { batonId: createdBaton.batonId },
+      agent: miniAgent,
+    });
+    assert.equal(claimedRes.ok, true);
+    const completedRes = await router.handleCall({
+      connId: 1,
+      guestReqId: 'r6b-complete',
+      method: 'bp.relay.complete',
+      params: { batonId: createdBaton.batonId, summary: '已排版待人工验收' },
+      agent: miniAgent,
+    });
+    assert.equal(completedRes.ok, true);
+    assert.equal((completedRes.result as { baton: { status: string } }).baton.status, 'awaiting_human_review');
+
+    // 2. P0-2 / Codex Appendix D: Human takeover MUST fail-closed on ALL bp.relay.* read & write methods
+    h.controller.beginHumanTakeover();
+    for (const m of ['bp.relay.list', 'bp.relay.inspect'] as const) {
+      const r = await router.handleCall({
+        connId: 1,
+        guestReqId: `r6b-human-${m}`,
+        method: m,
+        params: m === 'bp.relay.inspect' ? { batonId: createdBaton.batonId } : {},
+        agent: dshAgent,
+      });
+      assert.equal(r.ok, false, `${m} MUST fail closed during Human takeover`);
+      assert.equal(r.code, 'OBSERVATION_BLOCKED');
+    }
+    for (const m of ['bp.relay.create', 'bp.relay.claim', 'bp.relay.complete', 'bp.relay.cancel'] as const) {
+      const r = await router.handleCall({
+        connId: 1,
+        guestReqId: `r6b-human-${m}`,
+        method: m,
+        params: { batonId: createdBaton.batonId, goal: 'x', summary: 'y' },
+        agent: dshAgent,
+      });
+      assert.equal(r.ok, false, `${m} MUST fail closed during Human takeover`);
+      assert.equal(r.code, 'HUMAN_ACTIVE');
+    }
+    // bp.context also strips verifiedDecisions during Human takeover
+    const blindedCtx = await router.handleCall({
+      connId: 1,
+      guestReqId: 'r6b-blind-ctx',
+      method: 'bp.context',
+      params: {},
+      agent: dshAgent,
+    });
+    assert.equal(blindedCtx.ok, true);
+    assert.deepEqual((blindedCtx.result as { verifiedDecisions?: unknown[] }).verifiedDecisions, []);
+
+    await h.controller.completeHumanHandoff();
+    const ep = h.controller.getFloorSnapshot();
+    h.controller.vmFloorAckDelta('agent-main', { deltaVersion: ep.pendingDeltaVersion! });
+
+    // 3. P1-5 + P1-2: Async bp.ask_submit returns immediately; branch switch before resolve marks contextChanged: true!
+    const submitRes = await router.handleCall({
+      connId: 1,
+      guestReqId: 'r6b-ask-submit',
+      method: 'bp.ask_submit',
+      params: { question: '选择封面主题？', options: ['深蓝', '暖白'] },
+      agent: dshAgent,
+    });
+    assert.equal(submitRes.ok, true);
+    const submitted = submitRes.result as {
+      askId: string;
+      status: string;
+      originContext?: { branchId: string; anchorNodeId: string | null };
+    };
+    assert.equal(submitted.status, 'pending');
+    assert.equal(submitted.originContext?.branchId, 'br_main');
+
+    const pendingStatus = await router.handleCall({
+      connId: 1,
+      guestReqId: 'r6b-ask-status-1',
+      method: 'bp.ask_status',
+      params: { askId: submitted.askId },
+      agent: dshAgent,
+    });
+    assert.equal(pendingStatus.ok, true);
+    assert.equal((pendingStatus.result as { status: string }).status, 'pending');
+
+    // Fork and switch to Branch B while the async Ask is still open
+    const forked = await processTree.forkBranchFromNode({
+      nodeId: node1.nodeId,
+      label: '方案 B',
+      materializeDraft: false,
+      timeMachine: {
+        listSnapshots: () => [{ snapshotId: 'snap_v1_demo' }],
+      } as never,
+    });
+    processTree.activateBranch(forked.branch.branchId);
+
+    const activeAsk = askManager.getActiveAsk()!;
+    askManager.resolveAsk(activeAsk.askId, {
+      trustedUiNonce: activeAsk.trustedUiNonce!,
+      status: 'answered',
+      selectedOptionId: activeAsk.options[0]!.id,
+      resolvedContext: router.getCurrentContextAnchor(),
+    });
+
+    const answeredStatus = await router.handleCall({
+      connId: 1,
+      guestReqId: 'r6b-ask-status-2',
+      method: 'bp.ask_status',
+      params: { askId: submitted.askId },
+      agent: dshAgent,
+    });
+    assert.equal(answeredStatus.ok, true);
+    const stPayload = answeredStatus.result as {
+      status: string;
+      response?: {
+        status: string;
+        contextChanged?: boolean;
+        originContext?: { branchId: string };
+        resolvedContext?: { branchId: string };
+      };
+    };
+    assert.equal(stPayload.status, 'answered');
+    assert.equal(stPayload.response?.contextChanged, true, 'Branch switch must mark Ask answer contextChanged: true');
+    assert.equal(stPayload.response?.originContext?.branchId, 'br_main');
+    assert.equal(stPayload.response?.resolvedContext?.branchId, forked.branch.branchId);
+
+    // Async ask cancel
+    const submit2 = await router.handleCall({
+      connId: 1,
+      guestReqId: 'r6b-ask-submit-2',
+      method: 'bp.ask_submit',
+      params: { question: '待取消的异步提问' },
+      agent: dshAgent,
+    });
+    const ask2Id = (submit2.result as { askId: string }).askId;
+    const cancel2 = await router.handleCall({
+      connId: 1,
+      guestReqId: 'r6b-ask-cancel-2',
+      method: 'bp.ask_cancel',
+      params: { askId: ask2Id, reason: 'no_longer_needed' },
+      agent: dshAgent,
+    });
+    assert.equal(cancel2.ok, true);
+    assert.equal((cancel2.result as { cancelled: boolean }).cancelled, true);
+    const st2 = await router.handleCall({
+      connId: 1,
+      guestReqId: 'r6b-ask-status-3',
+      method: 'bp.ask_status',
+      params: { askId: ask2Id },
+      agent: dshAgent,
+    });
+    assert.equal((st2.result as { status: string }).status, 'cancelled');
+  } finally {
+    router?.cancelAll('test_cleanup');
     askManager.dispose();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

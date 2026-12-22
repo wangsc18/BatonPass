@@ -7,6 +7,7 @@ import type {
   BpContextPayload,
   FloorSnapshot,
   FolderChangeWatchItem,
+  HumanDecisionRecord,
   ProcessTreeNode,
   SharedFolderGrant,
   VmActAction,
@@ -538,15 +539,16 @@ const SENSITIVE_TEXT_CONTROL_RE =
   /password|passwd|pwd|secret|token|otp|totp|passcode|pin\b|cvv|card.?number|verification|api.?key|private.?key|验证码|密码|密钥|口令|卡号/i;
 
 /**
- * Fail-closed privacy redaction check for timeline checkpoint screenshot thumbnails (#280):
- * rejects thumbnails whenever Guest reports `privacyRedacted`, focused control is a password/sensitive
+ * Fail-closed privacy redaction check for timeline checkpoint screenshot thumbnails (#280 / Codex P1-6):
+ * rejects thumbnails whenever Guest reports `privacyRedacted`, focused control is null/missing/unknown
+ * (cannot prove foreground control is not a password field), focused control is a password/sensitive
  * field, or the foreground app is a sensitive app (Keychain / 1Password / Passwords / etc.).
  */
 export function shouldRedactCheckpointThumbnail(
   obs: Record<string, unknown> | null | undefined,
   knownActiveApp?: string | null,
 ): boolean {
-  if (!obs || typeof obs !== 'object') return false;
+  if (!obs || typeof obs !== 'object') return true;
   if (obs.privacyRedacted === true) return true;
   const candidateApps: string[] = [];
   if (typeof knownActiveApp === 'string' && knownActiveApp.trim()) {
@@ -566,18 +568,22 @@ export function shouldRedactCheckpointThumbnail(
   for (const app of candidateApps) {
     if (SENSITIVE_WINDOW_APP_RE.test(app)) return true;
   }
+  // Codex P1-6: fail-closed unknown focus protection — if focusedElement is null/missing/without role,
+  // we cannot verify the foreground control is NOT a password field, so redact fail-closed!
   const focused = obs.focusedElement;
-  if (focused && typeof focused === 'object' && !Array.isArray(focused)) {
-    const f = focused as Record<string, unknown>;
-    if (f.redacted === true) return true;
-    if (typeof f.role === 'string' && /AXSecureTextField/i.test(f.role)) return true;
-    if (typeof f.subrole === 'string' && /AXSecureTextField/i.test(f.subrole)) return true;
-    if (typeof f.appName === 'string' && SENSITIVE_WINDOW_APP_RE.test(f.appName)) return true;
-    if (typeof f.bundleId === 'string' && SENSITIVE_WINDOW_APP_RE.test(f.bundleId)) return true;
-    if (typeof f.windowTitle === 'string' && SENSITIVE_TEXT_CONTROL_RE.test(f.windowTitle)) return true;
-    if (typeof f.label === 'string' && SENSITIVE_TEXT_CONTROL_RE.test(f.label)) return true;
-    if (typeof f.title === 'string' && SENSITIVE_TEXT_CONTROL_RE.test(f.title)) return true;
+  if (!focused || typeof focused !== 'object' || Array.isArray(focused)) {
+    return true;
   }
+  const f = focused as Record<string, unknown>;
+  if (typeof f.role !== 'string' || !f.role.trim()) return true;
+  if (f.redacted === true || f.isSecure === true) return true;
+  if (/AXSecureTextField/i.test(f.role)) return true;
+  if (typeof f.subrole === 'string' && /AXSecureTextField/i.test(f.subrole)) return true;
+  if (typeof f.appName === 'string' && SENSITIVE_WINDOW_APP_RE.test(f.appName)) return true;
+  if (typeof f.bundleId === 'string' && SENSITIVE_WINDOW_APP_RE.test(f.bundleId)) return true;
+  if (typeof f.windowTitle === 'string' && SENSITIVE_TEXT_CONTROL_RE.test(f.windowTitle)) return true;
+  if (typeof f.label === 'string' && SENSITIVE_TEXT_CONTROL_RE.test(f.label)) return true;
+  if (typeof f.title === 'string' && SENSITIVE_TEXT_CONTROL_RE.test(f.title)) return true;
   return false;
 }
 
@@ -4213,6 +4219,7 @@ export class VmAgentController {
     processTree?: BpContextPayload['processTree'];
     activeAsk?: BpContextPayload['activeAsk'];
     relays: BatonRelaySummary;
+    verifiedDecisions?: HumanDecisionRecord[];
   }): BpContextPayload {
     const generatedAt = Date.now();
     const floor = this.getFloorSnapshot();
@@ -4248,6 +4255,7 @@ export class VmAgentController {
         recentSteps: [],
         activeAsk: null,
         relays: emptyRelays,
+        verifiedDecisions: [],
         markdown: [
           '# BatonPass Context (Privacy Blinded)',
           `- Floor: **${floor.state}** (epoch=${floor.epoch}) — Human control or VM pause is active.`,
@@ -4346,6 +4354,15 @@ export class VmAgentController {
     if (extras.activeAsk) {
       mdLines.push(`- **💬 Active Ask (\`${extras.activeAsk.askId}\`)**: ${extras.activeAsk.question}`);
     }
+    const verifiedDecisions = Array.isArray(extras.verifiedDecisions)
+      ? extras.verifiedDecisions.map((d) => ({ ...d }))
+      : [];
+    if (verifiedDecisions.length > 0) {
+      mdLines.push(`- **✅ Verified Human Decisions (${verifiedDecisions.length})**:`);
+      for (const dec of verifiedDecisions.slice(0, 6)) {
+        mdLines.push(`  - [${dec.provenance}/${dec.source}] ${dec.summary}`);
+      }
+    }
     if (extras.relays.openCount > 0 || extras.relays.claimedCount > 0) {
       mdLines.push(
         `- **🤝 Relays**: ${extras.relays.openCount} open, ${extras.relays.claimedCount} claimed`,
@@ -4384,6 +4401,7 @@ export class VmAgentController {
       ...(safeTree ? { processTree: safeTree } : {}),
       activeAsk: extras.activeAsk ?? null,
       relays: extras.relays,
+      verifiedDecisions,
       markdown: mdLines.join('\n'),
     };
   }

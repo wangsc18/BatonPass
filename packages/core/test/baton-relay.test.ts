@@ -256,4 +256,125 @@ describe('Stage 6A: BatonRelayStore (0o600 persistence, strict guestPath, single
     assert.equal(reg.unregister('adapter-dsh'), true);
     assert.equal(reg.findByHarness('dsh').length, 0);
   });
+
+  it('Stage 6B (Codex Appendix E + P1-4): enforces CoW persist-first atomicity on write failure, awaiting_human_review gating + host approveBatonReview, and verifiedDecisions vs agentNotes separation', async () => {
+    await withTempRelayEnv(({ tmpRoot, storePath }) => {
+      let clock = 1_760_000_000_000;
+      const store = new BatonRelayStore({ storePath, now: () => (clock += 1_000) });
+
+      // 1. Create baton requiring human review + distinct verifiedDecisions & agentNotes
+      const bReview = store.createBaton({
+        taskGoal: '发布前财务数字终审',
+        handoffSummary: '请复核总计表并提交人类终审',
+        fromAgent: AGENT_DSH,
+        branchId: 'br_main',
+        anchorNodeId: 'node_42',
+        humanApprovalRequired: true,
+        humanDecisions: ['保留原有公式'],
+        verifiedDecisions: [
+          {
+            decisionId: 'dec_verified_1',
+            source: 'bp_ask',
+            provenance: 'human_verified',
+            summary: '人类确认采用方案 B 配色 /Users/alice/secret',
+            targetObject: 'chart_theme',
+            value: 'ocean_blue',
+            branchId: 'br_main',
+            anchorNodeId: 'node_42',
+            workspaceRevision: 5,
+            scope: 'branch_only',
+            status: 'verified',
+            createdAt: clock,
+            updatedAt: clock,
+          },
+        ],
+        agentNotes: ['Agent 备注：图表字体已对齐 sk-ant-secret987654321'],
+      });
+
+      assert.equal(bReview.humanApprovalRequired, true);
+      assert.equal(bReview.verifiedDecisions?.length, 1);
+      assert.equal(bReview.verifiedDecisions?.[0]?.provenance, 'human_verified');
+      assert.equal(bReview.verifiedDecisions?.[0]?.summary.includes('/Users/alice'), false);
+      assert.equal(bReview.agentNotes?.length, 1);
+      assert.equal(bReview.agentNotes?.[0]?.includes('sk-ant-secret987654321'), false);
+
+      // 2. Codex Appendix E: replace storePath with symlink -> EVERY mutation MUST fail closed WITHOUT mutating in-memory state!
+      const decoy = path.join(tmpRoot, 'decoy-relay.json');
+      fs.writeFileSync(decoy, '{"version":1,"batons":[]}', { mode: 0o600 });
+      fs.unlinkSync(storePath);
+      fs.symlinkSync(decoy, storePath);
+
+      const snapshotBeforeFail = JSON.stringify(store.listBatons());
+      assert.throws(
+        () =>
+          store.createBaton({
+            taskGoal: '不应写入内存',
+            handoffSummary: 'persist fails',
+            fromAgent: AGENT_DSH,
+          }),
+        /symlink/i,
+      );
+      assert.equal(JSON.stringify(store.listBatons()), snapshotBeforeFail, 'createBaton failure MUST NOT mutate memory');
+
+      assert.throws(
+        () => store.claimBaton({ batonId: bReview.batonId, agent: AGENT_CLAUDE }),
+        /symlink/i,
+      );
+      assert.equal(store.getBaton(bReview.batonId)?.status, 'open', 'claimBaton failure MUST NOT mutate memory');
+
+      assert.throws(
+        () => store.cancelBaton({ batonId: bReview.batonId, agent: AGENT_DSH, reason: 'fail' }),
+        /symlink/i,
+      );
+      assert.equal(store.getBaton(bReview.batonId)?.status, 'open', 'cancelBaton failure MUST NOT mutate memory');
+
+      // Restore normal writable path (remove symlink)
+      fs.unlinkSync(storePath);
+
+      // 3. Claim -> completeBaton transitions to `'awaiting_human_review'` (NEVER directly `'completed'`)!
+      const claimed = store.claimBaton({ batonId: bReview.batonId, agent: AGENT_CLAUDE });
+      assert.equal(claimed.status, 'claimed');
+
+      const awaiting = store.completeBaton({
+        batonId: bReview.batonId,
+        agent: AGENT_CLAUDE,
+        completionSummary: '已核对所有公式，等待人类最终签收',
+        completionArtifacts: [{ guestPath: '/Volumes/My Shared Files/Docs/final.xlsx', kind: 'file' }],
+      });
+      assert.equal(awaiting.status, 'awaiting_human_review');
+      assert.equal(awaiting.completedAt, undefined, 'completedAt must only be set after human review approval');
+      assert.equal(store.getSummary().awaitingReviewCount, 1);
+      assert.equal(store.getSummary().awaitingReviewBatons[0]?.batonId, bReview.batonId);
+      assert.equal(store.listBatons({ status: 'awaiting_human_review' }).length, 1);
+
+      // CoW check on approveBatonReview too: symlink failure leaves status `'awaiting_human_review'` untouched!
+      fs.unlinkSync(storePath);
+      fs.symlinkSync(decoy, storePath);
+      assert.throws(() => store.approveBatonReview(bReview.batonId, '批准'), /symlink/i);
+      assert.equal(store.getBaton(bReview.batonId)?.status, 'awaiting_human_review');
+      fs.unlinkSync(storePath);
+
+      // 4. Host-only approveBatonReview transitions `'awaiting_human_review' -> 'completed'` and persists 0o600!
+      const approved = store.approveBatonReview(bReview.batonId, '人类终审通过');
+      assert.equal(approved.status, 'completed');
+      assert.ok(typeof approved.completedAt === 'number');
+      assert.equal(approved.completionSummary, '已核对所有公式，等待人类最终签收');
+      assert.ok(approved.humanDecisions.includes('人类终审通过'));
+      assert.equal(store.getSummary().awaitingReviewCount, 0);
+
+      // Calling approveBatonReview again fails closed with BATON_NOT_AWAITING_REVIEW
+      assert.throws(
+        () => store.approveBatonReview(bReview.batonId),
+        (err: unknown) => err instanceof BatonRelayError && err.code === 'BATON_NOT_AWAITING_REVIEW',
+      );
+
+      // Reload from disk verifies separated fields & terminal completed status survived
+      const reloaded = new BatonRelayStore({ storePath, now: () => clock });
+      const reloadedBaton = reloaded.getBaton(bReview.batonId)!;
+      assert.equal(reloadedBaton.status, 'completed');
+      assert.equal(reloadedBaton.verifiedDecisions?.length, 1);
+      assert.equal(reloadedBaton.verifiedDecisions?.[0]?.decisionId, 'dec_verified_1');
+      assert.equal(reloadedBaton.agentNotes?.length, 1);
+    });
+  });
 });

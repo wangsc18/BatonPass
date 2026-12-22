@@ -36,6 +36,7 @@ import type {
   VmFloorAckDeltaResult,
   VmLifecycleState,
   VmLiveActionState,
+  VmMicPermissionStatus,
   VmObserveParams,
   VmObserveResult,
 } from '@batonpass/protocol';
@@ -135,6 +136,9 @@ export interface GlassVmDisplaySnapshot {
   } | null;
   openRelayCount?: number;
   claimedRelayCount?: number;
+  audioOutputEnabled?: boolean;
+  microphoneEnabled?: boolean;
+  micPermission?: VmMicPermissionStatus;
   recoveryRequired?: boolean;
   recoveryReason?: string | null;
   liveAction?: VmLiveActionState | null;
@@ -178,8 +182,10 @@ export type GlassVmUiActionKind =
   | 'resume_vm'
   | 'suspend_vm'
   | 'stop_vm'
+  | 'restart_vm'
   | 'detach_vm'
   | 'redock_vm'
+  | 'toggle_microphone'
   | 'takeover'
   | 'handoff'
   | 'spatial_tool_steer'
@@ -233,8 +239,10 @@ const VALID_GLASS_VM_UI_ACTIONS = new Set<GlassVmUiActionKind>([
   'resume_vm',
   'suspend_vm',
   'stop_vm',
+  'restart_vm',
   'detach_vm',
   'redock_vm',
+  'toggle_microphone',
   'takeover',
   'handoff',
   'spatial_tool_steer',

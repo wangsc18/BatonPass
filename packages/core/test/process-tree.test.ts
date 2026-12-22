@@ -563,9 +563,23 @@ describe('Stage 5B: Collaborative Three-Position ProcessTreeStore & buildSemanti
         assert.equal(reloaded.getBranch(forkB.branch.branchId)!.status, 'saved');
         assert.equal(reloaded.getPositions().liveHeadNodeId, nodeA2.nodeId);
 
-        // 6. Explicit targetNodeId & fail-closed checks
-        const posExplicitA1 = reloaded.activateBranch(MAIN_BRANCH_ID, nodeA1.nodeId);
-        assert.equal(posExplicitA1.liveHeadNodeId, nodeA1.nodeId);
+        // 6. Codex P1-1: isBranchTip + fail-closed rejection of non-tip historical activateBranch
+        assert.equal(reloaded.isBranchTip(MAIN_BRANCH_ID, nodeA2.nodeId), true);
+        assert.equal(reloaded.isBranchTip(MAIN_BRANCH_ID, nodeA1.nodeId), false);
+        assert.equal(reloaded.isBranchTip(forkB.branch.branchId, nodeB2Id), true);
+        assert.equal(reloaded.isBranchTip(MAIN_BRANCH_ID, nodeB2Id), false);
+
+        // Non-tip historical nodeA1 MUST be rejected fail-closed with INVALID_OPERATION (instructing forkBranchFromNode)
+        assert.throws(
+          () => reloaded.activateBranch(MAIN_BRANCH_ID, nodeA1.nodeId),
+          (err: unknown) =>
+            err instanceof ProcessTreeError &&
+            err.code === 'INVALID_OPERATION' &&
+            /forkBranchFromNode/.test(err.message),
+        );
+        // Explicit activation of actual branch tip nodeA2 succeeds cleanly
+        const posExplicitA2 = reloaded.activateBranch(MAIN_BRANCH_ID, nodeA2.nodeId);
+        assert.equal(posExplicitA2.liveHeadNodeId, nodeA2.nodeId);
 
         assert.throws(
           () => reloaded.activateBranch('br_nonexistent'),
@@ -915,6 +929,165 @@ describe('Stage 5B: Collaborative Three-Position ProcessTreeStore & buildSemanti
       } finally {
         tm.dispose();
       }
+    });
+  });
+
+  it('Stage 6B (Codex Appendix C + P0-3): stores 90x 98KB thumbnails in tree-thumbs/ sidecars (process-tree.json stays tiny & reloadable), migrates legacy inline thumbnails, enforces 200-file LRU cap, and enforces symmetric pre-write byte cap', async () => {
+    await withTempTreeEnv(async ({ tmpRoot, storePath, draftsDir }) => {
+      let clock = 1_760_000_000_000;
+      const store = new ProcessTreeStore({ storePath, draftsDir, now: () => (clock += 100) });
+
+      // 1. Codex Appendix C stress test: 90 bookmarks each carrying a full 98,304-char thumbnail (~8.8 MB inline -> previously > 8 MiB crash!)
+      const maxThumb = 'A'.repeat(MAX_THUMBNAIL_BASE64_CHARS);
+      const createdIds: string[] = [];
+      for (let i = 0; i < 90; i += 1) {
+        const bm = store.recordBookmark({
+          label: `压力测试节点 #${i + 1}`,
+          seq: i + 1,
+          thumbnailBase64: maxThumb,
+        });
+        createdIds.push(bm.nodeId);
+        assert.equal(bm.thumbnailBase64, maxThumb);
+        assert.ok(typeof bm.thumbnailCapturedAt === 'number');
+      }
+
+      // process-tree.json MUST stay tiny (<< 8 MiB) with ZERO inline thumbnailBase64!
+      const jsonSize = fs.statSync(storePath).size;
+      assert.ok(jsonSize < 250_000, `Expected tiny process-tree.json without inline thumbs, got ${jsonSize} bytes`);
+      const rawJson = fs.readFileSync(storePath, 'utf8');
+      assert.equal(rawJson.includes('thumbnailBase64'), false, 'process-tree.json MUST NOT inline thumbnailBase64');
+
+      // Sidecar directory `tree-thumbs/` is 0o700 and contains 90 0o600 `.jpg` files
+      const thumbsDir = store.getThumbsDir();
+      assert.equal(fs.lstatSync(thumbsDir).mode & 0o777, 0o700);
+      const thumbFiles = fs.readdirSync(thumbsDir).filter((f) => f.endsWith('.jpg'));
+      assert.equal(thumbFiles.length, 90);
+      assert.equal(fs.lstatSync(path.join(thumbsDir, thumbFiles[0]!)).mode & 0o777, 0o600);
+
+      // Fresh reload from disk succeeds cleanly and rehydrates thumbnails on demand!
+      const reloaded = new ProcessTreeStore({ storePath, draftsDir, now: () => (clock += 100) });
+      assert.equal(reloaded.listNodes().length, 90);
+      assert.equal(reloaded.getNode(createdIds[0]!)?.thumbnailBase64, maxThumb);
+      assert.equal(reloaded.getNode(createdIds[89]!)?.thumbnailBase64, maxThumb);
+      assert.equal(reloaded.getNode(createdIds[0]!, { includeThumbnail: false })?.thumbnailBase64, undefined);
+
+      // toSanitizedState({ includeThumbnails: false }) strips ALL base64 while keeping thumbnailCapturedAt
+      const lightExport = reloaded.toSanitizedState({ includeThumbnails: false });
+      assert.equal(JSON.stringify(lightExport).includes('thumbnailBase64'), false);
+      assert.ok(typeof lightExport.nodes[0]?.thumbnailCapturedAt === 'number');
+      const fullExport = reloaded.toSanitizedState({ includeThumbnails: true });
+      assert.equal(fullExport.nodes[89]?.thumbnailBase64, maxThumb);
+
+      // 2. Sidecar LRU eviction (> 200 files): star node #0, add 115 more thumbnails (total 205) -> capped at <= 200 files & starred #0 survives!
+      reloaded.toggleStar(createdIds[0]!);
+      for (let i = 90; i < 205; i += 1) {
+        reloaded.recordBookmark({
+          label: `LRU 测试 #${i + 1}`,
+          seq: i + 1,
+          thumbnailBase64: 'B'.repeat(400),
+        });
+      }
+      const afterLruFiles = fs.readdirSync(thumbsDir).filter((f) => f.endsWith('.jpg'));
+      assert.ok(afterLruFiles.length <= 200, `Expected <= 200 sidecar thumbs after LRU, got ${afterLruFiles.length}`);
+      assert.equal(reloaded.getNode(createdIds[0]!)?.thumbnailBase64, maxThumb, 'Starred node thumbnail should survive LRU eviction');
+
+      // 3. Legacy inline `thumbnailBase64` migration on load
+      const legacyStorePath = path.join(tmpRoot, 'legacy', 'process-tree.json');
+      const legacyDraftsDir = path.join(tmpRoot, 'legacy', 'drafts');
+      fs.mkdirSync(path.dirname(legacyStorePath), { recursive: true, mode: 0o700 });
+      const legacyThumb = 'C'.repeat(4_000);
+      const legacyPayload = {
+        version: 1,
+        nextBranchSeq: 1,
+        allocatedBranchIds: [MAIN_BRANCH_ID],
+        allocatedSlugs: ['main'],
+        branches: [
+          {
+            branchId: MAIN_BRANCH_ID,
+            label: '主分支 (A)',
+            parentBranchId: null,
+            forkedFromNodeId: null,
+            headNodeId: 'node_legacy_1',
+            workspacePathSlug: 'main',
+            status: 'active',
+            createdAt: 1_760_000_000_000,
+          },
+        ],
+        nodes: [
+          {
+            nodeId: 'node_legacy_1',
+            branchId: MAIN_BRANCH_ID,
+            parentNodeId: null,
+            fileBaseNodeId: null,
+            kind: 'marker',
+            seq: 1,
+            timestamp: 1_760_000_000_000,
+            label: '旧格式内联缩略图节点',
+            trigger: 'bookmark',
+            sharedFolderSnapshots: [],
+            changedFileCount: 0,
+            thumbnailBase64: legacyThumb,
+          },
+        ],
+        positions: {
+          viewNodeId: null,
+          viewBranchId: null,
+          liveBranchId: MAIN_BRANCH_ID,
+          liveHeadNodeId: 'node_legacy_1',
+          workspaceGeneration: 1,
+          controlOwner: 'Agent',
+          candidateBranchId: null,
+          candidateNodeId: null,
+          candidateStatus: 'none',
+        },
+      };
+      fs.writeFileSync(legacyStorePath, JSON.stringify(legacyPayload, null, 2), { mode: 0o600 });
+
+      const migrated = new ProcessTreeStore({ storePath: legacyStorePath, draftsDir: legacyDraftsDir });
+      assert.equal(migrated.getNode('node_legacy_1')?.thumbnailBase64, legacyThumb);
+      assert.ok(fs.existsSync(path.join(migrated.getThumbsDir(), 'node_legacy_1.jpg')));
+      assert.equal(
+        fs.readFileSync(legacyStorePath, 'utf8').includes('thumbnailBase64'),
+        false,
+        'Legacy inline thumbnailBase64 MUST be migrated out of process-tree.json immediately on load',
+      );
+
+      // 4. Symmetric pre-write byte cap (`maxStoreBytes`) -> compacts first, then refuses fail-closed BEFORE writing an unreadable file!
+      const capStorePath = path.join(tmpRoot, 'capped', 'process-tree.json');
+      const capDraftsDir = path.join(tmpRoot, 'capped', 'drafts');
+      const capped = new ProcessTreeStore({
+        storePath: capStorePath,
+        draftsDir: capDraftsDir,
+        maxStoreBytes: 4_096,
+        now: () => (clock += 100),
+      });
+      let hitCap = false;
+      let countBeforeCap = 0;
+      for (let i = 0; i < 40; i += 1) {
+        countBeforeCap = capped.listNodes().length;
+        try {
+          capped.recordBookmark({
+            label: `紧凑容量测试节点 #${i + 1} ${'X'.repeat(80)}`,
+            note: `冗余备注 ${'N'.repeat(160)}`,
+            seq: i + 1,
+          });
+        } catch (err) {
+          assert.ok(err instanceof ProcessTreeError && err.code === 'INVALID_STORE');
+          assert.match(err.message, /exceeds symmetric limit/i);
+          hitCap = true;
+          break;
+        }
+      }
+      assert.equal(hitCap, true, 'Must hit symmetric pre-write byte limit fail-closed');
+      assert.equal(capped.listNodes().length, countBeforeCap, 'Failed over-cap write MUST roll back in-memory node');
+      assert.ok(fs.statSync(capStorePath).size <= 4_096, 'On-disk file MUST stay <= maxStoreBytes so restart never breaks');
+      // Fresh reload with the SAME maxStoreBytes succeeds with zero error!
+      const reloadedCapped = new ProcessTreeStore({
+        storePath: capStorePath,
+        draftsDir: capDraftsDir,
+        maxStoreBytes: 4_096,
+      });
+      assert.equal(reloadedCapped.listNodes().length, countBeforeCap);
     });
   });
 });

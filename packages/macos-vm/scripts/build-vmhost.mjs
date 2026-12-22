@@ -30,6 +30,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = path.resolve(__dirname, '..');
 const defaultBinDir = path.join(pkgRoot, 'bin');
 const entitlementsPath = path.join(pkgRoot, 'entitlements.plist');
+const vmhostInfoPlistPath = path.join(pkgRoot, 'vmhost-info.plist');
 const setupCodesignPath = path.join(__dirname, 'setup-codesign.mjs');
 
 export function parseCli(argv) {
@@ -443,14 +444,60 @@ cat > "\${PLIST_PATH}" <<EOF
 EOF
 chmod 600 "\${PLIST_PATH}"
 
+# Stop old LaunchAgent cleanly and wait up to 3s for old process teardown before bootstrapping
 launchctl bootout "gui/\${UID_NUM}/\${LABEL}" >/dev/null 2>&1 || true
-launchctl bootstrap "gui/\${UID_NUM}" "\${PLIST_PATH}"
-launchctl kickstart -k "gui/\${UID_NUM}/\${LABEL}" >/dev/null 2>&1 || true
+WAIT_EXIT_TRIES=0
+while [ "\${WAIT_EXIT_TRIES}" -lt 30 ]; do
+  if ! launchctl print "gui/\${UID_NUM}/\${LABEL}" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.1
+  WAIT_EXIT_TRIES=$((WAIT_EXIT_TRIES + 1))
+done
+
+# Retry launchctl bootstrap (up to 5 x 0.3s) to absorb launchd teardown lag
+BOOT_OK=0
+BOOT_TRY=0
+while [ "\${BOOT_TRY}" -lt 5 ]; do
+  if launchctl bootstrap "gui/\${UID_NUM}" "\${PLIST_PATH}" >/dev/null 2>&1; then
+    BOOT_OK=1
+    break
+  fi
+  sleep 0.3
+  BOOT_TRY=$((BOOT_TRY + 1))
+done
+if [ "\${BOOT_OK}" -ne 1 ]; then
+  launchctl bootstrap "gui/\${UID_NUM}" "\${PLIST_PATH}"
+fi
+
+# Only kickstart when launchd has not yet started a running PID (avoids unconditional kickstart -k race!)
+AGENT_STATE="$(launchctl print "gui/\${UID_NUM}/\${LABEL}" 2>/dev/null || true)"
+if ! printf '%s\\n' "\${AGENT_STATE}" | /usr/bin/grep -F "state = running" >/dev/null 2>&1; then
+  launchctl kickstart "gui/\${UID_NUM}/\${LABEL}" >/dev/null 2>&1 || true
+fi
+
+# Wait up to 3s to confirm local 0600 bp.sock is live and ready
+BP_SOCK_PATH="\${INSTALL_DIR}/bp.sock"
+SOCK_READY=0
+SOCK_WAIT=0
+while [ "\${SOCK_WAIT}" -lt 30 ]; do
+  if [ -S "\${BP_SOCK_PATH}" ] && [ ! -L "\${BP_SOCK_PATH}" ]; then
+    SOCK_READY=1
+    break
+  fi
+  sleep 0.1
+  SOCK_WAIT=$((SOCK_WAIT + 1))
+done
 
 echo "✅ BatonPass Guest Agent 已安装并启动（开机自启，通过 Apple AF_VSOCK 端口 52910 连接宿主机，零 TCP/SSH 暴露）！"
+if [ "\${SOCK_READY}" -eq 1 ]; then
+  echo "✅ 本地 0600 协作套接字已就绪：\${BP_SOCK_PATH}"
+else
+  echo "⚠️ 提示：bp.sock 尚未在 3 秒内就绪（\${BP_SOCK_PATH}），请稍候数秒或检查 ~/Library/Logs/batonpass-guest-agent.err.log"
+fi
 if [ "\${HAS_BP}" -eq 1 ]; then
-  echo "✅ 虚拟机内 Agent 工具 \`bp\` CLI 与本地 \`bp mcp\` 已安装至：\${BP_INSTALL_BIN}（并软链至 ~/.local/bin/bp）"
-  echo "   新开终端即可运行 \`bp guide\` / \`bp context --markdown\` / \`bp mcp\`（无需为 bp 单独勾选 TCC 权限）。"
+  echo "✅ 虚拟机内 Agent 工具 'bp' CLI 与本地 'bp mcp' 已安装至：\${BP_INSTALL_BIN}（并软链至 ~/.local/bin/bp）"
+  echo "   新开终端即可运行 'bp guide' / 'bp context --markdown' / 'bp mcp'（无需为 bp 单独勾选 TCC 权限）。"
 fi
 echo ""
 
@@ -559,6 +606,12 @@ export function buildAgentGuideMarkdown() {
     '# Ask the human a decision question on the host glass UI (with optional image previews <=256 KiB)',
     'bp ask "Which layout do you prefer?" --options "Option A,Option B" --preview /tmp/a.png',
     '',
+    '# Non-blocking async ask (returns askId immediately so other tools never stall)',
+    'bp ask --async "Approve PR draft?" --options "Approve,Revise"',
+    'bp ask-status <askId>',
+    'bp ask-wait <askId> --timeout 300',
+    'bp ask-cancel <askId> --reason "No longer needed"',
+    '',
     '# Hand the baton to the human (e.g. 2FA / login / captcha) and wait for handback delta',
     'bp need-human "Please sign in with 2FA" --detail "Then click Hand Back"',
     '',
@@ -612,7 +665,29 @@ export function buildAgentGuideMarkdown() {
     '}',
     '```',
     '',
-    'Exposes 16 guest-safe tools: `bp_status`, `bp_context`, `bp_observe` (returns native MCP `image` block + JSON summary), `bp_act`, `bp_exec`, `bp_ack`, `bp_ask_human`, `bp_need_human`, `bp_tree`, `bp_milestone`, `bp_relay_create`, `bp_relay_list`, `bp_relay_inspect`, `bp_relay_claim`, `bp_relay_complete`, `bp_relay_cancel`.',
+    'Exposes 19 guest-safe tools: `bp_status`, `bp_context`, `bp_observe` (returns native MCP `image` block + JSON summary), `bp_act`, `bp_exec`, `bp_ack`, `bp_ask_human`, `bp_ask_submit`, `bp_ask_status`, `bp_ask_cancel`, `bp_need_human`, `bp_tree`, `bp_milestone`, `bp_relay_create`, `bp_relay_list`, `bp_relay_inspect`, `bp_relay_claim`, `bp_relay_complete`, `bp_relay_cancel`.',
+    '',
+    '## 5. Dual-MCP Workflow: `dsh` + `bp mcp` + MiniSkydive Full-Duplex Voice',
+    '',
+    'When the host enables the VM virtual microphone in BatonPass Studio, `dsh` inside the VM can mount both MCP servers side by side:',
+    '',
+    '```json',
+    '{',
+    '  "mcpServers": {',
+    '    "batonpass": {',
+    '      "command": "bp",',
+    '      "args": ["mcp"]',
+    '    },',
+    '    "miniskydive": {',
+    '      "command": "miniskydive-mcp",',
+    '      "args": []',
+    '    }',
+    '  }',
+    '}',
+    '```',
+    '',
+    '- **`bp mcp`**: handles screen perception (`bp_observe`), safe GUI/shell control (`bp_act` / `bp_exec`), non-blocking human asks (`bp_ask_submit` / `bp_ask_status`), and cross-harness relays (`bp_relay_*`). Its stdio dispatcher executes `tools/call` concurrently (up to 8 in-flight) so `ping` and fast status calls never stall behind a long-running ask.',
+    '- **`miniskydive`**: handles full-duplex voice conversation over the isolated macOS virtual speaker and opt-in virtual microphone.',
     '',
   ].join('\n');
 }
@@ -719,7 +794,7 @@ export function buildMacosVmBinaries({
   const bpOut = path.join(guestToolsDir, 'bp');
 
   const cloneUpToDate = !force && isBinaryUpToDate(cloneOut, [cloneSrc, buildScriptPath, setupCodesignPath]);
-  const vmhostUpToDate = !force && isBinaryUpToDate(vmhostOut, [...swiftFiles, entitlementsPath, buildScriptPath, setupCodesignPath]);
+  const vmhostUpToDate = !force && isBinaryUpToDate(vmhostOut, [...swiftFiles, entitlementsPath, vmhostInfoPlistPath, buildScriptPath, setupCodesignPath]);
   const guestAgentUpToDate = !force && isBinaryUpToDate(guestAgentOut, [...guestSwiftFiles, buildScriptPath, setupCodesignPath]);
   const bpUpToDate = !force && isBinaryUpToDate(bpOut, [...bpSwiftFiles, buildScriptPath, setupCodesignPath]);
 
@@ -738,8 +813,9 @@ export function buildMacosVmBinaries({
     ? { ...process.env, CLANG_MODULE_CACHE_PATH: moduleCacheDir }
     : process.env;
 
-  // 2. Compile Swift Apple Virtualization host (`batonpass-vmhost`)
+  // 2. Compile Swift Apple Virtualization host (`batonpass-vmhost`) with embedded __info_plist (NSMicrophoneUsageDescription)
   if (!vmhostUpToDate) {
+    execFileSync('plutil', ['-lint', vmhostInfoPlistPath], { stdio: 'inherit' });
     execFileSync(
       'swiftc',
       [
@@ -751,6 +827,8 @@ export function buildMacosVmBinaries({
         '-framework',
         'Virtualization',
         '-framework',
+        'AVFoundation',
+        '-framework',
         'AppKit',
         '-framework',
         'QuartzCore',
@@ -758,6 +836,14 @@ export function buildMacosVmBinaries({
         'Foundation',
         '-framework',
         'UniformTypeIdentifiers',
+        '-Xlinker',
+        '-sectcreate',
+        '-Xlinker',
+        '__TEXT',
+        '-Xlinker',
+        '__info_plist',
+        '-Xlinker',
+        vmhostInfoPlistPath,
         '-o',
         vmhostOut,
         ...swiftFiles,
@@ -831,6 +917,13 @@ export function buildMacosVmBinaries({
   fs.chmodSync(installerPath, 0o755);
   fs.writeFileSync(readmePath, buildGuestToolsReadme(), { encoding: 'utf8', mode: 0o644 });
   fs.writeFileSync(agentGuidePath, buildAgentGuideMarkdown(), { encoding: 'utf8', mode: 0o644 });
+
+  // Strip com.apple.provenance / quarantine xattrs on generated guest-tools docs & installer so read-only VirtioFS Finder copies never error
+  try {
+    execFileSync('/usr/bin/xattr', ['-c', installerPath, readmePath, agentGuidePath], { stdio: 'ignore' });
+  } catch {
+    // Best-effort cleanup when xattr is unavailable or filesystem has no xattrs
+  }
 
   // 5. Codesign all 4 native binaries with stable identifiers (persistent local cert if available, else ad-hoc `-`)
   let signed = false;

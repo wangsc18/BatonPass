@@ -193,6 +193,8 @@ export const BATONPASS_PLIST_ENTRIES = Object.freeze({
   LSUIElement: false,
   NSHighResolutionCapable: true,
   LSMinimumSystemVersion: '13.0',
+  NSMicrophoneUsageDescription:
+    'BatonPass 仅在你显式开启隔离 macOS 虚拟麦克风时访问宿主机麦克风，用于虚拟机内的语音 Agent（如 MiniSkydive）。BatonPass accesses the host microphone only when you explicitly enable the isolated macOS virtual microphone for in-VM voice agents such as MiniSkydive.',
 });
 
 function escapeXml(str) {

@@ -1,13 +1,18 @@
 /**
- * Stage 6A (#326): Host-Side 17-Method Reverse RPC Router (`VmGuestCallRouter`)
+ * Stage 6A (#326) + Stage 6B Codex P0-2 / P1-2 / P1-3 / P1-5 (#332):
+ * Host-Side 20-Method Reverse RPC Router (`VmGuestCallRouter`)
  * for Guest-Inside Agent Enablement (`bp` CLI & `bp mcp`) over `AF_VSOCK:52910`.
  *
  * Security invariants:
- * - Strictly dispatches ONLY the 17 whitelisted `GUEST_CALL_METHODS` (`bp.*`).
- * - Enforces FloorArbiter privacy blinding (`Human` / `TakingOver` / `Paused`) across
- *   `bp.status`, `bp.context`, `bp.observe`, `bp.tree`, `bp.act`, `bp.exec`, `bp.ack`, `bp.milestone`.
+ * - Strictly dispatches ONLY the 20 whitelisted `GUEST_CALL_METHODS` (`bp.*`), governed by an
+ *   explicit unified `GUEST_CALL_ACCESS_POLICY` table.
+ * - Enforces FloorArbiter privacy blinding & fail-closed pre/post checks (`Human` / `TakingOver` / `Paused`)
+ *   across `bp.status`, `bp.context`, `bp.observe`, `bp.tree`, `bp.act`, `bp.exec`, `bp.ack`,
+ *   `bp.milestone`, AND all 6 `bp.relay.*` methods (Codex P0-2 / Appendix D).
+ * - Anchors every `bp.ask` / `bp.ask_submit` / `bp.need_human` with live `BatonContextAnchor` (`originContext`, P1-2).
+ * - Strictly separates host-verified `HumanDecisionStore` records (`verifiedDecisions`) from Agent-reported
+ *   `agentNotes` on `bp.relay.create` (Codex P1-3).
  * - Strictly strips `thumbnailBase64`, `hostPath`, `draftRootPath`, and `trustedUiNonce` from all Guest responses.
- * - Never grants Guest agents branch-switch/delete rights, host approval rights, or force-cancel of other agents' batons.
  */
 
 import type {
@@ -15,6 +20,7 @@ import type {
   BatonArtifactRef,
   BatonAskOption,
   BatonAskPreviewItem,
+  BatonContextAnchor,
   BatonHandoffStatus,
   BatonRelayTarget,
   BpContextPayload,
@@ -35,6 +41,7 @@ import {
   BatonPassIpcErrorResponse,
   BatonRelayError,
   BatonRelayStore,
+  HumanDecisionStore,
   sanitizeAgentSessionIdentity,
   sanitizeTrajectoryText,
 } from '@batonpass/core';
@@ -45,6 +52,43 @@ import {
 } from './vm-agent-controller.js';
 
 export const GUEST_MILESTONE_MIN_INTERVAL_MS = 5_000;
+
+export type GuestCallAccessMode =
+  | 'always'
+  | 'blinded_when_human'
+  | 'require_observe'
+  | 'require_act'
+  | 'require_relay_read'
+  | 'require_relay_write'
+  | 'require_vm_unpaused';
+
+/**
+ * Codex P0-2 unified access-control matrix for all 20 whitelisted Guest->Host `bp.*` reverse RPCs.
+ * Every `bp.relay.*` method fails closed during `Human` / `TakingOver` / `Paused` (both pre- and post-check).
+ */
+export const GUEST_CALL_ACCESS_POLICY: Readonly<Record<GuestCallMethod, GuestCallAccessMode>> =
+  Object.freeze({
+    'bp.ping': 'always',
+    'bp.status': 'blinded_when_human',
+    'bp.context': 'blinded_when_human',
+    'bp.observe': 'require_observe',
+    'bp.act': 'require_act',
+    'bp.exec': 'require_act',
+    'bp.ack': 'require_observe',
+    'bp.ask': 'require_vm_unpaused',
+    'bp.ask_submit': 'require_vm_unpaused',
+    'bp.ask_status': 'require_vm_unpaused',
+    'bp.ask_cancel': 'require_vm_unpaused',
+    'bp.need_human': 'require_vm_unpaused',
+    'bp.tree': 'require_observe',
+    'bp.milestone': 'require_act',
+    'bp.relay.create': 'require_relay_write',
+    'bp.relay.list': 'require_relay_read',
+    'bp.relay.inspect': 'require_relay_read',
+    'bp.relay.claim': 'require_relay_write',
+    'bp.relay.complete': 'require_relay_write',
+    'bp.relay.cancel': 'require_relay_write',
+  });
 
 export interface GuestSanitizedTreeNode {
   nodeId: string;
@@ -136,6 +180,7 @@ export interface VmGuestCallRouterDeps {
   agentController: VmAgentController;
   askManager: BatonAskManager;
   relayStore: BatonRelayStore;
+  humanDecisionStore?: HumanDecisionStore;
   getVmState: () => VmLifecycleState;
   getProcessTreeSnapshot: () => ProcessTreeState;
   isRecoveryRequired: () => boolean;
@@ -283,6 +328,71 @@ export class VmGuestCallRouter {
         : GUEST_MILESTONE_MIN_INTERVAL_MS;
   }
 
+  getCurrentContextAnchor(): BatonContextAnchor {
+    const pt = this.deps.getProcessTreeSnapshot();
+    const timeline = this.deps.agentController.getTimelineState();
+    const counts = this.deps.agentController.getTimelineCounts();
+    return {
+      branchId: pt.positions.liveBranchId,
+      anchorNodeId: pt.positions.liveHeadNodeId,
+      workspaceRevision: timeline.workspaceRevision ?? counts.workspaceRevision ?? 0,
+    };
+  }
+
+  private assertAccessAllowed(method: GuestCallMethod): void {
+    const mode = GUEST_CALL_ACCESS_POLICY[method];
+    if (mode === 'always' || mode === 'blinded_when_human') {
+      return;
+    }
+    const vmState = this.deps.getVmState();
+    const floor = this.deps.agentController.getFloorSnapshot();
+
+    if (mode === 'require_vm_unpaused') {
+      if (vmState !== 'running') {
+        throw Object.assign(new Error(`Isolated macOS VM is not running (state=${vmState})`), {
+          code: 'VM_UNAVAILABLE',
+        });
+      }
+      if (floor.state === 'Paused') {
+        throw Object.assign(new Error(`Method "${method}" blocked while VM floor is Paused`), {
+          code: 'VM_PAUSED',
+        });
+      }
+      return;
+    }
+
+    if (mode === 'require_relay_read' || mode === 'require_relay_write') {
+      if (floor.state === 'Paused') {
+        throw Object.assign(new Error(`Relay method "${method}" blocked while VM floor is Paused`), {
+          code: 'VM_PAUSED',
+        });
+      }
+      if (!floor.canAgentObserve || floor.state === 'Human' || floor.state === 'TakingOver') {
+        throw Object.assign(
+          new Error(`Relay method "${method}" blocked while floor is "${floor.state}"`),
+          {
+            code: mode === 'require_relay_write' ? 'HUMAN_ACTIVE' : 'OBSERVATION_BLOCKED',
+          },
+        );
+      }
+      return;
+    }
+
+    if (mode === 'require_observe') {
+      if (floor.state === 'Paused') {
+        throw Object.assign(new Error(`Method "${method}" blocked while VM floor is Paused`), {
+          code: 'VM_PAUSED',
+        });
+      }
+      if (!floor.canAgentObserve) {
+        throw Object.assign(
+          new Error(`Method "${method}" blocked while floor is "${floor.state}"`),
+          { code: 'OBSERVATION_BLOCKED' },
+        );
+      }
+    }
+  }
+
   handleCancel(guestReqId: string): boolean {
     if (!guestReqId) return false;
     let cancelled = this.deps.askManager.cancelByGuestReqId(guestReqId, 'guest_cancel');
@@ -331,6 +441,11 @@ export class VmGuestCallRouter {
     const { method, params, guestReqId } = call;
     const cleanAgent = sanitizeAgentSessionIdentity(call.agent);
 
+    // Unified pre-dispatch access gate across all 20 methods (Codex P0-2)
+    if (method !== 'bp.observe' && method !== 'bp.ack') {
+      this.assertAccessAllowed(method);
+    }
+
     switch (method) {
       case 'bp.ping': {
         const floor = this.deps.agentController.getFloorSnapshot();
@@ -352,6 +467,11 @@ export class VmGuestCallRouter {
         const guestTree = sanitizeProcessTreeForGuest(pt);
         const pendingAsk = this.deps.askManager.getPendingSummary().active;
         const relays = this.deps.relayStore.getSummary();
+        const verifiedDecisions =
+          this.deps.humanDecisionStore?.getActiveForBranch(guestTree.liveBranchId, {
+            includePermanent: true,
+            limit: 24,
+          }) ?? [];
         const treeForCtx: BpContextPayload['processTree'] = {
           liveBranchId: guestTree.liveBranchId,
           liveBranchLabel: guestTree.liveBranchLabel,
@@ -373,6 +493,7 @@ export class VmGuestCallRouter {
               }
             : null,
           relays,
+          verifiedDecisions,
         });
       }
 
@@ -464,45 +585,7 @@ export class VmGuestCallRouter {
       }
 
       case 'bp.ask': {
-        const vmState = this.deps.getVmState();
-        const floor = this.deps.agentController.getFloorSnapshot();
-        if (vmState !== 'running') {
-          throw Object.assign(new Error(`Isolated macOS VM is not running (state=${vmState})`), {
-            code: 'VM_UNAVAILABLE',
-          });
-        }
-        if (floor.state === 'Paused') {
-          throw Object.assign(new Error('Cannot ask human while VM floor is Paused'), {
-            code: 'VM_PAUSED',
-          });
-        }
-        const question = asString(params.question) ?? asString(params.prompt) ?? asString(params.reason) ?? '';
-        const detail = asString(params.detail) ?? asString(params.description) ?? asString(params.context);
-        const options = Array.isArray(params.options)
-          ? (params.options as ReadonlyArray<string | Partial<BatonAskOption>>)
-          : undefined;
-        const allowCustomRaw =
-          typeof params.allowCustomText === 'boolean'
-            ? params.allowCustomText
-            : typeof params.allowCustom === 'boolean'
-              ? params.allowCustom
-              : undefined;
-        const previews = Array.isArray(params.previews)
-          ? (params.previews as ReadonlyArray<Partial<BatonAskPreviewItem>>)
-          : undefined;
-        const timeoutMs = parseTimeoutMs(params);
-
-        const { promise } = this.deps.askManager.enqueueAsk({
-          guestReqId,
-          kind: 'choice',
-          question,
-          ...(detail ? { detail } : {}),
-          ...(options ? { options } : {}),
-          ...(allowCustomRaw !== undefined ? { allowCustomText: allowCustomRaw } : {}),
-          ...(previews ? { previews } : {}),
-          ...(cleanAgent ? { agent: cleanAgent } : {}),
-          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-        });
+        const { promise } = this.enqueueChoiceAsk(guestReqId, params, cleanAgent);
         const response = await promise;
         if (response.status === 'takeover') {
           await this.deps.onRequestTakeover();
@@ -510,22 +593,52 @@ export class VmGuestCallRouter {
         return response;
       }
 
+      case 'bp.ask_submit': {
+        const { ask, promise } = this.enqueueChoiceAsk(guestReqId, params, cleanAgent);
+        // Non-blocking: ensure takeover action still fires if human later clicks `✋ 接管处理` on the async card
+        void promise
+          .then((res) => {
+            if (res.status === 'takeover') {
+              return this.deps.onRequestTakeover();
+            }
+          })
+          .catch(() => {});
+        return {
+          askId: ask.askId,
+          status: 'pending' as const,
+          ...(ask.originContext ? { originContext: ask.originContext } : {}),
+          createdAt: ask.createdAt,
+          expiresAt: ask.expiresAt,
+        };
+      }
+
+      case 'bp.ask_status': {
+        const askId = asString(params.askId) ?? asString(params.id) ?? '';
+        if (!askId) {
+          throw new BatonAskError('INVALID_ASK', 'askId is required');
+        }
+        return this.deps.askManager.getAskStatus(askId);
+      }
+
+      case 'bp.ask_cancel': {
+        const askId = asString(params.askId) ?? asString(params.id) ?? '';
+        if (!askId) {
+          throw new BatonAskError('INVALID_ASK', 'askId is required');
+        }
+        const reason = asString(params.reason);
+        const cancelled = this.deps.askManager.cancelAskById(askId, reason);
+        return {
+          ok: true,
+          askId,
+          cancelled,
+        };
+      }
+
       case 'bp.need_human': {
-        const vmState = this.deps.getVmState();
-        const floor = this.deps.agentController.getFloorSnapshot();
-        if (vmState !== 'running') {
-          throw Object.assign(new Error(`Isolated macOS VM is not running (state=${vmState})`), {
-            code: 'VM_UNAVAILABLE',
-          });
-        }
-        if (floor.state === 'Paused') {
-          throw Object.assign(new Error('Cannot request human takeover while VM floor is Paused'), {
-            code: 'VM_PAUSED',
-          });
-        }
         const reason = asString(params.reason) ?? asString(params.question) ?? '';
         const detail = asString(params.detail) ?? asString(params.description);
         const timeoutMs = parseTimeoutMs(params);
+        const originContext = this.getCurrentContextAnchor();
 
         const abortCtrl = new AbortController();
         this.needHumanAborts.set(guestReqId, abortCtrl);
@@ -536,6 +649,7 @@ export class VmGuestCallRouter {
             question: reason,
             ...(detail ? { detail } : {}),
             ...(cleanAgent ? { agent: cleanAgent } : {}),
+            originContext,
             ...(timeoutMs !== undefined ? { timeoutMs } : {}),
           });
           const askRes = await promise;
@@ -546,6 +660,7 @@ export class VmGuestCallRouter {
             return {
               askId: askRes.askId,
               status: 'cancelled',
+              ...(ask.originContext ? { originContext: ask.originContext } : {}),
               answeredAt: this.now(),
             };
           }
@@ -560,12 +675,15 @@ export class VmGuestCallRouter {
               askId: askRes.askId,
               status: 'answered',
               delta: hb.delta,
+              ...(ask.originContext ? { originContext: ask.originContext } : {}),
+              resolvedContext: this.getCurrentContextAnchor(),
               answeredAt: this.now(),
             };
           }
           return {
             askId: askRes.askId,
             status: hb.status === 'timeout' ? 'timeout' : 'cancelled',
+            ...(ask.originContext ? { originContext: ask.originContext } : {}),
             answeredAt: this.now(),
           };
         } finally {
@@ -574,13 +692,7 @@ export class VmGuestCallRouter {
       }
 
       case 'bp.tree': {
-        const floor = this.deps.agentController.getFloorSnapshot();
-        if (!floor.canAgentObserve) {
-          throw Object.assign(
-            new Error(`Process tree observation blocked while floor is "${floor.state}"`),
-            { code: 'OBSERVATION_BLOCKED' },
-          );
-        }
+        this.assertAccessAllowed('bp.tree');
         return sanitizeProcessTreeForGuest(this.deps.getProcessTreeSnapshot());
       }
 
@@ -601,15 +713,19 @@ export class VmGuestCallRouter {
         const handoffSummary = asString(params.handoffSummary) ?? asString(params.summary) ?? '';
         const target = parseRelayTarget(params);
         const artifacts = parseArtifactsInput(params.artifacts);
-        const callerDecisions = asStringArray(params.humanDecisions) ?? [];
-        const pinnedDecisions = this.deps.agentController.getSessionPinnedHumanEdits();
-        const mergedDecisions = mergeUniqueStrings(pinnedDecisions, callerDecisions);
+        // Codex P1-3: NEVER trust Agent-supplied strings as human-verified decisions!
+        // Caller-supplied strings (`agentNotes` or legacy `humanDecisions`) go strictly into `agentNotes`;
+        // `verifiedDecisions` & `humanDecisions` are populated strictly from host-verified records + observed human edits!
+        const callerAgentNotes = asStringArray(params.agentNotes) ?? [];
+        const callerLegacyNotes = asStringArray(params.humanDecisions) ?? [];
+        const mergedAgentNotes = mergeUniqueStrings(callerAgentNotes, callerLegacyNotes);
         const constraints = asStringArray(params.constraints);
         const openQuestions = asStringArray(params.openQuestions);
         const acceptanceCriteria = asStringArray(params.acceptanceCriteria);
         const ttlMs = asNumber(params.ttlMs);
 
         const pt = this.deps.getProcessTreeSnapshot();
+        const liveBranchId = pt.positions.liveBranchId;
         let anchorNodeId = asString(params.anchorNodeId);
         if (params.sealMilestone === true) {
           const milestoneLabel = sanitizeOverlayText(`交棒节点 · ${taskGoal || 'Relay'}`, 80);
@@ -621,15 +737,31 @@ export class VmGuestCallRouter {
           anchorNodeId = sealed.nodeId;
         }
 
+        // Re-check floor access AFTER any async milestone capture (Codex P0-2 post-check)
+        this.assertAccessAllowed('bp.relay.create');
+
+        const verifiedDecisions =
+          this.deps.humanDecisionStore?.getActiveForBranch(liveBranchId, {
+            includePermanent: true,
+            limit: 24,
+          }) ?? [];
+        const pinnedDecisions = this.deps.agentController.getSessionPinnedHumanEdits();
+        const hostVerifiedSummaries = mergeUniqueStrings(
+          verifiedDecisions.map((d) => d.summary),
+          pinnedDecisions,
+        );
+
         const baton = this.deps.relayStore.createBaton({
           taskGoal,
           handoffSummary,
           fromAgent,
-          branchId: pt.positions.liveBranchId,
+          branchId: liveBranchId,
           ...(anchorNodeId ? { anchorNodeId } : {}),
           ...(target ? { target } : {}),
           ...(artifacts ? { artifacts } : {}),
-          ...(mergedDecisions.length > 0 ? { humanDecisions: mergedDecisions } : {}),
+          ...(hostVerifiedSummaries.length > 0 ? { humanDecisions: hostVerifiedSummaries } : {}),
+          ...(verifiedDecisions.length > 0 ? { verifiedDecisions } : {}),
+          ...(mergedAgentNotes.length > 0 ? { agentNotes: mergedAgentNotes } : {}),
           ...(constraints ? { constraints } : {}),
           ...(openQuestions ? { openQuestions } : {}),
           ...(acceptanceCriteria ? { acceptanceCriteria } : {}),
@@ -651,9 +783,11 @@ export class VmGuestCallRouter {
           ...(branchId ? { branchId } : {}),
           ...(limit !== undefined ? { limit: Math.floor(limit) } : {}),
         });
+        const summary = this.deps.relayStore.getSummary();
+        this.assertAccessAllowed('bp.relay.list');
         return {
           batons,
-          summary: this.deps.relayStore.getSummary(),
+          summary,
         };
       }
 
@@ -663,6 +797,7 @@ export class VmGuestCallRouter {
           throw new BatonRelayError('INVALID_BATON', 'batonId is required');
         }
         const baton = this.deps.relayStore.getBaton(batonId);
+        this.assertAccessAllowed('bp.relay.inspect');
         if (!baton) {
           throw new BatonRelayError('BATON_NOT_FOUND', `Baton "${batonId}" not found`);
         }
@@ -680,6 +815,7 @@ export class VmGuestCallRouter {
           agent,
           force: params.force === true,
         });
+        this.assertAccessAllowed('bp.relay.claim');
         this.deps.onStateChanged?.();
         return { baton };
       }
@@ -701,6 +837,7 @@ export class VmGuestCallRouter {
           completionSummary,
           ...(completionArtifacts ? { completionArtifacts } : {}),
         });
+        this.assertAccessAllowed('bp.relay.complete');
         this.deps.onStateChanged?.();
         return { baton };
       }
@@ -719,6 +856,7 @@ export class VmGuestCallRouter {
           ...(reason ? { reason } : {}),
           force: false,
         });
+        this.assertAccessAllowed('bp.relay.cancel');
         this.deps.onStateChanged?.();
         return { baton };
       }
@@ -730,6 +868,42 @@ export class VmGuestCallRouter {
         });
       }
     }
+  }
+
+  private enqueueChoiceAsk(
+    guestReqId: string,
+    params: Record<string, unknown>,
+    cleanAgent: AgentSessionIdentity | undefined,
+  ) {
+    const question = asString(params.question) ?? asString(params.prompt) ?? asString(params.reason) ?? '';
+    const detail = asString(params.detail) ?? asString(params.description) ?? asString(params.context);
+    const options = Array.isArray(params.options)
+      ? (params.options as ReadonlyArray<string | Partial<BatonAskOption>>)
+      : undefined;
+    const allowCustomRaw =
+      typeof params.allowCustomText === 'boolean'
+        ? params.allowCustomText
+        : typeof params.allowCustom === 'boolean'
+          ? params.allowCustom
+          : undefined;
+    const previews = Array.isArray(params.previews)
+      ? (params.previews as ReadonlyArray<Partial<BatonAskPreviewItem>>)
+      : undefined;
+    const timeoutMs = parseTimeoutMs(params);
+    const originContext = this.getCurrentContextAnchor();
+
+    return this.deps.askManager.enqueueAsk({
+      guestReqId,
+      kind: 'choice',
+      question,
+      ...(detail ? { detail } : {}),
+      ...(options ? { options } : {}),
+      ...(allowCustomRaw !== undefined ? { allowCustomText: allowCustomRaw } : {}),
+      ...(previews ? { previews } : {}),
+      ...(cleanAgent ? { agent: cleanAgent } : {}),
+      originContext,
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    });
   }
 
   private async createRateLimitedMilestone(

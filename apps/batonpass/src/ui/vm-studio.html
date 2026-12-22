@@ -96,6 +96,23 @@
             稀疏盘按实际写入占用（初始 0 B，装完系统约 20 GB），上限不是预占空间。
           </div>
           <div class="disk-warning hidden" id="vm-disk-warning" role="status"></div>
+          <div class="vm-audio-panel" id="vm-audio-panel">
+            <div class="vm-audio-toggles">
+              <label class="vm-audio-check" for="cfg-audio-output">
+                <input id="cfg-audio-output" type="checkbox" checked>
+                <span>🔊 虚拟扬声器（默认开启）</span>
+              </label>
+              <label class="vm-audio-check" for="cfg-mic-enabled">
+                <input id="cfg-mic-enabled" type="checkbox">
+                <span>🎙 虚拟麦克风（支持 MiniSkydive 等全双工语音 Agent，重启 VM 生效）</span>
+              </label>
+            </div>
+            <div class="vm-audio-foot">
+              <span class="vm-mic-perm-badge" id="vm-mic-perm-badge" data-perm="not_determined">宿主机麦克风：待确认</span>
+              <button class="btn amber small hidden" id="btn-open-mic-settings" type="button">打开系统麦克风权限设置</button>
+              <button class="btn sky small hidden" id="btn-vm-restart-audio" type="button">🔄 立即重启生效</button>
+            </div>
+          </div>
         </div>
 
         <div class="storage-row" id="storage-row">

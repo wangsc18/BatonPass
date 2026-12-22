@@ -24,6 +24,7 @@ final class LocalBpServer {
 
   private let lock = NSLock()
   private var listenFd: Int32 = -1
+  private var boundInode: ino_t = 0
   private var stopped = false
   private var activeClients: Int = 0
 
@@ -106,8 +107,15 @@ final class LocalBpServer {
       throw GuestAgentError.internalError("listen(\(socketPath)) failed: \(String(cString: strerror(err)))")
     }
 
+    // Record bound socket inode immediately so stop() ONLY unlinks our own socket (never a replacement process's bp.sock!)
+    var boundSt = stat()
+    let recordedInode: ino_t = (lstat(socketPath, &boundSt) == 0 && (boundSt.st_mode & S_IFMT) == S_IFSOCK)
+      ? boundSt.st_ino
+      : 0
+
     lock.lock()
     listenFd = fd
+    boundInode = recordedInode
     stopped = false
     lock.unlock()
 
@@ -125,7 +133,9 @@ final class LocalBpServer {
     }
     stopped = true
     let fd = listenFd
+    let expectedInode = boundInode
     listenFd = -1
+    boundInode = 0
     lock.unlock()
 
     if fd >= 0 {
@@ -134,7 +144,12 @@ final class LocalBpServer {
     }
 
     var st = stat()
-    if lstat(socketPath, &st) == 0 && (st.st_mode & S_IFMT) == S_IFSOCK && st.st_uid == getuid() {
+    if expectedInode != 0,
+       lstat(socketPath, &st) == 0,
+       (st.st_mode & S_IFMT) == S_IFSOCK,
+       st.st_uid == getuid(),
+       st.st_ino == expectedInode
+    {
       unlink(socketPath)
     }
   }

@@ -7,6 +7,7 @@
   const queuePillEl = document.getElementById('ask-queue-pill');
   const countdownEl = document.getElementById('ask-countdown');
   const btnClose = document.getElementById('btn-ask-close');
+  const driftBannerEl = document.getElementById('ask-drift-banner');
   const questionEl = document.getElementById('ask-question');
   const detailEl = document.getElementById('ask-detail');
   const previewsEl = document.getElementById('ask-previews');
@@ -101,6 +102,10 @@
     if (!ask || typeof ask !== 'object') {
       currentAsk = null;
       submittedAskId = null;
+      if (driftBannerEl) {
+        driftBannerEl.textContent = '';
+        driftBannerEl.classList.add('hidden');
+      }
       if (previewsEl) previewsEl.textContent = '';
       if (optionsEl) optionsEl.textContent = '';
       if (customInputEl) customInputEl.value = '';
@@ -129,6 +134,22 @@
     if (queuePillEl) {
       queuePillEl.textContent = queuedCount > 0 ? `+${queuedCount} 排队` : '';
       queuePillEl.classList.toggle('hidden', queuedCount <= 0);
+    }
+    if (driftBannerEl) {
+      const drift =
+        payload && typeof payload === 'object' && payload.contextDrift && typeof payload.contextDrift === 'object'
+          ? payload.contextDrift
+          : null;
+      const originLabel =
+        drift && typeof drift.originBranchLabel === 'string' && drift.originBranchLabel.trim()
+          ? drift.originBranchLabel.trim()
+          : drift && typeof drift.originBranchId === 'string'
+            ? drift.originBranchId
+            : '';
+      driftBannerEl.classList.toggle('hidden', !originLabel);
+      driftBannerEl.textContent = originLabel
+        ? `⚠️ 分支已切换（原分支：${originLabel}）：回答仅记录为原分支决策，不会自动覆盖当前分支`
+        : '';
     }
     if (questionEl) {
       questionEl.textContent = typeof ask.question === 'string' ? ask.question : '';

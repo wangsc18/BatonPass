@@ -507,7 +507,7 @@ let bpValueOptions: Set<String> = [
   "--mod", "--cwd", "--timeout-ms", "--timeout",
   "--delta", "--directives", "--drops", "--coedits", "--rewind",
   "--ack-directives", "--ack-drops", "--ack-coedits", "--ack-rewind",
-  "--options", "--option", "--detail", "--preview",
+  "--options", "--option", "--detail", "--preview", "--interval-ms",
   "--note",
   "--goal", "--summary", "--to-harness", "--to-role", "--to-agent", "--to-model",
   "--artifact", "--decision", "--constraint", "--question", "--criteria",
@@ -669,7 +669,9 @@ func printGuide() {
     bp click <x> <y>               # 视觉操控（也支持 double-click/right-click/drag/scroll/type/hotkey/open-app）
     bp exec "<cmd>"                # 经宿主机安全风控执行命令
     bp ack --all                   # 确认人类交还改动（Delta / 空间指令 / 投递 / 撤回）
-    bp ask "选哪版?" --options "A,B" --preview /tmp/a.png   # 弹出宿主机非侵入决策卡等待人类回复
+    bp ask "选哪版?" --options "A,B" --preview /tmp/a.png   # 阻塞等待人类决策卡回复
+    bp ask --async "选哪版?" --options "A,B"                # 立即返回 askId，不阻塞后续工具调用
+    bp ask-status <askId> / bp ask-wait <askId> / bp ask-cancel <askId>
     bp need-human "需要登录双因素认证"                       # 请人类接管处理，完成后自动带回人类改动
     bp milestone "完成初稿"         # 在协同过程树标记节点
     bp relay create --goal "..." --summary "..." --to-harness claude-code --artifact /Volumes/My\\ Shared\\ Files/...
@@ -682,12 +684,18 @@ func printGuide() {
     export BATONPASS_AGENT_LABEL="Main Builder"
 
   [Local Stdio MCP Server / 零依赖本地 MCP 接入]
-  Any MCP-capable harness inside the VM (Claude Code, Codex, etc.) can register:
+  Any MCP-capable harness inside the VM (dsh, Claude Code, Codex, etc.) can register:
     command: "bp"
     args:    ["mcp"]
-  Exposes 16 guest-safe tools (`bp_status`, `bp_context`, `bp_observe` [native image block],
-  `bp_act`, `bp_exec`, `bp_ack`, `bp_ask_human`, `bp_need_human`, `bp_tree`, `bp_milestone`,
-  `bp_relay_create/list/inspect/claim/complete/cancel`).
+  Exposes 19 guest-safe tools (`bp_status`, `bp_context`, `bp_observe` [native image block],
+  `bp_act`, `bp_exec`, `bp_ack`, `bp_ask_human`, `bp_ask_submit`, `bp_ask_status`, `bp_ask_cancel`,
+  `bp_need_human`, `bp_tree`, `bp_milestone`, `bp_relay_create/list/inspect/claim/complete/cancel`).
+
+  [Dual-MCP Example: dsh + bp mcp + MiniSkydive MCP / 全双工语音与桌面协同示例]
+  Enable virtual microphone in BatonPass Studio -> mount both MCP servers in dsh:
+    - `bp mcp`         -> desktop vision (`bp_observe`), GUI actions (`bp_act`), async asks (`bp_ask_submit`), relays
+    - `miniskydive`    -> full-duplex voice I/O using virtual macOS speaker + microphone
+  `bp mcp` dispatches `tools/call` concurrently (up to 8 in-flight), so `ping`/other tools never stall!
   """
   fputs(text + "\n", stdout)
   fflush(stdout)
@@ -721,13 +729,16 @@ func printUsage() {
     wait <ms> [--epoch N]
     exec <command> [--cwd <dir>] [--timeout-ms N] [--epoch N]
     ack [--delta <v>] [--all] [--directives id1,id2] [--drops id1,id2] [--coedits id1,id2] [--rewind <id>]
-    ask <question> [--options "A,B"] [--option "A"]... [--detail "..."] [--preview <imgPath>]... [--no-custom] [--timeout 300]
+    ask [--async] <question> [--options "A,B"] [--option "A"]... [--detail "..."] [--preview <imgPath>]... [--no-custom] [--timeout 300]
+    ask-status <askId>
+    ask-wait <askId> [--timeout 300] [--interval-ms 500]
+    ask-cancel <askId> [--reason "..."]
     need-human <reason> [--detail "..."] [--timeout 600]
     tree [--text]
     milestone <label> [--note "..."]
     relay create|list|inspect|claim|complete|cancel ...
     guide
-    mcp                    Run zero-dependency JSON-RPC 2.0 stdio MCP server (16 guest-safe tools)
+    mcp                    Run non-blocking concurrent JSON-RPC 2.0 stdio MCP server (19 guest-safe tools)
   """
   fputs(text + "\n", stderr)
   fflush(stderr)
@@ -738,8 +749,13 @@ func printUsage() {
 final class BpMcpServer {
   private static let supportedProtocolVersion = "2024-11-05"
   private static let maxStdinLineBytes = 4 * 1024 * 1024
+  private static let maxConcurrentToolCalls = 8
 
   private let client: BpSocketClient
+  private let stdoutQueue = DispatchQueue(label: "dev.batonpass.bp.mcp.stdout")
+  private let toolQueue = DispatchQueue(label: "dev.batonpass.bp.mcp.tools", attributes: .concurrent)
+  private let concurrencySem = DispatchSemaphore(value: BpMcpServer.maxConcurrentToolCalls)
+  private let inflightGroup = DispatchGroup()
 
   private static let toolToMethod: [String: String] = [
     "bp_status": "bp.status",
@@ -749,6 +765,9 @@ final class BpMcpServer {
     "bp_exec": "bp.exec",
     "bp_ack": "bp.ack",
     "bp_ask_human": "bp.ask",
+    "bp_ask_submit": "bp.ask_submit",
+    "bp_ask_status": "bp.ask_status",
+    "bp_ask_cancel": "bp.ask_cancel",
     "bp_need_human": "bp.need_human",
     "bp_tree": "bp.tree",
     "bp_milestone": "bp.milestone",
@@ -772,12 +791,14 @@ final class BpMcpServer {
       let n = read(STDIN_FILENO, &chunk, chunk.count)
       if n < 0 {
         if errno == EINTR { continue }
+        inflightGroup.wait()
         return 1
       }
       if n == 0 {
         if !buffer.isEmpty {
           processLine(buffer)
         }
+        inflightGroup.wait()
         return 0
       }
 
@@ -824,6 +845,7 @@ final class BpMcpServer {
       return
     }
 
+    // Lightweight local protocol methods execute immediately on the reader thread (never blocked by slow tools/call!)
     switch method {
     case "initialize":
       let clientProto = (params["protocolVersion"] as? String) ?? Self.supportedProtocolVersion
@@ -848,7 +870,16 @@ final class BpMcpServer {
       ])
 
     case "tools/call":
-      handleToolCall(id: idVal, params: params)
+      inflightGroup.enter()
+      toolQueue.async { [weak self] in
+        guard let self = self else { return }
+        self.concurrencySem.wait()
+        defer {
+          self.concurrencySem.signal()
+          self.inflightGroup.leave()
+        }
+        self.handleToolCall(id: idVal, params: params)
+      }
 
     default:
       emitError(id: idVal, code: -32601, message: "Method not found: \(method)")
@@ -969,7 +1000,9 @@ final class BpMcpServer {
       "result": result,
     ]
     if let line = BpJson.encodeCompact(resp) {
-      writeStdoutLine(line)
+      stdoutQueue.sync {
+        writeStdoutLine(line)
+      }
     }
   }
 
@@ -983,7 +1016,9 @@ final class BpMcpServer {
       ],
     ]
     if let line = BpJson.encodeCompact(resp) {
-      writeStdoutLine(line)
+      stdoutQueue.sync {
+        writeStdoutLine(line)
+      }
     }
   }
 
@@ -1135,6 +1170,67 @@ final class BpMcpServer {
               ],
             ],
             "timeoutMs": ["type": "integer", "minimum": 5000, "maximum": 600000],
+          ],
+        ],
+      ],
+      [
+        "name": "bp_ask_submit",
+        "description": "Submit a non-blocking Baton Ask Card on the host UI and immediately return its askId/status without blocking subsequent tool calls. Poll with bp_ask_status or cancel with bp_ask_cancel.",
+        "inputSchema": [
+          "type": "object",
+          "required": ["question"],
+          "properties": [
+            "question": ["type": "string"],
+            "detail": ["type": "string"],
+            "options": [
+              "type": "array",
+              "items": [
+                "type": "object",
+                "required": ["id", "label"],
+                "properties": [
+                  "id": ["type": "string"],
+                  "label": ["type": "string"],
+                  "description": ["type": "string"],
+                ],
+              ],
+            ],
+            "allowCustomText": ["type": "boolean"],
+            "previews": [
+              "type": "array",
+              "items": [
+                "type": "object",
+                "required": ["mimeType", "base64"],
+                "properties": [
+                  "label": ["type": "string"],
+                  "mimeType": ["type": "string", "enum": ["image/png", "image/jpeg", "image/webp"]],
+                  "base64": ["type": "string"],
+                ],
+              ],
+            ],
+            "timeoutMs": ["type": "integer", "minimum": 5000, "maximum": 600000],
+          ],
+        ],
+      ],
+      [
+        "name": "bp_ask_status",
+        "description": "Query the current status (pending, answered, takeover, declined, cancelled, timeout, or not_found) and final response of a previously submitted askId.",
+        "inputSchema": [
+          "type": "object",
+          "required": ["askId"],
+          "properties": [
+            "askId": ["type": "string"],
+          ],
+        ],
+      ],
+      [
+        "name": "bp_ask_cancel",
+        "description": "Cancel a pending or queued Baton Ask Card by askId so it is dismissed from the host UI.",
+        "inputSchema": [
+          "type": "object",
+          "required": ["askId"],
+          "properties": [
+            "askId": ["type": "string"],
+            "reason": ["type": "string"],
           ],
         ],
       ],
@@ -1817,7 +1913,69 @@ func mainEntry() -> Int32 {
       if !previews.isEmpty {
         params["previews"] = previews
       }
-      let res = try unwrapReply(try client.call(method: "bp.ask", params: params, timeoutMs: timeoutMs + 30_000))
+      if parsed.flags.contains("--async") {
+        let res = try unwrapReply(try client.call(method: "bp.ask_submit", params: params, timeoutMs: 30_000))
+        emitSuccessResult(res)
+      } else {
+        let res = try unwrapReply(try client.call(method: "bp.ask", params: params, timeoutMs: timeoutMs + 30_000))
+        emitSuccessResult(res)
+      }
+      return 0
+
+    case "ask-status":
+      guard let askId = parsed.positional.first, !askId.isEmpty else {
+        throw BpError.invalidArguments("bp ask-status requires <askId>")
+      }
+      let res = try unwrapReply(try client.call(method: "bp.ask_status", params: ["askId": askId], timeoutMs: 30_000))
+      emitSuccessResult(res)
+      return 0
+
+    case "ask-wait":
+      guard let askId = parsed.positional.first, !askId.isEmpty else {
+        throw BpError.invalidArguments("bp ask-wait requires <askId>")
+      }
+      let timeoutSec: Int
+      if let tStr = parsed.single["--timeout"] {
+        timeoutSec = max(1, min(600, try requireInt(tStr, name: "--timeout")))
+      } else {
+        timeoutSec = 300
+      }
+      let intervalMs: Int
+      if let iStr = parsed.single["--interval-ms"] {
+        intervalMs = max(100, min(5_000, try requireInt(iStr, name: "--interval-ms")))
+      } else {
+        intervalMs = 500
+      }
+      let deadline = Date().addingTimeInterval(Double(timeoutSec))
+      while true {
+        let res = try unwrapReply(try client.call(method: "bp.ask_status", params: ["askId": askId], timeoutMs: 30_000))
+        if let dict = res as? [String: Any],
+           let status = dict["status"] as? String,
+           status != "pending" && status != "queued"
+        {
+          emitSuccessResult(dict)
+          return 0
+        }
+        if Date() >= deadline {
+          emitSuccessResult([
+            "askId": askId,
+            "status": "timeout",
+            "timedOut": true,
+          ])
+          return 1
+        }
+        usleep(useconds_t(intervalMs * 1000))
+      }
+
+    case "ask-cancel":
+      guard let askId = parsed.positional.first, !askId.isEmpty else {
+        throw BpError.invalidArguments("bp ask-cancel requires <askId>")
+      }
+      var params: [String: Any] = ["askId": askId]
+      if let reason = parsed.single["--reason"], !reason.isEmpty {
+        params["reason"] = reason
+      }
+      let res = try unwrapReply(try client.call(method: "bp.ask_cancel", params: params, timeoutMs: 30_000))
       emitSuccessResult(res)
       return 0
 

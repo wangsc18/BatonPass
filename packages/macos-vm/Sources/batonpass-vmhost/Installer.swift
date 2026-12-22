@@ -407,7 +407,9 @@ enum VmInstaller {
       diskURL: diskURL,
       cpuCount: cpuCount,
       memoryBytes: memoryBytes,
-      initialFolders: []
+      initialFolders: [],
+      audioOutputEnabled: false,
+      microphoneEnabled: false
     )
 
     let vmQueue = DispatchQueue(label: "dev.batonpass.vmhost.installer")

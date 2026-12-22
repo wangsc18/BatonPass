@@ -797,10 +797,15 @@
       }
     }
 
-    // Unified single primary branch action (replaces confusing duplicate Fork vs Rewind, Stage 5B-UX #315)
+    // Unified single primary branch action (Stage 5B-UX #315 + Codex P1-1 non-tip forced fork)
     const liveBranchId = pt.positions?.liveBranchId;
     const isLiveHead = node.nodeId === pt.positions?.liveHeadNodeId;
     const isSameLiveBranch = node.branchId === liveBranchId;
+    const targetBranch = Array.isArray(pt.branches)
+      ? pt.branches.find((b) => b && b.branchId === node.branchId)
+      : null;
+    const isTargetBranchTip = Boolean(targetBranch && targetBranch.headNodeId === node.nodeId);
+    const mustFork = isSameLiveBranch || !isTargetBranchTip;
     const canTransition =
       !actionBusy &&
       !Boolean(latestState?.recoveryRequired) &&
@@ -814,7 +819,7 @@
       } else if (kind !== 'sealed' || snaps.length === 0) {
         btnRewind.textContent = '仅已封存节点可分叉或切支';
         btnRewind.disabled = true;
-      } else if (isSameLiveBranch) {
+      } else if (mustFork) {
         btnRewind.textContent = '🌿 从这里开新分支继续做';
         btnRewind.disabled = !canTransition;
       } else {
@@ -1587,11 +1592,16 @@
         return;
       }
       const isSameLiveBranch = node.branchId === pt?.positions?.liveBranchId;
+      const targetBranch = Array.isArray(pt?.branches)
+        ? pt.branches.find((b) => b && b.branchId === node.branchId)
+        : null;
+      const isTargetBranchTip = Boolean(targetBranch && targetBranch.headNodeId === node.nodeId);
+      const mustFork = isSameLiveBranch || !isTargetBranchTip;
       const instruction = (instructionInputEl?.value || '').trim();
       actionBusy = true;
       renderAll();
       try {
-        const res = isSameLiveBranch
+        const res = mustFork
           ? await window.__batonpassTimeline?.forkAndSwitch(node.nodeId, {
               ...(instruction ? { instruction } : {}),
             })
@@ -1605,7 +1615,7 @@
             selectedNodeId = res.activeNode.nodeId;
           }
           if (instructionInputEl) instructionInputEl.value = '';
-          const verb = isSameLiveBranch ? '🌿 已开新分支并切到' : '▶ 已切到';
+          const verb = mustFork ? '🌿 已开新分支并切到' : '▶ 已切到';
           setToast(
             `${verb}「${res.branch?.label || '目标分支'}」（原分支已保留，随时可切回）`,
             'ok',

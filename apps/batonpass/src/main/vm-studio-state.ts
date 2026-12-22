@@ -15,6 +15,7 @@ import {
   type VmAutoPlan,
   type VmHostProfile,
   type VmLifecycleState,
+  type VmMicPermissionStatus,
   type VmProgressInfo,
   type VmRestoreImageInfo,
   type VmRewindDirective,
@@ -85,12 +86,18 @@ export type VmHostNdjsonEvent =
       windowMode?: VmWindowMode;
       socketPath?: string;
       restoredFromSavedState?: boolean;
+      audioOutputEnabled?: boolean;
+      microphoneEnabled?: boolean;
+      micPermission?: VmMicPermissionStatus;
     }
   | {
       event: 'state';
       state: VmLifecycleState;
       windowMode?: VmWindowMode;
       message?: string;
+      audioOutputEnabled?: boolean;
+      microphoneEnabled?: boolean;
+      micPermission?: VmMicPermissionStatus;
     }
   | {
       event: 'guest_agent';
@@ -192,6 +199,22 @@ const VALID_VM_STATES = new Set<VmLifecycleState>([
 const VALID_WINDOW_MODES = new Set<VmWindowMode>(['full', 'mini', 'hidden']);
 const VALID_SPATIAL_TOOLS = new Set<VmSpatialToolKind>(['none', 'steer', 'allowFence', 'denyFence']);
 const VALID_GUEST_CALL_METHODS = new Set<string>(GUEST_CALL_METHODS);
+const VALID_MIC_PERMISSIONS = new Set<VmMicPermissionStatus>([
+  'authorized',
+  'denied',
+  'restricted',
+  'not_determined',
+  'unsupported',
+]);
+
+export function parseMicPermissionStatus(raw: unknown): VmMicPermissionStatus | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const normalized = raw.trim().toLowerCase().replace(/-/g, '_');
+  if (VALID_MIC_PERMISSIONS.has(normalized as VmMicPermissionStatus)) {
+    return normalized as VmMicPermissionStatus;
+  }
+  return undefined;
+}
 
 function parseNormalizedRectField(raw: unknown): VmHostNormalizedRect | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -323,7 +346,7 @@ export function parseVmHostNdjsonLine(rawLine: string): VmHostNdjsonEvent | null
     };
   }
 
-  if (ev === 'vm_ready') {
+  if (ev === 'vm_ready' || ev === 'ready') {
     const state =
       typeof obj.state === 'string' && VALID_VM_STATES.has(obj.state as VmLifecycleState)
         ? (obj.state as VmLifecycleState)
@@ -332,6 +355,7 @@ export function parseVmHostNdjsonLine(rawLine: string): VmHostNdjsonEvent | null
       typeof obj.windowMode === 'string' && VALID_WINDOW_MODES.has(obj.windowMode as VmWindowMode)
         ? (obj.windowMode as VmWindowMode)
         : undefined;
+    const micPermission = parseMicPermissionStatus(obj.micPermission);
     return {
       event: 'vm_ready',
       ...(typeof obj.pid === 'number' ? { pid: obj.pid } : {}),
@@ -341,6 +365,13 @@ export function parseVmHostNdjsonLine(rawLine: string): VmHostNdjsonEvent | null
       ...(typeof obj.restoredFromSavedState === 'boolean'
         ? { restoredFromSavedState: obj.restoredFromSavedState }
         : {}),
+      ...(typeof obj.audioOutputEnabled === 'boolean'
+        ? { audioOutputEnabled: obj.audioOutputEnabled }
+        : {}),
+      ...(typeof obj.microphoneEnabled === 'boolean'
+        ? { microphoneEnabled: obj.microphoneEnabled }
+        : {}),
+      ...(micPermission ? { micPermission } : {}),
     };
   }
 
@@ -352,11 +383,19 @@ export function parseVmHostNdjsonLine(rawLine: string): VmHostNdjsonEvent | null
       typeof obj.windowMode === 'string' && VALID_WINDOW_MODES.has(obj.windowMode as VmWindowMode)
         ? (obj.windowMode as VmWindowMode)
         : undefined;
+    const micPermission = parseMicPermissionStatus(obj.micPermission);
     return {
       event: 'state',
       state: obj.state as VmLifecycleState,
       ...(windowMode ? { windowMode } : {}),
       ...(typeof obj.message === 'string' ? { message: obj.message } : {}),
+      ...(typeof obj.audioOutputEnabled === 'boolean'
+        ? { audioOutputEnabled: obj.audioOutputEnabled }
+        : {}),
+      ...(typeof obj.microphoneEnabled === 'boolean'
+        ? { microphoneEnabled: obj.microphoneEnabled }
+        : {}),
+      ...(micPermission ? { micPermission } : {}),
     };
   }
 
@@ -667,6 +706,8 @@ export interface VmDiskStats {
   macosVersion?: string;
   cpuCount?: number;
   memoryBytes?: number;
+  audioOutputEnabled?: boolean;
+  microphoneEnabled?: boolean;
 }
 
 function safeLstatRegularFile(filePath: string): fs.Stats | null {
@@ -708,6 +749,8 @@ export function inspectVmBundleOnDisk(vmDir: string): VmDiskStats {
   let macosVersion: string | undefined;
   let cpuCount: number | undefined;
   let memoryBytes: number | undefined;
+  let audioOutputEnabled = true;
+  let microphoneEnabled = false;
   if (cfgSt && cfgSt.size <= 64 * 1024) {
     let fd: number | null = null;
     try {
@@ -716,6 +759,8 @@ export function inspectVmBundleOnDisk(vmDir: string): VmDiskStats {
       if (typeof parsed.macosVersion === 'string') macosVersion = parsed.macosVersion;
       if (typeof parsed.cpuCount === 'number' && parsed.cpuCount > 0) cpuCount = parsed.cpuCount;
       if (typeof parsed.memoryBytes === 'number' && parsed.memoryBytes > 0) memoryBytes = parsed.memoryBytes;
+      if (typeof parsed.audioOutputEnabled === 'boolean') audioOutputEnabled = parsed.audioOutputEnabled;
+      if (typeof parsed.microphoneEnabled === 'boolean') microphoneEnabled = parsed.microphoneEnabled;
     } catch {} finally {
       if (fd !== null) {
         try { fs.closeSync(fd); } catch {}
@@ -737,6 +782,8 @@ export function inspectVmBundleOnDisk(vmDir: string): VmDiskStats {
     macosVersion,
     cpuCount,
     memoryBytes,
+    audioOutputEnabled,
+    microphoneEnabled,
   };
 }
 
@@ -1183,10 +1230,24 @@ export function computeVmConfigEditMode(
  */
 export function updateVmBundleConfigOnDisk(
   vmDir: string,
-  patch: { cpuCount: number; memoryBytes: number },
-): { cpuCount: number; memoryBytes: number; diskSizeBytes: number } {
-  if (!Number.isFinite(patch.cpuCount) || !Number.isFinite(patch.memoryBytes)) {
-    throw new Error('Refusing non-finite VM CPU or memory configuration');
+  patch: {
+    cpuCount?: number;
+    memoryBytes?: number;
+    audioOutputEnabled?: boolean;
+    microphoneEnabled?: boolean;
+  },
+): {
+  cpuCount: number;
+  memoryBytes: number;
+  diskSizeBytes: number;
+  audioOutputEnabled: boolean;
+  microphoneEnabled: boolean;
+} {
+  if (patch.cpuCount !== undefined && !Number.isFinite(patch.cpuCount)) {
+    throw new Error('Refusing non-finite VM CPU configuration');
+  }
+  if (patch.memoryBytes !== undefined && !Number.isFinite(patch.memoryBytes)) {
+    throw new Error('Refusing non-finite VM memory configuration');
   }
   const dirSt = fs.lstatSync(vmDir);
   if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
@@ -1222,12 +1283,32 @@ export function updateVmBundleConfigOnDisk(
     }
   }
 
-  const cpuCount = Math.max(2, Math.round(patch.cpuCount));
-  const memoryBytes = Math.max(4 * GIB, Math.round(patch.memoryBytes));
+  const existingCpu =
+    typeof existingObj.cpuCount === 'number' && Number.isFinite(existingObj.cpuCount)
+      ? existingObj.cpuCount
+      : 4;
+  const existingMem =
+    typeof existingObj.memoryBytes === 'number' && Number.isFinite(existingObj.memoryBytes)
+      ? existingObj.memoryBytes
+      : 6 * GIB;
+  const existingAudio =
+    typeof existingObj.audioOutputEnabled === 'boolean' ? existingObj.audioOutputEnabled : true;
+  const existingMic =
+    typeof existingObj.microphoneEnabled === 'boolean' ? existingObj.microphoneEnabled : false;
+
+  const cpuCount = Math.max(2, Math.round(patch.cpuCount ?? existingCpu));
+  const memoryBytes = Math.max(4 * GIB, Math.round(patch.memoryBytes ?? existingMem));
+  const audioOutputEnabled =
+    typeof patch.audioOutputEnabled === 'boolean' ? patch.audioOutputEnabled : existingAudio;
+  const microphoneEnabled =
+    typeof patch.microphoneEnabled === 'boolean' ? patch.microphoneEnabled : existingMic;
+
   const nextObj: Record<string, unknown> = {
     ...existingObj,
     cpuCount,
     memoryBytes,
+    audioOutputEnabled,
+    microphoneEnabled,
   };
   const payload = JSON.stringify(nextObj, null, 2) + '\n';
 
@@ -1266,7 +1347,7 @@ export function updateVmBundleConfigOnDisk(
     typeof existingObj.diskSizeBytes === 'number' && existingObj.diskSizeBytes > 0
       ? existingObj.diskSizeBytes
       : 0;
-  return { cpuCount, memoryBytes, diskSizeBytes };
+  return { cpuCount, memoryBytes, diskSizeBytes, audioOutputEnabled, microphoneEnabled };
 }
 
 export const GUEST_APFS_RESIZE_COMMAND =
@@ -1737,6 +1818,8 @@ export type VmMoreMenuActionId =
   | 'suspend_vm'
   | 'detach_vm'
   | 'redock_vm'
+  | 'restart_vm'
+  | 'toggle_microphone'
   | 'show_guest_agent_guide';
 
 export type VmMoreMenuItemSpec =
@@ -1770,6 +1853,9 @@ export interface VmMoreMenuBuildContext {
   trajectoryRecordingStatus?: 'off' | 'on' | 'pending_stop' | 'unknown';
   hasPendingRewind?: boolean;
   recoveryRequired?: boolean;
+  audioOutputEnabled?: boolean;
+  microphoneEnabled?: boolean;
+  micPermission?: VmMicPermissionStatus;
 }
 
 /**
@@ -1950,6 +2036,24 @@ export function buildVmMoreMenuItems(ctx: VmMoreMenuBuildContext): VmMoreMenuIte
           },
         ]
       : []),
+    {
+      type: 'normal',
+      label: '🔄 重启虚拟 macOS',
+      action: 'restart_vm',
+      enabled: isRunningOrPaused,
+    },
+    {
+      type: 'checkbox',
+      label:
+        ctx.microphoneEnabled === true
+          ? ctx.micPermission === 'denied' || ctx.micPermission === 'restricted'
+            ? '🎙 虚拟麦克风：已开启（⚠️ 宿主机未授权，点此管理）'
+            : '🎙 虚拟麦克风：已开启（重启 VM 生效）'
+          : '🎙 虚拟麦克风：已关闭（下次启动生效）',
+      action: 'toggle_microphone',
+      enabled: true,
+      checked: ctx.microphoneEnabled === true,
+    },
     {
       type: 'normal',
       label: '⚙️ 隔离 macOS 设置与快照…',
@@ -2197,21 +2301,26 @@ export interface HostTreeThumbnailCaptureDeps {
   isGuestScreenReady: () => boolean;
   getSeatInstanceId: () => string;
   getWorkspaceRevision?: () => number | undefined;
+  /** Codex P1-6: live floor controlOwner; refuses capture if not `'Agent'` or if control changes mid-flight. */
+  getControlOwner?: () => string;
   getActiveApp: () => string | null;
   observeGuestScreenshot: () => Promise<Record<string, unknown>>;
   shouldRedact: (obs: Record<string, unknown>, activeApp: string | null) => boolean;
+  now?: () => number;
 }
 
 /**
- * Stage 5B-UX2 (#321): Captures a host-local 320px JPEG thumbnail for visual Process Tree cards,
- * strictly decoupled from passive trajectory recording (`recordingEnabled`).
+ * Stage 5B-UX2 (#321) + Stage 6B Codex P1-6 (#332):
+ * Captures a host-local 320px JPEG thumbnail at checkpoint creation time ONLY (never retrofits
+ * current desktop onto historical nodes), strictly decoupled from passive trajectory recording.
+ * - Refuses capture when `controlOwner !== 'Agent'` before or after RPC.
  * - Verifies `seatInstanceId`, `workspaceRevision`, and `treeThumbnailsEnabled` stayed intact mid-flight.
- * - Fails closed on sensitive apps/password fields (`privacyRedacted: true`, zero thumbnail saved).
- * - Enforces `MAX_HOST_TREE_THUMBNAIL_B64 = 98_304` (~72 KiB JPEG); never leaks to MCP or JSONL.
+ * - Fails closed on sensitive apps, password fields, or unknown/null `focusedElement` (`privacyRedacted: true`).
+ * - Enforces `MAX_HOST_TREE_THUMBNAIL_B64 = 98_304` (~72 KiB JPEG); records `thumbnailCapturedAt`.
  */
 export async function captureHostTreeThumbnailWithDeps(
   deps: HostTreeThumbnailCaptureDeps,
-): Promise<{ thumbnailBase64?: string; privacyRedacted?: boolean }> {
+): Promise<{ thumbnailBase64?: string; privacyRedacted?: boolean; thumbnailCapturedAt?: number }> {
   if (
     !deps.treeThumbnailsEnabled() ||
     deps.isShuttingDown() ||
@@ -2220,12 +2329,18 @@ export async function captureHostTreeThumbnailWithDeps(
   ) {
     return {};
   }
+  if (deps.getControlOwner && deps.getControlOwner() !== 'Agent') {
+    return { privacyRedacted: true };
+  }
   const seatInstanceBefore = deps.getSeatInstanceId();
   const revBefore = deps.getWorkspaceRevision ? (deps.getWorkspaceRevision() ?? null) : null;
   try {
     const obs = await deps.observeGuestScreenshot();
     if (!deps.treeThumbnailsEnabled() || deps.isShuttingDown()) {
       return {};
+    }
+    if (deps.getControlOwner && deps.getControlOwner() !== 'Agent') {
+      return { privacyRedacted: true };
     }
     if (deps.getSeatInstanceId() !== seatInstanceBefore) {
       return {};
@@ -2240,11 +2355,14 @@ export async function captureHostTreeThumbnailWithDeps(
       const shot = obs.screenshot as Record<string, unknown>;
       const rawB64 = typeof shot.base64 === 'string' ? shot.base64 : undefined;
       if (rawB64 && rawB64.length > 0 && rawB64.length <= MAX_HOST_TREE_THUMBNAIL_B64) {
-        return { thumbnailBase64: rawB64 };
+        return {
+          thumbnailBase64: rawB64,
+          thumbnailCapturedAt: (deps.now ?? Date.now)(),
+        };
       }
     }
   } catch {
-    // Best-effort host-local visual card thumbnail; never disrupt checkpoint/bookmark ops
+    // Best-effort host-local visual card thumbnail; never disrupt checkpoint ops
   }
   return {};
 }
@@ -2259,6 +2377,8 @@ export interface ProcessTreeBranchTransitionParams {
   workspaceCoordinator: WorkspaceCoordinator;
   timeMachine: ApfsFolderTimeMachine;
   resolveGrant: (grantId: string) => SharedFolderGrant | null | undefined;
+  /** Optional list of all active enabled RW grant IDs to verify pre-switch auto-save covered every folder (Codex P0-1). */
+  getActiveRwGrantIds?: () => string[];
   inspectDirty: () => Promise<InspectDirtySharedFoldersResult>;
   capturePreSwitchCheckpoint: (label: string, changedFileCount: number) => Promise<VmTimelineCheckpoint>;
   assertWritersQuiescent?: () => Promise<void>;
@@ -2286,15 +2406,20 @@ export interface ProcessTreeBranchTransitionResult {
 }
 
 /**
- * Stage 5B-UX (#315): Unified, transactional "fork & switch" (`fork_and_switch`) and "switch branch"
- * (`switch_branch`) state machine strictly preserving the previous branch and ordering disk restore
- * BEFORE tree activation:
- * 1. Validates target node is `'sealed'` with snapshots (rejects `'marker'`/`'partial'` honestly).
- * 2. Runs tri-state `inspectDirty()`: fail-closes on `'unknown'`, auto-seals `'pre_rewind'` checkpoint
- *    on the current active branch when `'dirty'` so prior work is never lost.
- * 3. Runs `WorkspaceCoordinator.executeRestore` (writer quiescence + 0600 WAL + Stage 5B P0-1 + strict_hash).
- * 4. ONLY after `res.ok && res.status === 'committed'`, creates/activates the target branch in `ProcessTreeStore`
- *    (with `materializeDraft: false` for zero redundant copy on `fork_and_switch`) and commits rewind state.
+ * Stage 5B-UX (#315) + Stage 6B Codex P0-1 & P1-1 (#332):
+ * Strictly atomic transactional "fork & switch" (`fork_and_switch`) and "switch branch"
+ * (`switch_branch`) state machine:
+ * 1. Validates target node is `'sealed'` with snapshots; for `switch_branch`, enforces P1-1
+ *    `processTree.isBranchTip(branchId, nodeId)` so non-tip history nodes MUST fork instead of
+ *    rewriting branch head ancestry.
+ * 2. Runs tri-state `inspectDirty()`: fail-closes on `'unknown'`; when `'dirty'`, auto-seals a
+ *    `'pre_rewind'` checkpoint AND verifies it is `'sealed'` covering all dirty/active RW folders
+ *    (refuses partial saves fail-closed — never pretends `autoSavedPreviousBranch = true`!).
+ * 3. Runs `WorkspaceCoordinator.executeRestore` with strict `ineligiblePolicy: 'fail_all'`
+ *    (aborts before mutating any folder if ANY target folder is read-only/disabled/revoked).
+ * 4. If `executeRestore` commits on disk and ANY subsequent ProcessTree/rewind step throws,
+ *    immediately persists `0o600` `recovery_required` via `workspaceCoordinator.markExternalRecoveryRequired`
+ *    so disk & tree can never silently diverge across restarts.
  */
 export async function executeProcessTreeBranchTransition(
   params: ProcessTreeBranchTransitionParams,
@@ -2346,6 +2471,12 @@ export async function executeProcessTreeBranchTransition(
     if (!targetNode || targetNode.branchId !== targetBranch.branchId) {
       throw new Error(`节点 (${requestedNodeId}) 不属于目标分支「${targetBranch.label}」`);
     }
+    // Codex P1-1: Refuse in-place branch switch to any non-tip historical node!
+    if (!processTree.isBranchTip(targetBranch.branchId, targetNode.nodeId)) {
+      throw new Error(
+        `节点「${targetNode.label}」不是分支「${targetBranch.label}」的当前末端，为保留原末端历史请改用「从这里开新分支继续做」(fork_and_switch)`,
+      );
+    }
     if (targetNode.kind !== 'sealed' || targetNode.sharedFolderSnapshots.length === 0) {
       const hint = targetNode.fileBaseNodeId
         ? `请改选最近的已封存节点（${targetNode.fileBaseNodeId}）再切换`
@@ -2354,21 +2485,40 @@ export async function executeProcessTreeBranchTransition(
     }
   }
 
-  // Pre-verify every referenced snapshot still exists on disk before auto-saving or mutating anything
+  // Pre-verify every referenced snapshot still exists on disk AND every referenced grant is currently writable before auto-saving!
+  const ineligibleReasons: string[] = [];
   for (const snapRef of targetNode.sharedFolderSnapshots) {
+    const grant = resolveGrant(snapRef.grantId);
+    if (!grant) {
+      ineligibleReasons.push(`${snapRef.mountName}(已撤销授权)`);
+      continue;
+    }
+    if (!grant.enabled) {
+      ineligibleReasons.push(`${snapRef.mountName}(已禁用)`);
+      continue;
+    }
+    if (grant.mode !== 'rw') {
+      ineligibleReasons.push(`${snapRef.mountName}(已改为只读)`);
+      continue;
+    }
     const found = timeMachine
       .listSnapshots(snapRef.grantId)
       .find((s) => s.snapshotId === snapRef.snapshotId);
     if (!found) {
-      throw new Error(`无法切换：共享目录「${snapRef.mountName}」缺少目标快照 (${snapRef.snapshotId})`);
+      ineligibleReasons.push(`${snapRef.mountName}(缺少快照 ${snapRef.snapshotId})`);
     }
+  }
+  if (ineligibleReasons.length > 0) {
+    throw new Error(
+      `多目录一致性校验失败，以下目录不可恢复（已中止切支且未改动任何文件，可改用只读差异对比）：${ineligibleReasons.join('、')}`,
+    );
   }
 
   const posBefore = processTree.getPositions();
   const prevBranch = processTree.getBranch(posBefore.liveBranchId);
   const previousBranchLabel = prevBranch?.label ?? '原分支';
 
-  // 2. Tri-state dirty inspection on current live branch: fail-closed on 'unknown', auto-seal on 'dirty'
+  // 2. Tri-state dirty inspection on current live branch: fail-closed on 'unknown', strict verified seal on 'dirty' (Codex P0-1)
   const dirtyScan = await params.inspectDirty();
   if (dirtyScan.status === 'unknown') {
     const unknownNames = dirtyScan.unknownGrants.map((u) => u.mountName).join('、') || '共享目录';
@@ -2380,11 +2530,32 @@ export async function executeProcessTreeBranchTransition(
   let autoSavedPreviousBranch = false;
   if (dirtyScan.status === 'dirty' && dirtyScan.dirty) {
     const saveLabel = formatFileChangeCheckpointLabel(dirtyScan.changes, '切支前自动保存');
-    await params.capturePreSwitchCheckpoint(saveLabel, dirtyScan.totalChanged);
+    const savedCp = await params.capturePreSwitchCheckpoint(saveLabel, dirtyScan.totalChanged);
+    const savedGrantIds = new Set(savedCp.sharedFolderSnapshots.map((s) => s.grantId));
+    const savedMountNames = new Set(savedCp.sharedFolderSnapshots.map((s) => s.mountName));
+    const missingGrantIds = (params.getActiveRwGrantIds ? params.getActiveRwGrantIds() : []).filter(
+      (gid) => !savedGrantIds.has(gid),
+    );
+    const missingDirtyMounts = dirtyScan.changes
+      .map((c) => c.mountName)
+      .filter((mountName) => !savedMountNames.has(mountName));
+    const savedNode = processTree
+      .listNodes({ includeThumbnails: false })
+      .find((n) => n.branchId === posBefore.liveBranchId && n.checkpointId === savedCp.checkpointId);
+    if (
+      savedCp.sharedFolderSnapshots.length === 0 ||
+      missingGrantIds.length > 0 ||
+      missingDirtyMounts.length > 0 ||
+      (savedNode && savedNode.kind !== 'sealed')
+    ) {
+      throw new Error(
+        `切支前自动保存原分支不完整（部分目录未能封存快照），已中止切支以防丢失原分支改动`,
+      );
+    }
     autoSavedPreviousBranch = true;
   }
 
-  // 3. Execute unified transactional disk restore via WorkspaceCoordinator BEFORE mutating tree branch activation
+  // 3. Execute unified transactional disk restore with strict `fail_all` policy BEFORE mutating tree branch activation
   const res = await workspaceCoordinator.executeRestore({
     kind: 'timeline_rewind',
     checkpointId: targetNode.checkpointId ?? targetNode.nodeId,
@@ -2393,7 +2564,7 @@ export async function executeProcessTreeBranchTransition(
       snapshotId: s.snapshotId,
       mountName: s.mountName,
     })),
-    ineligiblePolicy: 'skip_ineligible',
+    ineligiblePolicy: 'fail_all',
     ...(params.assertWritersQuiescent
       ? { assertWritersQuiescent: params.assertWritersQuiescent }
       : {}),
@@ -2408,12 +2579,13 @@ export async function executeProcessTreeBranchTransition(
     throw new Error(reason);
   }
 
-  if (res.status === 'skipped_only') {
+  if (res.status === 'skipped_only' || (!res.ok && res.skippedTargets.length > 0)) {
     const skippedDesc = res.skippedTargets
       .map((s) => `${s.mountName}(${s.reason})`)
       .join('、');
     throw new Error(
-      res.errorMessage || `目标节点绑定的所有共享目录均不可恢复（${skippedDesc}），已保持当前分支不变`,
+      res.errorMessage ||
+        `多目录一致性校验失败，以下目录不可恢复（已中止切支且未改动任何文件，可改用只读差异对比）：${skippedDesc}`,
     );
   }
 
@@ -2426,43 +2598,57 @@ export async function executeProcessTreeBranchTransition(
   }
 
   // 4. ONLY AFTER transactional restore committed -> activate target/forked branch in ProcessTreeStore!
+  // Codex P0-1: if ANY post-commit tree/rewind step throws, immediately persist `0o600` `recovery_required` lock!
   let activeBranch: ProcessTreeBranch;
   let activeNode: ProcessTreeNode;
   let positions: ProcessTreeThreePositions;
+  let restoredMountNames: string[] = [];
+  let skippedMountNames: string[] = [];
+  let directive: VmRewindDirective | undefined;
 
-  if (params.mode === 'fork_and_switch') {
-    const forked = await processTree.forkBranchFromNode({
-      nodeId: targetNode.nodeId,
-      ...(params.label ? { label: params.label } : {}),
-      timeMachine,
-      resolveGrant,
-      materializeDraft: false,
+  try {
+    if (params.mode === 'fork_and_switch') {
+      const forked = await processTree.forkBranchFromNode({
+        nodeId: targetNode.nodeId,
+        ...(params.label ? { label: params.label } : {}),
+        timeMachine,
+        resolveGrant,
+        materializeDraft: false,
+      });
+      positions = processTree.activateBranch(forked.branch.branchId, forked.rootNode.nodeId);
+      activeBranch = processTree.getBranch(forked.branch.branchId) ?? forked.branch;
+      activeNode = forked.rootNode;
+    } else {
+      positions = processTree.activateBranch(targetBranch!.branchId, targetNode.nodeId);
+      activeBranch = processTree.getBranch(targetBranch!.branchId) ?? targetBranch!;
+      activeNode = targetNode;
+    }
+
+    restoredMountNames = [];
+    for (const restored of res.restoredTargets) {
+      params.onTargetRestored?.(restored.grantId, restored.snapshotId, activeNode.timestamp);
+      restoredMountNames.push(restored.mountName);
+    }
+    skippedMountNames = res.skippedTargets.map((s) => s.mountName);
+
+    directive = params.onCommitRewind?.({
+      targetCheckpointId: activeNode.checkpointId ?? activeNode.nodeId,
+      targetSeq: activeNode.seq,
+      targetLabel: `${activeBranch.label} · ${activeNode.label}`,
+      restoredMountNames,
+      ...(params.instruction && params.instruction.trim()
+        ? { instruction: params.instruction.trim() }
+        : {}),
     });
-    positions = processTree.activateBranch(forked.branch.branchId, forked.rootNode.nodeId);
-    activeBranch = processTree.getBranch(forked.branch.branchId) ?? forked.branch;
-    activeNode = forked.rootNode;
-  } else {
-    positions = processTree.activateBranch(targetBranch!.branchId, targetNode.nodeId);
-    activeBranch = processTree.getBranch(targetBranch!.branchId) ?? targetBranch!;
-    activeNode = targetNode;
+  } catch (postCommitErr) {
+    const errMsg = postCommitErr instanceof Error ? postCommitErr.message : String(postCommitErr);
+    const reason = `磁盘快照已提交恢复，但过程树或倒带提交失败（${errMsg}）；已持久化锁定写入，请人工核对工作区后再解除恢复锁`;
+    await workspaceCoordinator.markExternalRecoveryRequired(reason, {
+      checkpointId: targetNode.checkpointId ?? targetNode.nodeId,
+    });
+    params.onRecoveryRequired?.(reason);
+    throw new Error(reason);
   }
-
-  const restoredMountNames: string[] = [];
-  for (const restored of res.restoredTargets) {
-    params.onTargetRestored?.(restored.grantId, restored.snapshotId, activeNode.timestamp);
-    restoredMountNames.push(restored.mountName);
-  }
-  const skippedMountNames = res.skippedTargets.map((s) => s.mountName);
-
-  const directive = params.onCommitRewind?.({
-    targetCheckpointId: activeNode.checkpointId ?? activeNode.nodeId,
-    targetSeq: activeNode.seq,
-    targetLabel: `${activeBranch.label} · ${activeNode.label}`,
-    restoredMountNames,
-    ...(params.instruction && params.instruction.trim()
-      ? { instruction: params.instruction.trim() }
-      : {}),
-  });
 
   return {
     mode: params.mode,

@@ -111,11 +111,13 @@ export interface WorkspaceRestoreRequest {
   targets: readonly WorkspaceRestoreTargetInput[];
   /**
    * Policy when a target grant is missing, disabled, read-only, or missing the requested snapshot:
-   * - `'fail_closed'` (default for `single_folder`): abort immediately without touching disk.
+   * - `'fail_closed'` (default for `single_folder`): abort immediately on the first ineligible target without touching disk.
+   * - `'fail_all'` (Codex P0-1 strict multi-folder rewind): preflight ALL targets first, report every
+   *   ineligible target in `skippedTargets`, and abort without touching disk if ANY target is ineligible.
    * - `'skip_ineligible'` (default for `timeline_rewind`): explicitly mark ineligible targets `skipped`;
    *   if ZERO eligible targets remain, return `ok: false, status: 'skipped_only'` (NEVER report success).
    */
-  ineligiblePolicy?: 'fail_closed' | 'skip_ineligible';
+  ineligiblePolicy?: 'fail_closed' | 'skip_ineligible' | 'fail_all';
   /** Optional quiescence gate invoked before mutating disk (e.g. verifying zero in-flight Guest writers). */
   assertWritersQuiescent?: () => Promise<void> | void;
   /** Optional hook forwarded to `ApfsFolderTimeMachine.restoreSnapshot` for each target (tests / diagnostics). */
@@ -555,6 +557,79 @@ export class WorkspaceCoordinator {
   }
 
   /**
+   * Host-controlled entry point (Codex P0-1) that serializes behind active transactions, persists
+   * `status: 'recovery_required'` to `0o600` `restore-journal.json`, locks `this.recoveryRequired = true`,
+   * and fires `onRecoveryStateChanged(true, ...)`.
+   *
+   * Used by `VmManager` when a post-restore step (e.g. `timelineRewind` / `switchBranch` metadata
+   * commit or Guest workspace refresh) fails after host disk mutations so restarts stay fail-closed
+   * locked until explicit human `acknowledgeRecovery(...)`.
+   * NEVER expose this method to MCP Agents.
+   */
+  markExternalRecoveryRequired(
+    reason: string,
+    journalPatch?: Partial<WorkspaceRestoreJournal>,
+  ): Promise<WorkspaceRestoreJournal> {
+    return this.runExclusive(async () => {
+      const ts = this.now();
+      const cleanReason =
+        typeof reason === 'string' && reason.trim().length > 0
+          ? reason.trim()
+          : 'External workspace recovery required';
+      const base = this.lastJournal ? cloneJournal(this.lastJournal) : null;
+      const patchedTargets = Array.isArray(journalPatch?.targets)
+        ? journalPatch.targets.map((t) => ({ ...t }))
+        : (base?.targets ?? []);
+      const resolvedKind: WorkspaceRestoreKind =
+        journalPatch?.kind === 'single_folder' || journalPatch?.kind === 'timeline_rewind'
+          ? journalPatch.kind
+          : (base?.kind ?? 'timeline_rewind');
+      const resolvedTxId =
+        typeof journalPatch?.txId === 'string' && journalPatch.txId.trim().length > 0
+          ? journalPatch.txId.trim()
+          : (base?.txId ?? `ext_rec_${ts}_${crypto.randomBytes(4).toString('hex')}`);
+
+      const lockedJournal: WorkspaceRestoreJournal = {
+        version: 1,
+        txId: resolvedTxId,
+        kind: resolvedKind,
+        ...(journalPatch?.checkpointId ?? base?.checkpointId
+          ? { checkpointId: journalPatch?.checkpointId ?? base?.checkpointId }
+          : {}),
+        status: 'recovery_required',
+        startedAt:
+          typeof journalPatch?.startedAt === 'number' && Number.isFinite(journalPatch.startedAt)
+            ? journalPatch.startedAt
+            : (base?.startedAt ?? ts),
+        updatedAt: ts,
+        targets: patchedTargets,
+        ...(journalPatch?.errorCode ?? base?.errorCode
+          ? { errorCode: journalPatch?.errorCode ?? base?.errorCode }
+          : {}),
+        ...(journalPatch?.errorMessage ?? base?.errorMessage
+          ? { errorMessage: journalPatch?.errorMessage ?? base?.errorMessage }
+          : {}),
+        recoveryReason: cleanReason,
+      };
+
+      // Fail-closed: always lock in memory even if persisting the journal throws (e.g. disk full / symlink)
+      this.lastJournal = cloneJournal(lockedJournal);
+      this.recoveryRequired = true;
+      let persistErr: unknown;
+      try {
+        writeJournalAtomic0600(this.journalPath, lockedJournal);
+      } catch (err) {
+        persistErr = err;
+      }
+      this.onRecoveryStateChanged?.(true, cloneJournal(lockedJournal));
+      if (persistErr) {
+        throw persistErr;
+      }
+      return cloneJournal(lockedJournal);
+    });
+  }
+
+  /**
    * Explicitly acknowledges and clears persistent `recovery_required` state after human review.
    * Persists the cleared journal to disk (`0o600` `fsync` + `rename`) BEFORE clearing in-memory
    * `this.recoveryRequired` so a persistence failure stays fail-closed locked.
@@ -735,6 +810,37 @@ export class WorkspaceCoordinator {
         grant: verifiedGrant,
         snapshotId: rawTarget.snapshotId,
       });
+    }
+
+    // Codex P0-1 `'fail_all'` policy: if ANY target failed preflight, abort atomically BEFORE touching disk!
+    if (policy === 'fail_all' && skippedTargets.length > 0) {
+      const firstSkipped = skippedTargets[0]!;
+      const errorCode = skipReasonToErrorCode(firstSkipped.reason);
+      const blockedSummary = skippedTargets
+        .map((s) => `${s.mountName} (${s.reason})`)
+        .join(', ');
+      const errorMessage =
+        skippedTargets.length === 1
+          ? skipReasonToMessage(firstSkipped.reason, firstSkipped.mountName)
+          : `多目录一致性校验失败（fail_all），共 ${skippedTargets.length} 个目录不可恢复，已中止操作且未改动任何文件：${blockedSummary}`;
+      journal.status = 'rolled_back';
+      journal.completedAt = this.now();
+      journal.errorCode = errorCode;
+      journal.errorMessage = errorMessage;
+      this.persistJournal(journal);
+      return {
+        ok: false,
+        txId,
+        kind: request.kind,
+        status: 'rolled_back',
+        restoredTargets: [],
+        skippedTargets,
+        compensatedGrantIds: [],
+        recoveryRequired: false,
+        errorCode,
+        errorMessage,
+        journal: cloneJournal(journal),
+      };
     }
 
     // If ALL targets were skipped (or target list was empty), NEVER falsely report file restore success!

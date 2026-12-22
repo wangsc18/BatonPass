@@ -17,5 +17,6 @@ export * from './trajectory-store.js';
 export * from './process-tree.js';
 export * from './baton-ask.js';
 export * from './baton-relay.js';
+export * from './human-decisions.js';
 export * from './mcp-server.js';
 export { parseBridgeArgs, startMcpStdioBridge } from './mcp-stdio-bridge.js';

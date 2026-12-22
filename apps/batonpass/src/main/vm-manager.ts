@@ -12,6 +12,8 @@ import {
   ipcMain,
   Menu,
   screen,
+  shell,
+  systemPreferences,
   type IpcMainInvokeEvent,
   type MenuItemConstructorOptions,
 } from 'electron';
@@ -30,6 +32,7 @@ import type {
   VmHostProfile,
   VmLifecycleState,
   VmLiveActionState,
+  VmMicPermissionStatus,
   VmProgressInfo,
   VmRestoreImageInfo,
   VmRewindDirective,
@@ -50,6 +53,7 @@ import {
   DEFAULT_VM_STORAGE_ROOT,
   ensureMembraneInboxDir,
   FolderGrantStore,
+  HumanDecisionStore,
   ingestHostPathsIntoMembraneInbox,
   MEMBRANE_INBOX_MOUNT_NAME,
   ProcessTreeStore,
@@ -247,6 +251,7 @@ export class VmManager {
   private readonly batonAskManager: BatonAskManager;
   private readonly batonAskCardHost: BatonAskCardHost;
   private readonly batonRelayStore: BatonRelayStore;
+  private readonly humanDecisionStore: HumanDecisionStore;
   private readonly guestCallRouter: VmGuestCallRouter;
   private readonly onSummaryChange?: (summary: VmSummaryForTray) => void;
   private readonly onDisplaySnapshotChange?: (snapshot: GlassVmDisplaySnapshot) => void;
@@ -319,6 +324,10 @@ export class VmManager {
   private desiredRecordingEnabled = false;
   /** Host-local visual card thumbnail toggle (default ON; decoupled from passive recordingEnabled, 0 MCP/JSONL exposure, #321). */
   private treeThumbnailsEnabled = true;
+  /** Stage 6B virtual audio & controllable microphone preferences (speaker default ON, mic default OFF). */
+  private audioOutputEnabled = true;
+  private microphoneEnabled = false;
+  private micPermission: VmMicPermissionStatus = 'not_determined';
   private trajectoryPollTimer: ReturnType<typeof setInterval> | null = null;
   private trajectoryPollInFlight = false;
   private guestTrajectoryRpcUnsupported = false;
@@ -451,8 +460,38 @@ export class VmManager {
         this.emitStateUpdate();
       },
     });
+    this.humanDecisionStore = new HumanDecisionStore();
     this.batonAskCardHost = new BatonAskCardHost({
       askManager: this.batonAskManager,
+      getCurrentContextAnchor: () => this.getCurrentContextAnchor(),
+      getBranchLabel: (branchId) => this.processTree.getBranch(branchId)?.label,
+      onAskAnswered: ({ ask, response }) => {
+        if (response.status !== 'answered') return;
+        const answerValue =
+          response.selectedOptionLabel || response.customText || response.selectedOptionId;
+        if (!answerValue) return;
+        const targetBranchId =
+          ask.originContext?.branchId ?? this.processTree.getPositions().liveBranchId;
+        try {
+          this.humanDecisionStore.recordDecision({
+            source: 'human_ask',
+            provenance: 'human_verified',
+            summary: `${sanitizeOverlayText(ask.question, 160)} → ${sanitizeOverlayText(answerValue, 160)}`,
+            value: answerValue,
+            branchId: targetBranchId,
+            anchorNodeId: ask.originContext?.anchorNodeId ?? null,
+            workspaceRevision: ask.originContext?.workspaceRevision,
+            scope: 'this_branch',
+            status: 'confirmed',
+            evidence: `askId=${ask.askId}`,
+          });
+        } catch (err) {
+          console.error(
+            '[batonpass:vm] failed to persist human_ask decision:',
+            err instanceof Error ? err.message : err,
+          );
+        }
+      },
       onRequestRestoreHostFocus: () => {
         this.onRequestRestoreHostFocus?.();
       },
@@ -465,8 +504,9 @@ export class VmManager {
       agentController: this.agentController,
       askManager: this.batonAskManager,
       relayStore: this.batonRelayStore,
+      humanDecisionStore: this.humanDecisionStore,
       getVmState: () => this.state,
-      getProcessTreeSnapshot: () => this.buildSanitizedProcessTree(),
+      getProcessTreeSnapshot: () => this.buildSanitizedProcessTree(false),
       isRecoveryRequired: () => this.workspaceCoordinator.isRecoveryRequired(),
       onRequestTakeover: async () => {
         await this.ensureHumanTakeoverFromAsk();
@@ -631,7 +671,7 @@ export class VmManager {
     }
   }
 
-  private buildSanitizedProcessTree(): ProcessTreeState {
+  private buildSanitizedProcessTree(includeThumbnails = true): ProcessTreeState {
     const timeline = this.agentController.getTimelineState();
     const counts = this.agentController.getTimelineCounts();
     const floor = this.agentController.getFloorSnapshot();
@@ -640,7 +680,143 @@ export class VmManager {
       steps: timeline.recentSteps,
       workspaceGeneration: Math.max(1, workspaceRevision + 1),
       controlOwner: floor.state,
+      includeThumbnails,
     });
+  }
+
+  private getCurrentContextAnchor() {
+    const pos = this.processTree.getPositions();
+    const timeline = this.agentController.getTimelineState();
+    const counts = this.agentController.getTimelineCounts();
+    return {
+      branchId: pos.liveBranchId,
+      anchorNodeId: pos.liveHeadNodeId,
+      workspaceRevision: timeline.workspaceRevision ?? counts.workspaceRevision ?? 0,
+    };
+  }
+
+  private queryHostMicPermission(): VmMicPermissionStatus {
+    if (process.platform !== 'darwin') return 'unsupported';
+    try {
+      const st = systemPreferences.getMediaAccessStatus('microphone');
+      if (st === 'granted') return 'authorized';
+      if (st === 'denied') return 'denied';
+      if (st === 'restricted') return 'restricted';
+      if (st === 'not-determined') return 'not_determined';
+      return 'unsupported';
+    } catch {
+      return 'unsupported';
+    }
+  }
+
+  private resolveEffectiveAudioConfig(disk: ReturnType<typeof inspectVmBundleOnDisk>): {
+    audioOutputEnabled: boolean;
+    microphoneEnabled: boolean;
+    micPermission: VmMicPermissionStatus;
+  } {
+    const audioOutputEnabled = disk.installed
+      ? disk.audioOutputEnabled !== false
+      : this.audioOutputEnabled;
+    const microphoneEnabled = disk.installed
+      ? disk.microphoneEnabled === true
+      : this.microphoneEnabled;
+    const hostPerm = this.queryHostMicPermission();
+    const micPermission: VmMicPermissionStatus =
+      hostPerm !== 'unsupported' ? hostPerm : this.micPermission;
+    return { audioOutputEnabled, microphoneEnabled, micPermission };
+  }
+
+  async setAudioConfig(opts: {
+    audioOutputEnabled?: boolean;
+    microphoneEnabled?: boolean;
+  }): Promise<{
+    audioOutputEnabled: boolean;
+    microphoneEnabled: boolean;
+    micPermission: VmMicPermissionStatus;
+    requiresRestart: boolean;
+    permissionDenied?: boolean;
+  }> {
+    const vmDir = this.getVmDir();
+    const disk = inspectVmBundleOnDisk(vmDir);
+    const current = this.resolveEffectiveAudioConfig(disk);
+    const nextAudio =
+      typeof opts.audioOutputEnabled === 'boolean'
+        ? opts.audioOutputEnabled
+        : current.audioOutputEnabled;
+    const nextMic =
+      typeof opts.microphoneEnabled === 'boolean'
+        ? opts.microphoneEnabled
+        : current.microphoneEnabled;
+
+    let micPerm = this.queryHostMicPermission();
+    if (nextMic && process.platform === 'darwin' && micPerm === 'not_determined') {
+      try {
+        const granted = await systemPreferences.askForMediaAccess('microphone');
+        micPerm = granted ? 'authorized' : this.queryHostMicPermission();
+      } catch {
+        micPerm = this.queryHostMicPermission();
+      }
+    }
+    this.audioOutputEnabled = nextAudio;
+    this.microphoneEnabled = nextMic;
+    this.micPermission = micPerm;
+
+    if (disk.installed) {
+      updateVmBundleConfigOnDisk(vmDir, {
+        audioOutputEnabled: nextAudio,
+        microphoneEnabled: nextMic,
+      });
+    }
+    const requiresRestart = this.state === 'running' || this.state === 'paused';
+    this.emitStateUpdate();
+    return {
+      audioOutputEnabled: nextAudio,
+      microphoneEnabled: nextMic,
+      micPermission: micPerm,
+      requiresRestart,
+      ...(nextMic && (micPerm === 'denied' || micPerm === 'restricted')
+        ? { permissionDenied: true }
+        : {}),
+    };
+  }
+
+  async restartVm(): Promise<VmStudioPayload> {
+    if (this.vmProc) {
+      const proc = this.vmProc;
+      const exitPromise = new Promise<void>((resolve) => {
+        if (proc.exitCode !== null || proc.killed) {
+          resolve();
+          return;
+        }
+        const timer = setTimeout(() => {
+          resolve();
+        }, 20_000);
+        timer.unref?.();
+        proc.once('exit', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+      await this.stopVm(false);
+      await exitPromise;
+      if (this.vmProc === proc && proc.exitCode === null) {
+        try {
+          proc.kill('SIGTERM');
+        } catch {}
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 2_000);
+          timer.unref?.();
+          proc.once('exit', () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      }
+      if (this.vmProc === proc) {
+        this.vmProc = null;
+      }
+    }
+    return await this.startVm();
   }
 
   getGlassVmDisplaySnapshot(): GlassVmDisplaySnapshot {
@@ -658,6 +834,7 @@ export class VmManager {
     const askSummary = this.batonAskManager.getPendingSummary();
     const pendingAskCount = (askSummary.active ? 1 : 0) + askSummary.queuedCount;
     const relaySummary = this.batonRelayStore.getSummary();
+    const audioCfg = this.resolveEffectiveAudioConfig(disk);
     return {
       state: this.state,
       installed: disk.installed,
@@ -693,6 +870,9 @@ export class VmManager {
         : null,
       openRelayCount: relaySummary.openCount,
       claimedRelayCount: relaySummary.claimedCount,
+      audioOutputEnabled: audioCfg.audioOutputEnabled,
+      microphoneEnabled: audioCfg.microphoneEnabled,
+      micPermission: audioCfg.micPermission,
       recoveryRequired: timelineCounts.recoveryRequired,
       recoveryReason: timelineCounts.recoveryReason,
       liveAction: this.agentController.getLiveAction(),
@@ -914,6 +1094,8 @@ export class VmManager {
     const memoryBytes = selectedConfig.memoryBytes;
     const folders = this.folderStore.list();
 
+    const audioCfg = this.resolveEffectiveAudioConfig(disk);
+
     const vm: VmStatusSnapshot = {
       state: this.state,
       vmId: DEFAULT_VM_ID,
@@ -927,6 +1109,9 @@ export class VmManager {
       memoryBytes,
       ...(disk.macosVersion ? { macosVersion: disk.macosVersion } : {}),
       windowMode: this.windowMode,
+      audioOutputEnabled: audioCfg.audioOutputEnabled,
+      microphoneEnabled: audioCfg.microphoneEnabled,
+      micPermission: audioCfg.micPermission,
       progress: this.progress,
       folders,
       errorMessage: this.errorMessage,
@@ -1403,9 +1588,14 @@ export class VmManager {
       return this.buildStudioPayload();
     }
     const vmDir = this.getVmDir();
-    if (!inspectVmBundleOnDisk(vmDir).installed) {
+    const disk = inspectVmBundleOnDisk(vmDir);
+    if (!disk.installed) {
       throw new Error('尚未安装隔离 macOS，请先点击「一键自动下载并部署隔离 macOS」');
     }
+    const audioCfg = this.resolveEffectiveAudioConfig(disk);
+    this.audioOutputEnabled = audioCfg.audioOutputEnabled;
+    this.microphoneEnabled = audioCfg.microphoneEnabled;
+    this.micPermission = audioCfg.micPermission;
 
     // Keep UDS control path strictly below macOS sockaddr_un.sun_path limit (103 bytes)
     const tmpBase =
@@ -1430,7 +1620,15 @@ export class VmManager {
     this.emitStateUpdate();
 
     // Pass BATONPASS_VM_TOKEN strictly via env (NEVER CLI argv!)
-    const runArgs = ['run', '--vm-dir', vmDir, '--control-sock', sockPath];
+    const runArgs = [
+      'run',
+      '--vm-dir',
+      vmDir,
+      '--control-sock',
+      sockPath,
+      audioCfg.audioOutputEnabled ? '--enable-audio' : '--disable-audio',
+      audioCfg.microphoneEnabled ? '--enable-mic' : '--disable-mic',
+    ];
     // Mount enabled user shares + private RW `BatonPass Inbox` at boot via `--folders-json`
     // so macOS Guest mounts `/Volumes/My Shared Files` RW from boot second 0 (#249 Wave 3.5)
     const safeInboxDir = this.ensureMembraneInboxDirSafe();
@@ -1471,6 +1669,15 @@ export class VmManager {
         if (ev.event === 'vm_ready') {
           this.state = ev.state;
           if (ev.windowMode) this.windowMode = ev.windowMode;
+          if (typeof ev.audioOutputEnabled === 'boolean') {
+            this.audioOutputEnabled = ev.audioOutputEnabled;
+          }
+          if (typeof ev.microphoneEnabled === 'boolean') {
+            this.microphoneEnabled = ev.microphoneEnabled;
+          }
+          if (ev.micPermission) {
+            this.micPermission = ev.micPermission;
+          }
           this.vmHoverBrake = false;
           this.vmSpatialTool = 'none';
           this.membraneInboxMounted = Boolean(safeInboxDir);
@@ -1621,6 +1828,15 @@ export class VmManager {
           const prevState = this.state;
           this.state = ev.state;
           if (ev.windowMode) this.windowMode = ev.windowMode;
+          if (typeof ev.audioOutputEnabled === 'boolean') {
+            this.audioOutputEnabled = ev.audioOutputEnabled;
+          }
+          if (typeof ev.microphoneEnabled === 'boolean') {
+            this.microphoneEnabled = ev.microphoneEnabled;
+          }
+          if (ev.micPermission) {
+            this.micPermission = ev.micPermission;
+          }
           if (ev.state === 'paused') {
             this.vmHoverBrake = false;
             this.vmSpatialTool = 'none';
@@ -2034,12 +2250,6 @@ export class VmManager {
       this.syncDockFrameFromHost({ ...this.lastHostDockCtx, forceOrderFront: true });
     }
     this.emitStateUpdate();
-    if (next && this.treeThumbnailsEnabled) {
-      const liveHeadId = this.processTree.getPositions().liveHeadNodeId;
-      if (liveHeadId) {
-        void this.attachAsyncThumbnailToTreeNode(liveHeadId);
-      }
-    }
   }
 
   private forceRaiseDockedVmIfVisible(): void {
@@ -2659,7 +2869,30 @@ export class VmManager {
       let handoffCommitted = true;
       if (floorBefore.state === 'Human' || floorBefore.state === 'Paused') {
         try {
-          await this.agentController.completeHumanHandoff();
+          const handoffRes = await this.agentController.completeHumanHandoff();
+          if (
+            handoffRes.delta &&
+            Array.isArray(handoffRes.delta.pinnedHumanEdits) &&
+            handoffRes.delta.pinnedHumanEdits.length > 0
+          ) {
+            const pos = this.processTree.getPositions();
+            const wsRev = this.agentController.getTimelineState().workspaceRevision;
+            for (const edit of handoffRes.delta.pinnedHumanEdits) {
+              try {
+                this.humanDecisionStore.recordDecision({
+                  source: 'human_edit',
+                  provenance: 'system_observed',
+                  summary: edit,
+                  branchId: pos.liveBranchId,
+                  anchorNodeId: pos.liveHeadNodeId,
+                  workspaceRevision: wsRev,
+                  scope: 'this_branch',
+                  status: 'confirmed',
+                  evidence: `deltaVersion=${handoffRes.delta.deltaVersion}`,
+                });
+              } catch {}
+            }
+          }
         } catch (err) {
           handoffCommitted = false;
           console.error(
@@ -2704,6 +2937,8 @@ export class VmManager {
     const activeFolderCount = this.folderStore.list().filter((g) => g.enabled).length;
     const folderChangedCount = this.folderRadar.getTotalChangedCount();
 
+    const disk = inspectVmBundleOnDisk(this.getVmDir());
+    const audioCfg = this.resolveEffectiveAudioConfig(disk);
     const specs = buildVmMoreMenuItems({
       state: this.state,
       docked: this.vmDocked,
@@ -2721,6 +2956,9 @@ export class VmManager {
       trajectoryRecordingStatus: timelineCounts.recordingStatus,
       recoveryRequired: timelineCounts.recoveryRequired,
       hasPendingRewind: Boolean(timelineCounts.pendingRewind),
+      audioOutputEnabled: audioCfg.audioOutputEnabled,
+      microphoneEnabled: audioCfg.microphoneEnabled,
+      micPermission: audioCfg.micPermission,
     });
 
     const template: MenuItemConstructorOptions[] = specs.map((item) => {
@@ -2767,6 +3005,34 @@ export class VmManager {
         case 'focus_active_ask':
           this.batonAskCardHost.focusActiveAsk();
           break;
+        case 'toggle_microphone': {
+          const disk = inspectVmBundleOnDisk(this.getVmDir());
+          const cur = this.resolveEffectiveAudioConfig(disk);
+          const res = await this.setAudioConfig({ microphoneEnabled: !cur.microphoneEnabled });
+          if (res.microphoneEnabled && res.permissionDenied) {
+            this.setVmHandoffNotice(
+              '⚠️ 已开启虚拟麦克风，但宿主机未授麦克风权限 — 请在「系统设置 → 隐私与安全性 → 麦克风」勾选 BatonPass 后重启虚拟机',
+              11_000,
+            );
+          } else if (res.microphoneEnabled) {
+            this.setVmHandoffNotice(
+              res.requiresRestart
+                ? '🎙 已开启虚拟麦克风，重启隔离 macOS 后生效（支持 MiniSkydive 全双工语音）'
+                : '🎙 已开启虚拟麦克风，下次启动隔离 macOS 自动生效',
+              8_000,
+            );
+          } else {
+            this.setVmHandoffNotice(
+              res.requiresRestart
+                ? '🔇 已关闭虚拟麦克风，重启隔离 macOS 后生效'
+                : '🔇 已关闭虚拟麦克风',
+              6_000,
+            );
+          }
+          this.emitStateUpdate();
+          this.forceRaiseDockedVmIfVisible();
+          break;
+        }
         case 'send_clipboard':
           await this.sendClipboardToGuest();
           this.forceRaiseDockedVmIfVisible();
@@ -2788,6 +3054,9 @@ export class VmManager {
           break;
         case 'stop_vm':
           await this.stopVm(false);
+          break;
+        case 'restart_vm':
+          await this.restartVm();
           break;
         case 'detach_vm':
           await this.detachVmToStandalone();
@@ -2921,6 +3190,36 @@ export class VmManager {
           memoryGb: req?.memoryGb,
           diskGb: req?.diskGb,
         });
+        return { ok: true, payload };
+      }
+
+      case 'set_audio_config': {
+        const audioRes = await this.setAudioConfig({
+          ...(typeof req?.audioOutputEnabled === 'boolean'
+            ? { audioOutputEnabled: req.audioOutputEnabled }
+            : {}),
+          ...(typeof req?.microphoneEnabled === 'boolean'
+            ? { microphoneEnabled: req.microphoneEnabled }
+            : {}),
+        });
+        return {
+          ok: true,
+          ...audioRes,
+          payload: this.buildStudioPayload(),
+        };
+      }
+
+      case 'open_mic_settings': {
+        if (process.platform === 'darwin') {
+          await shell.openExternal(
+            'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone',
+          );
+        }
+        return { ok: true, payload: this.buildStudioPayload() };
+      }
+
+      case 'vm_restart': {
+        const payload = await this.restartVm();
         return { ok: true, payload };
       }
 
@@ -3511,18 +3810,18 @@ export class VmManager {
     });
     this.setVmHandoffNotice(`📍 已标记「${node.label}」（零暂停 · 不中断虚拟机）`, 5_500);
     this.emitStateUpdate();
-    void this.attachAsyncThumbnailToTreeNode(node.nodeId);
     return node;
   }
 
   /**
-   * Captures a host-local 320px JPEG desktop thumbnail for visual Process Tree cards, strictly
-   * decoupled from passive `recordingEnabled`, fail-closed on sensitive apps/password fields,
-   * and NEVER exposed to MCP `getPublicSummary` or JSONL export (#321).
+   * Captures a host-local 320px JPEG desktop thumbnail at checkpoint creation time ONLY (Codex P1-6):
+   * decoupled from passive `recordingEnabled`, refuses when `controlOwner !== 'Agent'` or
+   * `focusedElement == null`, and NEVER exposed to MCP `getPublicSummary` or JSONL export.
    */
   private async captureHostTreeThumbnailAsync(): Promise<{
     thumbnailBase64?: string;
     privacyRedacted?: boolean;
+    thumbnailCapturedAt?: number;
   }> {
     return await captureHostTreeThumbnailWithDeps({
       treeThumbnailsEnabled: () => this.treeThumbnailsEnabled,
@@ -3534,6 +3833,7 @@ export class VmManager {
       },
       getSeatInstanceId: () => this.agentController.getFloorSnapshot().seatInstanceId,
       getWorkspaceRevision: () => this.agentController.getTimelineState().workspaceRevision,
+      getControlOwner: () => this.agentController.getFloorSnapshot().state,
       getActiveApp: () => this.agentController.getGuestState().activeApp,
       observeGuestScreenshot: () =>
         this.sendVmRpc(
@@ -3547,21 +3847,6 @@ export class VmManager {
         ),
       shouldRedact: (obs, activeApp) => shouldRedactCheckpointThumbnail(obs, activeApp),
     });
-  }
-
-  private async attachAsyncThumbnailToTreeNode(nodeId: string): Promise<void> {
-    if (!this.treeThumbnailsEnabled || this.shuttingDown) return;
-    const existing = this.processTree.getNode(nodeId);
-    if (!existing || existing.thumbnailBase64 || existing.privacyRedacted) return;
-    const shot = await this.captureHostTreeThumbnailAsync();
-    if (this.shuttingDown) return;
-    if (shot.privacyRedacted) {
-      this.processTree.setNodeThumbnail(nodeId, undefined, { privacyRedacted: true });
-      this.emitStateUpdate();
-    } else if (shot.thumbnailBase64) {
-      this.processTree.setNodeThumbnail(nodeId, shot.thumbnailBase64);
-      this.emitStateUpdate();
-    }
   }
 
   /**
@@ -4300,6 +4585,11 @@ export class VmManager {
         workspaceCoordinator: this.workspaceCoordinator,
         timeMachine: this.timeMachine,
         resolveGrant: (id) => this.folderStore.get(id),
+        getActiveRwGrantIds: () =>
+          this.folderStore
+            .list()
+            .filter((g) => g.enabled && g.mode === 'rw')
+            .map((g) => g.id),
         inspectDirty: () => this.inspectDirtySharedFoldersSinceLastCheckpointAsync(),
         capturePreSwitchCheckpoint: (label, changedFileCount) =>
           this.workspaceCoordinator.runExclusive(async () => {
@@ -4338,6 +4628,8 @@ export class VmManager {
         `${verb}「${result.branch.label}」（${savedPart}；若虚拟机内开着旧文档窗口请留意刷新）`,
         11_000,
       );
+      // Immediately notify any open Baton Ask Card so branch-drift warning reflects the new branch (Codex P1-2)
+      this.batonAskCardHost.syncFromManager();
 
       if (opts.returnToDesktop) {
         this.setVmProcessTreeOpen(false);

@@ -616,6 +616,8 @@ export interface ProcessTreeNode {
   rejected?: boolean;
   pendingSealOnNextSave?: boolean;
   thumbnailBase64?: string;
+  /** Timestamp (ms) when the node's desktop thumbnail was captured (Stage 6B). */
+  thumbnailCapturedAt?: number;
   privacyRedacted?: boolean;
   /** Concise single-sentence human-readable summary of core events for hover preview (strictly sanitized). */
   coreEventSummary?: string;
@@ -721,7 +723,7 @@ export interface AgentSessionIdentity {
   label?: string;
 }
 
-/** Exact 17 whitelisted Guest->Host reverse RPC methods over full-duplex `AF_VSOCK:52910`. */
+/** Exact 20 whitelisted Guest->Host reverse RPC methods over full-duplex `AF_VSOCK:52910`. */
 export const GUEST_CALL_METHODS = [
   'bp.ping',
   'bp.status',
@@ -731,6 +733,9 @@ export const GUEST_CALL_METHODS = [
   'bp.exec',
   'bp.ack',
   'bp.ask',
+  'bp.ask_submit',
+  'bp.ask_status',
+  'bp.ask_cancel',
   'bp.need_human',
   'bp.tree',
   'bp.milestone',
@@ -797,6 +802,14 @@ export interface BatonAskOption {
 
 export type BatonAskKind = 'choice' | 'need_human';
 
+/** Snapshot of branch/node/revision context at the moment an ask is created or resolved (Stage 6B P1-2). */
+export interface BatonContextAnchor {
+  branchId: string;
+  anchorNodeId: string | null;
+  workspaceRevision: number;
+  candidateDigest?: string;
+}
+
 export interface BatonAskRequest {
   askId: string;
   guestReqId: string;
@@ -807,6 +820,7 @@ export interface BatonAskRequest {
   allowCustomText: boolean;
   previews: BatonAskPreviewItem[];
   agent?: AgentSessionIdentity;
+  originContext?: BatonContextAnchor;
   timeoutMs: number;
   createdAt: number;
   expiresAt: number;
@@ -828,7 +842,53 @@ export interface BatonAskResponse {
   selectedOptionLabel?: string;
   customText?: string;
   delta?: VmHumanDelta | null;
+  originContext?: BatonContextAnchor;
+  resolvedContext?: BatonContextAnchor;
+  contextChanged?: boolean;
+  staleReason?: string;
   answeredAt: number;
+}
+
+/** First-class provenance-tracked human decision record (Stage 6B). */
+export type HumanDecisionSource =
+  | 'human_ask'
+  | 'human_pin'
+  | 'human_edit'
+  | 'human_cherrypick';
+
+export type HumanDecisionProvenance =
+  | 'human_verified'
+  | 'system_observed'
+  | 'agent_reported';
+
+export type HumanDecisionScope =
+  | 'this_task'
+  | 'this_branch'
+  | 'permanent_preference';
+
+export type HumanDecisionStatus =
+  | 'confirmed'
+  | 'received'
+  | 'applied'
+  | 'verified'
+  | 'conflict'
+  | 'retracted';
+
+export interface HumanDecisionRecord {
+  decisionId: string;
+  source: HumanDecisionSource;
+  provenance: HumanDecisionProvenance;
+  summary: string;
+  targetObject?: string;
+  value?: string;
+  branchId: string;
+  anchorNodeId?: string | null;
+  workspaceRevision?: number;
+  scope: HumanDecisionScope;
+  status: HumanDecisionStatus;
+  evidence?: string;
+  createdAt: number;
+  updatedAt: number;
 }
 
 /** Sanitized file/directory reference inside a cross-harness relay baton (strictly guestPath, NEVER hostPath). */
@@ -838,7 +898,13 @@ export interface BatonArtifactRef {
   kind?: 'file' | 'directory' | 'note';
 }
 
-export type BatonHandoffStatus = 'open' | 'claimed' | 'completed' | 'cancelled' | 'expired';
+export type BatonHandoffStatus =
+  | 'open'
+  | 'claimed'
+  | 'awaiting_human_review'
+  | 'completed'
+  | 'cancelled'
+  | 'expired';
 
 export interface BatonRelayTarget {
   harness?: string;
@@ -861,6 +927,10 @@ export interface BatonHandoffPackage {
   claimedBy?: AgentSessionIdentity;
   artifacts: BatonArtifactRef[];
   humanDecisions: string[];
+  /** First-class provenance-verified human decisions (strictly separated from `agentNotes`). */
+  verifiedDecisions?: HumanDecisionRecord[];
+  /** Agent-reported contextual notes (strictly separated from verified human decisions). */
+  agentNotes?: string[];
   constraints: string[];
   openQuestions: string[];
   acceptanceCriteria: string[];
@@ -880,11 +950,13 @@ export interface BatonRelaySummary {
   total: number;
   openCount: number;
   claimedCount: number;
+  awaitingReviewCount?: number;
   completedCount: number;
   cancelledCount: number;
   expiredCount: number;
   openBatons: BatonHandoffPackage[];
   claimedBatons: BatonHandoffPackage[];
+  awaitingReviewBatons?: BatonHandoffPackage[];
 }
 
 /** Reserved for Stage 6B cross-harness relay launcher adapters. */
@@ -940,5 +1012,7 @@ export interface BpContextPayload {
     createdAt: number;
   } | null;
   relays: BatonRelaySummary;
+  /** First-class provenance-verified human decisions active for the current branch (Stage 6B). */
+  verifiedDecisions?: HumanDecisionRecord[];
   markdown: string;
 }

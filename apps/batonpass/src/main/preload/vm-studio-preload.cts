@@ -31,6 +31,23 @@ contextBridge.exposeInMainWorld('__batonpassVmStudio', {
       ...(typeof config.diskGb === 'number' ? { diskGb: config.diskGb } : {}),
     });
   },
+  setAudioConfig(config: { audioOutputEnabled?: boolean; microphoneEnabled?: boolean }) {
+    return ipcRenderer.invoke('batonpass:vm:invoke', {
+      action: 'set_audio_config',
+      ...(typeof config.audioOutputEnabled === 'boolean'
+        ? { audioOutputEnabled: config.audioOutputEnabled }
+        : {}),
+      ...(typeof config.microphoneEnabled === 'boolean'
+        ? { microphoneEnabled: config.microphoneEnabled }
+        : {}),
+    });
+  },
+  openMicSettings() {
+    return ipcRenderer.invoke('batonpass:vm:invoke', { action: 'open_mic_settings' });
+  },
+  vmRestart() {
+    return ipcRenderer.invoke('batonpass:vm:invoke', { action: 'vm_restart' });
+  },
   pickLocalIpsw() {
     return ipcRenderer.invoke('batonpass:vm:invoke', { action: 'pick_local_ipsw' });
   },

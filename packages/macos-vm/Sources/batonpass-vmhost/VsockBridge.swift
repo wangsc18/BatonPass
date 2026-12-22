@@ -46,7 +46,7 @@ final class VsockBridge: NSObject, VZVirtioSocketListenerDelegate {
     "guest.read_file_chunk",
   ]
 
-  /// Exact 17 whitelisted Guest->Host reverse RPC methods (`GUEST_CALL_METHODS`).
+  /// Exact 20 whitelisted Guest->Host reverse RPC methods (`GUEST_CALL_METHODS`).
   static let allowedGuestCallMethods: Set<String> = [
     "bp.ping",
     "bp.status",
@@ -56,6 +56,9 @@ final class VsockBridge: NSObject, VZVirtioSocketListenerDelegate {
     "bp.exec",
     "bp.ack",
     "bp.ask",
+    "bp.ask_submit",
+    "bp.ask_status",
+    "bp.ask_cancel",
     "bp.need_human",
     "bp.tree",
     "bp.milestone",
@@ -109,7 +112,9 @@ final class VsockBridge: NSObject, VZVirtioSocketListenerDelegate {
     guard allowedGuestCallMethods.contains(method) else {
       return .invalid(guestReqId: rawReqId, code: "METHOD_NOT_ALLOWED", error: "Disallowed guest_call method: \(method)")
     }
-    let maxBytes = (method == "bp.ask") ? maxGuestCallPayloadBytesAsk : maxGuestCallPayloadBytesDefault
+    let maxBytes = (method == "bp.ask" || method == "bp.ask_submit")
+      ? maxGuestCallPayloadBytesAsk
+      : maxGuestCallPayloadBytesDefault
     if rawByteCount < 0 || rawByteCount > maxBytes {
       return .invalid(
         guestReqId: rawReqId,

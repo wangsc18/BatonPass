@@ -737,4 +737,124 @@ describe('P0-2: WorkspaceCoordinator unified transactions, 0o600 journal, revers
       tm.dispose();
     });
   });
+
+  it('Stage 6B (Codex P0-1): ineligiblePolicy fail_all aborts multi-folder rewind before touching disk, and markExternalRecoveryRequired persists recovery_required across restart', async () => {
+    await withTempWorkspace(async ({ homeDir, snapsDir, journalPath }) => {
+      const dirA = path.join(homeDir, 'Work', 'folderA');
+      const dirB = path.join(homeDir, 'Work', 'folderB');
+      const dirC = path.join(homeDir, 'Work', 'folderC');
+      fs.mkdirSync(dirA, { recursive: true });
+      fs.mkdirSync(dirB, { recursive: true });
+      fs.mkdirSync(dirC, { recursive: true });
+      fs.writeFileSync(path.join(dirA, 'a.txt'), 'A1\n', 'utf8');
+      fs.writeFileSync(path.join(dirB, 'b.txt'), 'B1\n', 'utf8');
+      fs.writeFileSync(path.join(dirC, 'c.txt'), 'C1\n', 'utf8');
+
+      const grants = new Map<string, SharedFolderGrant>([
+        ['gA', makeGrant('gA', dirA, 'FolderA')],
+        ['gB', makeGrant('gB', dirB, 'FolderB')],
+        ['gC', makeGrant('gC', dirC, 'FolderC')],
+      ]);
+      const tm = new ApfsFolderTimeMachine({
+        snapshotsDir: snapsDir,
+        cloneBinaryPath: '/nonexistent/force-copy',
+        homeDir,
+      });
+      const recoveryEvents: Array<{ locked: boolean; reason?: string }> = [];
+      const coord = new WorkspaceCoordinator({
+        timeMachine: tm,
+        resolveGrant: (id) => grants.get(id),
+        journalPath,
+        onRecoveryStateChanged: (locked, journal) => {
+          recoveryEvents.push({ locked, reason: journal?.recoveryReason });
+        },
+      });
+
+      const snapA1 = await coord.createSnapshot('gA', 'A1');
+      const snapB1 = await coord.createSnapshot('gB', 'B1');
+      const snapC1 = await coord.createSnapshot('gC', 'C1');
+
+      // Mutate all folders to v2, then toggle FolderB -> RO and FolderC -> disabled
+      fs.writeFileSync(path.join(dirA, 'a.txt'), 'A2-must-stay-untouched\n', 'utf8');
+      fs.writeFileSync(path.join(dirB, 'b.txt'), 'B2\n', 'utf8');
+      fs.writeFileSync(path.join(dirC, 'c.txt'), 'C2\n', 'utf8');
+      grants.set('gB', makeGrant('gB', dirB, 'FolderB', { mode: 'ro' }));
+      grants.set('gC', makeGrant('gC', dirC, 'FolderC', { enabled: false }));
+
+      // 1. Multi-folder rewind with ineligiblePolicy: 'fail_all' -> MUST abort in preflight, list BOTH B and C in skippedTargets, and NEVER mutate FolderA!
+      const failAllRes = await coord.executeRestore({
+        kind: 'timeline_rewind',
+        checkpointId: 'cp-fail-all',
+        ineligiblePolicy: 'fail_all',
+        targets: [
+          { grantId: 'gA', snapshotId: snapA1.snapshotId, mountName: 'FolderA' },
+          { grantId: 'gB', snapshotId: snapB1.snapshotId, mountName: 'FolderB' },
+          { grantId: 'gC', snapshotId: snapC1.snapshotId, mountName: 'FolderC' },
+        ],
+      });
+      assert.equal(failAllRes.ok, false);
+      assert.equal(failAllRes.status, 'rolled_back');
+      assert.equal(failAllRes.recoveryRequired, false);
+      assert.deepEqual(failAllRes.restoredTargets, []);
+      assert.equal(failAllRes.skippedTargets.length, 2);
+      assert.deepEqual(
+        failAllRes.skippedTargets.map((s) => ({ grantId: s.grantId, reason: s.reason })),
+        [
+          { grantId: 'gB', reason: 'grant_read_only' },
+          { grantId: 'gC', reason: 'grant_disabled' },
+        ],
+      );
+      assert.equal(
+        fs.readFileSync(path.join(dirA, 'a.txt'), 'utf8'),
+        'A2-must-stay-untouched\n',
+        'fail_all MUST NOT mutate FolderA when FolderB/C are ineligible',
+      );
+
+      // 2. Host-controlled markExternalRecoveryRequired persists 0o600 recovery_required, notifies listener, blocks writes, and survives restart!
+      const locked = await coord.markExternalRecoveryRequired(
+        'Guest VirtioFS refresh failed after switchBranch disk restore',
+        {
+          kind: 'timeline_rewind',
+          checkpointId: 'cp-ext-lock',
+          errorCode: 'GUEST_REFRESH_FAILED',
+          errorMessage: 'guest remount timed out',
+        },
+      );
+      assert.equal(locked.status, 'recovery_required');
+      assert.equal(locked.checkpointId, 'cp-ext-lock');
+      assert.equal(locked.errorCode, 'GUEST_REFRESH_FAILED');
+      assert.equal(coord.isRecoveryRequired(), true);
+      assert.equal(fs.lstatSync(journalPath).mode & 0o777, 0o600);
+      assert.ok(recoveryEvents.some((e) => e.locked === true && e.reason?.includes('Guest VirtioFS refresh failed')));
+
+      // Subsequent snapshot & restore calls are blocked while locked
+      await assert.rejects(() => coord.createSnapshot('gA', 'blocked'), /recovery_required/i);
+      const blockedRestore = await coord.executeRestore({
+        kind: 'single_folder',
+        targets: [{ grantId: 'gA', snapshotId: snapA1.snapshotId, mountName: 'FolderA' }],
+      });
+      assert.equal(blockedRestore.ok, false);
+      assert.equal(blockedRestore.status, 'recovery_required');
+
+      // Survives restart -> explicit acknowledgeRecovery clears lock cleanly
+      const restarted = new WorkspaceCoordinator({
+        timeMachine: tm,
+        resolveGrant: (id) => grants.get(id),
+        journalPath,
+      });
+      assert.equal(restarted.isRecoveryRequired(), true);
+      assert.equal(restarted.getLastJournal()?.errorCode, 'GUEST_REFRESH_FAILED');
+
+      const recovered = await restarted.acknowledgeRecovery({
+        resolution: 'reconciled',
+        acknowledgedBy: 'human-operator',
+        reason: 'Verified Guest mount and reconciled files',
+      });
+      assert.equal(restarted.isRecoveryRequired(), false);
+      assert.equal(recovered?.status, 'recovered');
+      assert.equal(recovered?.recoveryResolution, 'reconciled');
+
+      tm.dispose();
+    });
+  });
 });

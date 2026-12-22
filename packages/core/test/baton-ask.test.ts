@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { GUEST_CALL_METHODS } from '@batonpass/protocol';
 import {
+  ASK_HISTORY_TTL_MS,
   BatonAskError,
   BatonAskManager,
   DEFAULT_CHOICE_ASK_TIMEOUT_MS,
   DEFAULT_NEED_HUMAN_TIMEOUT_MS,
   MAX_ASK_DETAIL_CHARS,
+  MAX_ASK_HISTORY_ENTRIES,
   MAX_ASK_OPTION_LABEL_CHARS,
   MAX_ASK_OPTIONS,
   MAX_ASK_PREVIEW_BASE64_CHARS,
@@ -27,8 +29,8 @@ const VALID_WEBP_B64 = Buffer.from('RIFF\x24\x00\x00\x00WEBPVP8 ', 'binary').toS
 const FAKE_SVG_B64 = Buffer.from('<svg onload="alert(1)"></svg>', 'utf8').toString('base64');
 
 describe('Stage 6A: BatonAskManager (bounded queue, strict sanitization, nonce verification & lifecycle)', () => {
-  it('locks exact 17 whitelisted GUEST_CALL_METHODS', () => {
-    assert.equal(GUEST_CALL_METHODS.length, 17);
+  it('locks exact 20 whitelisted GUEST_CALL_METHODS (Stage 6B +3 async ask methods)', () => {
+    assert.equal(GUEST_CALL_METHODS.length, 20);
     assert.deepEqual([...GUEST_CALL_METHODS], [
       'bp.ping',
       'bp.status',
@@ -38,6 +40,9 @@ describe('Stage 6A: BatonAskManager (bounded queue, strict sanitization, nonce v
       'bp.exec',
       'bp.ack',
       'bp.ask',
+      'bp.ask_submit',
+      'bp.ask_status',
+      'bp.ask_cancel',
       'bp.need_human',
       'bp.tree',
       'bp.milestone',
@@ -224,6 +229,138 @@ describe('Stage 6A: BatonAskManager (bounded queue, strict sanitization, nonce v
         status: 'takeover',
       });
       assert.equal((await a2.promise).status, 'takeover');
+    } finally {
+      mgr.dispose();
+    }
+  });
+
+  it('Stage 6B (Codex P1-2 + P1-5): detects context drift via originContext/resolvedContext, supports getAskStatus/waitForAsk/cancelAskById, and bounds completed receipt history to 32 entries', async () => {
+    let clock = 1_760_000_000_000;
+    const mgr = new BatonAskManager({
+      now: () => clock,
+      minTimeoutMsForTest: 20,
+    });
+
+    try {
+      // 1. Matching originContext & resolvedContext -> contextChanged: false, no staleReason
+      const sameCtx = mgr.enqueueAsk({
+        guestReqId: 'ctx-same',
+        question: '确认导出格式',
+        originContext: {
+          branchId: 'br_main',
+          anchorNodeId: 'node_10',
+          workspaceRevision: 3,
+          candidateDigest: 'sha256:aaa',
+        },
+      });
+      const hostSame = mgr.getActiveAsk()!;
+      const resSame = mgr.resolveAsk(sameCtx.ask.askId, {
+        trustedUiNonce: hostSame.trustedUiNonce!,
+        status: 'answered',
+        customText: '用 PDF',
+        resolvedContext: {
+          branchId: 'br_main',
+          anchorNodeId: 'node_10',
+          workspaceRevision: 3,
+          candidateDigest: 'sha256:aaa',
+        },
+      });
+      assert.equal(resSame.contextChanged, false);
+      assert.equal(resSame.staleReason, undefined);
+      assert.equal(resSame.originContext?.branchId, 'br_main');
+      assert.equal(resSame.resolvedContext?.workspaceRevision, 3);
+
+      // Completed receipt is queryable immediately via getAskStatus & waitForAsk!
+      const statusSame = mgr.getAskStatus(sameCtx.ask.askId);
+      assert.equal(statusSame.status, 'answered');
+      assert.deepEqual(statusSame.response, resSame);
+      const waitSame = await mgr.waitForAsk(sameCtx.ask.askId, 50);
+      assert.equal(waitSame.status, 'answered');
+      assert.equal(waitSame.response?.customText, '用 PDF');
+
+      // 2. Drifted context (branch switched + workspaceRevision bumped + anchorNodeId & digest changed) -> contextChanged: true + staleReason!
+      const driftCtx = mgr.enqueueAsk({
+        guestReqId: 'ctx-drift',
+        question: '确认覆盖 main 分支？',
+        originContext: {
+          branchId: 'br_main',
+          anchorNodeId: 'node_10',
+          workspaceRevision: 3,
+          candidateDigest: 'sha256:old',
+        },
+      });
+      // While pending, getAskStatus reports pending/active + waitForAsk(25ms) returns pending WITHOUT cancelling the ask!
+      const activeSt = mgr.getAskStatus(driftCtx.ask.askId);
+      assert.equal(activeSt.status, 'pending');
+      assert.equal(activeSt.active, true);
+      const shortPoll = await mgr.waitForAsk(driftCtx.ask.askId, 25);
+      assert.equal(shortPoll.status, 'pending');
+      assert.equal(mgr.getActiveAsk()?.askId, driftCtx.ask.askId);
+
+      // waitForAsk honors AbortSignal cleanly without cancelling the ask
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), 15);
+      const abortedPoll = await mgr.waitForAsk(driftCtx.ask.askId, 5_000, ac.signal);
+      assert.equal(abortedPoll.status, 'pending');
+      assert.equal(mgr.getActiveAsk()?.askId, driftCtx.ask.askId);
+
+      // Resolve in background while waitForAsk is awaiting -> wakes immediately with settled response!
+      const waitPromise = mgr.waitForAsk(driftCtx.ask.askId, 5_000);
+      const hostDrift = mgr.getActiveAsk()!;
+      const resDrift = mgr.resolveAsk(driftCtx.ask.askId, {
+        trustedUiNonce: hostDrift.trustedUiNonce!,
+        status: 'answered',
+        customText: '同意',
+        resolvedContext: {
+          branchId: 'br_0002_abc',
+          anchorNodeId: 'node_99',
+          workspaceRevision: 7,
+          candidateDigest: 'sha256:new',
+        },
+      });
+      assert.equal(resDrift.contextChanged, true);
+      assert.match(resDrift.staleReason ?? '', /branch br_main -> br_0002_abc/i);
+      assert.match(resDrift.staleReason ?? '', /anchorNode node_10 -> node_99/i);
+      assert.match(resDrift.staleReason ?? '', /workspaceRevision 3 -> 7/i);
+      assert.match(resDrift.staleReason ?? '', /candidateDigest changed/i);
+
+      const waitedDrift = await waitPromise;
+      assert.equal(waitedDrift.status, 'answered');
+      assert.equal(waitedDrift.response?.contextChanged, true);
+
+      // 3. cancelAskById cancels both active and queued asks cleanly and records settled receipt
+      const c1 = mgr.enqueueAsk({ guestReqId: 'cancel-1', question: 'C1' });
+      const c2 = mgr.enqueueAsk({ guestReqId: 'cancel-2', question: 'C2' });
+      const queuedSt = mgr.getAskStatus(c2.ask.askId);
+      assert.equal(queuedSt.status, 'pending');
+      assert.equal(queuedSt.active, false);
+      assert.equal(queuedSt.queuePosition, 1);
+
+      assert.equal(mgr.cancelAskById(c2.ask.askId, 'caller_cancelled'), true);
+      assert.equal((await c2.promise).status, 'cancelled');
+      assert.equal(mgr.getAskStatus(c2.ask.askId).status, 'cancelled');
+      assert.equal(mgr.cancelAskById(c1.ask.askId, 'caller_cancelled'), true);
+      assert.equal((await c1.promise).status, 'cancelled');
+      assert.equal(mgr.cancelAskById('ask_nonexistent'), false);
+      assert.equal(mgr.getAskStatus('ask_nonexistent').status, 'not_found');
+
+      // 4. Bounded 32-entry completed history cache & TTL pruning
+      const ids: string[] = [];
+      for (let i = 0; i < MAX_ASK_HISTORY_ENTRIES + 5; i += 1) {
+        clock += 100;
+        const item = mgr.enqueueAsk({ guestReqId: `hist-${i}`, question: `H${i}` });
+        ids.push(item.ask.askId);
+        const h = mgr.getActiveAsk()!;
+        mgr.resolveAsk(item.ask.askId, { trustedUiNonce: h.trustedUiNonce!, status: 'answered', customText: `ok-${i}` });
+        await item.promise;
+      }
+      // Oldest entries beyond 32 evicted; newest 32 retained
+      assert.equal(mgr.getAskStatus(ids[0]!).status, 'not_found');
+      assert.equal(mgr.getAskStatus(ids[ids.length - 1]!).status, 'answered');
+
+      // Advance clock past TTL (ASK_HISTORY_TTL_MS = 10 min) -> remaining receipts expire cleanly
+      clock += ASK_HISTORY_TTL_MS + 1_000;
+      assert.equal(mgr.getAskStatus(ids[ids.length - 1]!).status, 'not_found');
     } finally {
       mgr.dispose();
     }

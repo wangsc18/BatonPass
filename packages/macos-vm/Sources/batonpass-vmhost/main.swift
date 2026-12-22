@@ -453,6 +453,35 @@ struct VmBundleConfig: Codable {
   let macosVersion: String
   let buildVersion: String
   let installedAt: Int64
+  let audioOutputEnabled: Bool?
+  let microphoneEnabled: Bool?
+
+  var effectiveAudioOutputEnabled: Bool { audioOutputEnabled ?? true }
+  var effectiveMicrophoneEnabled: Bool { microphoneEnabled ?? false }
+
+  init(
+    vmId: String,
+    name: String,
+    cpuCount: Int,
+    memoryBytes: UInt64,
+    diskSizeBytes: UInt64,
+    macosVersion: String,
+    buildVersion: String,
+    installedAt: Int64,
+    audioOutputEnabled: Bool? = true,
+    microphoneEnabled: Bool? = false
+  ) {
+    self.vmId = vmId
+    self.name = name
+    self.cpuCount = cpuCount
+    self.memoryBytes = memoryBytes
+    self.diskSizeBytes = diskSizeBytes
+    self.macosVersion = macosVersion
+    self.buildVersion = buildVersion
+    self.installedAt = installedAt
+    self.audioOutputEnabled = audioOutputEnabled
+    self.microphoneEnabled = microphoneEnabled
+  }
 }
 
 func readVmBundleConfig(vmDir: String) throws -> VmBundleConfig {
@@ -507,7 +536,7 @@ func printUsage() {
   Usage:
     batonpass-vmhost preflight [--fetch-restore-info]
     batonpass-vmhost install --vm-dir <dir> --cpu <n> --memory-mb <mb> --disk-gb <gb> [--ipsw <localPath>]
-    batonpass-vmhost run --vm-dir <dir> --control-sock <udsPath> [--window-mode full|mini|hidden] [--tools-dir <dir>]
+    batonpass-vmhost run --vm-dir <dir> --control-sock <udsPath> [--window-mode full|mini|hidden] [--tools-dir <dir>] [--enable-audio|--disable-audio] [--enable-mic|--disable-mic]
     batonpass-vmhost check-folder <path>
     batonpass-vmhost check-overlay <json>
     batonpass-vmhost check-dock <json>
@@ -515,6 +544,7 @@ func printUsage() {
     batonpass-vmhost check-membrane <json>
     batonpass-vmhost check-dragout-name <rawName>
     batonpass-vmhost check-guest-call <json|-> [--payload-bytes <n>] [--in-flight <n>]
+    batonpass-vmhost check-audio [--enable-audio|--disable-audio] [--enable-mic|--disable-mic]
   """
   fputs(text + "\n", stderr)
 }
@@ -750,6 +780,39 @@ do {
       exit(1)
     }
 
+  case "check-audio":
+    if parsed.flags.contains("--enable-audio") && parsed.flags.contains("--disable-audio") {
+      throw VmHostError.invalidArguments("Cannot pass both --enable-audio and --disable-audio")
+    }
+    if parsed.flags.contains("--enable-mic") && parsed.flags.contains("--disable-mic") {
+      throw VmHostError.invalidArguments("Cannot pass both --enable-mic and --disable-mic")
+    }
+    let wantAudioOut = parsed.flags.contains("--disable-audio") ? false : true
+    let wantMic = parsed.flags.contains("--enable-mic")
+    let micPerm = VmRunner.queryMicPermissionStatus(requestIfNotDetermined: false)
+    let micAttached = wantMic && (micPerm == "authorized")
+    #if arch(arm64)
+    let devices = VmRunner.buildAudioDevices(audioOutputEnabled: wantAudioOut, microphoneEnabled: micAttached)
+    let streamCount = (devices.first as? VZVirtioSoundDeviceConfiguration)?.streams.count ?? 0
+    #else
+    let devices: [Any] = []
+    let streamCount = 0
+    #endif
+    let micDesc = Bundle.main.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") as? String
+    let bundleId = Bundle.main.object(forInfoDictionaryKey: "CFBundleIdentifier") as? String
+    JsonEmitter.shared.emit([
+      "ok": true,
+      "audioOutputEnabled": wantAudioOut,
+      "requestedMicrophoneEnabled": wantMic,
+      "microphoneEnabled": micAttached,
+      "micPermission": micPerm,
+      "soundDeviceCount": devices.count,
+      "streamCount": streamCount,
+      "hasMicrophoneUsageDescription": (micDesc?.isEmpty == false),
+      "bundleIdentifier": bundleId ?? "",
+    ])
+    exit(0)
+
   case "install":
     guard let vmDir = parsed.options["--vm-dir"], !vmDir.isEmpty else {
       throw VmHostError.invalidArguments("install requires --vm-dir <dir>")
@@ -819,13 +882,28 @@ do {
       validatedToolsDir = try resolveCanonicalRealpath(noTrailingTools)
     }
 
+    if parsed.flags.contains("--enable-audio") && parsed.flags.contains("--disable-audio") {
+      throw VmHostError.invalidArguments("Cannot pass both --enable-audio and --disable-audio")
+    }
+    if parsed.flags.contains("--enable-mic") && parsed.flags.contains("--disable-mic") {
+      throw VmHostError.invalidArguments("Cannot pass both --enable-mic and --disable-mic")
+    }
+    var audioOutputOverride: Bool? = nil
+    if parsed.flags.contains("--enable-audio") { audioOutputOverride = true }
+    if parsed.flags.contains("--disable-audio") { audioOutputOverride = false }
+    var microphoneOverride: Bool? = nil
+    if parsed.flags.contains("--enable-mic") { microphoneOverride = true }
+    if parsed.flags.contains("--disable-mic") { microphoneOverride = false }
+
     let runner = try VmRunner(
       vmDir: vmDir,
       controlSockPath: controlSock,
       authToken: envToken,
       initialWindowMode: initialMode,
       initialFolders: initialFolders,
-      toolsDir: validatedToolsDir
+      toolsDir: validatedToolsDir,
+      audioOutputOverride: audioOutputOverride,
+      microphoneOverride: microphoneOverride
     )
     runner.startMainLoop()
     exit(0)

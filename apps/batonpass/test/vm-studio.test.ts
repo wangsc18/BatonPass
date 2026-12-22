@@ -3756,7 +3756,7 @@ test('Stage 5B-UX2 (#321): decoupled host-local tree thumbnails (98304 cap, reda
     getActiveApp: () => 'Keynote',
     observeGuestScreenshot: async () => ({
       activeApp: 'Keynote',
-      focused: { role: 'AXTextArea', isSecure: false },
+      focusedElement: { role: 'AXTextArea', isSecure: false },
       screenshot: { base64: valid80kB64, mimeType: 'image/jpeg', width: 320, height: 200 },
     }),
     shouldRedact: shouldRedactCheckpointThumbnail,
@@ -3775,6 +3775,7 @@ test('Stage 5B-UX2 (#321): decoupled host-local tree thumbnails (98304 cap, reda
     getActiveApp: () => 'Keynote',
     observeGuestScreenshot: async () => ({
       activeApp: 'Keynote',
+      focusedElement: { role: 'AXTextArea', isSecure: false },
       screenshot: { base64: oversized100kB64 },
     }),
     shouldRedact: shouldRedactCheckpointThumbnail,
@@ -4148,7 +4149,8 @@ test('Stage 5B-UX2 (#321): decoupled host-local tree thumbnails (98304 cap, reda
   assert.match(glassJs, /MAX_THUMBNAIL_B64\s*=\s*98304/);
   assert.match(tlJs, /MAX_THUMBNAIL_B64\s*=\s*98304/);
   assert.match(vmMgrSrc, /case 'set_tree_thumbnails':/);
-  assert.match(vmMgrSrc, /attachAsyncThumbnailToTreeNode/);
+  assert.match(vmMgrSrc, /captureHostTreeThumbnailAsync/);
+  assert.doesNotMatch(vmMgrSrc, /attachAsyncThumbnailToTreeNode/);
   assert.ok(!/innerHTML|outerHTML|insertAdjacentHTML|window\.blur/i.test(glassJs));
   assert.ok(!/innerHTML|outerHTML|insertAdjacentHTML|window\.blur/i.test(tlJs));
   assert.ok(
@@ -4529,4 +4531,309 @@ test('Stage 6A (#326): NDJSON 17-method guest_call/guest_cancel whitelist, live 
     ),
     'SeatManager / MCP backend must have ZERO BatonAsk / Relay / reverse-RPC exposure',
   );
+});
+
+test('Stage 6B (#332): Codex P0-1 strict fail_all & partial-save/tree-IO recovery_required, P1-1 non-tip fork enforcement, P1-6 unknown-focus thumbnail redaction, virtual audio/mic config & NSMicrophoneUsageDescription', async () => {
+  // 1. Codex P0-1 Appendix B: readOnlyB -> fail_all refuses partial restore; partialSave -> rejected; treeIO -> latches recovery_required; P1-1 -> non-tip switch_branch rejected!
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-stage6b-codex-'));
+  fs.chmodSync(tmpRoot, 0o700);
+  const fakeHome = path.join(tmpRoot, 'home');
+  const dirA = path.join(fakeHome, 'Work', 'A');
+  const dirB = path.join(fakeHome, 'Work', 'B');
+  const tm = new ApfsFolderTimeMachine({
+    snapshotsDir: path.join(tmpRoot, 'snaps'),
+    homeDir: fakeHome,
+  });
+  try {
+    fs.mkdirSync(dirA, { recursive: true });
+    fs.mkdirSync(dirB, { recursive: true });
+    fs.writeFileSync(path.join(dirA, 'demo.txt'), 'A1', 'utf8');
+    fs.writeFileSync(path.join(dirB, 'demo.txt'), 'B1', 'utf8');
+
+    const grants = new Map<
+      string,
+      { id: string; hostPath: string; mountName: string; mode: 'ro' | 'rw'; enabled: boolean; addedAt: number }
+    >([
+      ['A', { id: 'A', hostPath: dirA, mountName: 'A', mode: 'rw', enabled: true, addedAt: 1000 }],
+      ['B', { id: 'B', hostPath: dirB, mountName: 'B', mode: 'rw', enabled: true, addedAt: 1000 }],
+    ]);
+    const resolveGrant = (id: string) => grants.get(id) ?? null;
+    const ptPath = path.join(tmpRoot, 'state', 'process-tree.json');
+    const journalPath = path.join(tmpRoot, 'state', 'restore-journal.json');
+    const pt = new ProcessTreeStore({ storePath: ptPath, draftsDir: path.join(tmpRoot, 'drafts') });
+    const coord = new WorkspaceCoordinator({
+      timeMachine: tm,
+      resolveGrant,
+      journalPath,
+      getProtectedSnapshotIds: (id, extra = []) => [
+        ...new Set([...extra, ...(pt.getProtectedSnapshotIdsByGrant().get(id) ?? [])]),
+      ],
+    });
+
+    async function sealBoth(seq: number, label: string, kind: 'sealed' | 'partial' = 'sealed', ids = ['A', 'B']) {
+      const refs = [];
+      for (const id of ids) {
+        const s = await coord.createSnapshot(id, label);
+        refs.push({
+          grantId: id,
+          mountName: id,
+          guestPath: `/Volumes/My Shared Files/${id}`,
+          snapshotId: s.snapshotId,
+          fileCount: s.fileCount,
+          method: s.method,
+        });
+      }
+      const cp = {
+        checkpointId: `cp_v${seq}`,
+        seq,
+        label,
+        trigger: 'manual' as const,
+        timestamp: 1000 * seq,
+        sharedFolderSnapshots: refs,
+        changedFileCount: ids.length,
+      };
+      return { cp, node: pt.recordSealedCheckpoint(cp, { kind }) };
+    }
+
+    const { node: nodeV1 } = await sealBoth(1, 'V1');
+    fs.writeFileSync(path.join(dirA, 'demo.txt'), 'A2', 'utf8');
+    fs.writeFileSync(path.join(dirB, 'demo.txt'), 'B2', 'utf8');
+    await sealBoth(2, 'V2');
+
+    // 1a. readOnlyB -> fail_all MUST refuse transition without modifying A or activating V1!
+    grants.get('B')!.mode = 'ro';
+    await assert.rejects(
+      () =>
+        executeProcessTreeBranchTransition({
+          mode: 'fork_and_switch',
+          nodeId: nodeV1.nodeId,
+          processTree: pt,
+          workspaceCoordinator: coord,
+          timeMachine: tm,
+          resolveGrant,
+          getActiveRwGrantIds: () => ['A'],
+          inspectDirty: async () => ({
+            status: 'clean',
+            dirty: false,
+            totalChanged: 0,
+            changes: [],
+            unknownGrants: [],
+          }),
+          capturePreSwitchCheckpoint: async () => {
+            throw new Error('should not run when clean');
+          },
+        }),
+      /只读|不可恢复|部分|撤销|fail_all/i,
+    );
+    assert.equal(fs.readFileSync(path.join(dirA, 'demo.txt'), 'utf8'), 'A2', 'A MUST remain untouched on fail_all');
+    assert.equal(fs.readFileSync(path.join(dirB, 'demo.txt'), 'utf8'), 'B2', 'B MUST remain untouched on fail_all');
+    assert.equal(pt.getPositions().liveBranchId, 'br_main');
+    grants.get('B')!.mode = 'rw';
+
+    // 1b. partialSave -> pre-switch auto-save returning a 'partial' node MUST be rejected fail-closed!
+    await assert.rejects(
+      () =>
+        executeProcessTreeBranchTransition({
+          mode: 'fork_and_switch',
+          nodeId: nodeV1.nodeId,
+          processTree: pt,
+          workspaceCoordinator: coord,
+          timeMachine: tm,
+          resolveGrant,
+          getActiveRwGrantIds: () => ['A', 'B'],
+          inspectDirty: async () => ({
+            status: 'dirty',
+            dirty: true,
+            totalChanged: 2,
+            changes: [],
+            unknownGrants: [],
+          }),
+          capturePreSwitchCheckpoint: async () => (await sealBoth(3, 'partial-save', 'partial', ['A'])).cp,
+        }),
+      /未能完整封存|partial|不完整/i,
+    );
+    assert.equal(fs.readFileSync(path.join(dirA, 'demo.txt'), 'utf8'), 'A2', 'Disk must stay untouched after partial auto-save rejection');
+
+    // 1c. P1-1: switch_branch targeting non-tip historical node (nodeV1 on br_main whose tip is V2/V3) MUST be rejected!
+    await assert.rejects(
+      () =>
+        executeProcessTreeBranchTransition({
+          mode: 'switch_branch',
+          branchId: 'br_main',
+          nodeId: nodeV1.nodeId,
+          processTree: pt,
+          workspaceCoordinator: coord,
+          timeMachine: tm,
+          resolveGrant,
+          inspectDirty: async () => ({
+            status: 'clean',
+            dirty: false,
+            totalChanged: 0,
+            changes: [],
+            unknownGrants: [],
+          }),
+          capturePreSwitchCheckpoint: async () => {
+            throw new Error('clean');
+          },
+        }),
+      /非末端|新分支|fork/i,
+    );
+
+    // 1d. treeIO failure AFTER disk restore commit MUST latch persistent recovery_required!
+    const origFork = pt.forkBranchFromNode.bind(pt);
+    pt.forkBranchFromNode = () => {
+      throw new Error('simulated tree io failure');
+    };
+    await assert.rejects(
+      () =>
+        executeProcessTreeBranchTransition({
+          mode: 'fork_and_switch',
+          nodeId: nodeV1.nodeId,
+          processTree: pt,
+          workspaceCoordinator: coord,
+          timeMachine: tm,
+          resolveGrant,
+          getActiveRwGrantIds: () => ['A', 'B'],
+          inspectDirty: async () => ({
+            status: 'clean',
+            dirty: false,
+            totalChanged: 0,
+            changes: [],
+            unknownGrants: [],
+          }),
+          capturePreSwitchCheckpoint: async () => {
+            throw new Error('clean');
+          },
+        }),
+      /simulated tree io failure|待恢复/i,
+    );
+    pt.forkBranchFromNode = origFork;
+    assert.equal(coord.isRecoveryRequired(), true, 'Tree write failure after disk commit MUST latch recovery_required');
+    const reloadedCoord = new WorkspaceCoordinator({ timeMachine: tm, resolveGrant, journalPath });
+    assert.equal(reloadedCoord.isRecoveryRequired(), true, 'recovery_required MUST persist across restart');
+
+    // 2. Codex P1-6 / Appendix D: unknown focus (focusedElement: null) & non-Agent controlOwner MUST redact thumbnails fail-closed!
+    const unknownFocusShot = await captureHostTreeThumbnailWithDeps({
+      treeThumbnailsEnabled: () => true,
+      isShuttingDown: () => false,
+      isVmRunning: () => true,
+      isGuestScreenReady: () => true,
+      getSeatInstanceId: () => 'seat-1',
+      getWorkspaceRevision: () => 1,
+      getControlOwner: () => 'Agent',
+      getActiveApp: () => 'Keynote',
+      observeGuestScreenshot: async () => ({
+        screenshot: { base64: 'AAAA' },
+        focusedElement: null,
+        privacyRedacted: false,
+      }),
+      shouldRedact: shouldRedactCheckpointThumbnail,
+    });
+    assert.equal(unknownFocusShot.thumbnailBase64, undefined, 'Unknown focus MUST NOT store thumbnail');
+    assert.equal(unknownFocusShot.privacyRedacted, true);
+
+    const humanOwnerShot = await captureHostTreeThumbnailWithDeps({
+      treeThumbnailsEnabled: () => true,
+      isShuttingDown: () => false,
+      isVmRunning: () => true,
+      isGuestScreenReady: () => true,
+      getSeatInstanceId: () => 'seat-1',
+      getControlOwner: () => 'Human',
+      getActiveApp: () => 'Keynote',
+      observeGuestScreenshot: async () => ({
+        screenshot: { base64: 'AAAA' },
+        focusedElement: { role: 'AXTextArea', isSecure: false },
+      }),
+      shouldRedact: shouldRedactCheckpointThumbnail,
+    });
+    assert.equal(humanOwnerShot.thumbnailBase64, undefined);
+    assert.equal(humanOwnerShot.privacyRedacted, true);
+
+    // 3. Virtual Audio & Controlled Microphone config persistence, NDJSON parsing, menu & Info.plist
+    const bundleDir = path.join(tmpRoot, 'vm-bundle');
+    fs.mkdirSync(bundleDir, { recursive: true });
+    for (const f of ['HardwareModel.data', 'MachineIdentifier.data', 'AuxiliaryStorage.img', 'disk.img']) {
+      fs.writeFileSync(path.join(bundleDir, f), 'ok');
+    }
+    fs.writeFileSync(
+      path.join(bundleDir, 'vm-config.json'),
+      JSON.stringify({
+        vmId: 'default-macos',
+        name: 'Test VM',
+        cpuCount: 4,
+        memoryBytes: 6 * 1024 ** 3,
+        diskSizeBytes: 64 * 1024 ** 3,
+        macosVersion: '26.6.2',
+      }),
+      { mode: 0o600 },
+    );
+    const defaultDisk = inspectVmBundleOnDisk(bundleDir);
+    assert.equal(defaultDisk.installed, true);
+    assert.equal(defaultDisk.audioOutputEnabled, true, 'Speaker output defaults to true');
+    assert.equal(defaultDisk.microphoneEnabled, false, 'Microphone defaults to false (privacy opt-in)');
+
+    updateVmBundleConfigOnDisk(bundleDir, { audioOutputEnabled: true, microphoneEnabled: true });
+    const updatedDisk = inspectVmBundleOnDisk(bundleDir);
+    assert.equal(updatedDisk.microphoneEnabled, true);
+
+    const readyWithAudio = parseVmHostNdjsonLine(
+      JSON.stringify({
+        event: 'ready',
+        audioOutputEnabled: true,
+        microphoneEnabled: true,
+        micPermission: 'authorized',
+      }),
+    );
+    assert.ok(readyWithAudio && readyWithAudio.event === 'vm_ready');
+    assert.equal(readyWithAudio.microphoneEnabled, true);
+    assert.equal(readyWithAudio.micPermission, 'authorized');
+
+    for (const m of ['bp.ask_submit', 'bp.ask_status', 'bp.ask_cancel']) {
+      const parsed = parseVmHostNdjsonLine(
+        JSON.stringify({ event: 'guest_call', connId: 2, guestReqId: `r_${m}`, method: m, params: {} }),
+      );
+      assert.ok(parsed && parsed.event === 'guest_call' && parsed.method === m);
+    }
+
+    const moreItems = buildVmMoreMenuItems({
+      state: 'running',
+      docked: true,
+      guestConnected: true,
+      guestPermsReady: true,
+      spatialTool: 'none',
+      spatialFenceCount: 0,
+      spatialDirectiveCount: 0,
+      membraneDropCount: 0,
+      activeFolderCount: 1,
+      folderChangedCount: 0,
+      microphoneEnabled: true,
+      micPermission: 'authorized',
+    });
+    assert.ok(
+      moreItems.some((item) => item.type === 'checkbox' && item.action === 'toggle_microphone' && item.checked === true),
+      '⋯ menu must expose virtual microphone checkbox',
+    );
+  } finally {
+    tm.dispose();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+
+  // 4. Structural & UI invariants: Info.plist NSMicrophoneUsageDescription, Glass mic pill, baton-ask drift banner, zero raw HTML
+  const installAppSrc = fs.readFileSync(path.join(appRoot, 'scripts', 'install-macos-app.mjs'), 'utf8');
+  const glassHtml = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.html'), 'utf8');
+  const studioHtml = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'vm-studio.html'), 'utf8');
+  const askHtml = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'baton-ask.html'), 'utf8');
+  const askJs = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'baton-ask.js'), 'utf8');
+  const studioJs = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'vm-studio.js'), 'utf8');
+  const vmMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'vm-manager.ts'), 'utf8');
+
+  assert.match(installAppSrc, /NSMicrophoneUsageDescription/);
+  assert.match(glassHtml, /id="macos-mic-pill"/);
+  assert.match(studioHtml, /id="cfg-audio-output"/);
+  assert.match(studioHtml, /id="cfg-mic-enabled"/);
+  assert.match(askHtml, /id="ask-drift-banner"/);
+  assert.match(vmMgrSrc, /systemPreferences\.askForMediaAccess\('microphone'\)/);
+  assert.match(vmMgrSrc, /'--enable-mic'/);
+  assert.ok(!/innerHTML|outerHTML|insertAdjacentHTML|window\.blur/i.test(askJs));
+  assert.ok(!/innerHTML|outerHTML|insertAdjacentHTML|window\.blur/i.test(studioJs));
 });

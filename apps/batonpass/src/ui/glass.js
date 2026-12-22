@@ -88,6 +88,7 @@
   const guideTextEl = document.getElementById('guide-text');
   const btnAllowHost = document.getElementById('btn-allow-host');
   const macosGuideActions = document.getElementById('macos-guide-actions');
+  const macosMicPill = document.getElementById('macos-mic-pill');
   const btnGuideActiveAsk = document.getElementById('btn-guide-active-ask');
   const macosRelayPill = document.getElementById('macos-relay-pill');
   const btnGuideMarkHere = document.getElementById('btn-guide-mark-here');
@@ -911,6 +912,7 @@
     const isLiveHead = selectedNode.nodeId === pos.liveHeadNodeId;
     renderTreeSelectedPreview(selectedNode, selBranchLabel, isLiveHead, false);
     const isSameLiveBranch = selectedNode.branchId === pos.liveBranchId;
+    const isTargetBranchTip = Boolean(selBranch && selBranch.headNodeId === selectedNode.nodeId);
     const isSealed =
       selectedNode.kind === 'sealed' &&
       Array.isArray(selectedNode.sharedFolderSnapshots) &&
@@ -989,15 +991,18 @@
         btnTreePrimaryAction.textContent = canJump ? '↪ 跳到最近可分叉节点' : '暂无可分叉基线节点';
         btnTreePrimaryAction.disabled = treeActionBusy || !canJump;
       }
-    } else if (isSameLiveBranch) {
-      // Earlier sealed node on active live branch -> Fork new branch & switch cleanly (preserves current branch!)
+    } else if (isSameLiveBranch || !isTargetBranchTip) {
+      // Any non-tip historical node (on live branch or another branch) -> Fork new branch & switch cleanly
+      // so the original branch tip is preserved and the new child's parentNodeId strictly points to this node (Codex P1-1)
       treePrimarySpec = {
         kind: 'fork_and_switch',
         nodeId: selectedNode.nodeId,
         branchId: selectedNode.branchId,
       };
       if (treeActionStatusEl) {
-        treeActionStatusEl.textContent = `正在预览历史版本「${selectedNode.label}」，虚拟机仍在「${liveBranch.label}」`;
+        treeActionStatusEl.textContent = isSameLiveBranch
+          ? `正在预览历史版本「${selectedNode.label}」，虚拟机仍在「${liveBranch.label}」`
+          : `正在预览「${selBranchLabel}」历史节点「${selectedNode.label}」（非末端将开新分支以保留原末端）`;
       }
       treeAiInputEl?.classList.remove('hidden');
       if (btnTreePrimaryAction) {
@@ -1006,7 +1011,7 @@
         btnTreePrimaryAction.disabled = treeActionBusy || hasRecovery;
       }
     } else {
-      // Sealed node on another saved/draft branch -> Switch cleanly onto that branch!
+      // Tip sealed node on another saved/draft branch -> Switch cleanly onto that branch!
       treePrimarySpec = {
         kind: 'switch_branch',
         nodeId: selectedNode.nodeId,
@@ -1175,6 +1180,18 @@
 
     if (macosGuideActions) {
       macosGuideActions.classList.toggle('hidden', !isRunningOrPaused);
+    }
+    if (macosMicPill) {
+      const showMic = isRunningOrPaused && vm.microphoneEnabled === true;
+      macosMicPill.classList.toggle('hidden', !showMic);
+      if (showMic) {
+        const permDenied = vm.micPermission === 'denied' || vm.micPermission === 'restricted';
+        macosMicPill.classList.toggle('perm-warn', permDenied);
+        macosMicPill.textContent = permDenied ? '🎙 麦克风未授权' : '🎙 麦克风已开';
+        macosMicPill.title = permDenied
+          ? '虚拟麦克风已开启但宿主机未授麦克风权限 — 请在「系统设置 → 隐私与安全性 → 麦克风」勾选 BatonPass'
+          : '隔离 macOS 虚拟麦克风已开启（可在 ⋯ 菜单或设置中关闭）';
+      }
     }
     if (btnGuideActiveAsk) {
       const pendingAsks =

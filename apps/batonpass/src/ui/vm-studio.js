@@ -30,6 +30,11 @@
   const cfgMemSelect = document.getElementById('cfg-mem-select');
   const cfgDiskSelect = document.getElementById('cfg-disk-select');
   const cfgDiskInput = document.getElementById('cfg-disk-input');
+  const cfgAudioOutput = document.getElementById('cfg-audio-output');
+  const cfgMicEnabled = document.getElementById('cfg-mic-enabled');
+  const vmMicPermBadge = document.getElementById('vm-mic-perm-badge');
+  const btnOpenMicSettings = document.getElementById('btn-open-mic-settings');
+  const btnVmRestartAudio = document.getElementById('btn-vm-restart-audio');
 
   const deployBox = document.getElementById('deploy-box');
   const btnInstallAuto = document.getElementById('btn-install-auto');
@@ -134,6 +139,7 @@
   let pendingHandoff = null; // { grantId?: string }
   let pendingDiskExpandGb = null; // number
   let guestGuideManuallyOpen = false;
+  let audioRestartPending = false;
   let lastProgressSample = null; // { ts, bytes }
   let smoothedBps = 0;
 
@@ -661,6 +667,42 @@
     }
   }
 
+  const MIC_PERM_LABELS = {
+    authorized: '宿主机麦克风：已授权',
+    not_determined: '宿主机麦克风：开启时请求授权',
+    denied: '宿主机麦克风：未授权（请在系统设置勾选 BatonPass）',
+    restricted: '宿主机麦克风：受系统策略限制',
+    unsupported: '宿主机麦克风：当前平台不支持',
+  };
+
+  function renderVmAudioControls(vm) {
+    const audioOut = vm.audioOutputEnabled !== false;
+    const micOn = vm.microphoneEnabled === true;
+    const perm = typeof vm.micPermission === 'string' ? vm.micPermission : 'not_determined';
+    const isRunningOrPaused = vm.state === 'running' || vm.state === 'paused';
+    if (!isRunningOrPaused) {
+      audioRestartPending = false;
+    }
+
+    if (cfgAudioOutput) {
+      cfgAudioOutput.checked = audioOut;
+    }
+    if (cfgMicEnabled) {
+      cfgMicEnabled.checked = micOn;
+    }
+    if (vmMicPermBadge) {
+      vmMicPermBadge.dataset.perm = perm;
+      vmMicPermBadge.textContent = MIC_PERM_LABELS[perm] || `宿主机麦克风：${perm}`;
+    }
+    if (btnOpenMicSettings) {
+      const showSettings = perm === 'denied' || perm === 'restricted';
+      btnOpenMicSettings.classList.toggle('hidden', !showSettings);
+    }
+    if (btnVmRestartAudio) {
+      btnVmRestartAudio.classList.toggle('hidden', !(isRunningOrPaused && audioRestartPending));
+    }
+  }
+
   function renderFolders(folders, vmBusy, folderChanges) {
     if (!folderList || !folderEmpty) return;
     folderList.textContent = '';
@@ -882,6 +924,7 @@
     }
 
     renderVmConfigControls(configOptions, selectedConfig, configEditMode, payload.diskWarning || null);
+    renderVmAudioControls(vm);
 
     if (hwImage && hwImageSub) {
       if (restoreImage) {
@@ -1108,6 +1151,70 @@
     }
   });
   cfgDiskInput?.addEventListener('blur', commitCustomDiskInput);
+
+  async function applyAudioToggle(patch) {
+    if (typeof api.setAudioConfig !== 'function') {
+      showBanner('当前运行实例暂未加载虚拟音频设置模块，请重启最新编译版本后使用', 'error');
+      return;
+    }
+    hideBanner();
+    const res = await api.setAudioConfig(patch);
+    if (!res?.ok) {
+      showBanner(res?.error || '更新虚拟音频配置失败', 'error');
+      return;
+    }
+    if (res.requiresRestart) {
+      audioRestartPending = true;
+    }
+    if (res.payload) {
+      render(res.payload);
+    }
+    if (res.microphoneEnabled && res.permissionDenied) {
+      showBanner(
+        '⚠️ 已保存开启虚拟麦克风，但宿主机未授麦克风权限 — 请点击「打开系统麦克风权限设置」勾选 BatonPass 后重启虚拟机',
+        'error',
+      );
+    } else if (res.requiresRestart) {
+      showBanner('已保存音频/麦克风配置，重启隔离 macOS 后生效（可点击下方「🔄 立即重启生效」）', 'success');
+    } else {
+      showBanner(
+        res.microphoneEnabled
+          ? '🎙 已开启虚拟麦克风，下次启动隔离 macOS 自动生效'
+          : '已保存虚拟音频与麦克风配置',
+        'success',
+      );
+    }
+  }
+
+  cfgAudioOutput?.addEventListener('change', () => {
+    void applyAudioToggle({ audioOutputEnabled: Boolean(cfgAudioOutput.checked) });
+  });
+
+  cfgMicEnabled?.addEventListener('change', () => {
+    void applyAudioToggle({ microphoneEnabled: Boolean(cfgMicEnabled.checked) });
+  });
+
+  btnOpenMicSettings?.addEventListener('click', async () => {
+    if (typeof api.openMicSettings !== 'function') return;
+    const res = await api.openMicSettings();
+    if (!res?.ok) showBanner(res?.error || '打开系统麦克风设置失败', 'error');
+  });
+
+  btnVmRestartAudio?.addEventListener('click', async () => {
+    if (typeof api.vmRestart !== 'function') return;
+    hideBanner();
+    btnVmRestartAudio.disabled = true;
+    showBanner('正在重启隔离 macOS 以应用新的虚拟音频/麦克风配置…', 'info');
+    const res = await api.vmRestart();
+    btnVmRestartAudio.disabled = false;
+    if (!res?.ok) {
+      showBanner(res?.error || '重启隔离 macOS 失败', 'error');
+    } else {
+      audioRestartPending = false;
+      if (res.payload) render(res.payload);
+      showBanner('✅ 已重启隔离 macOS，新的音频/麦克风设备配置已生效', 'success');
+    }
+  });
 
   btnInstallAuto?.addEventListener('click', async () => {
     hideBanner();

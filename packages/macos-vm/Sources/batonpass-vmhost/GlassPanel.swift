@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import Darwin
 import Foundation
 import UniformTypeIdentifiers
@@ -502,6 +503,8 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
   private var isHoverBrakeActive: Bool = false
   private var isSpotlightHold: Bool = false
   private var hoverExitDebounceWork: DispatchWorkItem?
+  private var cursorRestoreFollowupWork: DispatchWorkItem?
+  private var cursorRestoreTimer: Timer?
   private var wasDockedBeforeMini: Bool = false
   private var isBorderlessChrome: Bool = false
   private var lastDockedCocoaRect: NSRect?
@@ -2157,7 +2160,76 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
 
   // MARK: - Hover-Brake Safety Rail (Zero Focus Steal)
 
+  private func isPointerInsideViewportOnMain() -> Bool {
+    guard panel.isVisible,
+          panel.alphaValue > 0.01,
+          !panel.ignoresMouseEvents,
+          mode != .hidden
+    else {
+      return false
+    }
+    let boundsInWindow = vmViewportContainer.convert(vmViewportContainer.bounds, to: nil)
+    let screenRect = panel.convertToScreen(boundsInWindow)
+    return screenRect.contains(NSEvent.mouseLocation)
+  }
+
+  /// Restores the host macOS cursor whenever the pointer exits `VZVirtualMachineView`
+  /// or focus/control leaves the VM panel. Prevents `Virtualization.framework` from leaving
+  /// the host cursor invisible or stuck on a transparent guest cursor when in-VM overlay apps
+  /// (e.g. MiniSkydive HUD / synthetic CGEvent pointers) emit cursor updates near exit.
+  private func restoreHostCursorOnMain(forceArrow: Bool = true) {
+    NSCursor.setHiddenUntilMouseMoves(false)
+    NSCursor.unhide()
+    if forceArrow && NSCursor.current != NSCursor.arrow {
+      NSCursor.arrow.set()
+    }
+    panel.invalidateCursorRects(for: vmView)
+  }
+
+  private func stopOutsideCursorWatchdogOnMain() {
+    cursorRestoreFollowupWork?.cancel()
+    cursorRestoreFollowupWork = nil
+    cursorRestoreTimer?.invalidate()
+    cursorRestoreTimer = nil
+  }
+
+  private func startOutsideCursorWatchdogOnMain() {
+    stopOutsideCursorWatchdogOnMain()
+
+    // Catch delayed Virtio-GPU / guest-overlay cursor packets arriving ~15-60ms after mouseExited
+    let followup = DispatchWorkItem { [weak self] in
+      guard let self = self else { return }
+      self.cursorRestoreFollowupWork = nil
+      if !self.isPointerInsideViewportOnMain() {
+        self.restoreHostCursorOnMain(forceArrow: true)
+      }
+    }
+    cursorRestoreFollowupWork = followup
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: followup)
+
+    // Keep guarding ONLY while panel remains key and pointer sits outside the VM viewport
+    guard panel.isKeyWindow || isHumanControl else { return }
+    let timer = Timer(timeInterval: 0.20, repeats: true) { [weak self] t in
+      guard let self = self else {
+        t.invalidate()
+        return
+      }
+      if self.isPointerInsideViewportOnMain()
+        || (!self.panel.isKeyWindow && !self.isHumanControl)
+        || !self.panel.isVisible
+        || self.panel.alphaValue <= 0.01
+      {
+        self.stopOutsideCursorWatchdogOnMain()
+        return
+      }
+      self.restoreHostCursorOnMain(forceArrow: true)
+    }
+    RunLoop.main.add(timer, forMode: .common)
+    cursorRestoreTimer = timer
+  }
+
   private func handleViewportMouseEntered() {
+    stopOutsideCursorWatchdogOnMain()
     hoverExitDebounceWork?.cancel()
     hoverExitDebounceWork = nil
 
@@ -2185,6 +2257,11 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
   }
 
   private func handleViewportMouseExited() {
+    // Always restore host cursor on viewport exit — including during Human takeover when
+    // Hover-Brake is inactive — so guest overlay apps cannot leave the host cursor hidden.
+    restoreHostCursorOnMain(forceArrow: true)
+    startOutsideCursorWatchdogOnMain()
+
     guard isHoverBrakeActive else { return }
     hoverExitDebounceWork?.cancel()
 
@@ -2336,6 +2413,8 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
       self.vmView.capturesSystemKeys = false
       self.panel.allowKey = false
       self.panel.resignKey()
+      self.stopOutsideCursorWatchdogOnMain()
+      self.restoreHostCursorOnMain(forceArrow: true)
       if self.isDocked && self.isDockVisible {
         self.panel.orderFrontRegardless()
       }
@@ -2459,6 +2538,8 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
       self.isSpotlightHold = false
       self.cancelSpatialInteractionOnMain(resetTool: false)
       self.clearHoverBrakeOnMain(emitIfChanged: false)
+      self.stopOutsideCursorWatchdogOnMain()
+      self.restoreHostCursorOnMain(forceArrow: true)
       self.spatialOverlayView.clearAllImmediate()
       self.overlayView.clearImmediate()
       self.viewportHudOverlay.clearAllImmediate()
@@ -2607,6 +2688,8 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
       // Invisible background parking while docked (e.g. Web tab active or main window hidden):
       // keeps macOS guest rendering & executing with zero freeze and zero click/focus interference.
       isDockVisible = false
+      stopOutsideCursorWatchdogOnMain()
+      restoreHostCursorOnMain(forceArrow: true)
       resetCompactCardChromeOnMain()
       mode = .hidden
       dragOutCandidate = nil
@@ -2972,8 +3055,20 @@ final class GlassPanelController: NSObject, NSWindowDelegate, NSTextFieldDelegat
     onHudAction(.suspend)
   }
 
+  func windowDidBecomeKey(_ notification: Notification) {
+    vmView.capturesSystemKeys = isHumanControl && !isSteerComposerOpen
+  }
+
+  func windowDidResignKey(_ notification: Notification) {
+    vmView.capturesSystemKeys = false
+    stopOutsideCursorWatchdogOnMain()
+    restoreHostCursorOnMain(forceArrow: true)
+  }
+
   // Clicking the close button hides the panel to background instead of killing the running macOS VM
   func windowShouldClose(_ sender: NSWindow) -> Bool {
+    stopOutsideCursorWatchdogOnMain()
+    restoreHostCursorOnMain(forceArrow: true)
     applyMode(.hidden, notify: true)
     return false
   }

@@ -22,6 +22,14 @@ export type VmLifecycleState =
 
 export type VmWindowMode = 'full' | 'mini' | 'hidden';
 
+/** Host macOS microphone TCC authorization status reported by `batonpass-vmhost` (Stage 6B). */
+export type VmMicPermissionStatus =
+  | 'authorized'
+  | 'denied'
+  | 'restricted'
+  | 'not_determined'
+  | 'unsupported';
+
 export interface SharedFolderGrant {
   id: string;
   hostPath: string;
@@ -166,6 +174,9 @@ export interface VmStatusSnapshot {
   memoryBytes: number;
   macosVersion?: string;
   windowMode: VmWindowMode;
+  audioOutputEnabled?: boolean;
+  microphoneEnabled?: boolean;
+  micPermission?: VmMicPermissionStatus;
   progress?: VmProgressInfo | null;
   folders: SharedFolderGrant[];
   errorMessage?: string | null;

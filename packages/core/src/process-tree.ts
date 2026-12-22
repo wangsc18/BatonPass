@@ -56,8 +56,13 @@ export const DEFAULT_PROCESS_TREE_DRAFTS_DIR = path.join(DEFAULT_USER_STATE_DIR,
 export const MAIN_BRANCH_ID = 'br_main';
 export const DEFAULT_EPISODE_GAP_MS = 45_000;
 
-const MAX_STORE_BYTES = 8 * 1024 * 1024; // 8 MiB safety cap (supports 20-30+ nodes with desktop JPEG thumbnails)
+const MAX_STORE_BYTES = 8 * 1024 * 1024; // 8 MiB symmetric safety cap (checked both on read AND pre-write)
+const MAX_SIDECAR_THUMB_FILES = 200;
+const MAX_SIDECAR_THUMB_TOTAL_BYTES = 32 * 1024 * 1024; // 32 MiB bounded sidecar thumbnail cache
+const MAX_SINGLE_SIDECAR_THUMB_BYTES = 256 * 1024; // 256 KiB decoded JPEG safety cap per file
+const MAX_THUMB_MEMORY_CACHE = 64;
 const SAFE_SEGMENT_RE = /^[a-zA-Z0-9._ -]{1,80}$/;
+const SAFE_NODE_ID_RE = /^[a-zA-Z0-9_-]{1,96}$/;
 
 interface PersistedProcessTreeFile {
   version: 1;
@@ -74,6 +79,10 @@ export interface ProcessTreeStoreOptions {
   storePath?: string;
   /** Override private root directory for isolated CoW branch drafts. */
   draftsDir?: string;
+  /** Override private directory for sidecar JPEG thumbnails (`tree-thumbs/<nodeId>.jpg`). */
+  thumbsDir?: string;
+  /** Override symmetric read/write byte cap for `process-tree.json` (defaults to 8 MiB; mainly for tests). */
+  maxStoreBytes?: number;
   /** Injectable wall-clock for deterministic unit tests. */
   now?: () => number;
 }
@@ -142,6 +151,11 @@ export interface SanitizedStateOptions {
   steps?: readonly VmRecordedStep[];
   workspaceGeneration?: number;
   controlOwner?: FloorSnapshot['state'];
+  /**
+   * Whether to rehydrate sidecar JPEG thumbnails onto exported nodes (`default true` for host UI).
+   * Pass `false` for Guest / MCP / external exports to guarantee zero base64 thumbnail payloads.
+   */
+  includeThumbnails?: boolean;
 }
 
 export class ProcessTreeError extends Error {
@@ -179,13 +193,17 @@ function sanitizeSnapshotRef(ref: VmCheckpointFolderSnapshotRef): VmCheckpointFo
   };
 }
 
-function cloneNode(node: ProcessTreeNode): ProcessTreeNode {
+function cloneNode(node: ProcessTreeNode, stripInlineThumbnail = false): ProcessTreeNode {
   const safeAgent = sanitizeAgentSessionIdentity(node.agent);
-  return {
+  const copy: ProcessTreeNode = {
     ...node,
     sharedFolderSnapshots: node.sharedFolderSnapshots.map(sanitizeSnapshotRef),
     ...(safeAgent ? { agent: safeAgent } : {}),
   };
+  if (stripInlineThumbnail) {
+    delete copy.thumbnailBase64;
+  }
+  return copy;
 }
 
 function cloneBranch(branch: ProcessTreeBranch, includeInternalDraftPath: boolean): ProcessTreeBranch {
@@ -250,10 +268,17 @@ function sanitizeStepForExport(step: VmRecordedStep): VmRecordedStep {
   return out;
 }
 
-function sanitizeNodeForExport(node: ProcessTreeNode): ProcessTreeNode {
+function sanitizeNodeForExport(
+  node: ProcessTreeNode,
+  opts?: { includeThumbnail?: boolean; resolvedThumbnailBase64?: string },
+): ProcessTreeNode {
   const cleanLabel = sanitizeTrajectoryText(node.label, 160) || '未命名节点';
   const cleanNote = node.note ? sanitizeTrajectoryText(node.note, 400) : undefined;
-  const cleanThumb = node.privacyRedacted ? undefined : sanitizeThumbnailBase64(node.thumbnailBase64);
+  const includeThumbnail = opts?.includeThumbnail !== false;
+  const rawThumb =
+    opts && 'resolvedThumbnailBase64' in opts ? opts.resolvedThumbnailBase64 : node.thumbnailBase64;
+  const cleanThumb =
+    !includeThumbnail || node.privacyRedacted ? undefined : sanitizeThumbnailBase64(rawThumb);
   const safeAgent = sanitizeAgentSessionIdentity(node.agent);
   return {
     nodeId: node.nodeId,
@@ -272,6 +297,9 @@ function sanitizeNodeForExport(node: ProcessTreeNode): ProcessTreeNode {
     ...(node.starred ? { starred: true } : {}),
     ...(node.rejected ? { rejected: true } : {}),
     ...(node.pendingSealOnNextSave ? { pendingSealOnNextSave: true } : {}),
+    ...(typeof node.thumbnailCapturedAt === 'number' && Number.isFinite(node.thumbnailCapturedAt) && !node.privacyRedacted
+      ? { thumbnailCapturedAt: node.thumbnailCapturedAt }
+      : {}),
     ...(cleanThumb ? { thumbnailBase64: cleanThumb } : {}),
     ...(node.privacyRedacted ? { privacyRedacted: true } : {}),
     ...(safeAgent ? { agent: safeAgent } : {}),
@@ -307,8 +335,262 @@ function formatDefaultBranchLabel(seq: number): string {
   return `草稿分支 #${seq}`;
 }
 
-function writeStoreAtomic0600(storePath: string, data: PersistedProcessTreeFile): void {
+function resolveSafeSidecarThumbPath(thumbsDir: string, nodeId: string): string | null {
+  if (!SAFE_NODE_ID_RE.test(nodeId)) {
+    return null;
+  }
+  const resolvedDir = path.resolve(thumbsDir);
+  const target = path.resolve(resolvedDir, `${nodeId}.jpg`);
+  if (path.dirname(target) !== resolvedDir) {
+    return null;
+  }
+  return target;
+}
+
+function writeSidecarThumbAtomic0600(
+  thumbsDir: string,
+  nodeId: string,
+  cleanBase64: string,
+): string | null {
+  const targetPath = resolveSafeSidecarThumbPath(thumbsDir, nodeId);
+  if (!targetPath) {
+    throw new ProcessTreeError('INVALID_OPERATION', `Unsafe nodeId for sidecar thumbnail: "${nodeId}"`);
+  }
+  const bytes = Buffer.from(cleanBase64, 'base64');
+  if (bytes.length === 0 || bytes.length > MAX_SINGLE_SIDECAR_THUMB_BYTES) {
+    return null;
+  }
+
+  const parentDir = ensurePrivateUserDir(path.dirname(targetPath));
+
+  // Refuse symlink or non-regular target file (fail-closed)
+  try {
+    const existing = fs.lstatSync(targetPath);
+    if (existing.isSymbolicLink() || !existing.isFile()) {
+      throw new ProcessTreeError(
+        'INVALID_STORE',
+        `Refusing unsafe sidecar thumbnail target (symlink or non-file): ${targetPath}`,
+      );
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      throw err;
+    }
+  }
+
+  const tmpPath = path.join(
+    parentDir,
+    `.thumb.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`,
+  );
+  const flags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    fs.constants.O_EXCL |
+    (fs.constants.O_NOFOLLOW ?? 0);
+
+  const fd = fs.openSync(tmpPath, flags, 0o600);
+  try {
+    writeAllFdSync(fd, bytes, bytes.length);
+    if (typeof process.getuid === 'function') {
+      fs.fchmodSync(fd, 0o600);
+    }
+    fs.fsyncSync(fd);
+  } catch (err) {
+    try {
+      fs.closeSync(fd);
+    } catch {}
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {}
+    throw err;
+  }
+  fs.closeSync(fd);
+  fs.renameSync(tmpPath, targetPath);
+  return bytes.toString('base64');
+}
+
+function readSidecarThumbStrict(thumbsDir: string, nodeId: string): string | undefined {
+  const targetPath = resolveSafeSidecarThumbPath(thumbsDir, nodeId);
+  if (!targetPath) {
+    return undefined;
+  }
+  const resolvedDir = path.dirname(targetPath);
+  try {
+    const dirStat = fs.lstatSync(resolvedDir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      return undefined;
+    }
+    if (typeof process.getuid === 'function' && (dirStat.mode & 0o077) !== 0) {
+      return undefined;
+    }
+  } catch {
+    return undefined;
+  }
+
+  let lst: fs.Stats;
+  try {
+    lst = fs.lstatSync(targetPath);
+  } catch {
+    return undefined;
+  }
+  if (lst.isSymbolicLink() || !lst.isFile()) {
+    return undefined;
+  }
+  if (typeof process.getuid === 'function' && (lst.mode & 0o077) !== 0) {
+    return undefined;
+  }
+  if (lst.size === 0 || lst.size > MAX_SINGLE_SIDECAR_THUMB_BYTES) {
+    return undefined;
+  }
+
+  let fd: number;
+  try {
+    fd = fs.openSync(targetPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  } catch {
+    return undefined;
+  }
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size === 0 || st.size > MAX_SINGLE_SIDECAR_THUMB_BYTES) {
+      return undefined;
+    }
+    const buf = fs.readFileSync(fd);
+    return sanitizeThumbnailBase64(buf.toString('base64'));
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function deleteSidecarThumbSafe(thumbsDir: string, nodeId: string): boolean {
+  const targetPath = resolveSafeSidecarThumbPath(thumbsDir, nodeId);
+  if (!targetPath) return false;
+  try {
+    const lst = fs.lstatSync(targetPath);
+    if (lst.isSymbolicLink() || !lst.isFile()) {
+      return false;
+    }
+    fs.unlinkSync(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function serializeStoreWithinByteLimit(
+  data: PersistedProcessTreeFile,
+  maxStoreBytes: number,
+): { payload: Buffer; prunedArchivedBranchIds: string[]; prunedNodeIds: string[]; trimmedNotes: boolean } {
+  const working: PersistedProcessTreeFile = {
+    version: 1,
+    nextBranchSeq: data.nextBranchSeq,
+    allocatedBranchIds: [...data.allocatedBranchIds],
+    allocatedSlugs: [...data.allocatedSlugs],
+    branches: data.branches.map((b) => cloneBranch(b, true)),
+    nodes: data.nodes.map((n) => cloneNode(n, true)),
+    positions: clonePositions(data.positions),
+  };
+
+  let buf = Buffer.from(`${JSON.stringify(working, null, 2)}\n`, 'utf8');
+  if (buf.length <= maxStoreBytes) {
+    return { payload: buf, prunedArchivedBranchIds: [], prunedNodeIds: [], trimmedNotes: false };
+  }
+
+  // Stage 1: compact JSON (drop indentation whitespace)
+  buf = Buffer.from(`${JSON.stringify(working)}\n`, 'utf8');
+  if (buf.length <= maxStoreBytes) {
+    return { payload: buf, prunedArchivedBranchIds: [], prunedNodeIds: [], trimmedNotes: false };
+  }
+
+  // Stage 2: trim non-essential redundant notes on oldest non-starred, non-head, non-anchored nodes
+  const anchoredNodeIds = new Set<string>();
+  for (const b of working.branches) {
+    if (b.headNodeId) anchoredNodeIds.add(b.headNodeId);
+    if (b.forkedFromNodeId) anchoredNodeIds.add(b.forkedFromNodeId);
+  }
+  if (working.positions.viewNodeId) anchoredNodeIds.add(working.positions.viewNodeId);
+  if (working.positions.liveHeadNodeId) anchoredNodeIds.add(working.positions.liveHeadNodeId);
+  if (working.positions.candidateNodeId) anchoredNodeIds.add(working.positions.candidateNodeId);
+
+  let trimmedNotes = false;
+  for (const node of working.nodes) {
+    if (!node.note || node.starred || anchoredNodeIds.has(node.nodeId)) continue;
+    delete node.note;
+    trimmedNotes = true;
+    buf = Buffer.from(`${JSON.stringify(working)}\n`, 'utf8');
+    if (buf.length <= maxStoreBytes) {
+      return { payload: buf, prunedArchivedBranchIds: [], prunedNodeIds: [], trimmedNotes };
+    }
+  }
+
+  // Stage 3: prune oldest archived branches (and their unreferenced nodes) while preserving allocated IDs/slugs
+  const prunedArchivedBranchIds: string[] = [];
+  const prunedNodeIds: string[] = [];
+  const archivedBranches = working.branches
+    .filter(
+      (b) =>
+        b.status === 'archived' &&
+        b.branchId !== MAIN_BRANCH_ID &&
+        b.branchId !== working.positions.liveBranchId &&
+        b.branchId !== working.positions.viewBranchId &&
+        b.branchId !== working.positions.candidateBranchId,
+    )
+    .sort((a, b) => a.createdAt - b.createdAt);
+
+  for (const arch of archivedBranches) {
+    const referencedByOtherBranch = working.branches.some(
+      (other) => other.branchId !== arch.branchId && other.parentBranchId === arch.branchId,
+    );
+    if (referencedByOtherBranch) continue;
+
+    const archNodeIds = new Set(
+      working.nodes.filter((n) => n.branchId === arch.branchId).map((n) => n.nodeId),
+    );
+    const hasExternalNodeRef = working.nodes.some(
+      (n) =>
+        n.branchId !== arch.branchId &&
+        ((n.parentNodeId && archNodeIds.has(n.parentNodeId)) ||
+          (n.fileBaseNodeId && archNodeIds.has(n.fileBaseNodeId))),
+    );
+    if (hasExternalNodeRef) continue;
+    const hasPositionRef =
+      (working.positions.viewNodeId && archNodeIds.has(working.positions.viewNodeId)) ||
+      (working.positions.liveHeadNodeId && archNodeIds.has(working.positions.liveHeadNodeId)) ||
+      (working.positions.candidateNodeId && archNodeIds.has(working.positions.candidateNodeId));
+    if (hasPositionRef) continue;
+
+    working.branches = working.branches.filter((b) => b.branchId !== arch.branchId);
+    working.nodes = working.nodes.filter((n) => !archNodeIds.has(n.nodeId));
+    prunedArchivedBranchIds.push(arch.branchId);
+    for (const nid of archNodeIds) {
+      prunedNodeIds.push(nid);
+    }
+
+    buf = Buffer.from(`${JSON.stringify(working)}\n`, 'utf8');
+    if (buf.length <= maxStoreBytes) {
+      return { payload: buf, prunedArchivedBranchIds, prunedNodeIds, trimmedNotes };
+    }
+  }
+
+  // Still exceeds symmetric cap -> fail-closed BEFORE touching disk!
+  throw new ProcessTreeError(
+    'INVALID_STORE',
+    `Refusing to write process-tree store: serialized size (${buf.length} bytes) exceeds symmetric limit (${maxStoreBytes} bytes)`,
+  );
+}
+
+function writeStoreAtomic0600(
+  storePath: string,
+  data: PersistedProcessTreeFile,
+  maxStoreBytes = MAX_STORE_BYTES,
+): { prunedArchivedBranchIds: string[]; prunedNodeIds: string[] } {
   const resolvedPath = path.resolve(storePath);
+
+  // Enforce symmetric byte cap BEFORE creating/writing any file on disk (fail-closed!)
+  const { payload, prunedArchivedBranchIds, prunedNodeIds } = serializeStoreWithinByteLimit(
+    data,
+    maxStoreBytes,
+  );
+
   const parentDir = ensurePrivateUserDir(path.dirname(resolvedPath));
 
   // Fail closed if existing storePath is a symlink or non-regular file
@@ -336,7 +618,6 @@ function writeStoreAtomic0600(storePath: string, data: PersistedProcessTreeFile)
     fs.constants.O_EXCL |
     (fs.constants.O_NOFOLLOW ?? 0);
 
-  const payload = Buffer.from(`${JSON.stringify(data, null, 2)}\n`, 'utf8');
   const fd = fs.openSync(tmpPath, flags, 0o600);
   try {
     writeAllFdSync(fd, payload, payload.length);
@@ -355,9 +636,13 @@ function writeStoreAtomic0600(storePath: string, data: PersistedProcessTreeFile)
   }
   fs.closeSync(fd);
   fs.renameSync(tmpPath, resolvedPath);
+  return { prunedArchivedBranchIds, prunedNodeIds };
 }
 
-function readStoreStrict0600(storePath: string): PersistedProcessTreeFile | null {
+function readStoreStrict0600(
+  storePath: string,
+  maxStoreBytes = MAX_STORE_BYTES,
+): PersistedProcessTreeFile | null {
   const resolvedPath = path.resolve(storePath);
   let lst: fs.Stats;
   try {
@@ -385,10 +670,10 @@ function readStoreStrict0600(storePath: string): PersistedProcessTreeFile | null
   const fd = fs.openSync(resolvedPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
   try {
     const st = fs.fstatSync(fd);
-    if (!st.isFile() || st.size > MAX_STORE_BYTES) {
+    if (!st.isFile() || st.size > maxStoreBytes) {
       throw new ProcessTreeError(
         'INVALID_STORE',
-        `Process-tree store invalid or exceeds ${MAX_STORE_BYTES} bytes`,
+        `Process-tree store invalid or exceeds ${maxStoreBytes} bytes`,
       );
     }
     const raw = fs.readFileSync(fd, 'utf8');
@@ -848,6 +1133,8 @@ export function buildSemanticEpisodes(
 export class ProcessTreeStore {
   private readonly storePath: string;
   private readonly draftsDir: string;
+  private readonly thumbsDir: string;
+  private readonly maxStoreBytes: number;
   private readonly now: () => number;
 
   private nextBranchSeq = 1;
@@ -858,9 +1145,22 @@ export class ProcessTreeStore {
   private readonly nodeOrder: string[] = [];
   private positions: ProcessTreeThreePositions;
 
+  /** Bounded in-memory LRU cache of decoded/sanitized sidecar thumbnails (never persisted inline in JSON). */
+  private readonly thumbCache = new Map<string, string>();
+  private readonly thumbAccessSeq = new Map<string, number>();
+  private thumbSeqCounter = 0;
+
   constructor(opts: ProcessTreeStoreOptions = {}) {
     this.storePath = path.resolve(opts.storePath ?? DEFAULT_PROCESS_TREE_STORE_PATH);
     this.draftsDir = path.resolve(opts.draftsDir ?? DEFAULT_PROCESS_TREE_DRAFTS_DIR);
+    this.thumbsDir = path.resolve(
+      opts.thumbsDir ?? path.join(path.dirname(this.storePath), 'tree-thumbs'),
+    );
+    const requestedMax = opts.maxStoreBytes;
+    this.maxStoreBytes =
+      typeof requestedMax === 'number' && Number.isFinite(requestedMax) && requestedMax >= 1024
+        ? Math.min(MAX_STORE_BYTES, Math.floor(requestedMax))
+        : MAX_STORE_BYTES;
     this.now = opts.now ?? (() => Date.now());
 
     this.positions = {
@@ -879,7 +1179,7 @@ export class ProcessTreeStore {
   }
 
   private loadOrInitialize(): void {
-    const loaded = readStoreStrict0600(this.storePath);
+    const loaded = readStoreStrict0600(this.storePath, this.maxStoreBytes);
     if (!loaded) {
       const ts = this.now();
       const mainBranch: ProcessTreeBranch = {
@@ -910,8 +1210,27 @@ export class ProcessTreeStore {
       this.allocatedBranchIds.add(branch.branchId);
       if (branch.workspacePathSlug) this.allocatedSlugs.add(branch.workspacePathSlug);
     }
+
+    let migratedLegacyThumbs = false;
     for (const node of loaded.nodes) {
-      const cloned = cloneNode(node);
+      const legacyThumb = typeof node.thumbnailBase64 === 'string' ? node.thumbnailBase64 : undefined;
+      const cloned = cloneNode(node, true);
+      if (legacyThumb !== undefined) {
+        migratedLegacyThumbs = true;
+        if (cloned.privacyRedacted) {
+          delete cloned.thumbnailCapturedAt;
+          deleteSidecarThumbSafe(this.thumbsDir, cloned.nodeId);
+        } else {
+          const cleanThumb = sanitizeThumbnailBase64(legacyThumb);
+          if (cleanThumb) {
+            const canonical = writeSidecarThumbAtomic0600(this.thumbsDir, cloned.nodeId, cleanThumb);
+            if (canonical) {
+              cloned.thumbnailCapturedAt = cloned.thumbnailCapturedAt ?? cloned.timestamp ?? this.now();
+              this.rememberThumbInCache(cloned.nodeId, canonical);
+            }
+          }
+        }
+      }
       this.nodes.set(cloned.nodeId, cloned);
       this.nodeOrder.push(cloned.nodeId);
     }
@@ -928,19 +1247,228 @@ export class ProcessTreeStore {
       candidateNodeId: loaded.positions.candidateNodeId ?? null,
       candidateStatus: loaded.positions.candidateStatus ?? 'none',
     };
+
+    if (migratedLegacyThumbs) {
+      this.pruneSidecarThumbs();
+      this.persist();
+    }
   }
 
-  private persist(): void {
-    const payload: PersistedProcessTreeFile = {
+  private rememberThumbInCache(nodeId: string, base64: string): void {
+    this.thumbSeqCounter += 1;
+    this.thumbAccessSeq.set(nodeId, this.thumbSeqCounter);
+    if (this.thumbCache.has(nodeId)) {
+      this.thumbCache.delete(nodeId);
+    }
+    this.thumbCache.set(nodeId, base64);
+    while (this.thumbCache.size > MAX_THUMB_MEMORY_CACHE) {
+      const oldestKey = this.thumbCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.thumbCache.delete(oldestKey);
+    }
+  }
+
+  private getThumbnailBase64(node: ProcessTreeNode): string | undefined {
+    if (node.privacyRedacted === true) {
+      return undefined;
+    }
+    const cached = this.thumbCache.get(node.nodeId);
+    if (cached !== undefined) {
+      this.rememberThumbInCache(node.nodeId, cached);
+      return cached;
+    }
+    const fromDisk = readSidecarThumbStrict(this.thumbsDir, node.nodeId);
+    if (fromDisk !== undefined) {
+      this.rememberThumbInCache(node.nodeId, fromDisk);
+      return fromDisk;
+    }
+    return undefined;
+  }
+
+  private writeNodeThumbnail(node: ProcessTreeNode, cleanThumb: string, capturedAt: number): boolean {
+    const canonical = writeSidecarThumbAtomic0600(this.thumbsDir, node.nodeId, cleanThumb);
+    if (!canonical) {
+      return false;
+    }
+    delete node.thumbnailBase64;
+    node.thumbnailCapturedAt = capturedAt;
+    this.rememberThumbInCache(node.nodeId, canonical);
+    this.pruneSidecarThumbs();
+    return true;
+  }
+
+  private clearNodeThumbnail(node: ProcessTreeNode): boolean {
+    const hadMeta = node.thumbnailCapturedAt !== undefined || node.thumbnailBase64 !== undefined;
+    const hadCache = this.thumbCache.delete(node.nodeId);
+    this.thumbAccessSeq.delete(node.nodeId);
+    const hadFile = deleteSidecarThumbSafe(this.thumbsDir, node.nodeId);
+    delete node.thumbnailBase64;
+    delete node.thumbnailCapturedAt;
+    return hadMeta || hadCache || hadFile;
+  }
+
+  private pruneSidecarThumbs(): void {
+    let entries: string[];
+    try {
+      entries = fs.readdirSync(this.thumbsDir);
+    } catch {
+      return;
+    }
+
+    interface ThumbEntry {
+      nodeId: string;
+      filePath: string;
+      size: number;
+      mtimeMs: number;
+      accessSeq: number;
+      orderIdx: number;
+      pinned: boolean;
+    }
+
+    const pinnedNodeIds = new Set<string>();
+    if (this.positions.viewNodeId) pinnedNodeIds.add(this.positions.viewNodeId);
+    if (this.positions.liveHeadNodeId) pinnedNodeIds.add(this.positions.liveHeadNodeId);
+    if (this.positions.candidateNodeId) pinnedNodeIds.add(this.positions.candidateNodeId);
+    for (const branch of this.branches.values()) {
+      if (branch.status !== 'archived' && branch.headNodeId) {
+        pinnedNodeIds.add(branch.headNodeId);
+      }
+    }
+    for (const node of this.nodes.values()) {
+      if (node.starred) pinnedNodeIds.add(node.nodeId);
+    }
+
+    const orderIndex = new Map<string, number>();
+    for (let i = 0; i < this.nodeOrder.length; i += 1) {
+      orderIndex.set(this.nodeOrder[i]!, i);
+    }
+
+    const files: ThumbEntry[] = [];
+    let totalBytes = 0;
+    for (const name of entries) {
+      if (!name.endsWith('.jpg') || name.startsWith('.')) continue;
+      const nodeId = name.slice(0, -4);
+      if (!SAFE_NODE_ID_RE.test(nodeId)) continue;
+      const filePath = path.join(this.thumbsDir, name);
+      try {
+        const st = fs.lstatSync(filePath);
+        if (st.isSymbolicLink() || !st.isFile()) continue;
+        totalBytes += st.size;
+        files.push({
+          nodeId,
+          filePath,
+          size: st.size,
+          mtimeMs: st.mtimeMs,
+          accessSeq: this.thumbAccessSeq.get(nodeId) ?? 0,
+          orderIdx: orderIndex.get(nodeId) ?? -1,
+          pinned: pinnedNodeIds.has(nodeId),
+        });
+      } catch {
+        continue;
+      }
+    }
+
+    if (files.length <= MAX_SIDECAR_THUMB_FILES && totalBytes <= MAX_SIDECAR_THUMB_TOTAL_BYTES) {
+      return;
+    }
+
+    // Evict unpinned oldest first; if still over hard cap, evict pinned oldest so caps NEVER overflow.
+    files.sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? 1 : -1;
+      if (a.accessSeq !== b.accessSeq) return a.accessSeq - b.accessSeq;
+      if (a.orderIdx !== b.orderIdx) return a.orderIdx - b.orderIdx;
+      if (a.mtimeMs !== b.mtimeMs) return a.mtimeMs - b.mtimeMs;
+      return a.nodeId.localeCompare(b.nodeId);
+    });
+
+    let remainingCount = files.length;
+    for (const item of files) {
+      if (
+        remainingCount <= MAX_SIDECAR_THUMB_FILES &&
+        totalBytes <= MAX_SIDECAR_THUMB_TOTAL_BYTES
+      ) {
+        break;
+      }
+      try {
+        fs.unlinkSync(item.filePath);
+      } catch {
+        // Ignore race/ENOENT
+      }
+      this.thumbCache.delete(item.nodeId);
+      this.thumbAccessSeq.delete(item.nodeId);
+      remainingCount -= 1;
+      totalBytes = Math.max(0, totalBytes - item.size);
+    }
+  }
+
+  private materializeNodeCopy(node: ProcessTreeNode, includeThumbnail: boolean): ProcessTreeNode {
+    const copy = cloneNode(node, true);
+    if (includeThumbnail && !copy.privacyRedacted) {
+      const thumb = this.getThumbnailBase64(node);
+      if (thumb) {
+        copy.thumbnailBase64 = thumb;
+      }
+    }
+    return copy;
+  }
+
+  private captureMemorySnapshot(): PersistedProcessTreeFile {
+    return {
       version: 1,
       nextBranchSeq: this.nextBranchSeq,
       allocatedBranchIds: [...this.allocatedBranchIds],
       allocatedSlugs: [...this.allocatedSlugs],
       branches: [...this.branches.values()].map((b) => cloneBranch(b, true)),
-      nodes: this.nodeOrder.map((id) => cloneNode(this.nodes.get(id)!)),
+      nodes: this.nodeOrder.map((id) => cloneNode(this.nodes.get(id)!, true)),
       positions: clonePositions(this.positions),
     };
-    writeStoreAtomic0600(this.storePath, payload);
+  }
+
+  private restoreMemorySnapshot(snap: PersistedProcessTreeFile): void {
+    this.nextBranchSeq = snap.nextBranchSeq;
+    this.allocatedBranchIds.clear();
+    for (const id of snap.allocatedBranchIds) this.allocatedBranchIds.add(id);
+    this.allocatedSlugs.clear();
+    for (const slug of snap.allocatedSlugs) this.allocatedSlugs.add(slug);
+    this.branches.clear();
+    for (const b of snap.branches) this.branches.set(b.branchId, cloneBranch(b, true));
+    this.nodes.clear();
+    this.nodeOrder.length = 0;
+    for (const n of snap.nodes) {
+      const c = cloneNode(n, true);
+      this.nodes.set(c.nodeId, c);
+      this.nodeOrder.push(c.nodeId);
+    }
+    this.positions = clonePositions(snap.positions);
+  }
+
+  private persist(): void {
+    const payload = this.captureMemorySnapshot();
+    const { prunedArchivedBranchIds, prunedNodeIds } = writeStoreAtomic0600(
+      this.storePath,
+      payload,
+      this.maxStoreBytes,
+    );
+    if (prunedArchivedBranchIds.length > 0 || prunedNodeIds.length > 0) {
+      const prunedBranchSet = new Set(prunedArchivedBranchIds);
+      const prunedNodeSet = new Set(prunedNodeIds);
+      for (const bid of prunedBranchSet) {
+        this.branches.delete(bid);
+      }
+      for (const nid of prunedNodeSet) {
+        this.nodes.delete(nid);
+        this.thumbCache.delete(nid);
+        this.thumbAccessSeq.delete(nid);
+        deleteSidecarThumbSafe(this.thumbsDir, nid);
+      }
+      if (prunedNodeSet.size > 0) {
+        for (let i = this.nodeOrder.length - 1; i >= 0; i -= 1) {
+          if (prunedNodeSet.has(this.nodeOrder[i]!)) {
+            this.nodeOrder.splice(i, 1);
+          }
+        }
+      }
+    }
   }
 
   private findNearestSealedAncestorId(startNodeId: string | null): string | null {
@@ -987,13 +1515,35 @@ export class ProcessTreeStore {
     return this.draftsDir;
   }
 
+  getThumbsDir(): string {
+    return this.thumbsDir;
+  }
+
   getPositions(): ProcessTreeThreePositions {
     return clonePositions(this.positions);
   }
 
-  getNode(nodeId: string): ProcessTreeNode | null {
+  /**
+   * Codex P1-1 helper: returns `true` iff `nodeId` belongs to `branchId`, is `branch.headNodeId`,
+   * and has no child node on the same branch.
+   */
+  isBranchTip(branchId: string, nodeId: string): boolean {
+    const branch = this.branches.get(branchId);
+    if (!branch) return false;
     const node = this.nodes.get(nodeId);
-    return node ? cloneNode(node) : null;
+    if (!node || node.branchId !== branchId) return false;
+    if (branch.headNodeId !== nodeId) return false;
+    for (const other of this.nodes.values()) {
+      if (other.branchId === branchId && other.parentNodeId === nodeId) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  getNode(nodeId: string, opts?: { includeThumbnail?: boolean }): ProcessTreeNode | null {
+    const node = this.nodes.get(nodeId);
+    return node ? this.materializeNodeCopy(node, opts?.includeThumbnail !== false) : null;
   }
 
   getBranch(branchId: string): ProcessTreeBranch | null {
@@ -1010,8 +1560,9 @@ export class ProcessTreeStore {
     return [...this.branches.values()].map((b) => cloneBranch(b, false));
   }
 
-  listNodes(): ProcessTreeNode[] {
-    return this.nodeOrder.map((id) => cloneNode(this.nodes.get(id)!));
+  listNodes(opts?: { includeThumbnails?: boolean }): ProcessTreeNode[] {
+    const include = opts?.includeThumbnails !== false;
+    return this.nodeOrder.map((id) => this.materializeNodeCopy(this.nodes.get(id)!, include));
   }
 
   /**
@@ -1045,20 +1596,33 @@ export class ProcessTreeStore {
       sharedFolderSnapshots: [],
       changedFileCount: 0,
       ...(input.sealOnNextSave ? { pendingSealOnNextSave: true } : {}),
-      ...(cleanThumb ? { thumbnailBase64: cleanThumb } : {}),
       ...(privacyRedacted ? { privacyRedacted: true } : {}),
       ...(safeAgent ? { agent: safeAgent } : {}),
     };
 
-    this.nodes.set(nodeId, node);
-    this.nodeOrder.push(nodeId);
-    branch.headNodeId = nodeId;
-    if (branch.branchId === this.positions.liveBranchId) {
-      this.positions.liveHeadNodeId = nodeId;
+    const rollbackSnap = this.captureMemorySnapshot();
+    let wroteThumb = false;
+    try {
+      this.nodes.set(nodeId, node);
+      this.nodeOrder.push(nodeId);
+      branch.headNodeId = nodeId;
+      if (branch.branchId === this.positions.liveBranchId) {
+        this.positions.liveHeadNodeId = nodeId;
+      }
+      if (cleanThumb) {
+        wroteThumb = this.writeNodeThumbnail(node, cleanThumb, ts);
+      }
+      this.persist();
+    } catch (err) {
+      this.restoreMemorySnapshot(rollbackSnap);
+      if (wroteThumb) {
+        this.thumbCache.delete(nodeId);
+        this.thumbAccessSeq.delete(nodeId);
+        deleteSidecarThumbSafe(this.thumbsDir, nodeId);
+      }
+      throw err;
     }
-
-    this.persist();
-    return cloneNode(node);
+    return this.materializeNodeCopy(node, true);
   }
 
   /**
@@ -1089,7 +1653,7 @@ export class ProcessTreeStore {
         existing.branchId === branch.branchId &&
         existing.checkpointId === checkpoint.checkpointId
       ) {
-        return cloneNode(existing);
+        return this.materializeNodeCopy(existing, true);
       }
     }
 
@@ -1102,29 +1666,35 @@ export class ProcessTreeStore {
       resolvedKind === 'sealed' &&
       sanitizedSnaps.length > 0
     ) {
-      currentHead.kind = 'sealed';
-      currentHead.fileBaseNodeId = currentHead.nodeId;
-      currentHead.checkpointId = checkpoint.checkpointId;
-      currentHead.sharedFolderSnapshots = sanitizedSnaps;
-      currentHead.changedFileCount = Math.max(0, Math.floor(checkpoint.changedFileCount || 0));
-      currentHead.seq = Math.max(currentHead.seq, Math.floor(checkpoint.seq || 0));
-      currentHead.timestamp = Math.max(currentHead.timestamp, checkpoint.timestamp || this.now());
-      delete currentHead.pendingSealOnNextSave;
-      if (cleanNote && !currentHead.note) {
-        currentHead.note = cleanNote;
+      const rollbackSnap = this.captureMemorySnapshot();
+      try {
+        currentHead.kind = 'sealed';
+        currentHead.fileBaseNodeId = currentHead.nodeId;
+        currentHead.checkpointId = checkpoint.checkpointId;
+        currentHead.sharedFolderSnapshots = sanitizedSnaps;
+        currentHead.changedFileCount = Math.max(0, Math.floor(checkpoint.changedFileCount || 0));
+        currentHead.seq = Math.max(currentHead.seq, Math.floor(checkpoint.seq || 0));
+        const upgradeTs = Math.max(currentHead.timestamp, checkpoint.timestamp || this.now());
+        currentHead.timestamp = upgradeTs;
+        delete currentHead.pendingSealOnNextSave;
+        if (cleanNote && !currentHead.note) {
+          currentHead.note = cleanNote;
+        }
+        if (checkpoint.privacyRedacted) {
+          currentHead.privacyRedacted = true;
+          this.clearNodeThumbnail(currentHead);
+        } else if (cleanThumb) {
+          this.writeNodeThumbnail(currentHead, cleanThumb, upgradeTs);
+        }
+        if (safeAgent && !currentHead.agent) {
+          currentHead.agent = safeAgent;
+        }
+        this.persist();
+      } catch (err) {
+        this.restoreMemorySnapshot(rollbackSnap);
+        throw err;
       }
-      if (cleanThumb) {
-        currentHead.thumbnailBase64 = cleanThumb;
-      }
-      if (checkpoint.privacyRedacted) {
-        currentHead.privacyRedacted = true;
-        delete currentHead.thumbnailBase64;
-      }
-      if (safeAgent && !currentHead.agent) {
-        currentHead.agent = safeAgent;
-      }
-      this.persist();
-      return cloneNode(currentHead);
+      return this.materializeNodeCopy(currentHead, true);
     }
 
     const ts = checkpoint.timestamp || this.now();
@@ -1149,26 +1719,40 @@ export class ProcessTreeStore {
       checkpointId: checkpoint.checkpointId,
       sharedFolderSnapshots: sanitizedSnaps,
       changedFileCount: Math.max(0, Math.floor(checkpoint.changedFileCount || 0)),
-      ...(cleanThumb ? { thumbnailBase64: cleanThumb } : {}),
       ...(checkpoint.privacyRedacted ? { privacyRedacted: true } : {}),
       ...(safeAgent ? { agent: safeAgent } : {}),
     };
 
-    this.nodes.set(nodeId, node);
-    this.nodeOrder.push(nodeId);
-    branch.headNodeId = nodeId;
-    if (branch.branchId === this.positions.liveBranchId) {
-      this.positions.liveHeadNodeId = nodeId;
+    const rollbackSnap = this.captureMemorySnapshot();
+    let wroteThumb = false;
+    try {
+      this.nodes.set(nodeId, node);
+      this.nodeOrder.push(nodeId);
+      branch.headNodeId = nodeId;
+      if (branch.branchId === this.positions.liveBranchId) {
+        this.positions.liveHeadNodeId = nodeId;
+      }
+      if (cleanThumb) {
+        wroteThumb = this.writeNodeThumbnail(node, cleanThumb, ts);
+      }
+      this.persist();
+    } catch (err) {
+      this.restoreMemorySnapshot(rollbackSnap);
+      if (wroteThumb) {
+        this.thumbCache.delete(nodeId);
+        this.thumbAccessSeq.delete(nodeId);
+        deleteSidecarThumbSafe(this.thumbsDir, nodeId);
+      }
+      throw err;
     }
-
-    this.persist();
-    return cloneNode(node);
+    return this.materializeNodeCopy(node, true);
   }
 
   /**
-   * Asynchronously backfills or clears a node's sanitized desktop JPEG thumbnail and persists
-   * atomically (`0o600`). When `opts.privacyRedacted === true` (or node is already privacy-redacted),
-   * strictly strips `thumbnailBase64` and marks `privacyRedacted: true`.
+   * Asynchronously backfills or clears a node's sanitized desktop JPEG thumbnail in sidecar storage
+   * (`tree-thumbs/<nodeId>.jpg`, `0o600` atomic) and updates `thumbnailCapturedAt` in `process-tree.json`.
+   * When `opts.privacyRedacted === true` (or node is already privacy-redacted), strictly wipes the
+   * sidecar thumbnail and marks `privacyRedacted: true`.
    * Returns `null` if `nodeId` does not exist.
    */
   setNodeThumbnail(
@@ -1182,37 +1766,40 @@ export class ProcessTreeStore {
     }
 
     if (opts?.privacyRedacted === true || (node.privacyRedacted === true && opts?.privacyRedacted !== false)) {
-      const changed = Boolean(node.thumbnailBase64) || node.privacyRedacted !== true;
-      delete node.thumbnailBase64;
+      const hadRedacted = node.privacyRedacted === true;
+      const cleared = this.clearNodeThumbnail(node);
       node.privacyRedacted = true;
-      if (changed) {
+      if (cleared || !hadRedacted) {
         this.persist();
       }
-      return cloneNode(node);
+      return this.materializeNodeCopy(node, true);
     }
 
+    let metaChanged = false;
     if (opts?.privacyRedacted === false && node.privacyRedacted) {
       delete node.privacyRedacted;
+      metaChanged = true;
     }
 
     if (thumbnailBase64 === undefined || thumbnailBase64 === '') {
-      if (node.thumbnailBase64 !== undefined) {
-        delete node.thumbnailBase64;
+      const cleared = this.clearNodeThumbnail(node);
+      if (cleared || metaChanged) {
         this.persist();
       }
-      return cloneNode(node);
+      return this.materializeNodeCopy(node, true);
     }
 
     const cleanThumb = sanitizeThumbnailBase64(thumbnailBase64);
     if (!cleanThumb) {
       // Reject malformed or oversized thumbnails fail-closed without mutating valid data
-      return cloneNode(node);
+      return this.materializeNodeCopy(node, true);
     }
-    if (node.thumbnailBase64 !== cleanThumb) {
-      node.thumbnailBase64 = cleanThumb;
+    const existingThumb = this.getThumbnailBase64(node);
+    if (existingThumb !== cleanThumb || metaChanged || node.thumbnailCapturedAt === undefined) {
+      this.writeNodeThumbnail(node, cleanThumb, this.now());
       this.persist();
     }
-    return cloneNode(node);
+    return this.materializeNodeCopy(node, true);
   }
 
   /**
@@ -1295,7 +1882,7 @@ export class ProcessTreeStore {
       node.starred = true;
     }
     this.persist();
-    return cloneNode(node);
+    return this.materializeNodeCopy(node, true);
   }
 
   /**
@@ -1313,15 +1900,16 @@ export class ProcessTreeStore {
       node.rejected = true;
     }
     this.persist();
-    return cloneNode(node);
+    return this.materializeNodeCopy(node, true);
   }
 
   /**
    * Switches active live execution (Position 2) cleanly onto `branchId` (and optional `targetNodeId`):
    * - Validates `branchId` exists and is not `'archived'`.
-   * - If `targetNodeId` is specified, strictly verifies it belongs to `branchId` and is `'sealed'`
-   *   with at least one snapshot; otherwise uses `branch.headNodeId` and verifies it is sealed or
-   *   anchored to an existing `'sealed'` `fileBaseNodeId`.
+   * - If `targetNodeId` is specified, strictly verifies it belongs to `branchId`, is the current
+   *   branch tip (`isBranchTip(branchId, targetNodeId)` — Codex P1-1 fail-closed non-tip protection),
+   *   and is `'sealed'` with at least one snapshot; otherwise uses `branch.headNodeId` and verifies
+   *   it is sealed or anchored to an existing `'sealed'` `fileBaseNodeId`.
    * - Marks the previous live branch `'saved'` (preserving its `headNodeId` and all snapshots intact!).
    * - Marks `branchId` `'active'`, updates Position 2 (`liveBranchId`, `liveHeadNodeId`), clears
    *   Position 3 candidate placeholder if that candidate branch just became active, and persists atomically `0o600`.
@@ -1351,6 +1939,13 @@ export class ProcessTreeStore {
         throw new ProcessTreeError(
           'INVALID_OPERATION',
           `Target node "${targetNodeId}" belongs to branch "${explicitNode.branchId}", not "${branchId}"`,
+        );
+      }
+      if (!this.isBranchTip(branchId, targetNodeId)) {
+        throw new ProcessTreeError(
+          'INVALID_OPERATION',
+          `目标节点 "${targetNodeId}" 不是分支 "${targetBranch.label}" 的当前末端节点（当前末端为 "${targetBranch.headNodeId ?? 'none'}"），禁止直接倒拨；请改用 forkBranchFromNode 从该历史节点创建新分支`,
+          { fileBaseNodeId: explicitNode.fileBaseNodeId },
         );
       }
       if (explicitNode.kind !== 'sealed' || explicitNode.sharedFolderSnapshots.length === 0) {
@@ -1639,7 +2234,7 @@ export class ProcessTreeStore {
 
     const inheritedThumb = sourceNode.privacyRedacted
       ? undefined
-      : sanitizeThumbnailBase64(sourceNode.thumbnailBase64);
+      : this.getThumbnailBase64(sourceNode);
     const forkAgent = sanitizeAgentSessionIdentity(params.agent ?? sourceNode.agent);
 
     const rootNode: ProcessTreeNode = {
@@ -1655,25 +2250,44 @@ export class ProcessTreeStore {
       ...(sourceNode.checkpointId ? { checkpointId: sourceNode.checkpointId } : {}),
       sharedFolderSnapshots: sourceNode.sharedFolderSnapshots.map(sanitizeSnapshotRef),
       changedFileCount: 0,
-      ...(inheritedThumb ? { thumbnailBase64: inheritedThumb } : {}),
       ...(sourceNode.privacyRedacted ? { privacyRedacted: true } : {}),
       ...(forkAgent ? { agent: forkAgent } : {}),
     };
 
-    this.branches.set(branchId, newBranch);
-    this.nodes.set(rootNodeId, rootNode);
-    this.nodeOrder.push(rootNodeId);
+    const rollbackSnap = this.captureMemorySnapshot();
+    let wroteThumb = false;
+    try {
+      this.branches.set(branchId, newBranch);
+      this.nodes.set(rootNodeId, rootNode);
+      this.nodeOrder.push(rootNodeId);
 
-    // Strictly update Position 3 ONLY — Position 2 (liveBranchId / liveHeadNodeId) remains untouched!
-    this.positions.candidateBranchId = branchId;
-    this.positions.candidateNodeId = rootNodeId;
-    this.positions.candidateStatus = 'draft_ready';
+      // Strictly update Position 3 ONLY — Position 2 (liveBranchId / liveHeadNodeId) remains untouched!
+      this.positions.candidateBranchId = branchId;
+      this.positions.candidateNodeId = rootNodeId;
+      this.positions.candidateStatus = 'draft_ready';
 
-    this.persist();
+      if (inheritedThumb) {
+        wroteThumb = this.writeNodeThumbnail(rootNode, inheritedThumb, ts);
+      }
+      this.persist();
+    } catch (err) {
+      this.restoreMemorySnapshot(rollbackSnap);
+      if (wroteThumb) {
+        this.thumbCache.delete(rootNodeId);
+        this.thumbAccessSeq.delete(rootNodeId);
+        deleteSidecarThumbSafe(this.thumbsDir, rootNodeId);
+      }
+      if (draftRoot) {
+        try {
+          await fs.promises.rm(draftRoot, { recursive: true, force: true });
+        } catch {}
+      }
+      throw err;
+    }
 
     return {
       branch: cloneBranch(newBranch, false),
-      rootNode: cloneNode(rootNode),
+      rootNode: this.materializeNodeCopy(rootNode, true),
       materializedFolders,
       positions: clonePositions(this.positions),
     };
@@ -1887,10 +2501,17 @@ export class ProcessTreeStore {
     const orderedSteps = sanitizedSteps
       .slice()
       .sort((a, b) => (a.seq !== b.seq ? a.seq - b.seq : a.timestamp - b.timestamp));
+    const includeThumbnails = opts?.includeThumbnails !== false;
 
     const sanitizedNodes = this.nodeOrder.map((id) => {
       const rawNode = this.nodes.get(id)!;
-      const exported = sanitizeNodeForExport(rawNode);
+      const resolvedThumbnailBase64 = includeThumbnails
+        ? this.getThumbnailBase64(rawNode)
+        : undefined;
+      const exported = sanitizeNodeForExport(rawNode, {
+        includeThumbnail: includeThumbnails,
+        resolvedThumbnailBase64,
+      });
       const parentNode = rawNode.parentNodeId ? (this.nodes.get(rawNode.parentNodeId) ?? null) : null;
       const presentation = buildNodePresentation(exported, parentNode, orderedSteps);
       return {

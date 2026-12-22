@@ -2,7 +2,11 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BrowserWindow, ipcMain, screen, type IpcMainEvent } from 'electron';
-import type { BatonAskRequest } from '@batonpass/protocol';
+import type {
+  BatonAskRequest,
+  BatonAskResponse,
+  BatonContextAnchor,
+} from '@batonpass/protocol';
 import type { BatonAskManager } from '@batonpass/core';
 import { BATONPASS_UI_ORIGIN } from './protocol-scheme.js';
 
@@ -17,8 +21,11 @@ function timingSafeNonceEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-export function computeBatonAskCardHeight(ask: BatonAskRequest): number {
+export function computeBatonAskCardHeight(ask: BatonAskRequest, hasContextDrift = false): number {
   let height = 228;
+  if (hasContextDrift) {
+    height += 54;
+  }
   if (ask.detail) {
     height += Math.min(80, Math.ceil(ask.detail.length / 40) * 18 + 14);
   }
@@ -31,11 +38,21 @@ export function computeBatonAskCardHeight(ask: BatonAskRequest): number {
       height += 52;
     }
   }
-  return Math.max(228, Math.min(560, height));
+  return Math.max(228, Math.min(580, height));
+}
+
+export interface BatonAskContextDriftInfo {
+  originBranchId: string;
+  originBranchLabel: string;
+  currentBranchId: string;
+  currentBranchLabel: string;
 }
 
 export interface BatonAskCardHostOptions {
   askManager: BatonAskManager;
+  getCurrentContextAnchor?: () => BatonContextAnchor;
+  getBranchLabel?: (branchId: string) => string | undefined;
+  onAskAnswered?: (info: { ask: BatonAskRequest; response: BatonAskResponse }) => void;
   onRequestRestoreHostFocus?: () => void;
   onTakeoverFromAsk?: () => void;
 }
@@ -43,22 +60,28 @@ export interface BatonAskCardHostOptions {
 export interface BatonAskCardPayload {
   ask: BatonAskRequest;
   queuedCount: number;
+  contextDrift?: BatonAskContextDriftInfo | null;
 }
 
 /**
  * Non-intrusive trusted floating `modal-panel` Baton Ask Card docked at the top-right corner
  * of the active display (`workArea` + 18px margin).
  *
- * Security & focus invariants (Stage 6A #326):
+ * Security & focus invariants (Stage 6A #326 + Stage 6B P1-2 #332):
  * - Always opens with `win.showInactive()` + `modal-panel` level so an in-VM Agent calling
  *   `bp ask` / `bp need-human` NEVER steals keyboard focus from the user's foreground editor.
  * - Uses `batonpass://ui/baton-ask.html` with sandboxed preload (`baton-ask-preload.cjs`) and strict CSP.
  * - Verifies exact `sender.id`, `mainFrame`, `batonpass://ui/baton-ask.html` URL, `activeAskId`,
  *   and timing-safe `trustedUiNonce` on every decision IPC.
+ * - Injects live `resolvedContext` on `resolveAsk` and surfaces an amber branch-drift banner if
+ *   the active workspace branch changed since the ask was created (Codex P1-2).
  * - Closing the window manually resolves the active ask fail-closed as `'declined'`.
  */
 export class BatonAskCardHost {
   private readonly askManager: BatonAskManager;
+  private readonly getCurrentContextAnchor?: () => BatonContextAnchor;
+  private readonly getBranchLabel?: (branchId: string) => string | undefined;
+  private readonly onAskAnswered?: (info: { ask: BatonAskRequest; response: BatonAskResponse }) => void;
   private readonly onRequestRestoreHostFocus?: () => void;
   private readonly onTakeoverFromAsk?: () => void;
   private win: BrowserWindow | null = null;
@@ -71,8 +94,24 @@ export class BatonAskCardHost {
 
   constructor(opts: BatonAskCardHostOptions) {
     this.askManager = opts.askManager;
+    this.getCurrentContextAnchor = opts.getCurrentContextAnchor;
+    this.getBranchLabel = opts.getBranchLabel;
+    this.onAskAnswered = opts.onAskAnswered;
     this.onRequestRestoreHostFocus = opts.onRequestRestoreHostFocus;
     this.onTakeoverFromAsk = opts.onTakeoverFromAsk;
+  }
+
+  private computeContextDrift(ask: BatonAskRequest): BatonAskContextDriftInfo | null {
+    if (!ask.originContext || !this.getCurrentContextAnchor) return null;
+    const current = this.getCurrentContextAnchor();
+    if (!current || current.branchId === ask.originContext.branchId) return null;
+    return {
+      originBranchId: ask.originContext.branchId,
+      originBranchLabel:
+        this.getBranchLabel?.(ask.originContext.branchId) || ask.originContext.branchId,
+      currentBranchId: current.branchId,
+      currentBranchLabel: this.getBranchLabel?.(current.branchId) || current.branchId,
+    };
   }
 
   private isTrustedSender(event: IpcMainEvent): boolean {
@@ -118,8 +157,10 @@ export class BatonAskCardHost {
         return;
       }
 
+      const resolvedContext = this.getCurrentContextAnchor?.();
+      let response: BatonAskResponse;
       try {
-        this.askManager.resolveAsk(active.askId, {
+        response = this.askManager.resolveAsk(active.askId, {
           trustedUiNonce: input.trustedUiNonce,
           status: input.status,
           ...(typeof input.selectedOptionId === 'string' && input.selectedOptionId
@@ -128,9 +169,16 @@ export class BatonAskCardHost {
           ...(typeof input.customText === 'string' && input.customText.trim()
             ? { customText: input.customText }
             : {}),
+          ...(resolvedContext ? { resolvedContext } : {}),
         });
       } catch {
         return;
+      }
+
+      if (input.status === 'answered') {
+        try {
+          this.onAskAnswered?.({ ask: active, response });
+        } catch {}
       }
 
       if (input.status === 'takeover') {
@@ -164,14 +212,16 @@ export class BatonAskCardHost {
 
     this.installIpcHandler();
     const isNewCard = this.activeAskId !== active.askId;
+    const contextDrift = this.computeContextDrift(active);
     this.activeAskId = active.askId;
     this.activePayload = {
       ask: active,
       queuedCount: summary.queuedCount,
+      contextDrift,
     };
 
     const win = this.ensureWindow();
-    const desiredHeight = computeBatonAskCardHeight(active);
+    const desiredHeight = computeBatonAskCardHeight(active, Boolean(contextDrift));
     try {
       const [curW, curH] = win.getSize();
       if (curW !== ASK_CARD_WIDTH || curH !== desiredHeight) {
@@ -311,9 +361,11 @@ export class BatonAskCardHost {
       const active = this.askManager.getActiveAsk();
       if (active && active.trustedUiNonce) {
         try {
+          const resolvedContext = this.getCurrentContextAnchor?.();
           this.askManager.resolveAsk(active.askId, {
             trustedUiNonce: active.trustedUiNonce,
             status: 'declined',
+            ...(resolvedContext ? { resolvedContext } : {}),
           });
         } catch {}
       } else {

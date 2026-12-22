@@ -2487,6 +2487,9 @@ test('Stage 6A: reverse VSOCK policy, LocalBpServer, zero-dep bp CLI + bp mcp st
     'bp.exec',
     'bp.ack',
     'bp.ask',
+    'bp.ask_submit',
+    'bp.ask_status',
+    'bp.ask_cancel',
     'bp.need_human',
     'bp.tree',
     'bp.milestone',
@@ -2511,8 +2514,8 @@ test('Stage 6A: reverse VSOCK policy, LocalBpServer, zero-dep bp CLI + bp mcp st
     const parsed = JSON.parse(res.stdout.trim());
     assert.equal(parsed.ok, true);
     assert.equal(parsed.method, method);
-    assert.equal(parsed.allowedMethodsCount, 17);
-    assert.equal(parsed.maxPayloadBytes, method === 'bp.ask' ? 2 * 1024 * 1024 : 256 * 1024);
+    assert.equal(parsed.allowedMethodsCount, 20);
+    assert.equal(parsed.maxPayloadBytes, (method === 'bp.ask' || method === 'bp.ask_submit') ? 2 * 1024 * 1024 : 256 * 1024);
   }
 
   for (const disallowed of ['guest.observe', 'vm.install', 'vm.approve', 'bp.takeover', 'bp.switch_branch', 'bp.unknown']) {
@@ -2679,6 +2682,7 @@ test('Stage 6A: reverse VSOCK policy, LocalBpServer, zero-dep bp CLI + bp mcp st
     child.once('close', (code) => resolve({ status: code, stdout, stderr }));
   });
 
+  let mcpChild = null;
   try {
     // 4a. bp ping + agent identity propagation
     const pingRes = await runBpAsync(['ping']);
@@ -2878,7 +2882,7 @@ test('Stage 6A: reverse VSOCK policy, LocalBpServer, zero-dep bp CLI + bp mcp st
     fs.chmodSync(sockPath, 0o600);
 
     // 5. Real compiled `bp mcp` stdio JSON-RPC 2.0 end-to-end test
-    const mcpChild = spawn(bpBin, ['mcp'], { env: bpEnv, stdio: ['pipe', 'pipe', 'pipe'] });
+    mcpChild = spawn(bpBin, ['mcp'], { env: bpEnv, stdio: ['pipe', 'pipe', 'pipe'] });
     const mcpResponses = [];
     let mcpOutBuf = '';
     let mcpStderr = '';
@@ -2929,6 +2933,9 @@ test('Stage 6A: reverse VSOCK policy, LocalBpServer, zero-dep bp CLI + bp mcp st
       'bp_exec',
       'bp_ack',
       'bp_ask_human',
+      'bp_ask_submit',
+      'bp_ask_status',
+      'bp_ask_cancel',
       'bp_need_human',
       'bp_tree',
       'bp_milestone',
@@ -2939,7 +2946,7 @@ test('Stage 6A: reverse VSOCK policy, LocalBpServer, zero-dep bp CLI + bp mcp st
       'bp_relay_complete',
       'bp_relay_cancel',
     ]);
-    assert.equal(toolNames.length, 16);
+    assert.equal(toolNames.length, 19);
 
     assert.equal(byId.get(4).result.isError, false);
     assert.equal(JSON.parse(byId.get(4).result.content[0].text).activeApp, 'Terminal');
@@ -2964,6 +2971,9 @@ test('Stage 6A: reverse VSOCK policy, LocalBpServer, zero-dep bp CLI + bp mcp st
 
     assert.equal(byId.get(8).error.code, -32602);
   } finally {
+    if (mcpChild && mcpChild.exitCode === null) {
+      mcpChild.kill('SIGKILL');
+    }
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -2992,4 +3002,344 @@ test('Stage 6A: reverse VSOCK policy, LocalBpServer, zero-dep bp CLI + bp mcp st
     assert.doesNotMatch(line, /BP_LABEL|batonpass\.bp/);
     assert.match(line, /\$\{LABEL\}/);
   }
+});
+
+test('Stage 6B: virtual audio/mic + embedded Info.plist, installer/socket fixes, async ask CLI, and Codex Appendix F non-blocking bp mcp (#329)', { skip: !isDarwinArm64 }, async () => {
+  // 1. Installer & LocalBpServer real-world bug fixes
+  const installerSrc = buildInstallGuestAgentScript();
+  const installerFile = path.join(guestToolsDir, 'Install BatonPass Agent.command');
+  assert.ok(fs.existsSync(installerFile), `Expected installer at ${installerFile}`);
+  execFileSync('/bin/zsh', ['-n', installerFile], { stdio: 'pipe' });
+
+  // Strict regression guard: ZERO unescaped backticks inside double-quoted echo "..." (or anywhere in script)
+  const echoLines = installerSrc.split('\n').filter((line) => /^\s*echo\s+"/.test(line));
+  assert.ok(echoLines.length > 0);
+  for (const line of echoLines) {
+    assert.doesNotMatch(line, /`/, `Installer echo line MUST NOT contain backticks (zsh command substitution hang): ${line}`);
+  }
+  assert.doesNotMatch(installerSrc, /`/, 'Install BatonPass Agent.command MUST NOT use legacy backtick command substitution');
+
+  // Strict regression guard: no unconditional `kickstart -k` race; wait for bootout, retry bootstrap, verify bp.sock
+  assert.doesNotMatch(installerSrc, /launchctl kickstart -k/, 'Installer MUST NOT run unconditional kickstart -k');
+  assert.match(installerSrc, /WAIT_EXIT_TRIES/);
+  assert.match(installerSrc, /BOOT_TRY/);
+  assert.match(installerSrc, /grep -F "state = running"/);
+  assert.match(installerSrc, /BP_SOCK_PATH="\$\{INSTALL_DIR\}\/bp\.sock"/);
+  assert.match(installerSrc, /\[ -S "\$\{BP_SOCK_PATH\}" \]/);
+
+  // Inode-safe socket unlink in LocalBpServer.swift + xattr cleanup in build-vmhost.mjs
+  const localBpServerSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-guest-agent', 'LocalBpServer.swift'), 'utf8');
+  assert.match(localBpServerSrc, /private var boundInode: ino_t = 0/);
+  assert.match(localBpServerSrc, /st\.st_ino == expectedInode/);
+  const buildScriptSrc = fs.readFileSync(path.join(pkgRoot, 'scripts', 'build-vmhost.mjs'), 'utf8');
+  assert.match(buildScriptSrc, /\/usr\/bin\/xattr.*'-c'/s);
+
+  // AGENT_GUIDE.md & bp guide document async ask and dsh + bp mcp + MiniSkydive workflow
+  const guideMd = buildAgentGuideMarkdown();
+  assert.match(guideMd, /bp ask --async/);
+  assert.match(guideMd, /bp ask-status/);
+  assert.match(guideMd, /bp ask-wait/);
+  assert.match(guideMd, /bp ask-cancel/);
+  assert.match(guideMd, /MiniSkydive/i);
+  const guideCli = spawnSync(bpBin, ['guide'], { encoding: 'utf8' });
+  assert.equal(guideCli.status, 0);
+  assert.match(guideCli.stdout, /bp ask --async/);
+  assert.match(guideCli.stdout, /MiniSkydive/i);
+
+  // 2. Virtual macOS full-duplex audio/mic, vmhost-info.plist embedding & entitlements.plist
+  const vmhostInfoPlistPath = path.join(pkgRoot, 'vmhost-info.plist');
+  assert.ok(fs.existsSync(vmhostInfoPlistPath), 'Expected packages/macos-vm/vmhost-info.plist');
+  execFileSync('plutil', ['-lint', vmhostInfoPlistPath], { stdio: 'pipe' });
+  const infoPlistXml = fs.readFileSync(vmhostInfoPlistPath, 'utf8');
+  assert.match(infoPlistXml, /<key>CFBundleIdentifier<\/key>\s*<string>dev\.batonpass\.vmhost<\/string>/);
+  assert.match(infoPlistXml, /<key>NSMicrophoneUsageDescription<\/key>/);
+  assert.match(infoPlistXml, /MiniSkydive/);
+
+  const entXml = fs.readFileSync(entitlementsPath, 'utf8');
+  assert.match(entXml, /<key>com\.apple\.security\.virtualization<\/key>\s*<true\s*\/>/);
+  assert.match(entXml, /<key>com\.apple\.security\.device\.audio-input<\/key>\s*<true\s*\/>/);
+
+  const vmRunnerSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'VmRunner.swift'), 'utf8');
+  assert.match(vmRunnerSrc, /^import AVFoundation/m);
+  assert.match(vmRunnerSrc, /VZVirtioSoundDeviceConfiguration/);
+  assert.match(vmRunnerSrc, /VZVirtioSoundDeviceOutputStreamConfiguration/);
+  assert.match(vmRunnerSrc, /VZHostAudioOutputStreamSink/);
+  assert.match(vmRunnerSrc, /VZVirtioSoundDeviceInputStreamConfiguration/);
+  assert.match(vmRunnerSrc, /VZHostAudioInputStreamSource/);
+  assert.match(vmRunnerSrc, /AVCaptureDevice\.authorizationStatus\(for:\s*\.audio\)/);
+  assert.match(vmRunnerSrc, /"audioOutputEnabled":\s*audioOutputEnabled/);
+  assert.match(vmRunnerSrc, /"microphoneEnabled":\s*effectiveMicrophoneEnabled/);
+  assert.match(vmRunnerSrc, /"micPermission":/);
+
+  // Real compiled binary `batonpass-vmhost check-audio` verifies embedded __TEXT,__info_plist + sound device streams
+  const audioDefault = spawnSync(vmhostBin, ['check-audio'], { encoding: 'utf8' });
+  assert.equal(audioDefault.status, 0, `check-audio failed: ${audioDefault.stdout} ${audioDefault.stderr}`);
+  const audioDefaultJson = JSON.parse(audioDefault.stdout.trim());
+  assert.equal(audioDefaultJson.ok, true);
+  assert.equal(audioDefaultJson.audioOutputEnabled, true);
+  assert.equal(audioDefaultJson.requestedMicrophoneEnabled, false);
+  assert.equal(audioDefaultJson.microphoneEnabled, false);
+  assert.equal(audioDefaultJson.soundDeviceCount, 1);
+  assert.equal(audioDefaultJson.streamCount, 1);
+  assert.equal(audioDefaultJson.hasMicrophoneUsageDescription, true, 'Compiled batonpass-vmhost MUST embed NSMicrophoneUsageDescription in __TEXT,__info_plist');
+  assert.equal(audioDefaultJson.bundleIdentifier, 'dev.batonpass.vmhost');
+  assert.ok(['authorized', 'denied', 'restricted', 'not_determined', 'unsupported'].includes(audioDefaultJson.micPermission));
+
+  const audioDisabled = spawnSync(vmhostBin, ['check-audio', '--disable-audio'], { encoding: 'utf8' });
+  assert.equal(audioDisabled.status, 0);
+  const audioDisabledJson = JSON.parse(audioDisabled.stdout.trim());
+  assert.equal(audioDisabledJson.audioOutputEnabled, false);
+  assert.equal(audioDisabledJson.soundDeviceCount, 0);
+  assert.equal(audioDisabledJson.streamCount, 0);
+
+  const audioMicReq = spawnSync(vmhostBin, ['check-audio', '--enable-mic'], { encoding: 'utf8' });
+  assert.equal(audioMicReq.status, 0);
+  const audioMicJson = JSON.parse(audioMicReq.stdout.trim());
+  assert.equal(audioMicJson.requestedMicrophoneEnabled, true);
+  assert.equal(audioMicJson.microphoneEnabled, audioMicJson.micPermission === 'authorized');
+  assert.equal(audioMicJson.streamCount, audioMicJson.microphoneEnabled ? 2 : 1);
+
+  const audioConflict = spawnSync(vmhostBin, ['check-audio', '--enable-mic', '--disable-mic'], { encoding: 'utf8' });
+  assert.notEqual(audioConflict.status, 0, 'Contradictory --enable-mic/--disable-mic MUST fail closed');
+
+  // 3. 20-method whitelist payload cap check for new bp.ask_submit (2 MiB) & bp.ask_status / bp.ask_cancel (256 KiB)
+  const submitAt2M = spawnSync(
+    vmhostBin,
+    ['check-guest-call', JSON.stringify({ type: 'guest_call', guestReqId: 's1', method: 'bp.ask_submit', params: {} }), '--payload-bytes', String(2 * 1024 * 1024)],
+    { encoding: 'utf8' },
+  );
+  assert.equal(submitAt2M.status, 0);
+  const submitOver2M = spawnSync(
+    vmhostBin,
+    ['check-guest-call', JSON.stringify({ type: 'guest_call', guestReqId: 's2', method: 'bp.ask_submit', params: {} }), '--payload-bytes', String(2 * 1024 * 1024 + 1)],
+    { encoding: 'utf8' },
+  );
+  assert.notEqual(submitOver2M.status, 0);
+  assert.equal(JSON.parse(submitOver2M.stdout.trim()).code, 'PAYLOAD_TOO_LARGE');
+
+  // 4. Real local `0o600` UDS server: Codex Appendix F non-blocking `bp mcp` concurrency + async ask CLI round-trip
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-6b-'));
+  const sockPath = path.join(tmpDir, 'bp.sock');
+  const recorded = [];
+  let statusPollCount = 0;
+
+  const server = net.createServer((socket) => {
+    let buf = '';
+    socket.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      const nl = buf.indexOf('\n');
+      if (nl === -1) return;
+      const line = buf.slice(0, nl);
+      buf = buf.slice(nl + 1);
+      const req = JSON.parse(line);
+      recorded.push(req);
+
+      if (req.method === 'bp.ask') {
+        // Codex Appendix F: simulate slow 650ms human ask response
+        setTimeout(() => {
+          if (!socket.destroyed) {
+            socket.end(JSON.stringify({
+              ok: true,
+              result: { askId: 'ask-slow-1', status: 'answered', selectedOptionId: 'opt-1', answeredAt: Date.now() },
+            }) + '\n');
+          }
+        }, 650);
+        return;
+      }
+
+      if (req.method === 'bp.ask_submit') {
+        socket.end(JSON.stringify({
+          ok: true,
+          result: { askId: 'ask-async-1', status: 'pending', createdAt: Date.now(), expiresAt: Date.now() + 300_000 },
+        }) + '\n');
+        return;
+      }
+
+      if (req.method === 'bp.ask_status') {
+        statusPollCount += 1;
+        const done = req.params.askId === 'ask-wait-target' && statusPollCount >= 2;
+        socket.end(JSON.stringify({
+          ok: true,
+          result: done
+            ? { askId: req.params.askId, status: 'answered', response: { askId: req.params.askId, status: 'answered', selectedOptionId: 'opt-1' } }
+            : { askId: req.params.askId, status: 'pending' },
+        }) + '\n');
+        return;
+      }
+
+      if (req.method === 'bp.ask_cancel') {
+        socket.end(JSON.stringify({
+          ok: true,
+          result: { ok: true, askId: req.params.askId, cancelled: true },
+        }) + '\n');
+        return;
+      }
+
+      socket.end(JSON.stringify({ ok: true, result: { ok: true } }) + '\n');
+    });
+  });
+
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(sockPath, () => {
+      fs.chmodSync(sockPath, 0o600);
+      resolve();
+    });
+  });
+
+  const bpEnv = {
+    ...process.env,
+    BATONPASS_BP_SOCK: sockPath,
+    BATONPASS_AGENT_ID: 'dsh-voice-1',
+    BATONPASS_HARNESS: 'dsh',
+    BATONPASS_MODEL: 'deepseek-4-flash',
+  };
+
+  const runBpAsync = (args) => new Promise((resolve, reject) => {
+    const child = spawn(bpBin, args, { env: bpEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+    child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+    child.once('error', reject);
+    child.once('close', (code) => resolve({ status: code, stdout, stderr }));
+  });
+
+  let mcpChild = null;
+  try {
+    // 4a. Codex Appendix F reproduction: ping #1, slow bp_ask_human #2 (650ms), ping #3 (+ fast bp_ask_status #4)
+    mcpChild = spawn(bpBin, ['mcp'], { env: bpEnv, stdio: ['pipe', 'pipe', 'pipe'] });
+    const arrivalOrder = [];
+    const arrivalTimes = new Map();
+    const responsesById = new Map();
+    let mcpOutBuf = '';
+    let mcpStderr = '';
+
+    const waitForId = (targetId) => new Promise((resolve, reject) => {
+      const check = () => {
+        if (responsesById.has(targetId)) {
+          resolve(responsesById.get(targetId));
+          return true;
+        }
+        return false;
+      };
+      if (check()) return;
+      const timer = setTimeout(() => reject(new Error(`Timed out waiting for MCP id=${targetId}`)), 5000);
+      mcpChild.stdout.on('data', () => {
+        if (check()) clearTimeout(timer);
+      });
+    });
+
+    mcpChild.stdout.on('data', (chunk) => {
+      mcpOutBuf += chunk.toString('utf8');
+      let nl;
+      while ((nl = mcpOutBuf.indexOf('\n')) !== -1) {
+        const line = mcpOutBuf.slice(0, nl).trim();
+        mcpOutBuf = mcpOutBuf.slice(nl + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        arrivalOrder.push(msg.id);
+        arrivalTimes.set(msg.id, Date.now());
+        responsesById.set(msg.id, msg);
+      }
+    });
+    mcpChild.stderr.on('data', (d) => { mcpStderr += d.toString('utf8'); });
+
+    // Send ping #1 and confirm readiness
+    mcpChild.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }) + '\n');
+    await waitForId(1);
+
+    // Send slow bp_ask_human #2 (650ms), then immediately send ping #3 & fast bp_ask_status #4
+    mcpChild.stdin.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'bp_ask_human', arguments: { question: 'Slow 650ms human ask?' } },
+    }) + '\n');
+    await new Promise((r) => setTimeout(r, 25));
+
+    const tPing3Sent = Date.now();
+    mcpChild.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'ping' }) + '\n');
+    mcpChild.stdin.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: { name: 'bp_ask_status', arguments: { askId: 'ask-async-1' } },
+    }) + '\n');
+
+    await waitForId(3);
+    const ping3LatencyMs = arrivalTimes.get(3) - tPing3Sent;
+    assert.ok(ping3LatencyMs < 150, `Codex Appendix F FAIL: ping #3 took ${ping3LatencyMs}ms (expected <150ms while bp_ask_human blocks!)`);
+    assert.equal(responsesById.has(2), false, 'ping #3 MUST return strictly BEFORE slow bp_ask_human #2 finishes');
+
+    await waitForId(4);
+    const status4LatencyMs = arrivalTimes.get(4) - tPing3Sent;
+    assert.ok(status4LatencyMs < 250, `Concurrent tools/call bp_ask_status #4 took ${status4LatencyMs}ms (expected <250ms)`);
+    assert.equal(responsesById.has(2), false, 'Concurrent bp_ask_status #4 MUST return strictly BEFORE slow bp_ask_human #2');
+
+    await waitForId(2);
+    assert.equal(responsesById.get(2).result.isError, false);
+    assert.ok(arrivalOrder.indexOf(3) < arrivalOrder.indexOf(2), `Expected #3 before #2, got order ${JSON.stringify(arrivalOrder)}`);
+    assert.ok(arrivalOrder.indexOf(4) < arrivalOrder.indexOf(2), `Expected #4 before #2, got order ${JSON.stringify(arrivalOrder)}`);
+
+    // Close stdin and verify clean drain exit 0
+    mcpChild.stdin.end();
+    const mcpExit = await new Promise((resolve, reject) => {
+      mcpChild.once('error', reject);
+      mcpChild.once('close', resolve);
+    });
+    assert.equal(mcpExit, 0, `bp mcp exited non-zero (${mcpExit}): ${mcpStderr}`);
+
+    // 4b. Async Ask CLI round-trip: bp ask --async / bp ask-status / bp ask-wait / bp ask-cancel
+    const submitRes = await runBpAsync(['ask', '--async', 'Ship Stage 6B?', '--options', 'Yes,No', '--timeout', '60']);
+    assert.equal(submitRes.status, 0, submitRes.stderr);
+    const submitJson = JSON.parse(submitRes.stdout.trim());
+    assert.equal(submitJson.askId, 'ask-async-1');
+    assert.equal(submitJson.status, 'pending');
+    assert.equal(recorded.at(-1).method, 'bp.ask_submit');
+    assert.equal(recorded.at(-1).params.options.length, 2);
+
+    const statusRes = await runBpAsync(['ask-status', 'ask-async-1']);
+    assert.equal(statusRes.status, 0, statusRes.stderr);
+    assert.equal(recorded.at(-1).method, 'bp.ask_status');
+    assert.equal(recorded.at(-1).params.askId, 'ask-async-1');
+
+    statusPollCount = 0;
+    const waitRes = await runBpAsync(['ask-wait', 'ask-wait-target', '--interval-ms', '100', '--timeout', '5']);
+    assert.equal(waitRes.status, 0, waitRes.stderr);
+    const waitJson = JSON.parse(waitRes.stdout.trim());
+    assert.equal(waitJson.status, 'answered');
+    assert.ok(statusPollCount >= 2, 'bp ask-wait must poll until non-pending terminal status');
+
+    const cancelRes = await runBpAsync(['ask-cancel', 'ask-async-1', '--reason', 'Superseded by voice']);
+    assert.equal(cancelRes.status, 0, cancelRes.stderr);
+    const cancelJson = JSON.parse(cancelRes.stdout.trim());
+    assert.equal(cancelJson.cancelled, true);
+    assert.equal(recorded.at(-1).method, 'bp.ask_cancel');
+    assert.deepEqual(recorded.at(-1).params, { askId: 'ask-async-1', reason: 'Superseded by voice' });
+  } finally {
+    if (mcpChild && mcpChild.exitCode === null) {
+      mcpChild.kill('SIGKILL');
+    }
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 5. Host cursor restoration guard on VZVirtualMachineView exit / resignKey / handback
+  const glassPanelSrc = fs.readFileSync(
+    path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'GlassPanel.swift'),
+    'utf8',
+  );
+  assert.match(glassPanelSrc, /private func restoreHostCursorOnMain\(/);
+  assert.match(glassPanelSrc, /NSCursor\.setHiddenUntilMouseMoves\(false\)/);
+  assert.match(glassPanelSrc, /NSCursor\.unhide\(\)/);
+  assert.match(glassPanelSrc, /NSCursor\.arrow\.set\(\)/);
+  assert.match(glassPanelSrc, /func windowDidResignKey\(_ notification: Notification\)/);
+  const exitFnIdx = glassPanelSrc.indexOf('private func handleViewportMouseExited()');
+  const exitRestoreIdx = glassPanelSrc.indexOf('restoreHostCursorOnMain(forceArrow: true)', exitFnIdx);
+  const exitHoverGuardIdx = glassPanelSrc.indexOf('guard isHoverBrakeActive else { return }', exitFnIdx);
+  assert.ok(
+    exitFnIdx > 0 && exitRestoreIdx > exitFnIdx && exitHoverGuardIdx > exitRestoreIdx,
+    'handleViewportMouseExited MUST restore host cursor BEFORE checking isHoverBrakeActive',
+  );
 });

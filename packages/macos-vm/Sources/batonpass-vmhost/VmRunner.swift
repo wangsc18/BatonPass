@@ -1,3 +1,4 @@
+import AVFoundation
 import AppKit
 import Darwin
 import Foundation
@@ -11,6 +12,10 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
   private let authToken: String
   private let toolsDir: String?
   private let bundleConfig: VmBundleConfig
+  private let audioOutputEnabled: Bool
+  private let requestedMicrophoneEnabled: Bool
+  private var effectiveMicrophoneEnabled: Bool = false
+  private var micPermissionStatus: String = "not_determined"
   private let vmQueue = DispatchQueue(label: "dev.batonpass.vmhost.vm")
   private let vsockBridge = VsockBridge(port: VsockBridge.defaultPort)
 
@@ -38,7 +43,9 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
     authToken: String,
     initialWindowMode: VmWindowMode,
     initialFolders: [ValidatedFolderShare],
-    toolsDir: String? = nil
+    toolsDir: String? = nil,
+    audioOutputOverride: Bool? = nil,
+    microphoneOverride: Bool? = nil
   ) throws {
     guard VZVirtualMachine.isSupported else {
       throw VmHostError.unsupportedHost("Apple Virtualization.framework is not supported on this Mac")
@@ -48,10 +55,64 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
     self.authToken = authToken
     self.toolsDir = toolsDir
     self.bundleConfig = try readVmBundleConfig(vmDir: self.vmDir)
+    self.audioOutputEnabled = audioOutputOverride ?? self.bundleConfig.effectiveAudioOutputEnabled
+    self.requestedMicrophoneEnabled = microphoneOverride ?? self.bundleConfig.effectiveMicrophoneEnabled
+    self.micPermissionStatus = Self.queryMicPermissionStatus(requestIfNotDetermined: false)
     self.currentWindowMode = initialWindowMode
     self.activeFolders = initialFolders
     self.activeFolderCount = initialFolders.count
     super.init()
+  }
+
+  static func mapMicAuthStatus(_ status: AVAuthorizationStatus) -> String {
+    switch status {
+    case .authorized: return "authorized"
+    case .denied: return "denied"
+    case .restricted: return "restricted"
+    case .notDetermined: return "not_determined"
+    @unknown default: return "unsupported"
+    }
+  }
+
+  static func queryMicPermissionStatus(requestIfNotDetermined: Bool) -> String {
+    let current = AVCaptureDevice.authorizationStatus(for: .audio)
+    if current == .notDetermined && requestIfNotDetermined {
+      let sem = DispatchSemaphore(value: 0)
+      var granted = false
+      AVCaptureDevice.requestAccess(for: .audio) { ok in
+        granted = ok
+        sem.signal()
+      }
+      let waitRes = sem.wait(timeout: .now() + 10.0)
+      if waitRes == .timedOut {
+        return mapMicAuthStatus(AVCaptureDevice.authorizationStatus(for: .audio))
+      }
+      return granted ? "authorized" : mapMicAuthStatus(AVCaptureDevice.authorizationStatus(for: .audio))
+    }
+    return mapMicAuthStatus(current)
+  }
+
+  static func buildAudioDevices(
+    audioOutputEnabled: Bool,
+    microphoneEnabled: Bool
+  ) -> [VZAudioDeviceConfiguration] {
+    guard audioOutputEnabled || microphoneEnabled else {
+      return []
+    }
+    let soundDevice = VZVirtioSoundDeviceConfiguration()
+    var streams: [VZVirtioSoundDeviceStreamConfiguration] = []
+    if audioOutputEnabled {
+      let outputStream = VZVirtioSoundDeviceOutputStreamConfiguration()
+      outputStream.sink = VZHostAudioOutputStreamSink()
+      streams.append(outputStream)
+    }
+    if microphoneEnabled {
+      let inputStream = VZVirtioSoundDeviceInputStreamConfiguration()
+      inputStream.source = VZHostAudioInputStreamSource()
+      streams.append(inputStream)
+    }
+    soundDevice.streams = streams
+    return [soundDevice]
   }
 
   static func buildMacVmConfiguration(
@@ -62,7 +123,9 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
     cpuCount: Int,
     memoryBytes: UInt64,
     initialFolders: [ValidatedFolderShare],
-    toolsDir: String? = nil
+    toolsDir: String? = nil,
+    audioOutputEnabled: Bool = true,
+    microphoneEnabled: Bool = false
   ) throws -> VZVirtualMachineConfiguration {
     let platform = VZMacPlatformConfiguration()
     platform.hardwareModel = hardwareModel
@@ -116,6 +179,12 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
     )
     fsConfig.share = buildDirectoryShare(from: initialFolders, toolsDir: toolsDir)
     config.directorySharingDevices = [fsConfig]
+
+    // Virtual full-duplex audio (Virtio sound: speaker output default ON, microphone input opt-in & TCC-gated)
+    config.audioDevices = buildAudioDevices(
+      audioOutputEnabled: audioOutputEnabled,
+      microphoneEnabled: microphoneEnabled
+    )
 
     try config.validate()
     return config
@@ -300,6 +369,18 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
         }
         let auxStorage = VZMacAuxiliaryStorage(contentsOf: auxURL)
 
+        let resolvedMicPerm = Self.queryMicPermissionStatus(
+          requestIfNotDetermined: self.requestedMicrophoneEnabled
+        )
+        let micAttached = self.requestedMicrophoneEnabled && (resolvedMicPerm == "authorized")
+        self.micPermissionStatus = resolvedMicPerm
+        self.effectiveMicrophoneEnabled = micAttached
+        if self.requestedMicrophoneEnabled && !micAttached {
+          logStderr(
+            "Virtual microphone requested but host micPermission=\(resolvedMicPerm); degrading gracefully without microphone input"
+          )
+        }
+
         let vmConfig = try Self.buildMacVmConfiguration(
           hardwareModel: hwModel,
           machineIdentifier: machineId,
@@ -308,7 +389,9 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
           cpuCount: self.bundleConfig.cpuCount,
           memoryBytes: self.bundleConfig.memoryBytes,
           initialFolders: self.activeFolders,
-          toolsDir: self.toolsDir
+          toolsDir: self.toolsDir,
+          audioOutputEnabled: self.audioOutputEnabled,
+          microphoneEnabled: micAttached
         )
 
         let vm = VZVirtualMachine(configuration: vmConfig, queue: self.vmQueue)
@@ -519,6 +602,9 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
       "windowMode": currentWindowMode.rawValue,
       "socketPath": controlSockPath,
       "restoredFromSavedState": restoredFromSavedState,
+      "audioOutputEnabled": audioOutputEnabled,
+      "microphoneEnabled": effectiveMicrophoneEnabled,
+      "micPermission": micPermissionStatus,
     ])
   }
 
@@ -963,6 +1049,8 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
     let hasSavedState = lstat(dirURL.appendingPathComponent("state.vzsave").path, &saveSt) == 0
       && (saveSt.st_mode & S_IFMT) == S_IFREG
     let guestSnap = vsockBridge.currentSnapshot()
+    let liveMicPerm = Self.queryMicPermissionStatus(requestIfNotDetermined: false)
+    micPermissionStatus = liveMicPerm
     var payload: [String: Any] = [
       "state": currentState,
       "vmId": bundleConfig.vmId,
@@ -979,6 +1067,9 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
       "dockVisible": isDockVisible,
       "pinned": isPinned,
       "humanControl": isHumanControl,
+      "audioOutputEnabled": audioOutputEnabled,
+      "microphoneEnabled": effectiveMicrophoneEnabled,
+      "micPermission": liveMicPerm,
       "guestConnected": guestSnap.connected,
       "guestPermissions": guestSnap.permissionsDict(),
       "toolsDirMounted": toolsDir != nil,
@@ -1176,9 +1267,15 @@ final class VmRunner {
     authToken: String,
     initialWindowMode: VmWindowMode,
     initialFolders: [ValidatedFolderShare],
-    toolsDir: String? = nil
+    toolsDir: String? = nil,
+    audioOutputOverride: Bool? = nil,
+    microphoneOverride: Bool? = nil
   ) throws {
     throw VmHostError.unsupportedHost("macOS Virtualization.framework runner requires Apple Silicon (arm64)")
+  }
+
+  static func queryMicPermissionStatus(requestIfNotDetermined: Bool) -> String {
+    return "unsupported"
   }
 
   func startMainLoop() {}
