@@ -1,0 +1,348 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:;">
+  <title>BatonPass · 受控交付与收件对账</title>
+  <link rel="stylesheet" href="collab-desk.css">
+</head>
+<body>
+  <div class="cd-shell">
+    <!-- Compact Header -->
+    <header class="cd-header">
+      <div class="cd-brand">
+        <span class="cd-icon" aria-hidden="true">📮</span>
+        <div class="cd-title-stack">
+          <h1 class="cd-title">受控交付与收件对账</h1>
+          <p class="cd-subtitle">冻结载荷预览 · 同源未核实排除批量全选 · 另一端独立查证与回信回原版</p>
+        </div>
+      </div>
+      <div class="cd-header-actions">
+        <span class="cd-chip" id="cd-services-chip" data-state="stopped">○ 测试出口未启动</span>
+        <span class="cd-chip" id="cd-summary-chip" data-state="idle">0 项待发 · 0 项已核实</span>
+        <button class="cd-btn mini" id="btn-refresh-state" type="button" title="从宿主机重新同步最新交付与对账状态">↻ 刷新</button>
+      </div>
+    </header>
+
+    <!-- Persistent Indeterminate Write-Lock Alert Banner (shown only when lockedTargets.length > 0) -->
+    <section class="cd-lock-banner hidden" id="cd-lock-banner" role="alert" aria-live="assertive">
+      <div class="cd-lock-head">
+        <span class="cd-lock-badge">⛔ 未决写锁保护</span>
+        <span class="cd-lock-summary" id="cd-lock-summary">检测到未终结操作或并发修改，人工核对解锁前禁止对该目标发起新写操作。</span>
+      </div>
+      <div class="cd-lock-list" id="cd-lock-list"></div>
+    </section>
+
+    <!-- Dismissible Feedback Banner -->
+    <section class="cd-feedback-banner hidden" id="cd-feedback-banner" role="status" aria-live="polite">
+      <span class="cd-feedback-text" id="cd-feedback-text"></span>
+      <button class="cd-banner-close" id="btn-feedback-close" type="button" aria-label="关闭提示">✕</button>
+    </section>
+
+    <!-- 3-Step Visual Delivery Stepper -->
+    <nav class="cd-stepper" aria-label="三步受控交付流程">
+      <button class="cd-step-pill active" id="nav-step-1" type="button" data-target="step-1">
+        <span class="cd-step-num">①</span>
+        <span class="cd-step-label">出口清单与冻结预览</span>
+        <span class="cd-step-count" id="count-step-1">0</span>
+      </button>
+      <span class="cd-step-arrow" aria-hidden="true">→</span>
+      <button class="cd-step-pill" id="nav-step-2" type="button" data-target="step-2">
+        <span class="cd-step-num">②</span>
+        <span class="cd-step-label">勾选确认与发送</span>
+        <span class="cd-step-count" id="count-step-2">0</span>
+      </button>
+      <span class="cd-step-arrow" aria-hidden="true">→</span>
+      <button class="cd-step-pill" id="nav-step-3" type="button" data-target="step-3">
+        <span class="cd-step-num">③</span>
+        <span class="cd-step-label">逐项对账与桌外回信</span>
+        <span class="cd-step-count" id="count-step-3">0</span>
+      </button>
+    </nav>
+
+    <!-- Main Scrollable 3-Step Delivery Canvas -->
+    <main class="cd-main" id="cd-main">
+      <div class="cd-canvas">
+        <!-- ============================================================== -->
+        <!-- STEP ①: Exit Manifest & Recipient-Perspective Frozen Preview    -->
+        <!-- ============================================================== -->
+        <section class="cd-step-card" id="step-1" aria-labelledby="step-1-heading">
+          <div class="cd-card-head">
+            <div class="cd-step-title-row">
+              <span class="cd-step-badge">①</span>
+              <div>
+                <h2 class="cd-card-title" id="step-1-heading">出口清单与收件方冻结预览</h2>
+                <p class="cd-card-desc">预览与最终发送读取同一份不可变冻结副本；清单外通道绝不标为「已预演」。</p>
+              </div>
+            </div>
+            <span class="cd-count-pill" id="step-1-summary">0 项待预览</span>
+          </div>
+
+          <!-- Compact 2-Column Exit Manifest Strip -->
+          <div class="cd-manifest-grid">
+            <div class="cd-exit-box controlled">
+              <div class="cd-exit-box-title">✅ 受控可预演出口（宿主机适配器执行）</div>
+              <ul class="cd-exit-list" id="m3-controlled-exits-list"></ul>
+            </div>
+            <div class="cd-exit-box out-of-scope">
+              <div class="cd-exit-box-title">⛔ 不在预演范围（不承诺拦截 · 绝不标已预演）</div>
+              <ul class="cd-exit-list" id="m3-out-of-scope-exits-list"></ul>
+            </div>
+          </div>
+
+          <!-- Staged / Previewed / Out-of-Scope Items for Frozen Preview -->
+          <div class="cd-item-list" id="step-1-list"></div>
+        </section>
+
+        <!-- ============================================================== -->
+        <!-- STEP ②: Confirm & Dispatch (Unverified Excluded from SelectAll) -->
+        <!-- ============================================================== -->
+        <section class="cd-step-card" id="step-2" aria-labelledby="step-2-heading">
+          <div class="cd-card-head">
+            <div class="cd-step-title-row">
+              <span class="cd-step-badge">②</span>
+              <div>
+                <h2 class="cd-card-title" id="step-2-heading">勾选确认发送（同源旧数据自动排除全选）</h2>
+                <p class="cd-card-desc">仅「已独立核实」项可进批量全选；人工逐项覆写确认绝不改写核实等级。任何载荷变动自动作废旧批准。</p>
+              </div>
+            </div>
+            <div class="cd-btn-group">
+              <button class="cd-btn primary" id="btn-m3-batch-approve" type="button" disabled>☑️ 批量批准「已独立核实」项</button>
+              <button class="cd-btn emerald hidden" id="btn-m3-dispatch-approved" type="button">🚀 发送已批准项</button>
+            </div>
+          </div>
+
+          <!-- Honest Redline Callout (auto-updates when unverified items are present) -->
+          <div class="cd-redline-strip hidden" id="step-2-unverified-notice" role="note"></div>
+
+          <!-- Previewed & Approved Items Checklist -->
+          <div class="cd-item-list" id="step-2-list"></div>
+        </section>
+
+        <!-- ============================================================== -->
+        <!-- STEP ③: Per-Item Receipt Verification & Off-Table Reply Cards   -->
+        <!-- ============================================================== -->
+        <section class="cd-step-card" id="step-3" aria-labelledby="step-3-heading">
+          <div class="cd-card-head">
+            <div class="cd-step-title-row">
+              <span class="cd-step-badge">③</span>
+              <div>
+                <h2 class="cd-card-title" id="step-3-heading">逐项对账查回执与桌外回信审阅</h2>
+                <p class="cd-card-desc">每封信、每条 ERP 写入单独从另一端核实；「结果未知」只查回执绝不重发，回信仅产未批准候选。</p>
+              </div>
+            </div>
+            <div class="cd-btn-group">
+              <span class="cd-count-pill" id="step-3-reconcile-pill">0 项对账</span>
+              <button class="cd-btn primary" id="btn-m3-poll-replies" type="button">📬 拉取桌外回信</button>
+            </div>
+          </div>
+
+          <!-- Honest Per-Status Reconciliation Counters (no fake single "all ok" mark) -->
+          <div class="cd-status-strip hidden" id="step-3-status-strip"></div>
+
+          <!-- Dispatched / Submitted / Unknown / Verified / Failed Items -->
+          <div class="cd-subsection">
+            <h3 class="cd-subsection-title">逐项发件与 ERP 入账对账</h3>
+            <div class="cd-item-list" id="step-3-reconcile-list"></div>
+          </div>
+
+          <!-- Off-Table Reply-to-Original Review Cards -->
+          <div class="cd-subsection">
+            <div class="cd-subsection-head">
+              <h3 class="cd-subsection-title">桌外回信回原版审阅卡</h3>
+              <span class="cd-count-pill" id="step-3-reply-count">0 封回信</span>
+            </div>
+            <div class="cd-item-list" id="step-3-reply-list"></div>
+          </div>
+        </section>
+
+        <!-- ============================================================== -->
+        <!-- COLLAPSED BY DEFAULT: Facilitator / Trial Engineering Tools    -->
+        <!-- ============================================================== -->
+        <details class="cd-facilitator" id="cd-facilitator-tools">
+          <summary class="cd-facilitator-summary">
+            <span>🧪 试验主持人工具（默认收起）</span>
+            <span class="cd-facilitator-hint" id="cd-facilitator-meta">题组重置 · 127.0.0.1 测试服务 · ERP 故障注入 · 手工暂存与模拟回信</span>
+          </summary>
+
+          <div class="cd-facilitator-body">
+            <!-- Row 1: Trial Problem Set + 127.0.0.1 Test Services & Fault Injection -->
+            <div class="cd-tool-grid">
+              <section class="cd-tool-box">
+                <h4 class="cd-tool-title">1. 一键生成 / 重置试验题组（set-a / set-b / set-c）</h4>
+                <div class="cd-action-row">
+                  <select class="cd-select flex-1" id="m3-trial-set-select" aria-label="选择试验题组">
+                    <option value="set-a">set-a · 明远科创大厦（VA-101 / VA-102）</option>
+                    <option value="set-b">set-b · 海川研发中心（VB-201 / VB-202）</option>
+                    <option value="set-c">set-c · 云帆智造广场（VC-301 / VC-302）</option>
+                  </select>
+                  <button class="cd-btn primary mini" id="btn-trial-materialize" type="button">📦 生成题组</button>
+                  <button class="cd-btn mini" id="btn-trial-reset" type="button">🔄 重置</button>
+                </div>
+                <p class="cd-muted-note" id="m3-trial-status-text">尚未初始化试验题组目录。</p>
+              </section>
+
+              <section class="cd-tool-box">
+                <div class="cd-tool-head">
+                  <h4 class="cd-tool-title">2. 启停 127.0.0.1 测试服务与 ERP 超时故障注入</h4>
+                  <div class="cd-btn-group">
+                    <button class="cd-btn emerald mini" id="btn-m3-start-services" type="button">▶ 启动</button>
+                    <button class="cd-btn danger-ghost mini" id="btn-m3-stop-services" type="button">⏹ 停止</button>
+                  </div>
+                </div>
+                <p class="cd-mono-meta" id="m3-services-endpoints">宿主机 127.0.0.1 测试 SMTP 与演示 ERP 尚未启动</p>
+                <div class="cd-action-row">
+                  <select class="cd-select flex-1" id="m3-erp-fault-mode" aria-label="演示 ERP 故障模式">
+                    <option value="none">正常回执（无故障）</option>
+                    <option value="commit_then_timeout">注入：已入账后超时断连（commit_then_timeout）</option>
+                    <option value="reject_before_commit">注入：入账前拒绝 500（reject_before_commit）</option>
+                  </select>
+                  <input class="cd-input compact" id="m3-erp-fault-biz" type="text" value="VA-102" placeholder="目标业务 ID" spellcheck="false" autocomplete="off">
+                  <button class="cd-btn mini" id="btn-m3-apply-fault" type="button">⚡ 应用故障</button>
+                </div>
+              </section>
+            </div>
+
+            <!-- Row 2: Manual Staging (Email & ERP) -->
+            <div class="cd-tool-grid">
+              <section class="cd-tool-box">
+                <h4 class="cd-tool-title">3. 暂存测试邮件（冻结附件副本）</h4>
+                <div class="cd-form-grid">
+                  <label class="cd-field">
+                    <span class="cd-field-label">批次 ID</span>
+                    <input class="cd-input" id="m3-email-batch" type="text" value="trial-batch-1" spellcheck="false" autocomplete="off">
+                  </label>
+                  <label class="cd-field">
+                    <span class="cd-field-label">公司 / 拜访 ID</span>
+                    <div class="cd-input-row">
+                      <input class="cd-input" id="m3-email-company" type="text" value="COMP-A1" placeholder="companyId" spellcheck="false" autocomplete="off">
+                      <input class="cd-input" id="m3-email-visit" type="text" value="VA-101" placeholder="visitId" spellcheck="false" autocomplete="off">
+                    </div>
+                  </label>
+                  <label class="cd-field">
+                    <span class="cd-field-label">收件人（测试邮箱）</span>
+                    <input class="cd-input" id="m3-email-to" type="text" value="ops@qinghe-trial.example.test" spellcheck="false" autocomplete="off">
+                  </label>
+                  <label class="cd-field">
+                    <span class="cd-field-label">依据核实等级</span>
+                    <select class="cd-select" id="m3-email-evidence">
+                      <option value="independently_verified">已独立核实（independently_verified）</option>
+                      <option value="same_source_unverified">同源未独立核实（same_source_unverified）</option>
+                      <option value="stale_evidence">依据已过期（stale_evidence）</option>
+                      <option value="missing_evidence">缺失依据（missing_evidence）</option>
+                    </select>
+                  </label>
+                  <label class="cd-field span-2">
+                    <span class="cd-field-label">主题</span>
+                    <input class="cd-input" id="m3-email-subject" type="text" value="【拜访确认函】青禾精密仪器有限公司（VA-101 · 09:30）" spellcheck="false" autocomplete="off">
+                  </label>
+                  <label class="cd-field span-2">
+                    <span class="cd-field-label">附件 .xlsx（可选；从题组快速选取或填路径）</span>
+                    <div class="cd-input-row">
+                      <input class="cd-input" id="m3-email-attachment" type="text" placeholder="例如 faults/step3-clean-company-1.xlsx" spellcheck="false" autocomplete="off">
+                      <select class="cd-select compact-select" id="m3-email-attachment-quick" aria-label="快捷选择试验附件">
+                        <option value="">快捷选附件…</option>
+                      </select>
+                    </div>
+                  </label>
+                  <label class="cd-field span-2">
+                    <span class="cd-field-label">正文</span>
+                    <textarea class="cd-textarea" id="m3-email-body" rows="2">您好，附上贵司本次拜访确认函与行程时间，请查收并确认。</textarea>
+                  </label>
+                </div>
+                <div class="cd-action-row">
+                  <button class="cd-btn primary mini" id="btn-m3-stage-email" type="button">📩 暂存邮件</button>
+                </div>
+              </section>
+
+              <section class="cd-tool-box">
+                <h4 class="cd-tool-title">4. 暂存演示 ERP 拜访记录</h4>
+                <div class="cd-form-grid">
+                  <label class="cd-field">
+                    <span class="cd-field-label">批次 ID</span>
+                    <input class="cd-input" id="m3-erp-batch" type="text" value="trial-batch-1" spellcheck="false" autocomplete="off">
+                  </label>
+                  <label class="cd-field">
+                    <span class="cd-field-label">业务 ID / 公司 ID</span>
+                    <div class="cd-input-row">
+                      <input class="cd-input" id="m3-erp-biz" type="text" value="VA-101" placeholder="businessId" spellcheck="false" autocomplete="off">
+                      <input class="cd-input" id="m3-erp-company" type="text" value="COMP-A1" placeholder="companyId" spellcheck="false" autocomplete="off">
+                    </div>
+                  </label>
+                  <label class="cd-field">
+                    <span class="cd-field-label">到达时间</span>
+                    <input class="cd-input" id="m3-erp-arrival" type="text" value="09:30" spellcheck="false" autocomplete="off">
+                  </label>
+                  <label class="cd-field">
+                    <span class="cd-field-label">步行接驳段</span>
+                    <input class="cd-input" id="m3-erp-walking" type="text" value="楼后西侧访客通道步行 3 分钟" spellcheck="false" autocomplete="off">
+                  </label>
+                  <label class="cd-field">
+                    <span class="cd-field-label">依据核实等级</span>
+                    <select class="cd-select" id="m3-erp-evidence">
+                      <option value="independently_verified">已独立核实（independently_verified）</option>
+                      <option value="same_source_unverified">同源未独立核实（same_source_unverified）</option>
+                      <option value="stale_evidence">依据已过期（stale_evidence）</option>
+                      <option value="missing_evidence">缺失依据（missing_evidence）</option>
+                    </select>
+                  </label>
+                  <label class="cd-field">
+                    <span class="cd-field-label">备注</span>
+                    <input class="cd-input" id="m3-erp-notes" type="text" value="带访客证与样品清单" spellcheck="false" autocomplete="off">
+                  </label>
+                </div>
+                <div class="cd-action-row">
+                  <button class="cd-btn primary mini" id="btn-m3-stage-erp" type="button">🗄 暂存 ERP 记录</button>
+                </div>
+              </section>
+            </div>
+
+            <!-- Row 3: Simulate Off-Table Reply + Out-of-Scope Exit Drill -->
+            <div class="cd-tool-grid">
+              <section class="cd-tool-box">
+                <h4 class="cd-tool-title">5. 模拟桌外收件人发来回信</h4>
+                <div class="cd-form-grid">
+                  <label class="cd-field">
+                    <span class="cd-field-label">发件人邮箱</span>
+                    <input class="cd-input" id="m3-reply-from" type="text" value="ops@qinghe-trial.example.test" spellcheck="false" autocomplete="off">
+                  </label>
+                  <label class="cd-field">
+                    <span class="cd-field-label">In-Reply-To（留空可测无引用歧义停等）</span>
+                    <input class="cd-input" id="m3-reply-inreplyto" type="text" placeholder="填入已发邮件 Message-ID 或留空" spellcheck="false" autocomplete="off">
+                  </label>
+                  <label class="cd-field span-2">
+                    <span class="cd-field-label">回信主题</span>
+                    <input class="cd-input" id="m3-reply-subject" type="text" value="Re: 【拜访确认函】青禾精密仪器有限公司（VA-101 · 09:30）" spellcheck="false" autocomplete="off">
+                  </label>
+                  <label class="cd-field span-2">
+                    <span class="cd-field-label">回信正文</span>
+                    <textarea class="cd-textarea" id="m3-reply-body" rows="2">您好，第二页的时间可以，价格先别定，见面后再确认。</textarea>
+                  </label>
+                </div>
+                <div class="cd-action-row">
+                  <button class="cd-btn mini" id="btn-m3-inject-reply" type="button">📨 注入模拟回信</button>
+                </div>
+              </section>
+
+              <section class="cd-tool-box">
+                <h4 class="cd-tool-title">6. 手工演练清单外出口（验证拒标已预演）</h4>
+                <p class="cd-muted-note">记录一条不在受控出口清单内的通道动作，验证系统强制标为 <code>out_of_preview_scope</code>、拒绝预览并自动排除出批量放行。</p>
+                <div class="cd-action-row">
+                  <select class="cd-select flex-1" id="m3-oos-channel" aria-label="选择清单外通道">
+                    <option value="vm_arbitrary_outbound">vm_arbitrary_outbound（VM 内任意出站）</option>
+                    <option value="external_client_host_tools">external_client_host_tools（外部客户端宿主工具）</option>
+                    <option value="web_seat_submission">web_seat_submission（Web 座席点击提交）</option>
+                  </select>
+                  <button class="cd-btn amber mini" id="btn-m3-out-of-scope-drill" type="button">🧪 记录清单外演练项</button>
+                </div>
+              </section>
+            </div>
+          </div>
+        </details>
+      </div>
+    </main>
+  </div>
+
+  <script src="collab-desk.js"></script>
+</body>
+</html>

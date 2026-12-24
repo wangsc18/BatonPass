@@ -83,6 +83,24 @@
     pre_rewind: '↺ 倒带前备份',
     bookmark: '📍 书签',
     fork: '🌿 分叉起点',
+    merge: '🔀 多节点合并',
+    explore_slot: '🧪 并行探索槽',
+    host_copy_handback: '✏️ 宿主副本交还',
+    delivery: '📮 受控交付锚点',
+  };
+
+  const NODE_ROLE_ICONS = {
+    merge_commit: '🔀',
+    explore_slot: '🧪',
+    host_edit_handback: '✏️',
+    delivery_anchor: '📮',
+  };
+
+  const NODE_ROLE_LABELS = {
+    merge_commit: '🔀 汇合节点',
+    explore_slot: '🧪 探索槽',
+    host_edit_handback: '✏️ 宿主交还',
+    delivery_anchor: '📮 交付锚点',
   };
 
   const KIND_BADGES = {
@@ -382,7 +400,7 @@
     const colWidth = 166;
     const startX = 132;
 
-    // Assign monotonic x-column per node (ordered by appearance, forked child starts >= parent col + 1)
+    // Assign monotonic x-column per node (ordered by appearance; children and DAG merge nodes stay right of all parents)
     const colByNodeId = new Map();
     let globalCol = 0;
     for (const node of nodes) {
@@ -391,6 +409,13 @@
         const parentCol = colByNodeId.get(node.parentNodeId);
         col = Math.max(col, parentCol + 1);
       }
+      if (Array.isArray(node.mergeParentNodeIds)) {
+        for (const mpId of node.mergeParentNodeIds) {
+          if (mpId && colByNodeId.has(mpId)) {
+            col = Math.max(col, colByNodeId.get(mpId) + 1);
+          }
+        }
+      }
       colByNodeId.set(node.nodeId, col);
       globalCol = Math.max(globalCol + 1, col + 1);
     }
@@ -398,7 +423,7 @@
     const nodeCoordById = new Map();
     let maxRightX = startX + 200;
 
-    // Render lane headers on the left
+    // Render lane headers on the left (with premise, assignedHarness, and active exploration slot badges)
     branches.forEach((branch, laneIdx) => {
       const y = laneOffsetY + laneIdx * laneHeight;
       const lbl = document.createElement('div');
@@ -408,11 +433,21 @@
       const prefix =
         branch.branchId === pos.liveBranchId
           ? '⚡ '
-          : branch.branchId === pos.candidateBranchId
-            ? '🌿 '
-            : '• ';
-      lbl.textContent = `${prefix}${branch.label}`;
-      lbl.title = `${branch.label} (${branch.workspacePathSlug})`;
+          : branch.slotId
+            ? '🧪 '
+            : branch.branchId === pos.candidateBranchId
+              ? '🌿 '
+              : '• ';
+      const harnessTag =
+        branch.assignedHarness && (branch.assignedHarness.label || branch.assignedHarness.harness)
+          ? ` 🤖${branch.assignedHarness.label || branch.assignedHarness.harness}`
+          : '';
+      lbl.textContent = `${prefix}${branch.label}${harnessTag}`;
+      const titleParts = [`${branch.label} (${branch.workspacePathSlug})`];
+      if (branch.premise) titleParts.push(`前提：${branch.premise}`);
+      if (branch.slotId) titleParts.push(`探索槽：${branch.slotId}`);
+      if (harnessTag) titleParts.push(`Harness：${harnessTag.trim()}`);
+      lbl.title = titleParts.join(' · ');
       if (lbl.style) {
         lbl.style.top = `${y + 2}px`;
       }
@@ -429,26 +464,54 @@
       if (x + 170 > maxRightX) maxRightX = x + 170;
     }
 
-    // Draw SVG edges (parent -> child; fork curves dashed emerald)
+    // Draw SVG edges (parent -> child; fork curves dashed emerald; true DAG mergeParentNodeIds curves violet)
     for (const node of nodes) {
-      if (!node.parentNodeId) continue;
-      const from = nodeCoordById.get(node.parentNodeId);
       const to = nodeCoordById.get(node.nodeId);
-      if (!from || !to) continue;
-      const x1 = from.x + 128;
-      const y1 = from.y + 13;
-      const x2 = to.x;
-      const y2 = to.y + 13;
-      const midX = Math.round((x1 + x2) / 2);
-      const pathEl = createSvgEl('path');
-      pathEl.setAttribute('d', `M ${x1} ${y1} C ${midX} ${y1}, ${midX} ${y2}, ${x2} ${y2}`);
-      const isFork = from.laneIdx !== to.laneIdx;
-      const edgeCls =
-        'tl-tree-edge' +
-        (isFork ? ' fork' : '') +
-        (!isFork && node.branchId === pos.liveBranchId ? ' live' : '');
-      pathEl.setAttribute('class', edgeCls);
-      treeSvgEl.appendChild(pathEl);
+      if (!to) continue;
+      if (node.parentNodeId) {
+        const from = nodeCoordById.get(node.parentNodeId);
+        if (from) {
+          const x1 = from.x + 128;
+          const y1 = from.y + 13;
+          const x2 = to.x;
+          const y2 = to.y + 13;
+          const midX = Math.round((x1 + x2) / 2);
+          const pathEl = createSvgEl('path');
+          pathEl.setAttribute('d', `M ${x1} ${y1} C ${midX} ${y1}, ${midX} ${y2}, ${x2} ${y2}`);
+          const isFork = from.laneIdx !== to.laneIdx;
+          const edgeCls =
+            'tl-tree-edge' +
+            (isFork ? ' fork' : '') +
+            (!isFork && node.branchId === pos.liveBranchId ? ' live' : '');
+          pathEl.setAttribute('class', edgeCls);
+          treeSvgEl.appendChild(pathEl);
+        }
+      }
+      if (Array.isArray(node.mergeParentNodeIds) && node.mergeParentNodeIds.length > 0) {
+        const seenParents = new Set();
+        if (node.parentNodeId) seenParents.add(node.parentNodeId);
+        for (const mpId of node.mergeParentNodeIds) {
+          if (!mpId || seenParents.has(mpId)) continue;
+          seenParents.add(mpId);
+          const from = nodeCoordById.get(mpId);
+          if (!from) continue;
+          const x1 = from.x + 128;
+          const y1 = from.y + 13;
+          const x2 = to.x;
+          const y2 = to.y + 13;
+          const c1x = Math.round(x1 + (x2 - x1) * 0.58);
+          const c2x = Math.round(x1 + (x2 - x1) * 0.42);
+          const mergePath = createSvgEl('path');
+          mergePath.setAttribute('d', `M ${x1} ${y1} C ${c1x} ${y1}, ${c2x} ${y2}, ${x2} ${y2}`);
+          mergePath.setAttribute('class', 'tl-tree-edge merge');
+          mergePath.setAttribute('stroke', '#a78bfa');
+          mergePath.setAttribute('stroke-width', '2.5');
+          mergePath.setAttribute('stroke-dasharray', '6 3');
+          mergePath.setAttribute('data-merge-from', mpId);
+          mergePath.setAttribute('data-merge-to', node.nodeId);
+          treeSvgEl.appendChild(mergePath);
+        }
+      }
     }
 
     // Render clickable node pills
@@ -460,19 +523,28 @@
       const isSelected = Boolean(selectedNode && selectedNode.nodeId === node.nodeId);
       const isLiveHead = pos.liveHeadNodeId === node.nodeId;
       const isCandidate = pos.candidateNodeId === node.nodeId;
+      const isMergeNode =
+        node.nodeRole === 'merge_commit' ||
+        (Array.isArray(node.mergeParentNodeIds) && node.mergeParentNodeIds.length > 0);
       btn.className =
         'tl-tree-node' +
         (isSelected ? ' selected' : '') +
         (isLiveHead ? ' is-live-head' : '') +
         (isCandidate ? ' is-candidate' : '') +
+        (isMergeNode ? ' is-merge-node' : '') +
         (node.rejected ? ' is-rejected' : '');
       btn.dataset.nodeId = node.nodeId;
       btn.dataset.kind = node.kind || 'sealed';
+      if (node.nodeRole) btn.dataset.role = node.nodeRole;
+      const roleIcon =
+        (node.nodeRole && NODE_ROLE_ICONS[node.nodeRole]) ||
+        (isMergeNode ? '🔀' : null);
       const kindIcon =
-        node.kind === 'marker' ? '📍' : node.kind === 'partial' ? '⚠️' : '📦';
-      const flags = `${node.starred ? '⭐' : ''}${node.rejected ? '🚫' : ''}`;
+        roleIcon || (node.kind === 'marker' ? '📍' : node.kind === 'partial' ? '⚠️' : '📦');
+      const flags = `${node.starred ? '⭐' : ''}${node.rejected ? '🚫' : ''}${node.humanVerified ? '✓' : ''}`;
       btn.textContent = `${kindIcon}${flags ? flags + ' ' : ' '}${node.label}`;
-      btn.title = `${KIND_BADGES[node.kind] || node.kind} · ${node.label} (#${node.seq}) · ${formatClock(node.timestamp)}`;
+      const tipExtra = node.mergeSummary ? ` · ${node.mergeSummary}` : '';
+      btn.title = `${KIND_BADGES[node.kind] || node.kind} · ${node.label} (#${node.seq}) · ${formatClock(node.timestamp)}${tipExtra}`;
       if (btn.style) {
         btn.style.left = `${coord.x}px`;
         btn.style.top = `${coord.y}px`;
@@ -705,17 +777,29 @@
     if (cpTriggerEl) {
       cpTriggerEl.dataset.trigger =
         kind === 'partial' ? 'partial' : kind === 'marker' ? 'bookmark' : node.trigger || 'manual';
-      cpTriggerEl.textContent = `${KIND_BADGES[kind] || kind} · ${TRIGGER_LABELS[node.trigger] || node.trigger || '节点'}`;
+      const roleTag = node.nodeRole && NODE_ROLE_LABELS[node.nodeRole] ? ` · ${NODE_ROLE_LABELS[node.nodeRole]}` : '';
+      cpTriggerEl.textContent = `${KIND_BADGES[kind] || kind} · ${TRIGGER_LABELS[node.trigger] || node.trigger || '节点'}${roleTag}`;
     }
     if (cpLabelEl) {
       cpLabelEl.textContent = node.label || node.nodeId;
     }
     if (cpSeqEl) {
-      cpSeqEl.textContent = `${branch ? branch.label : node.branchId} · seq #${node.seq}`;
+      const premisePart = branch && branch.premise ? ` · 前提：${branch.premise}` : '';
+      cpSeqEl.textContent = `${branch ? branch.label : node.branchId} · seq #${node.seq}${premisePart}`;
     }
     if (cpTimeEl) {
-      const summaryPart = node.coreEventSummary ? ` · ${node.coreEventSummary}` : (node.note ? ` · ${node.note}` : '');
-      cpTimeEl.textContent = `${formatClock(node.timestamp)} · 覆盖 ${snaps.length} 个已封存目录快照 · 改动计数 ${node.changedFileCount || 0}${summaryPart}`;
+      const mergePart =
+        Array.isArray(node.mergeParentNodeIds) && node.mergeParentNodeIds.length > 0
+          ? ` · 汇合 ${node.mergeParentNodeIds.length} 个父节点`
+          : '';
+      const summaryPart = node.mergeSummary
+        ? ` · ${node.mergeSummary}`
+        : node.coreEventSummary
+          ? ` · ${node.coreEventSummary}`
+          : node.note
+            ? ` · ${node.note}`
+            : '';
+      cpTimeEl.textContent = `${formatClock(node.timestamp)} · 覆盖 ${snaps.length} 个已封存目录快照 · 改动计数 ${node.changedFileCount || 0}${mergePart}${summaryPart}`;
     }
 
     if (cpSnapsEl) {

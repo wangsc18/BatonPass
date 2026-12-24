@@ -32,13 +32,18 @@ import {
   inspectDirtySharedFoldersAsync,
   inspectVmBundleOnDisk,
   isNoisyAutoCheckpointPath,
+  isReservedVmSystemMountName,
+  isSystemInboxGrantPath,
   isTimelineSenderAllowed,
   isVmStudioSenderAllowed,
+  listWorkspaceFilesInGrants,
   MAX_DISK_GB,
   MAX_HOST_TREE_THUMBNAIL_B64,
   MIN_DISK_GB,
   parseVmHostNdjsonLine,
   parseVmRpcResponseLine,
+  recordObservedHandoffEdits,
+  RESERVED_VM_SYSTEM_MOUNT_NAMES,
   resolveVmBinaryPaths,
   runDecoupledHumanTakeover,
   toVmProgress,
@@ -46,6 +51,12 @@ import {
   validateVmCustomConfig,
 } from '../src/main/vm-studio-state.js';
 import { shouldRedactCheckpointThumbnail } from '../src/main/vm-agent-controller.js';
+import {
+  CollabLandingService,
+  isCollabDeskSenderAllowed,
+  PARALLEL_BOUNDARY_NOTICE,
+  sanitizeHostCopySessionForUi,
+} from '../src/main/collab-landing-service.js';
 import {
   ApfsFolderTimeMachine,
   computeVmAutoPlan,
@@ -4836,4 +4847,756 @@ test('Stage 6B (#332): Codex P0-1 strict fail_all & partial-save/tree-IO recover
   assert.match(vmMgrSrc, /'--enable-mic'/);
   assert.ok(!/innerHTML|outerHTML|insertAdjacentHTML|window\.blur/i.test(askJs));
   assert.ok(!/innerHTML|outerHTML|insertAdjacentHTML|window\.blur/i.test(studioJs));
+});
+
+test('M0-1 + M0-2 + M0-5 (#342): thumbnails default OFF + fast Takeover->Handoff stale frame rejection, honest handoff write-failure UI, reserved system mount stripping + realpath Inbox check, SECURITY.md sync', async () => {
+  // 1. M0-1: Default OFF + fast Takeover->Handoff floorEpoch & thumbnailGeneration race guards
+  let observeCalls = 0;
+  const defaultOffShot = await captureHostTreeThumbnailWithDeps({
+    treeThumbnailsEnabled: () => false,
+    isShuttingDown: () => false,
+    isVmRunning: () => true,
+    isGuestScreenReady: () => true,
+    getSeatInstanceId: () => 'seat-m01',
+    getWorkspaceRevision: () => 1,
+    getControlOwner: () => 'Agent',
+    getFloorEpoch: () => 1,
+    getThumbnailGeneration: () => 0,
+    getActiveApp: () => 'Keynote',
+    observeGuestScreenshot: async () => {
+      observeCalls += 1;
+      return {
+        focusedElement: { role: 'AXTextArea', isSecure: false },
+        screenshot: { base64: 'AAAA' },
+      };
+    },
+    shouldRedact: shouldRedactCheckpointThumbnail,
+  });
+  assert.deepEqual(defaultOffShot, {});
+  assert.equal(observeCalls, 0, 'Default-OFF thumbnails MUST NOT invoke screenshot capture');
+
+  // Rapid Takeover -> Handoff mid-flight: both start and end have controlOwner === 'Agent',
+  // yet floorEpoch advanced (1 -> 2 -> 3 -> 4) -> stale frame MUST be discarded!
+  let controlOwner = 'Agent';
+  let floorEpoch = 1;
+  const rapidTakeoverHandoffShot = await captureHostTreeThumbnailWithDeps({
+    treeThumbnailsEnabled: () => true,
+    isShuttingDown: () => false,
+    isVmRunning: () => true,
+    isGuestScreenReady: () => true,
+    getSeatInstanceId: () => 'seat-m01',
+    getWorkspaceRevision: () => 1,
+    getControlOwner: () => controlOwner,
+    getFloorEpoch: () => floorEpoch,
+    getThumbnailGeneration: () => 1,
+    getActiveApp: () => 'Keynote',
+    observeGuestScreenshot: async () => {
+      controlOwner = 'Human';
+      floorEpoch = 2;
+      controlOwner = 'Reconciling';
+      floorEpoch = 3;
+      controlOwner = 'Agent';
+      floorEpoch = 4;
+      return {
+        focusedElement: { role: 'AXTextArea', isSecure: false },
+        screenshot: { base64: 'STALE_FRAME_B64' },
+      };
+    },
+    shouldRedact: shouldRedactCheckpointThumbnail,
+  });
+  assert.equal(controlOwner, 'Agent', 'Endpoint still shows Agent after rapid Takeover->Handoff');
+  assert.deepEqual(
+    rapidTakeoverHandoffShot,
+    {},
+    'M0-1: In-flight frame across rapid Takeover->Handoff MUST be rejected via floorEpoch check',
+  );
+
+  // Mid-flight thumbnail toggle OFF -> ON bumps thumbnailGeneration -> stale frame rejected!
+  let thumbGen = 1;
+  const toggleBounceShot = await captureHostTreeThumbnailWithDeps({
+    treeThumbnailsEnabled: () => true,
+    isShuttingDown: () => false,
+    isVmRunning: () => true,
+    isGuestScreenReady: () => true,
+    getSeatInstanceId: () => 'seat-m01',
+    getWorkspaceRevision: () => 1,
+    getControlOwner: () => 'Agent',
+    getFloorEpoch: () => 4,
+    getThumbnailGeneration: () => thumbGen,
+    getActiveApp: () => 'Keynote',
+    observeGuestScreenshot: async () => {
+      thumbGen = 3;
+      return {
+        focusedElement: { role: 'AXTextArea', isSecure: false },
+        screenshot: { base64: 'TOGGLED_STALE_B64' },
+      };
+    },
+    shouldRedact: shouldRedactCheckpointThumbnail,
+  });
+  assert.deepEqual(
+    toggleBounceShot,
+    {},
+    'M0-1: In-flight frame across toggle OFF->ON MUST be rejected via thumbnailGeneration check',
+  );
+
+  // 2. M0-1 & M0-2 Live glass.js: undefined treeThumbnailsEnabled defaults to OFF & clicking enables it;
+  //    handoffRecordWriteFailed displays explicit "这次修改未写入交接记录" notice!
+  const makeMockEl = (tag = 'div', id = '') => {
+    const classes = new Set<string>();
+    const listeners = new Map<string, Array<(ev: unknown) => void>>();
+    const styles: Record<string, string> & { setProperty?: (k: string, v: string) => void } = {};
+    styles.setProperty = (k: string, v: string) => {
+      styles[k] = String(v);
+    };
+    const el: Record<string, unknown> = {
+      tagName: tag.toUpperCase(),
+      id,
+      value: '',
+      disabled: false,
+      title: '',
+      type: '',
+      src: '',
+      alt: '',
+      clientWidth: 1000,
+      clientHeight: 620,
+      scrollLeft: 0,
+      scrollTop: 0,
+      style: styles,
+      dataset: {} as Record<string, string>,
+      childNodes: [] as unknown[],
+      classList: {
+        add: (...names: string[]) => names.forEach((n) => classes.add(n)),
+        remove: (...names: string[]) => names.forEach((n) => classes.delete(n)),
+        toggle: (name: string, force?: boolean) => {
+          if (force === undefined) {
+            if (classes.has(name)) classes.delete(name);
+            else classes.add(name);
+          } else if (force) classes.add(name);
+          else classes.delete(name);
+        },
+        contains: (name: string) => classes.has(name),
+      },
+      set className(v: string) {
+        classes.clear();
+        for (const p of String(v).split(/\s+/).filter(Boolean)) classes.add(p);
+      },
+      get className() {
+        return [...classes].join(' ');
+      },
+      setAttribute: () => {},
+      getAttribute: () => null,
+      removeAttribute: () => {},
+      getBoundingClientRect: () => ({ left: 0, bottom: 0, top: 0, right: 0 }),
+      appendChild: (c: unknown) => {
+        (el.childNodes as unknown[]).push(c);
+        return c;
+      },
+      append: (...cs: unknown[]) => {
+        (el.childNodes as unknown[]).push(...cs);
+      },
+      addEventListener: (ev: string, fn: (e: unknown) => void) => {
+        const list = listeners.get(ev) ?? [];
+        list.push(fn);
+        listeners.set(ev, list);
+      },
+      dispatch: async (ev: string, payload: unknown = {}) => {
+        for (const fn of listeners.get(ev) ?? []) {
+          await fn(payload);
+        }
+      },
+    };
+    let _text = '';
+    Object.defineProperty(el, 'textContent', {
+      get: () => _text,
+      set: (v: string) => {
+        _text = String(v);
+        (el.childNodes as unknown[]).length = 0;
+      },
+    });
+    return el;
+  };
+
+  const glassHtml = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.html'), 'utf8');
+  const glassJs = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.js'), 'utf8');
+  const gEls = new Map<string, ReturnType<typeof makeMockEl>>();
+  for (const m of glassHtml.matchAll(/\bid="([^"]+)"/g)) {
+    gEls.set(m[1]!, makeMockEl('div', m[1]!));
+  }
+  const thumbToggleRequests: boolean[] = [];
+  let onGlassState: ((s: unknown) => void) | null = null;
+  vm.runInNewContext(glassJs, {
+    setTimeout,
+    clearTimeout,
+    document: {
+      body: makeMockEl('body'),
+      activeElement: null,
+      getElementById: (id: string) => gEls.get(id) ?? null,
+      createElement: (tag: string) => makeMockEl(tag),
+      createElementNS: (_ns: string, tag: string) => makeMockEl(tag),
+      addEventListener: () => {},
+    },
+    window: {
+      __batonpassGlass: {
+        vmAction: () => {},
+        openVmMoreMenu: () => {},
+        selectSurface: () => {},
+        onState: (cb: (s: unknown) => void) => {
+          onGlassState = cb;
+        },
+        vmTreeSetThumbnails: async (enabled: boolean) => {
+          thumbToggleRequests.push(enabled);
+          return { ok: true, treeThumbnailsEnabled: enabled };
+        },
+      },
+      addEventListener: () => {},
+    },
+  });
+
+  // Missing/undefined treeThumbnailsEnabled MUST render as OFF ("已关") and clicking enables it (true)
+  onGlassState!({
+    activeSurface: 'macos',
+    state: 'Agent',
+    epoch: 1,
+    tabs: [],
+    vm: {
+      state: 'running',
+      installed: true,
+      hasSavedState: false,
+      docked: true,
+      humanTakeover: false,
+      guestConnected: true,
+      guestPermissions: { accessibility: true, screenRecording: true },
+      activeFolderCount: 0,
+      folderChangedCount: 0,
+      processTreeOpen: true,
+      processTree: {
+        version: 1,
+        positions: { liveBranchId: 'br_main', liveHeadNodeId: null, viewNodeId: null, candidateBranchId: null, candidateStatus: 'none', workspaceGeneration: 1, controlOwner: 'Agent' },
+        branches: [{ branchId: 'br_main', label: '主分支 (A)', status: 'active', headNodeId: null, parentBranchId: null, forkFromNodeId: null, createdAt: 1, updatedAt: 1 }],
+        nodes: [],
+      },
+    },
+  });
+  const toggleBtn = gEls.get('btn-tree-toggle-thumbs')!;
+  assert.equal(toggleBtn.textContent, '🖼 节点桌面缩略图：已关', 'Missing treeThumbnailsEnabled must default to OFF');
+  await (toggleBtn.dispatch as (ev: string) => Promise<void>)('click');
+  assert.deepEqual(thumbToggleRequests, [true], 'Clicking default-OFF toggle must request enabling thumbnails');
+
+  // M0-2: handoffRecordWriteFailed surfaces explicit "这次修改未写入交接记录" in guidebar
+  onGlassState!({
+    activeSurface: 'macos',
+    state: 'Agent',
+    epoch: 2,
+    tabs: [],
+    vm: {
+      state: 'running',
+      installed: true,
+      hasSavedState: false,
+      docked: true,
+      humanTakeover: false,
+      processTreeOpen: false,
+      handoffRecordWriteFailed: true,
+      handoffRecordError: '⚠️ 这次修改未写入交接记录（1 项持久化失败：EACCES）',
+      activeFolderCount: 1,
+      folderChangedCount: 0,
+    },
+  });
+  assert.match(
+    String(gEls.get('guide-text')!.textContent),
+    /这次修改未写入交接记录/,
+    'M0-2: Glass guide bar must prominently display failed handoff persistence warning',
+  );
+
+  // 3. M0-2: recordObservedHandoffEdits records system_observed/observed & NEVER swallows write failures
+  const recordedPayloads: Array<Record<string, unknown>> = [];
+  const okPersist = recordObservedHandoffEdits({
+    edits: ['第一站时间：09:00 → 09:30'],
+    branchId: 'br_main',
+    anchorNodeId: 'node_1',
+    workspaceRevision: 3,
+    deltaVersion: 2,
+    recordDecision: (input) => {
+      recordedPayloads.push(input as unknown as Record<string, unknown>);
+    },
+  });
+  assert.equal(okPersist.recordedCount, 1);
+  assert.equal(okPersist.failedCount, 0);
+  assert.equal(okPersist.warningMessage, null);
+  assert.equal(recordedPayloads[0]!.provenance, 'system_observed');
+  assert.equal(recordedPayloads[0]!.status, 'observed', 'M0-2: human_edit on handoff MUST use status="observed", NEVER "confirmed"');
+
+  const failedPersist = recordObservedHandoffEdits({
+    edits: ['第一站时间：09:00 → 09:30'],
+    branchId: 'br_main',
+    anchorNodeId: 'node_1',
+    deltaVersion: 3,
+    recordDecision: () => {
+      throw new Error('EACCES: read-only decisions.json');
+    },
+  });
+  assert.equal(failedPersist.recordedCount, 0);
+  assert.equal(failedPersist.failedCount, 1);
+  assert.ok(failedPersist.warningMessage && failedPersist.warningMessage.includes('这次修改未写入交接记录'));
+
+  // 4. M0-5: Reserved system mount names NEVER crowd out system Inbox + canonical realpath Inbox detection
+  assert.deepEqual([...RESERVED_VM_SYSTEM_MOUNT_NAMES], ['BatonPass Inbox', 'BatonPass Tools']);
+  assert.equal(isReservedVmSystemMountName('BatonPass Inbox'), true);
+  assert.equal(isReservedVmSystemMountName('batonpass inbox'), true);
+  assert.equal(isReservedVmSystemMountName('BatonPass Tools'), true);
+  assert.equal(isReservedVmSystemMountName('ProjectA'), false);
+
+  // Exact Codex §8.2 reproduction with M0-5 updated expectation!
+  const m05InboxOnly = buildInitialVmFolders(
+    [{ mountName: 'BatonPass Inbox', hostPath: 'user', readOnly: true }],
+    'system',
+  );
+  assert.deepEqual(
+    m05InboxOnly.map((s) => s.hostPath),
+    ['system'],
+    'M0-5: User folder named "BatonPass Inbox" MUST NOT crowd out system Inbox',
+  );
+  assert.equal(m05InboxOnly[0]!.readOnly, false);
+
+  const m05Mixed = buildInitialVmFolders(
+    [
+      { mountName: 'BatonPass Tools', hostPath: '/tmp/user-tools', readOnly: true },
+      { mountName: 'batonpass inbox', hostPath: '/tmp/user-inbox', readOnly: true },
+      { mountName: 'WorkRepo', hostPath: '/tmp/work-repo', readOnly: false },
+    ],
+    '/tmp/system-inbox',
+  );
+  assert.deepEqual(m05Mixed, [
+    { mountName: 'WorkRepo', hostPath: '/tmp/work-repo', readOnly: false },
+    { mountName: 'BatonPass Inbox', hostPath: '/tmp/system-inbox', readOnly: false },
+  ]);
+
+  // Canonical realpath comparison distinguishes symlinked real Inbox from a colliding user folder name
+  const tmpM05 = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-m05-realpath-'));
+  try {
+    const realInbox = path.join(tmpM05, 'sys-inbox');
+    const symlinkInbox = path.join(tmpM05, 'alias-inbox');
+    const fakeUserInbox = path.join(tmpM05, 'BatonPass Inbox');
+    fs.mkdirSync(realInbox, { recursive: true });
+    fs.mkdirSync(fakeUserInbox, { recursive: true });
+    fs.symlinkSync(realInbox, symlinkInbox);
+
+    assert.equal(isSystemInboxGrantPath(realInbox, realInbox), true);
+    assert.equal(isSystemInboxGrantPath(symlinkInbox, realInbox), true);
+    assert.equal(
+      isSystemInboxGrantPath(fakeUserInbox, realInbox),
+      false,
+      'M0-5: Distinct user folder merely named "BatonPass Inbox" MUST NOT match system Inbox path',
+    );
+  } finally {
+    fs.rmSync(tmpM05, { recursive: true, force: true });
+  }
+
+  // 5. Source & SECURITY.md invariants
+  const vmMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'vm-manager.ts'), 'utf8');
+  const securityMd = fs.readFileSync(path.join(appRoot, '..', '..', 'SECURITY.md'), 'utf8');
+  assert.match(vmMgrSrc, /private treeThumbnailsEnabled = false;/);
+  assert.match(vmMgrSrc, /private thumbnailToggleGeneration = 0;/);
+  assert.match(vmMgrSrc, /getFloorEpoch:/);
+  assert.match(vmMgrSrc, /getThumbnailGeneration:/);
+  assert.match(vmMgrSrc, /isSystemInboxGrantPath\(/);
+  assert.match(vmMgrSrc, /recordObservedHandoffEdits\(/);
+  assert.match(glassHtml, /id="btn-tree-toggle-thumbs"[^>]*>🖼 节点桌面缩略图：已关</);
+  assert.match(securityMd, /默认全部关闭|默认关闭/);
+  assert.match(securityMd, /新装与升级后均默认关/);
+  assert.match(securityMd, /floorEpoch/);
+  assert.ok(!/innerHTML|outerHTML|insertAdjacentHTML|window\.blur/i.test(glassJs));
+});
+
+test('Wave 2 (#354): CollabLandingService headless wiring, CollabDeskHost sender/CSP/preload invariants, ⋯ menu entry without topbar bloat, and zero MCP exposure', async () => {
+  // 1. Strict IPC sender gate for CollabDeskHost
+  assert.equal(
+    isCollabDeskSenderAllowed({
+      senderId: 42,
+      windowWebContentsId: 42,
+      isMainFrame: true,
+      frameUrl: 'batonpass://ui/collab-desk.html',
+    }),
+    true,
+  );
+  assert.equal(
+    isCollabDeskSenderAllowed({
+      senderId: 41,
+      windowWebContentsId: 42,
+      isMainFrame: true,
+      frameUrl: 'batonpass://ui/collab-desk.html',
+    }),
+    false,
+  );
+  assert.equal(
+    isCollabDeskSenderAllowed({
+      senderId: 42,
+      windowWebContentsId: 42,
+      isMainFrame: false,
+      frameUrl: 'batonpass://ui/collab-desk.html',
+    }),
+    false,
+  );
+  assert.equal(
+    isCollabDeskSenderAllowed({
+      senderId: 42,
+      windowWebContentsId: 42,
+      isMainFrame: true,
+      frameUrl: 'https://evil.example/collab-desk.html',
+    }),
+    false,
+  );
+
+  // 2. ⋯ menu includes open_collab_desk while Glass topbar stays strictly 5 buttons
+  const menuItems = buildVmMoreMenuItems({
+    state: 'running',
+    docked: true,
+    guestConnected: true,
+    guestPermsReady: true,
+    spatialTool: 'none',
+    spatialFenceCount: 0,
+    spatialDirectiveCount: 0,
+    membraneDropCount: 0,
+    activeFolderCount: 1,
+    folderChangedCount: 0,
+  });
+  assert.ok(
+    menuItems.some((item) => item.type === 'normal' && item.action === 'open_collab_desk' && item.enabled),
+    '⋯ menu MUST expose open_collab_desk entry',
+  );
+  const glassHtml = fs.readFileSync(path.join(appRoot, 'src', 'ui', 'glass.html'), 'utf8');
+  const tbMatch = glassHtml.match(/<div class="macos-tb-actions">([\s\S]*?)<\/div>/);
+  assert.ok(tbMatch, 'macos-tb-actions container must exist');
+  const topbarButtons = [...tbMatch[1]!.matchAll(/<button\b/g)];
+  assert.equal(topbarButtons.length, 5, 'Glass macOS topbar MUST stay strictly 5 buttons (0 added buttons)');
+
+  // 3. Headless CollabLandingService smoke: startup reconcile, unauthorized path rejection,
+  //    trial materialize, M1 copy/preview, M2 candidate, M3 loopback services start/stop, background event tracking
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-collab-service-smoke-'));
+  const outsideFile = path.join(tmpRoot, 'outside.xlsx');
+  fs.writeFileSync(outsideFile, 'outside', 'utf8');
+  const service = new CollabLandingService({
+    stateDir: path.join(tmpRoot, 'state'),
+    openPathFn: async () => '',
+    pickFileFn: async () => outsideFile,
+  });
+  try {
+    const rec = await service.waitForStartupReconcile();
+    assert.equal(rec.requiresHumanReview, false);
+    assert.deepEqual(rec.lockedTargets, []);
+
+    const stRes = await service.handleInvoke({ action: 'get_state' });
+    assert.equal(stRes.ok, true);
+    const st = stRes.state as ReturnType<CollabLandingService['getState']>;
+    assert.equal(st.parallelBoundaryNotice, PARALLEL_BOUNDARY_NOTICE);
+    assert.equal(st.exitManifest.controlledExits.length, 2);
+    assert.equal(st.exitManifest.outOfScopeExits.length, 3);
+
+    // Rejects unauthorized path outside shared folders / trial workspace
+    const badCopy = await service.handleInvoke({
+      action: 'm1_create_host_copy',
+      sourceFilePath: outsideFile,
+    });
+    assert.equal(badCopy.ok, false);
+
+    // Materialize set-a trial workspace with real .xlsx files
+    const matRes = await service.handleInvoke({
+      action: 'trial_materialize_set',
+      setId: 'set-a',
+    });
+    assert.equal(matRes.ok, true);
+    const ws = matRes.trialWorkspace as { activeSetId: string; workspaceDir: string; files: string[] };
+    assert.equal(ws.activeSetId, 'set-a');
+    assert.ok(ws.files.some((f) => f.endsWith('.xlsx')));
+
+    const itineraryXlsx = path.join(ws.workspaceDir, 'shared', 'itinerary.v1.xlsx');
+    assert.ok(fs.existsSync(itineraryXlsx), 'Materialized trial workspace must contain real shared/itinerary.v1.xlsx');
+
+    // Create M1 host copy + preview
+    const copyRes = await service.handleInvoke({
+      action: 'm1_create_host_copy',
+      sourceFilePath: itineraryXlsx,
+      targetLabel: '第一站',
+      scopeSummary: '仅这次拜访',
+    });
+    assert.equal(copyRes.ok, true);
+    const sess = copyRes.session as { sessionId: string; privateCopyPath: string };
+    assert.ok(!/library\/caches/i.test(sess.privateCopyPath));
+    const prevRes = await service.handleInvoke({
+      action: 'm1_preview_handback',
+      sessionId: sess.sessionId,
+    });
+    assert.equal(prevRes.ok, true);
+
+    // Create M2 single-file candidate inside same authorized dir
+    const candRes = await service.handleInvoke({
+      action: 'm2_create_candidate',
+      sourceFilePath: itineraryXlsx,
+      candidateLabel: '乙（访客入口）',
+      declaredPremise: '按楼后访客入口排路',
+    });
+    assert.equal(candRes.ok, true);
+
+    // Start & cleanly stop 127.0.0.1 test services
+    const startSrv = await service.handleInvoke({ action: 'm3_start_test_services' });
+    assert.equal(startSrv.ok, true);
+    const srvState = startSrv.testServices as { running: boolean; smtpHost?: string; smtpPort?: number; erpBaseUrl?: string };
+    assert.equal(srvState.running, true);
+    assert.equal(srvState.smtpHost, '127.0.0.1');
+    assert.ok((srvState.smtpPort ?? 0) > 0);
+    assert.match(String(srvState.erpBaseUrl), /^http:\/\/127\.0\.0\.1:/);
+
+    const stopSrv = await service.handleInvoke({ action: 'm3_stop_test_services' });
+    assert.equal(stopSrv.ok, true);
+    assert.equal((stopSrv.testServices as { running: boolean }).running, false);
+
+    // Background verifiable shared folder change surfaces in getState()
+    service.recordBackgroundSharedFolderChange({
+      mountName: 'trial-shared',
+      relativePath: 'stop2-notes.md',
+      eventType: 'modified',
+    });
+    assert.equal(service.getState().backgroundLatestChange?.relativePath, 'stop2-notes.md');
+  } finally {
+    await service.dispose();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+
+  // 4. Protocol-scheme, preload, CollabDeskHost & SeatManager security invariants
+  const protoSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'protocol-scheme.ts'), 'utf8');
+  const hostSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'collab-desk-host.ts'), 'utf8');
+  const vmMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'vm-manager.ts'), 'utf8');
+  const seatMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'seat-manager.ts'), 'utf8');
+  const compiledPreload = path.join(appRoot, 'dist', 'main', 'preload', 'collab-desk-preload.cjs');
+
+  for (const asset of ['/collab-desk.html', '/collab-desk.css', '/collab-desk.js']) {
+    assert.ok(protoSrc.includes(`'${asset}'`), `protocol-scheme.ts missing ${asset}`);
+  }
+  assert.ok(fs.existsSync(compiledPreload), 'collab-desk-preload.cjs must compile to CommonJS');
+  const preloadContent = fs.readFileSync(compiledPreload, 'utf8');
+  assert.match(preloadContent, /__batonpassCollabDesk/);
+  assert.match(preloadContent, /batonpass:collab:invoke/);
+  assert.match(preloadContent, /batonpass:collab:state/);
+  assert.match(hostSrc, /sandbox:\s*true/);
+  assert.match(hostSrc, /contextIsolation:\s*true/);
+  assert.match(hostSrc, /nodeIntegration:\s*false/);
+  assert.match(hostSrc, /isCollabDeskSenderAllowed/);
+  assert.match(vmMgrSrc, /collabLandingService\.dispose/);
+  assert.match(vmMgrSrc, /collabDeskHost\.destroy/);
+  assert.ok(
+    !/CollabLandingService|CollabDeskHost|batonpass:collab:/.test(seatMgrSrc),
+    'SeatManager / MCP backend MUST have ZERO CollabLandingService / CollabDeskHost IPC exposure',
+  );
+});
+
+test('Stage 7 (#367): listWorkspaceFilesInGrants, 26-method NDJSON whitelist, RW trial default + ProcessTree node sync, and VmManager/glass-preload invariants', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'batonpass-stage7-studio-'));
+  const rwDir = path.join(tmpRoot, 'shared-rw');
+  const roDir = path.join(tmpRoot, 'shared-ro');
+  const disabledDir = path.join(tmpRoot, 'shared-disabled');
+  fs.mkdirSync(path.join(rwDir, 'sub'), { recursive: true });
+  fs.mkdirSync(path.join(rwDir, '.git'), { recursive: true });
+  fs.mkdirSync(path.join(rwDir, 'node_modules', 'pkg'), { recursive: true });
+  fs.mkdirSync(path.join(rwDir, 'deep', 'l2', 'l3'), { recursive: true });
+  fs.mkdirSync(roDir, { recursive: true });
+  fs.mkdirSync(disabledDir, { recursive: true });
+
+  fs.writeFileSync(path.join(rwDir, 'notes.md'), '# Notes\n', 'utf8');
+  fs.writeFileSync(path.join(rwDir, 'sub', 'budget.xlsx'), 'stub', 'utf8');
+  fs.writeFileSync(path.join(rwDir, '~$lock.xlsx'), 'temp', 'utf8');
+  fs.writeFileSync(path.join(rwDir, '.DS_Store'), 'junk', 'utf8');
+  fs.writeFileSync(path.join(rwDir, '.git', 'HEAD'), 'ref: refs/heads/main\n', 'utf8');
+  fs.writeFileSync(path.join(rwDir, 'node_modules', 'pkg', 'index.js'), '', 'utf8');
+  fs.writeFileSync(path.join(rwDir, 'deep', 'l2', 'l3', 'too-deep.txt'), 'deep', 'utf8');
+  fs.writeFileSync(path.join(roDir, 'ref.json'), '{"ok":true}\n', 'utf8');
+  fs.writeFileSync(path.join(disabledDir, 'hidden.xlsx'), 'x', 'utf8');
+  fs.symlinkSync(path.join(roDir, 'ref.json'), path.join(rwDir, 'sym-link.json'));
+
+  try {
+    // 1. listWorkspaceFilesInGrants: .xlsx first, skips noise/symlinks/disabled/depth>2, ZERO hostPath
+    const files = listWorkspaceFilesInGrants([
+      { id: 'g-rw', hostPath: rwDir, mountName: 'Work', mode: 'rw', enabled: true },
+      { id: 'g-ro', hostPath: roDir, mountName: 'Ref', mode: 'ro', enabled: true },
+      { id: 'g-off', hostPath: disabledDir, mountName: 'Off', mode: 'rw', enabled: false },
+    ]);
+    assert.equal(files.length, 3);
+    assert.equal(files[0]?.relativePath, 'sub/budget.xlsx');
+    assert.equal(files[0]?.isWorkbook, true);
+    assert.equal(files[0]?.readOnly, false);
+    assert.ok(files.some((f) => f.relativePath === 'notes.md' && f.grantId === 'g-rw'));
+    assert.ok(files.some((f) => f.relativePath === 'ref.json' && f.readOnly === true));
+    const serialized = JSON.stringify(files);
+    assert.ok(!serialized.includes('hostPath'));
+    assert.ok(!serialized.includes(tmpRoot));
+
+    // 2. parseVmHostNdjsonLine accepts all 6 new Stage 7 bp.tree.* methods & rejects unauthorized methods
+    for (const method of [
+      'bp.tree.fork_explore',
+      'bp.tree.list_slots',
+      'bp.tree.compare',
+      'bp.tree.propose_merge',
+      'bp.tree.merge_status',
+      'bp.tree.release_slot',
+    ]) {
+      const parsed = parseVmHostNdjsonLine(
+        JSON.stringify({
+          event: 'guest_call',
+          connId: 9,
+          guestReqId: `req-${method}`,
+          method,
+          params: {},
+        }),
+      );
+      assert.ok(parsed && parsed.event === 'guest_call' && parsed.method === method);
+    }
+    assert.equal(
+      parseVmHostNdjsonLine(
+        JSON.stringify({
+          event: 'guest_call',
+          connId: 9,
+          guestReqId: 'req-bad',
+          method: 'bp.tree.commit_merge',
+          params: {},
+        }),
+      ),
+      null,
+      'Unwhitelisted guest_call methods MUST be rejected at NDJSON parser',
+    );
+
+    // 3. CollabLandingService: trial_materialize_set defaults into enabled RW shared folder & syncs Process Tree
+    const stateDir = path.join(tmpRoot, 'collab-state');
+    const rwGrant = {
+      id: 'grant-rw-stage7',
+      hostPath: rwDir,
+      mountName: 'TrialWorkRW',
+      mode: 'rw' as const,
+      enabled: true,
+    };
+    const folderStore = {
+      list: () => [rwGrant],
+      get: (id: string) => (id === rwGrant.id ? rwGrant : undefined),
+    };
+    const processTree = new ProcessTreeStore({
+      storePath: path.join(tmpRoot, 'pt.json'),
+      draftsDir: path.join(tmpRoot, 'drafts'),
+    });
+    processTree.recordHostActionNode({
+      nodeRole: 'normal',
+      label: '初始基线',
+    });
+
+    let treeChangedCount = 0;
+    const service = new CollabLandingService({
+      stateDir,
+      folderStore,
+      processTree,
+      onProcessTreeChanged: () => {
+        treeChangedCount += 1;
+      },
+    });
+    try {
+      const matRes = await service.handleInvoke({ action: 'trial_materialize_set', setId: 'set-a' });
+      assert.equal(matRes.ok, true);
+      const trialWs = matRes.trialWorkspace as {
+        workspaceDir: string;
+        sharedMountName?: string;
+        relativeSubdir?: string;
+      };
+      assert.equal(trialWs.sharedMountName, rwGrant.mountName);
+      assert.equal(trialWs.relativeSubdir, 'trial-set-a');
+      assert.equal(
+        fs.realpathSync(trialWs.workspaceDir),
+        fs.realpathSync(path.join(rwDir, 'trial-set-a')),
+      );
+
+      // M1 create + sanitizeHostCopySessionForUi (zero host paths) + M2 candidate creates Process Tree branch
+      const workbookPath = path.join(trialWs.workspaceDir, 'shared', 'itinerary.v1.xlsx');
+      const copyRes = await service.handleInvoke({
+        action: 'm1_create_host_copy',
+        sourceFilePath: workbookPath,
+        targetLabel: '第一站',
+        scopeSummary: '仅当前过程树节点',
+      });
+      assert.equal(copyRes.ok, true);
+      const activePublic = service.getActiveHostCopySessionPublic();
+      assert.ok(activePublic);
+      assert.equal(activePublic.fileName, 'itinerary.v1.xlsx');
+      const pubJson = JSON.stringify(activePublic);
+      assert.ok(!pubJson.includes('privateCopyPath'));
+      assert.ok(!pubJson.includes('sourceFilePath'));
+      assert.ok(!pubJson.includes(tmpRoot));
+      assert.equal(
+        sanitizeHostCopySessionForUi(copyRes.session as never).sessionId,
+        activePublic.sessionId,
+      );
+
+      const candRes = await service.handleInvoke({
+        action: 'm2_create_candidate',
+        sourceFilePath: workbookPath,
+        candidateLabel: '方案乙（访客入口）',
+        declaredPremise: '从楼后访客入口进出',
+      });
+      assert.equal(candRes.ok, true);
+      assert.ok(treeChangedCount >= 1, 'M2 candidate creation must trigger Process Tree sync');
+      const treeState = processTree.toSanitizedState({ steps: [] });
+      assert.ok(
+        treeState.branches.some(
+          (b) => b.exploreMode === 'single_file_candidate' && b.premise === '从楼后访客入口进出',
+        ),
+        'M2 candidate must appear as a real single_file_candidate branch on ProcessTreeStore',
+      );
+    } finally {
+      await service.dispose();
+    }
+
+    // 4. Static invariants on glass-preload.cts, vm-manager.ts, and seat-manager.ts
+    const glassPreloadSrc = fs.readFileSync(
+      path.join(appRoot, 'src', 'main', 'preload', 'glass-preload.cts'),
+      'utf8',
+    );
+    for (const fn of [
+      'vmTreeInvoke',
+      'vmTreeListWorkspaceFiles',
+      'vmTreeHostEditStart',
+      'vmTreeHostEditOpen',
+      'vmTreeHostEditPreview',
+      'vmTreeHostEditCommit',
+      'vmTreeHostEditDiscard',
+      'vmTreeHostEditDemoCopy',
+      'vmTreeCreateFileCandidate',
+      'vmTreeSetExplorationPolicy',
+      'vmTreeCreateExploreSlot',
+      'vmTreeReleaseExploreSlot',
+      'vmTreeListSlots',
+      'vmTreePlanMultiMerge',
+      'vmTreeCommitMultiMerge',
+      'vmTreeOpenAgentMergeSlot',
+      'vmTreeVerifyAgentMergeSlot',
+      'vmTreeOpenDeliveryDrawer',
+    ]) {
+      assert.ok(glassPreloadSrc.includes(`${fn}(`), `glass-preload.cts missing ${fn}`);
+    }
+
+    const vmMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'vm-manager.ts'), 'utf8');
+    assert.match(vmMgrSrc, /new DesiredMountTable/);
+    assert.match(vmMgrSrc, /new ExplorationSlotManager/);
+    assert.match(vmMgrSrc, /new MultiNodeMergeOrchestrator/);
+    assert.match(vmMgrSrc, /sanitizeMultiNodeMergePlanForPublic/);
+    assert.match(vmMgrSrc, /explorationSlots\.revokeSlotsForGrant/);
+    assert.match(vmMgrSrc, /mountTable\.applyRemoteAck/);
+    assert.match(vmMgrSrc, /explorationHandlers:/);
+    assert.match(vmMgrSrc, /case 'open_delivery_drawer':/);
+    assert.match(vmMgrSrc, /case 'tree_create_explore_slot':/);
+    assert.match(vmMgrSrc, /case 'tree_plan_multi_merge':/);
+    assert.match(vmMgrSrc, /case 'tree_commit_multi_merge':/);
+    assert.match(vmMgrSrc, /case 'tree_open_agent_merge_slot':/);
+    assert.match(vmMgrSrc, /case 'tree_verify_agent_merge_slot':/);
+
+    const seatMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'seat-manager.ts'), 'utf8');
+    assert.ok(
+      !/ExplorationSlotManager|MultiNodeMergeOrchestrator|DesiredMountTable/.test(seatMgrSrc),
+      'SeatManager / external MCP backend MUST NOT expose Stage 7 slot/merge engines',
+    );
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });

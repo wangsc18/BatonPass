@@ -4220,6 +4220,8 @@ export class VmAgentController {
     activeAsk?: BpContextPayload['activeAsk'];
     relays: BatonRelaySummary;
     verifiedDecisions?: HumanDecisionRecord[];
+    observedDecisions?: HumanDecisionRecord[];
+    attentionDecisions?: HumanDecisionRecord[];
   }): BpContextPayload {
     const generatedAt = Date.now();
     const floor = this.getFloorSnapshot();
@@ -4256,6 +4258,8 @@ export class VmAgentController {
         activeAsk: null,
         relays: emptyRelays,
         verifiedDecisions: [],
+        observedDecisions: [],
+        attentionDecisions: [],
         markdown: [
           '# BatonPass Context (Privacy Blinded)',
           `- Floor: **${floor.state}** (epoch=${floor.epoch}) — Human control or VM pause is active.`,
@@ -4354,13 +4358,77 @@ export class VmAgentController {
     if (extras.activeAsk) {
       mdLines.push(`- **💬 Active Ask (\`${extras.activeAsk.askId}\`)**: ${extras.activeAsk.question}`);
     }
-    const verifiedDecisions = Array.isArray(extras.verifiedDecisions)
-      ? extras.verifiedDecisions.map((d) => ({ ...d }))
-      : [];
+    // M0-2: Strictly separate Verified Human Decisions, System-Observed Edits, and Attention Required (conflict/expired/superseded).
+    // Defense-in-depth: never allow system_observed, conflict, expired, or superseded records under Verified Human Decisions!
+    const ACTIVE_CONFIRMED_STATUSES = new Set(['confirmed', 'received', 'applied', 'verified']);
+    const rawVerified = Array.isArray(extras.verifiedDecisions) ? extras.verifiedDecisions : [];
+    const rawObserved = Array.isArray(extras.observedDecisions) ? extras.observedDecisions : [];
+    const rawAttention = Array.isArray(extras.attentionDecisions) ? extras.attentionDecisions : [];
+
+    const verifiedDecisions: HumanDecisionRecord[] = [];
+    const observedDecisions: HumanDecisionRecord[] = [];
+    const attentionDecisions: HumanDecisionRecord[] = [];
+    const seenIds = new Set<string>();
+
+    const isExpired = (d: HumanDecisionRecord) =>
+      typeof d.expiresAt === 'number' && Number.isFinite(d.expiresAt) && d.expiresAt <= generatedAt;
+    const isSuperseded = (d: HumanDecisionRecord) =>
+      typeof d.supersededBy === 'string' && d.supersededBy.trim().length > 0;
+
+    for (const d of rawAttention) {
+      if (!d || seenIds.has(d.decisionId)) continue;
+      seenIds.add(d.decisionId);
+      attentionDecisions.push({ ...d });
+    }
+    for (const d of rawVerified) {
+      if (!d || seenIds.has(d.decisionId)) continue;
+      seenIds.add(d.decisionId);
+      if (d.status === 'conflict' || isExpired(d) || isSuperseded(d)) {
+        attentionDecisions.push({ ...d });
+      } else if (d.provenance === 'human_verified' && ACTIVE_CONFIRMED_STATUSES.has(d.status)) {
+        verifiedDecisions.push({ ...d });
+      } else if (d.provenance === 'system_observed' || d.status === 'observed') {
+        observedDecisions.push({ ...d });
+      } else if (d.status !== 'retracted') {
+        attentionDecisions.push({ ...d });
+      }
+    }
+    for (const d of rawObserved) {
+      if (!d || seenIds.has(d.decisionId)) continue;
+      seenIds.add(d.decisionId);
+      if (d.status === 'conflict' || isExpired(d) || isSuperseded(d)) {
+        attentionDecisions.push({ ...d });
+      } else if (d.status !== 'retracted') {
+        observedDecisions.push({ ...d });
+      }
+    }
+
     if (verifiedDecisions.length > 0) {
-      mdLines.push(`- **✅ Verified Human Decisions (${verifiedDecisions.length})**:`);
+      mdLines.push(
+        `- **✅ 人明确确认且适用于此处 / Verified Human Decisions (${verifiedDecisions.length})**:`,
+      );
       for (const dec of verifiedDecisions.slice(0, 6)) {
-        mdLines.push(`  - [${dec.provenance}/${dec.source}] ${dec.summary}`);
+        const reasonPart = dec.reason ? ` — ${dec.reason}` : '';
+        mdLines.push(`  - [${dec.status}/${dec.source}/${dec.scope}] ${dec.summary}${reasonPart}`);
+      }
+    }
+    if (observedDecisions.length > 0) {
+      mdLines.push(
+        `- **👀 仅观察到的改动 / System-Observed Edits (${observedDecisions.length})**:`,
+      );
+      for (const dec of observedDecisions.slice(0, 6)) {
+        mdLines.push(`  - [${dec.provenance}/${dec.status}/${dec.source}] ${dec.summary}`);
+      }
+    }
+    if (attentionDecisions.length > 0) {
+      mdLines.push(
+        `- **⚠️ 冲突 / 过期 / 被替代 / Attention Required (${attentionDecisions.length})**:`,
+      );
+      for (const dec of attentionDecisions.slice(0, 6)) {
+        const flags: string[] = [dec.status];
+        if (isSuperseded(dec)) flags.push(`superseded_by=${dec.supersededBy}`);
+        if (isExpired(dec)) flags.push('expired');
+        mdLines.push(`  - [${flags.join(',')}/${dec.provenance}] ${dec.summary}`);
       }
     }
     if (extras.relays.openCount > 0 || extras.relays.claimedCount > 0) {
@@ -4402,6 +4470,8 @@ export class VmAgentController {
       activeAsk: extras.activeAsk ?? null,
       relays: extras.relays,
       verifiedDecisions,
+      observedDecisions,
+      attentionDecisions,
       markdown: mdLines.join('\n'),
     };
   }

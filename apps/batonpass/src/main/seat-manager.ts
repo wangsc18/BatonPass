@@ -162,6 +162,9 @@ export interface GlassVmDisplaySnapshot {
   guestToolsReady?: boolean;
   agentActionText?: string | null;
   handoffNotice?: string | null;
+  /** M0-2: explicitly true when persisting human edit/ask decision failed (NEVER silently swallowed). */
+  handoffRecordWriteFailed?: boolean;
+  handoffRecordError?: string | null;
   activeFolderCount: number;
   folderChangedCount: number;
   macosVersion?: string;
@@ -174,6 +177,7 @@ export interface GlassVmDisplaySnapshot {
 export type GlassVmUiActionKind =
   | 'open_studio'
   | 'open_handoff'
+  | 'open_collab_desk'
   | 'show_guest_agent_guide'
   | 'focus_active_ask'
   | 'send_clipboard'
@@ -231,6 +235,7 @@ export interface GlassDockViewportEvent {
 const VALID_GLASS_VM_UI_ACTIONS = new Set<GlassVmUiActionKind>([
   'open_studio',
   'open_handoff',
+  'open_collab_desk',
   'show_guest_agent_guide',
   'focus_active_ask',
   'send_clipboard',

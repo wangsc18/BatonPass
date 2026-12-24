@@ -2514,7 +2514,11 @@ test('Stage 6A: reverse VSOCK policy, LocalBpServer, zero-dep bp CLI + bp mcp st
     const parsed = JSON.parse(res.stdout.trim());
     assert.equal(parsed.ok, true);
     assert.equal(parsed.method, method);
-    assert.equal(parsed.allowedMethodsCount, 20);
+    assert.ok(
+      parsed.allowedMethodsCount === 26 ||
+        (!process.env.BATONPASS_VMHOST_BIN && parsed.allowedMethodsCount === 20),
+      `Expected allowedMethodsCount 26 (or 20 for frozen live bin), got ${parsed.allowedMethodsCount}`,
+    );
     assert.equal(parsed.maxPayloadBytes, (method === 'bp.ask' || method === 'bp.ask_submit') ? 2 * 1024 * 1024 : 256 * 1024);
   }
 
@@ -2925,7 +2929,7 @@ test('Stage 6A: reverse VSOCK policy, LocalBpServer, zero-dep bp CLI + bp mcp st
     assert.deepEqual(byId.get(2).result, {});
 
     const toolNames = byId.get(3).result.tools.map((t) => t.name);
-    assert.deepEqual(toolNames, [
+    const stage6ATools = [
       'bp_status',
       'bp_context',
       'bp_observe',
@@ -2945,8 +2949,41 @@ test('Stage 6A: reverse VSOCK policy, LocalBpServer, zero-dep bp CLI + bp mcp st
       'bp_relay_claim',
       'bp_relay_complete',
       'bp_relay_cancel',
-    ]);
-    assert.equal(toolNames.length, 19);
+    ];
+    const stage7Tools = [
+      'bp_status',
+      'bp_context',
+      'bp_observe',
+      'bp_act',
+      'bp_exec',
+      'bp_ack',
+      'bp_ask_human',
+      'bp_ask_submit',
+      'bp_ask_status',
+      'bp_ask_cancel',
+      'bp_need_human',
+      'bp_tree',
+      'bp_tree_fork_explore',
+      'bp_tree_list_slots',
+      'bp_tree_compare',
+      'bp_tree_propose_merge',
+      'bp_tree_merge_status',
+      'bp_tree_release_slot',
+      'bp_milestone',
+      'bp_relay_create',
+      'bp_relay_list',
+      'bp_relay_inspect',
+      'bp_relay_claim',
+      'bp_relay_complete',
+      'bp_relay_cancel',
+    ];
+    if (toolNames.length === 25 || process.env.BATONPASS_BP_BIN || process.env.BATONPASS_VMHOST_BIN) {
+      assert.deepEqual(toolNames, stage7Tools);
+      assert.equal(toolNames.length, 25);
+    } else {
+      assert.deepEqual(toolNames, stage6ATools);
+      assert.equal(toolNames.length, 19);
+    }
 
     assert.equal(byId.get(4).result.isError, false);
     assert.equal(JSON.parse(byId.get(4).result.content[0].text).activeApp, 'Terminal');
@@ -3342,4 +3379,436 @@ test('Stage 6B: virtual audio/mic + embedded Info.plist, installer/socket fixes,
     exitFnIdx > 0 && exitRestoreIdx > exitFnIdx && exitHoverGuardIdx > exitRestoreIdx,
     'handleViewportMouseExited MUST restore host cursor BEFORE checking isHoverBrakeActive',
   );
+});
+
+test('Stage 7: 26-method VsockBridge whitelist, 6 bp CLI explore/merge commands, 25-tool bp mcp, and AGENT_GUIDE.md (#367)', { skip: !isDarwinArm64 }, async () => {
+  const stage7TreeMethods = [
+    'bp.tree.fork_explore',
+    'bp.tree.list_slots',
+    'bp.tree.compare',
+    'bp.tree.propose_merge',
+    'bp.tree.merge_status',
+    'bp.tree.release_slot',
+  ];
+  const all26Methods = [
+    'bp.ping',
+    'bp.status',
+    'bp.context',
+    'bp.observe',
+    'bp.act',
+    'bp.exec',
+    'bp.ack',
+    'bp.ask',
+    'bp.ask_submit',
+    'bp.ask_status',
+    'bp.ask_cancel',
+    'bp.need_human',
+    'bp.tree',
+    ...stage7TreeMethods,
+    'bp.milestone',
+    'bp.relay.create',
+    'bp.relay.list',
+    'bp.relay.inspect',
+    'bp.relay.claim',
+    'bp.relay.complete',
+    'bp.relay.cancel',
+  ];
+  const stage7McpTools = [
+    'bp_tree_fork_explore',
+    'bp_tree_list_slots',
+    'bp_tree_compare',
+    'bp_tree_propose_merge',
+    'bp_tree_merge_status',
+    'bp_tree_release_slot',
+  ];
+  const all25McpTools = [
+    'bp_status',
+    'bp_context',
+    'bp_observe',
+    'bp_act',
+    'bp_exec',
+    'bp_ack',
+    'bp_ask_human',
+    'bp_ask_submit',
+    'bp_ask_status',
+    'bp_ask_cancel',
+    'bp_need_human',
+    'bp_tree',
+    ...stage7McpTools,
+    'bp_milestone',
+    'bp_relay_create',
+    'bp_relay_list',
+    'bp_relay_inspect',
+    'bp_relay_claim',
+    'bp_relay_complete',
+    'bp_relay_cancel',
+  ];
+
+  // 1. Source invariants in VsockBridge.swift, batonpass-bp/main.swift, and AGENT_GUIDE.md
+  const vsockSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-vmhost', 'VsockBridge.swift'), 'utf8');
+  const bpMainSrc = fs.readFileSync(path.join(pkgRoot, 'Sources', 'batonpass-bp', 'main.swift'), 'utf8');
+  for (const method of stage7TreeMethods) {
+    assert.ok(vsockSrc.includes(`"${method}"`), `VsockBridge.swift MUST whitelist ${method}`);
+    assert.ok(bpMainSrc.includes(`"${method}"`), `batonpass-bp/main.swift MUST route ${method}`);
+  }
+  for (const toolName of stage7McpTools) {
+    assert.ok(bpMainSrc.includes(`"${toolName}"`), `batonpass-bp/main.swift MUST expose MCP tool ${toolName}`);
+  }
+  const guideMd = buildAgentGuideMarkdown();
+  assert.match(guideMd, /bp explore/);
+  assert.match(guideMd, /bp slots/);
+  assert.match(guideMd, /bp compare/);
+  assert.match(guideMd, /bp merge-propose/);
+  assert.match(guideMd, /bp merge-status/);
+  assert.match(guideMd, /bp slot-release/);
+  assert.match(guideMd, /Exposes 25 guest-safe tools:/);
+  for (const toolName of stage7McpTools) {
+    assert.ok(guideMd.includes(toolName), `AGENT_GUIDE.md MUST document ${toolName}`);
+  }
+
+  // 2. Resolve compiled Stage 7 binaries (if live bin/ is intentionally frozen, build strictly in ephemeral /tmp)
+  let stage7VmhostBin = vmhostBin;
+  let stage7BpBin = bpBin;
+  let ephemeralBuildDir = null;
+
+  const probe = spawnSync(
+    vmhostBin,
+    ['check-guest-call', JSON.stringify({ type: 'guest_call', guestReqId: 'probe-s7', method: 'bp.tree.fork_explore', params: {} })],
+    { encoding: 'utf8' },
+  );
+  if (probe.status !== 0) {
+    ephemeralBuildDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-stage7-test-bin-'));
+    buildMacosVmBinaries({ outDir: ephemeralBuildDir, sign: true, signIdentity: '-', force: true });
+    stage7VmhostBin = path.join(ephemeralBuildDir, 'batonpass-vmhost');
+    stage7BpBin = path.join(ephemeralBuildDir, 'guest-tools', 'bp');
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-stage7-uds-'));
+  const sockPath = path.join(tmpDir, 'bp.sock');
+  const captured = [];
+
+  const server = net.createServer((socket) => {
+    let buf = '';
+    socket.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      const nl = buf.indexOf('\n');
+      if (nl === -1) return;
+      const line = buf.slice(0, nl);
+      buf = buf.slice(nl + 1);
+      const req = JSON.parse(line);
+      captured.push(req);
+
+      let result = { ok: true, method: req.method, params: req.params };
+      if (req.method === 'bp.tree.fork_explore') {
+        result = {
+          slotId: 'slot-01',
+          slotLeaseId: 'lease-01',
+          mountName: 'bp-slot-a1b2',
+          guestPath: '/Volumes/My Shared Files/bp-slot-a1b2',
+          branchId: 'br_explore_1',
+          branchLabel: req.params.branchLabel || 'Route B',
+          premise: req.params.premise,
+          status: 'active',
+          changedFileCount: 0,
+          isolationNotice: '隔离分支槽防止多 Harness 并发覆盖与基线串线；同虚拟机内进程不构成防恶意偷看的强盲测隔离。',
+        };
+      } else if (req.method === 'bp.tree.list_slots') {
+        result = {
+          policy: { enabled: true, maxConcurrentSlots: 4 },
+          slots: [
+            {
+              slotId: 'slot-01',
+              branchId: 'br_explore_1',
+              branchLabel: 'Route B',
+              guestPath: '/Volumes/My Shared Files/bp-slot-a1b2',
+              premise: 'Use rear visitor entrance',
+              assignedHarness: { agentId: 'dsh-7', harness: 'dsh' },
+              status: 'active',
+              changedFileCount: 2,
+            },
+          ],
+          isolationNotice: '隔离分支槽防止多 Harness 并发覆盖与基线串线。',
+        };
+      } else if (req.method === 'bp.tree.compare') {
+        result = {
+          baseNodeId: req.params.baseNodeId || 'node_lca',
+          nodeIds: req.params.nodeIds,
+          changedFiles: ['路线.xlsx'],
+        };
+      } else if (req.method === 'bp.tree.propose_merge') {
+        result = {
+          mergeId: req.params.mergeId || 'merge-01',
+          status: req.params.submitOutput ? 'agent_submitted_ready' : 'planned',
+          requiresHumanConfirmation: true,
+        };
+      } else if (req.method === 'bp.tree.merge_status') {
+        result = {
+          mergeId: req.params.mergeId || 'merge-01',
+          status: 'awaiting_agent_output',
+          agentMergeSlot: {
+            slotId: 'mslot-1',
+            writableOutputGuestPath: '/Volumes/My Shared Files/bp-merge-m1/output',
+          },
+        };
+      } else if (req.method === 'bp.tree.release_slot') {
+        result = {
+          slotId: req.params.slotId,
+          status: 'released',
+          sealedNodeId: req.params.sealCheckpoint ? 'node_sealed_9' : undefined,
+        };
+      }
+      socket.end(JSON.stringify({ ok: true, result }) + '\n');
+    });
+  });
+
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(sockPath, () => {
+      fs.chmodSync(sockPath, 0o600);
+      resolve();
+    });
+  });
+
+  const bpEnv = {
+    ...process.env,
+    BATONPASS_BP_SOCK: sockPath,
+    BATONPASS_AGENT_ID: 'dsh-7',
+    BATONPASS_HARNESS: 'dsh',
+    BATONPASS_MODEL: 'deepseek-4-flash',
+    BATONPASS_AGENT_LABEL: 'Stage7 Explorer',
+  };
+
+  const runBpAsync = (args) => new Promise((resolve, reject) => {
+    const child = spawn(stage7BpBin, args, { env: bpEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+    child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+    child.once('error', reject);
+    child.once('close', (code) => resolve({ status: code, stdout, stderr }));
+  });
+
+  let mcpChild = null;
+  try {
+    // 3. Compiled `batonpass-vmhost check-guest-call`: exact 26-method whitelist + negative rejections
+    for (const method of all26Methods) {
+      const frame = {
+        type: 'guest_call',
+        guestReqId: `s7-${method}`,
+        method,
+        params: {},
+        agent: { agentId: 'dsh-7', harness: 'dsh' },
+      };
+      const res = spawnSync(stage7VmhostBin, ['check-guest-call', JSON.stringify(frame)], { encoding: 'utf8' });
+      assert.equal(res.status, 0, `Stage 7 check-guest-call rejected allowed method ${method}: ${res.stdout} ${res.stderr}`);
+      const parsed = JSON.parse(res.stdout.trim());
+      assert.equal(parsed.ok, true);
+      assert.equal(parsed.method, method);
+      assert.equal(parsed.allowedMethodsCount, 26);
+      assert.equal(parsed.maxPayloadBytes, (method === 'bp.ask' || method === 'bp.ask_submit') ? 2 * 1024 * 1024 : 256 * 1024);
+    }
+
+    for (const disallowed of ['bp.tree.commit_merge', 'bp.tree.delete_branch', 'bp.tree.force_overwrite', 'vm.set_folders']) {
+      const frame = { type: 'guest_call', guestReqId: 's7-bad', method: disallowed, params: {} };
+      const res = spawnSync(stage7VmhostBin, ['check-guest-call', JSON.stringify(frame)], { encoding: 'utf8' });
+      assert.notEqual(res.status, 0, `Stage 7 check-guest-call MUST reject disallowed method ${disallowed}`);
+      assert.equal(JSON.parse(res.stdout.trim()).code, 'METHOD_NOT_ALLOWED');
+    }
+
+    // 4. `bp guide` includes Stage 7 CLI & 25 MCP tools
+    const guideRes = await runBpAsync(['guide']);
+    assert.equal(guideRes.status, 0, guideRes.stderr);
+    assert.match(guideRes.stdout, /bp explore/);
+    assert.match(guideRes.stdout, /bp merge-propose/);
+    assert.match(guideRes.stdout, /25 guest-safe tools/);
+    assert.match(guideRes.stdout, /bp_tree_fork_explore/);
+
+    // 5. Real CLI round-trip for all 6 new Stage 7 commands
+    const exploreRes = await runBpAsync([
+      'explore', '改用楼后访客入口排路',
+      '--from-node', 'node_1',
+      '--grant', 'grant_1',
+      '--mount', 'Workspace',
+      '--label', 'Route B',
+      '--task', 'task_42',
+      '--ttl', '3600',
+    ]);
+    assert.equal(exploreRes.status, 0, exploreRes.stderr);
+    assert.equal(JSON.parse(exploreRes.stdout.trim()).slotId, 'slot-01');
+    assert.equal(captured.at(-1).method, 'bp.tree.fork_explore');
+    assert.deepEqual(captured.at(-1).params, {
+      premise: '改用楼后访客入口排路',
+      baseNodeId: 'node_1',
+      fromNodeId: 'node_1',
+      sourceGrantId: 'grant_1',
+      sourceMountName: 'Workspace',
+      label: 'Route B',
+      taskId: 'task_42',
+      ttlMs: 3_600_000,
+    });
+
+    const slotsRes = await runBpAsync(['slots', '--status', 'active', '--branch', 'br_explore_1', '--all']);
+    assert.equal(slotsRes.status, 0, slotsRes.stderr);
+    assert.equal(captured.at(-1).method, 'bp.tree.list_slots');
+    assert.deepEqual(captured.at(-1).params, {
+      status: 'active',
+      branchId: 'br_explore_1',
+      includeReleased: true,
+    });
+
+    const slotsAllOnly = await runBpAsync(['slots', '--all']);
+    assert.equal(slotsAllOnly.status, 0, slotsAllOnly.stderr);
+    assert.deepEqual(captured.at(-1).params, { status: 'all', includeReleased: true });
+
+    const slotsText = await runBpAsync(['slots', '--text']);
+    assert.equal(slotsText.status, 0, slotsText.stderr);
+    assert.match(slotsText.stdout, /Exploration Policy: enabled=true maxConcurrentSlots=4/);
+    assert.match(slotsText.stdout, /slot-01 branch=Route B harness=dsh changed=2/);
+
+    const cmpRes = await runBpAsync(['compare', 'node_a', 'node_b', 'node_c', '--base', 'node_0', '--structured']);
+    assert.equal(cmpRes.status, 0, cmpRes.stderr);
+    assert.equal(captured.at(-1).method, 'bp.tree.compare');
+    assert.deepEqual(captured.at(-1).params, {
+      nodeIds: ['node_a', 'node_b', 'node_c'],
+      baseNodeId: 'node_0',
+      includeStructuredDiffs: true,
+    });
+
+    const cmpCsvRes = await runBpAsync(['compare', '--nodes', 'node_x,node_y']);
+    assert.equal(cmpCsvRes.status, 0, cmpCsvRes.stderr);
+    assert.deepEqual(captured.at(-1).params, { nodeIds: ['node_x', 'node_y'] });
+
+    const cmpSlotRes = await runBpAsync(['compare', '--slot', 'slot-01']);
+    assert.equal(cmpSlotRes.status, 0, cmpSlotRes.stderr);
+    assert.deepEqual(captured.at(-1).params, { slotId: 'slot-01' });
+
+    const cmpTooFew = await runBpAsync(['compare', 'only_one']);
+    assert.notEqual(cmpTooFew.status, 0, 'bp compare MUST reject fewer than 2 nodes');
+
+    const proposeRes = await runBpAsync([
+      'merge-propose',
+      '--nodes', 'node_a,node_b',
+      '--instruction', '保留 A 的到达时间，取 B 的步行段',
+      '--target-branch', 'main',
+      '--base', 'node_0',
+      '--task', 'task_42',
+    ]);
+    assert.equal(proposeRes.status, 0, proposeRes.stderr);
+    assert.equal(JSON.parse(proposeRes.stdout.trim()).mergeId, 'merge-01');
+    assert.equal(captured.at(-1).method, 'bp.tree.propose_merge');
+    assert.deepEqual(captured.at(-1).params, {
+      nodeIds: ['node_a', 'node_b'],
+      instruction: '保留 A 的到达时间，取 B 的步行段',
+      targetBranchId: 'main',
+      baseNodeId: 'node_0',
+      taskId: 'task_42',
+    });
+
+    const submitLayer3Res = await runBpAsync([
+      'merge-propose',
+      '--merge-id', 'merge-01',
+      '--submit',
+      '--summary', 'Combined slide deck in output/',
+    ]);
+    assert.equal(submitLayer3Res.status, 0, submitLayer3Res.stderr);
+    assert.equal(JSON.parse(submitLayer3Res.stdout.trim()).status, 'agent_submitted_ready');
+    assert.equal(captured.at(-1).method, 'bp.tree.propose_merge');
+    assert.deepEqual(captured.at(-1).params, {
+      mergeId: 'merge-01',
+      submitOutput: true,
+      summary: 'Combined slide deck in output/',
+    });
+
+    const statusOneRes = await runBpAsync(['merge-status', 'merge-01']);
+    assert.equal(statusOneRes.status, 0, statusOneRes.stderr);
+    assert.equal(captured.at(-1).method, 'bp.tree.merge_status');
+    assert.deepEqual(captured.at(-1).params, { mergeId: 'merge-01' });
+
+    const statusAllRes = await runBpAsync(['merge-status']);
+    assert.equal(statusAllRes.status, 0, statusAllRes.stderr);
+    assert.deepEqual(captured.at(-1).params, {});
+
+    const releaseRes = await runBpAsync([
+      'slot-release', 'slot-01',
+      '--reason', 'Merged into main',
+      '--seal',
+      '--label', 'Final exploration checkpoint',
+    ]);
+    assert.equal(releaseRes.status, 0, releaseRes.stderr);
+    assert.equal(JSON.parse(releaseRes.stdout.trim()).status, 'released');
+    assert.equal(captured.at(-1).method, 'bp.tree.release_slot');
+    assert.deepEqual(captured.at(-1).params, {
+      slotId: 'slot-01',
+      reason: 'Merged into main',
+      sealCheckpoint: true,
+      sealLabel: 'Final exploration checkpoint',
+    });
+
+    const releaseMissing = await runBpAsync(['slot-release']);
+    assert.notEqual(releaseMissing.status, 0, 'bp slot-release MUST require <slotId>');
+
+    // 6. Real compiled `bp mcp` stdio JSON-RPC 2.0: exact 25 tools + round-trip calls for all 6 new tools
+    mcpChild = spawn(stage7BpBin, ['mcp'], { env: bpEnv, stdio: ['pipe', 'pipe', 'pipe'] });
+    const mcpResponses = [];
+    let mcpOutBuf = '';
+    let mcpStderr = '';
+    mcpChild.stdout.on('data', (chunk) => {
+      mcpOutBuf += chunk.toString('utf8');
+      let nl;
+      while ((nl = mcpOutBuf.indexOf('\n')) !== -1) {
+        const line = mcpOutBuf.slice(0, nl).trim();
+        mcpOutBuf = mcpOutBuf.slice(nl + 1);
+        if (line) mcpResponses.push(JSON.parse(line));
+      }
+    });
+    mcpChild.stderr.on('data', (d) => { mcpStderr += d.toString('utf8'); });
+
+    const mcpRequests = [
+      { jsonrpc: '2.0', id: 1, method: 'tools/list' },
+      { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'bp_tree_fork_explore', arguments: { premise: 'Try alt layout', label: 'Alt' } } },
+      { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'bp_tree_list_slots', arguments: { status: 'active' } } },
+      { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'bp_tree_compare', arguments: { nodeIds: ['n1', 'n2'], includeStructuredDiffs: true } } },
+      { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'bp_tree_propose_merge', arguments: { nodeIds: ['n1', 'n2'], instruction: 'Take B walking segment' } } },
+      { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'bp_tree_merge_status', arguments: { mergeId: 'merge-01' } } },
+      { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'bp_tree_release_slot', arguments: { slotId: 'slot-01', sealCheckpoint: true } } },
+    ];
+    for (const msg of mcpRequests) {
+      mcpChild.stdin.write(JSON.stringify(msg) + '\n');
+    }
+    mcpChild.stdin.end();
+
+    const mcpExit = await new Promise((resolve, reject) => {
+      mcpChild.once('error', reject);
+      mcpChild.once('close', resolve);
+    });
+    assert.equal(mcpExit, 0, `Stage 7 bp mcp exited non-zero (${mcpExit}): ${mcpStderr}`);
+    assert.equal(mcpResponses.length, 7);
+
+    const byId = new Map(mcpResponses.map((r) => [r.id, r]));
+    const toolNames = byId.get(1).result.tools.map((t) => t.name);
+    assert.deepEqual(toolNames, all25McpTools);
+    assert.equal(toolNames.length, 25);
+
+    assert.equal(byId.get(2).result.isError, false);
+    assert.equal(JSON.parse(byId.get(2).result.content[0].text).slotId, 'slot-01');
+    assert.equal(byId.get(3).result.isError, false);
+    assert.equal(JSON.parse(byId.get(3).result.content[0].text).slots.length, 1);
+    assert.equal(byId.get(4).result.isError, false);
+    assert.deepEqual(JSON.parse(byId.get(4).result.content[0].text).nodeIds, ['n1', 'n2']);
+    assert.equal(byId.get(5).result.isError, false);
+    assert.equal(JSON.parse(byId.get(5).result.content[0].text).mergeId, 'merge-01');
+    assert.equal(byId.get(6).result.isError, false);
+    assert.equal(JSON.parse(byId.get(6).result.content[0].text).status, 'awaiting_agent_output');
+    assert.equal(byId.get(7).result.isError, false);
+    assert.equal(JSON.parse(byId.get(7).result.content[0].text).status, 'released');
+  } finally {
+    if (mcpChild && mcpChild.exitCode === null) {
+      mcpChild.kill('SIGKILL');
+    }
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    if (ephemeralBuildDir) {
+      fs.rmSync(ephemeralBuildDir, { recursive: true, force: true });
+    }
+  }
 });

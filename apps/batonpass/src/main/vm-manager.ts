@@ -18,10 +18,14 @@ import {
   type MenuItemConstructorOptions,
 } from 'electron';
 import type {
+  AgentMergeStagingSlotPublicView,
   AgentSessionIdentity,
+  ExplorationPolicyConfig,
+  ExplorationSlotPublicView,
   FolderAccessMode,
   FolderChangeWatchItem,
   FolderHandoffBrief,
+  MultiNodeMergePlan,
   ProcessTreeBranchDiffSummary,
   ProcessTreeNode,
   ProcessTreeState,
@@ -51,18 +55,24 @@ import {
   CoEditMembraneTracker,
   computeVmAutoPlan,
   DEFAULT_VM_STORAGE_ROOT,
+  DesiredMountTable,
   ensureMembraneInboxDir,
+  ExplorationSlotManager,
   FolderGrantStore,
   HumanDecisionStore,
   ingestHostPathsIntoMembraneInbox,
   MEMBRANE_INBOX_MOUNT_NAME,
+  MultiNodeMergeOrchestrator,
   ProcessTreeStore,
   resolveMembraneInboxDir,
+  sanitizeMultiNodeMergePlanForPublic,
   SharedFolderChangeRadar,
   VmDiskSnapshotManager,
   WorkspaceCoordinator,
   type FolderHandoffBuildInput,
+  type MultiNodeConflictResolutionInput,
   type RawGuestTrajectoryEvent,
+  type UserShareMountInput,
   type WorkspaceRestoreResult,
 } from '@batonpass/core';
 import { BATONPASS_UI_ORIGIN } from './protocol-scheme.js';
@@ -81,8 +91,14 @@ import {
   type VmSpatialOverlayPayload,
 } from './vm-agent-controller.js';
 import { BatonAskCardHost } from './baton-ask-card.js';
+import { CollabDeskHost } from './collab-desk-host.js';
+import {
+  CollabLandingService,
+  sanitizeHostCopySessionForUi,
+  type SanitizedHostCopySessionView,
+} from './collab-landing-service.js';
 import { VmCommitCardHost } from './vm-commit-card.js';
-import { VmGuestCallRouter } from './vm-guest-call-router.js';
+import { stripHostSecretsForGuest, VmGuestCallRouter } from './vm-guest-call-router.js';
 import {
   buildInitialVmFolders,
   buildVmConfigOptions,
@@ -102,14 +118,18 @@ import {
   inspectDirtySharedFoldersAsync,
   inspectVmBundleOnDisk,
   isNoisyAutoCheckpointPath,
+  isSystemInboxGrantPath,
   isTimelineSenderAllowed,
   isVmStudioSenderAllowed,
+  listWorkspaceFilesInGrants,
   type InspectDirtySharedFoldersResult,
+  type WorkspaceFileShortEntry,
   matchVmConfigPreset,
   MAX_DISK_GB,
   MIN_DISK_GB,
   parseVmHostNdjsonLine,
   parseVmRpcResponseLine,
+  recordObservedHandoffEdits,
   resolveVmBinaryPaths,
   runDecoupledHumanTakeover,
   toVmProgress,
@@ -253,6 +273,17 @@ export class VmManager {
   private readonly batonRelayStore: BatonRelayStore;
   private readonly humanDecisionStore: HumanDecisionStore;
   private readonly guestCallRouter: VmGuestCallRouter;
+  private readonly collabLandingService: CollabLandingService;
+  private readonly collabDeskHost: CollabDeskHost;
+  private readonly mountTable: DesiredMountTable;
+  private readonly explorationSlots: ExplorationSlotManager;
+  private readonly multiNodeMerge: MultiNodeMergeOrchestrator;
+  private folderGrantGeneration = 1;
+  private mountSyncInFlight = false;
+  private activeMultiMergePlan: Omit<MultiNodeMergePlan, 'privateStagingDir'> | null = null;
+  private activeMergeStagingSlot: AgentMergeStagingSlotPublicView | null = null;
+  private cachedWorkspaceFiles: WorkspaceFileShortEntry[] = [];
+  private cachedWorkspaceFilesAt = 0;
   private readonly onSummaryChange?: (summary: VmSummaryForTray) => void;
   private readonly onDisplaySnapshotChange?: (snapshot: GlassVmDisplaySnapshot) => void;
   private readonly onRequestActivateMacosSurface?: () => void;
@@ -322,8 +353,12 @@ export class VmManager {
   private readonly lastCheckpointSnapshotByGrant = new Map<string, string>();
   private rewindBusy = false;
   private desiredRecordingEnabled = false;
-  /** Host-local visual card thumbnail toggle (default ON; decoupled from passive recordingEnabled, 0 MCP/JSONL exposure, #321). */
-  private treeThumbnailsEnabled = true;
+  /** Host-local visual card thumbnail toggle (M0-1: default OFF on both fresh install & upgrade; decoupled from passive recordingEnabled, 0 MCP/JSONL exposure). */
+  private treeThumbnailsEnabled = false;
+  /** Monotonic generation incremented on every thumbnail toggle or VM boot/restart to reject in-flight stale frames (M0-1). */
+  private thumbnailToggleGeneration = 0;
+  /** M0-2: Explicit error state when persisting human edit/ask decision failed (NEVER silently swallowed). */
+  private handoffRecordWriteFailed: { message: string; at: number } | null = null;
   /** Stage 6B virtual audio & controllable microphone preferences (speaker default ON, mic default OFF). */
   private audioOutputEnabled = true;
   private microphoneEnabled = false;
@@ -373,7 +408,7 @@ export class VmManager {
       },
       onRawFsEvent: (ev) => {
         if (this.shuttingDown) return;
-        if (ev.grant.mountName.toLowerCase() === MEMBRANE_INBOX_MOUNT_NAME.toLowerCase()) {
+        if (isSystemInboxGrantPath(ev.grant.hostPath, this.getMembraneInboxDir())) {
           return;
         }
         this.lastRawFsEventAtByGrant.set(ev.grant.id, Date.now());
@@ -384,6 +419,14 @@ export class VmManager {
           eventType: ev.eventType,
           ...(ev.snapshotPath ? { snapshotPath: ev.snapshotPath } : {}),
         });
+        if (!isNoisyAutoCheckpointPath(ev.relativePath)) {
+          this.invalidateWorkspaceFilesCache();
+          this.collabLandingService?.recordBackgroundSharedFolderChange({
+            mountName: ev.grant.mountName,
+            relativePath: ev.relativePath,
+            eventType: ev.eventType,
+          });
+        }
         // Content-dirty file-change-driven timeline checkpoint (works for MCP, terminal, and black-box Skydive GUI edits)
         if (
           !isNoisyAutoCheckpointPath(ev.relativePath) &&
@@ -486,10 +529,12 @@ export class VmManager {
             evidence: `askId=${ask.askId}`,
           });
         } catch (err) {
-          console.error(
-            '[batonpass:vm] failed to persist human_ask decision:',
-            err instanceof Error ? err.message : err,
-          );
+          const msg = err instanceof Error ? err.message : String(err);
+          console.error('[batonpass:vm] failed to persist human_ask decision:', msg);
+          const warning = `⚠️ 这次修改未写入交接记录（人类回答未能持久落盘：${msg}）`;
+          this.handoffRecordWriteFailed = { message: warning, at: Date.now() };
+          this.setVmHandoffNotice(warning, 15_000);
+          this.emitStateUpdate();
         }
       },
       onRequestRestoreHostFocus: () => {
@@ -500,6 +545,66 @@ export class VmManager {
       },
     });
     this.batonRelayStore = new BatonRelayStore();
+    this.mountTable = new DesiredMountTable({
+      initialGrantGeneration: this.folderGrantGeneration,
+    });
+    this.explorationSlots = new ExplorationSlotManager({
+      mountTable: this.mountTable,
+      timeMachine: this.timeMachine,
+      resolveGrant: (id) => this.folderStore.get(id),
+      getGrantGeneration: () => this.folderGrantGeneration,
+      cloneBinaryPath: this.binaries.cloneBin,
+    });
+    this.syncMountTableFromGrants();
+    this.collabLandingService = new CollabLandingService({
+      folderStore: this.folderStore,
+      humanDecisionStore: this.humanDecisionStore,
+      processTree: this.processTree,
+      relayStore: this.batonRelayStore,
+      getGrantGeneration: () => this.folderGrantGeneration,
+      getWorkspaceRevision: () => this.agentController.getTimelineState().workspaceRevision ?? 0,
+      openPathFn: async (filePath) => await this.collabDeskHost.openHostFile(filePath),
+      pickFileFn: async (pickerOpts) => await this.collabDeskHost.pickWorkbookFile(pickerOpts),
+      onStateChanged: (st) => {
+        if (!this.shuttingDown) {
+          this.collabDeskHost?.pushState(st);
+        }
+      },
+      onProcessTreeChanged: () => {
+        this.invalidateWorkspaceFilesCache();
+        if (!this.shuttingDown) {
+          this.emitStateUpdate();
+        }
+      },
+    });
+    this.collabDeskHost = new CollabDeskHost({
+      service: this.collabLandingService,
+    });
+    this.multiNodeMerge = new MultiNodeMergeOrchestrator({
+      processTree: this.processTree,
+      timeMachine: this.timeMachine,
+      mountTable: this.mountTable,
+      operationLog: this.collabLandingService.operationLog,
+      humanDecisions: this.humanDecisionStore,
+      resolveGrant: (id) => this.folderStore.get(id),
+      verifyGrantValid: (grantId, expectedGrantGeneration) => {
+        if (
+          expectedGrantGeneration !== undefined &&
+          this.folderGrantGeneration !== expectedGrantGeneration
+        ) {
+          return { valid: false, reason: '共享目录授权代次已变化，旧批准失效' };
+        }
+        const g = this.folderStore.get(grantId);
+        if (!g || !g.enabled) {
+          return { valid: false, reason: '共享目录授权已撤销或已停用' };
+        }
+        if (g.mode !== 'rw') {
+          return { valid: false, reason: `目录「${g.mountName}」已降级为只读（RO）` };
+        }
+        return { valid: true };
+      },
+    });
+    this.refreshActiveMultiMergeState();
     this.guestCallRouter = new VmGuestCallRouter({
       agentController: this.agentController,
       askManager: this.batonAskManager,
@@ -538,6 +643,71 @@ export class VmManager {
           changedFileCount: node?.changedFileCount ?? res.checkpoint.changedFileCount,
           ...(node?.agent ? { agent: { ...node.agent } } : {}),
         };
+      },
+      explorationHandlers: {
+        forkExplore: async (input) => {
+          const created = await this.createExplorationSlotFlow({
+            ...(input.baseNodeId ? { baseNodeId: input.baseNodeId } : {}),
+            premise: input.premise,
+            ...(input.label ? { label: input.label } : {}),
+            ...(input.sourceGrantId ? { sourceGrantId: input.sourceGrantId } : {}),
+            ...(input.sourceMountName ? { sourceMountName: input.sourceMountName } : {}),
+            ...(input.taskId ? { taskId: input.taskId } : {}),
+            ...(input.ttlMs !== undefined ? { ttlMs: input.ttlMs } : {}),
+            ...(input.agent ? { assignedHarness: input.agent } : {}),
+            initiatedBy: 'agent',
+          });
+          return {
+            slot: created.slot,
+            branchId: created.branch.branchId,
+            policy: this.explorationSlots.getPolicy(),
+          };
+        },
+        listSlots: async (filter) => {
+          try {
+            this.explorationSlots.expireStaleSlots();
+          } catch {}
+          const slots = this.explorationSlots.listSlots({
+            ...(filter?.status && filter.status !== 'all' ? { status: filter.status } : {}),
+            ...(filter?.branchId ? { branchId: filter.branchId } : {}),
+            ...(filter?.includeReleased === true ? { includeInactive: true } : {}),
+          });
+          return {
+            slots,
+            policy: this.explorationSlots.getPolicy(),
+          };
+        },
+        compareNodes: async (input) => {
+          return await this.compareExplorationNodesForGuest(input);
+        },
+        proposeMerge: async (input) => {
+          return await this.handleGuestProposeMerge(input);
+        },
+        getMergeStatus: async (input) => {
+          const plan = input.mergeId
+            ? this.multiNodeMerge.getPlan(input.mergeId)
+            : this.activeMultiMergePlan;
+          const activePlans = this.multiNodeMerge.listPlans();
+          return {
+            plan: plan ? sanitizeMultiNodeMergePlanForPublic(plan) : null,
+            activePlans: activePlans.map((p) => sanitizeMultiNodeMergePlanForPublic(p)),
+          };
+        },
+        releaseSlot: async (input) => {
+          const released = await this.releaseExplorationSlotFlow({
+            slotId: input.slotId,
+            ...(input.reason ? { reason: input.reason } : {}),
+            ...(input.sealCheckpoint !== undefined
+              ? { sealCheckpoint: input.sealCheckpoint }
+              : {}),
+            ...(input.sealLabel ? { sealLabel: input.sealLabel } : {}),
+            ...(input.agent ? { agent: input.agent } : {}),
+          });
+          return {
+            slot: released.slot,
+            ...(released.sealedNodeId ? { sealedNodeId: released.sealedNodeId } : {}),
+          };
+        },
       },
       onStateChanged: () => {
         if (!this.shuttingDown) {
@@ -835,7 +1005,8 @@ export class VmManager {
     const pendingAskCount = (askSummary.active ? 1 : 0) + askSummary.queuedCount;
     const relaySummary = this.batonRelayStore.getSummary();
     const audioCfg = this.resolveEffectiveAudioConfig(disk);
-    return {
+    const stage7Summary = this.buildStage7UiSummary();
+    const baseSnapshot: GlassVmDisplaySnapshot = {
       state: this.state,
       installed: disk.installed,
       hasSavedState: disk.hasSavedState,
@@ -902,6 +1073,8 @@ export class VmManager {
       guestToolsReady: this.binaries.guestToolsExists,
       agentActionText: this.agentController.getAgentActionText(),
       handoffNotice: this.vmHandoffNotice,
+      handoffRecordWriteFailed: Boolean(this.handoffRecordWriteFailed),
+      handoffRecordError: this.handoffRecordWriteFailed?.message ?? null,
       activeFolderCount,
       folderChangedCount: this.folderRadar.getTotalChangedCount(),
       ...(disk.macosVersion ? { macosVersion: disk.macosVersion } : {}),
@@ -916,6 +1089,7 @@ export class VmManager {
         : null,
       errorMessage: this.errorMessage,
     };
+    return Object.assign(baseSnapshot, stage7Summary);
   }
 
   private setVmHandoffNotice(msg: string | null, autoClearMs = 9_000): void {
@@ -974,6 +1148,9 @@ export class VmManager {
         );
       } catch {}
     }
+    try {
+      this.collabDeskHost?.pushState();
+    } catch {}
     try {
       this.onSummaryChange?.(this.getSummaryForTray());
     } catch {}
@@ -1611,6 +1788,8 @@ export class VmManager {
     this.vmControlSockPath = sockPath;
     this.vmControlToken = token;
     this.vmHumanTakeover = false;
+    this.handoffRecordWriteFailed = null;
+    this.thumbnailToggleGeneration += 1;
     this.setVmHandoffNotice(null);
     this.lastSentDockKey = null;
     this.pendingDockPayload = null;
@@ -1629,14 +1808,11 @@ export class VmManager {
       audioCfg.audioOutputEnabled ? '--enable-audio' : '--disable-audio',
       audioCfg.microphoneEnabled ? '--enable-mic' : '--disable-mic',
     ];
-    // Mount enabled user shares + private RW `BatonPass Inbox` at boot via `--folders-json`
-    // so macOS Guest mounts `/Volumes/My Shared Files` RW from boot second 0 (#249 Wave 3.5)
+    // Mount enabled user shares + private RW `BatonPass Inbox` + active exploration/merge slots
+    // via unified generation-monotonic DesiredMountTable (#367 Stage 7)
     const safeInboxDir = this.ensureMembraneInboxDirSafe();
-    const initialFolders = buildInitialVmFolders(
-      this.folderStore.toActiveVmShares(),
-      safeInboxDir,
-      MEMBRANE_INBOX_MOUNT_NAME,
-    );
+    this.syncMountTableFromGrants(safeInboxDir);
+    const initialFolders = this.mountTable.toVmHostShares();
     if (initialFolders.length > 0) {
       runArgs.push('--folders-json', JSON.stringify(initialFolders));
     }
@@ -1693,6 +1869,8 @@ export class VmManager {
           this.coEditTracker.clear();
           this.agentController.onVmStartedFresh();
           this.desiredRecordingEnabled = false;
+          this.thumbnailToggleGeneration += 1;
+          this.handoffRecordWriteFailed = null;
           this.agentController.setTrajectoryRecordingStatus('off');
           this.startTrajectoryPollLoop();
           this.emitStateUpdate();
@@ -2019,21 +2197,133 @@ export class VmManager {
     });
   }
 
-  /** Hot-syncs all active shared folder grants (plus `BatonPass Inbox`) to the running VM with zero restart. */
-  async syncFoldersToRunningVm(): Promise<void> {
+  private invalidateWorkspaceFilesCache(): void {
+    this.cachedWorkspaceFilesAt = 0;
+  }
+
+  private getWorkspaceFilesSnapshot(forceRefresh = false): WorkspaceFileShortEntry[] {
+    const nowMs = Date.now();
+    if (!forceRefresh && nowMs - this.cachedWorkspaceFilesAt < 2_000) {
+      return this.cachedWorkspaceFiles;
+    }
+    this.cachedWorkspaceFiles = listWorkspaceFilesInGrants(this.folderStore.list());
+    this.cachedWorkspaceFilesAt = nowMs;
+    return this.cachedWorkspaceFiles;
+  }
+
+  private buildStage7UiSummary(): {
+    explorationPolicy: ExplorationPolicyConfig;
+    activeExplorationSlotCount: number;
+    explorationSlots: ExplorationSlotPublicView[];
+    activeHostCopySession: SanitizedHostCopySessionView | null;
+    workspaceFiles: WorkspaceFileShortEntry[];
+    activeMultiMergePlan: Omit<MultiNodeMergePlan, 'privateStagingDir'> | null;
+    activeMergeStagingSlot: AgentMergeStagingSlotPublicView | null;
+  } {
+    const slots = this.explorationSlots.listSlots({ includeInactive: false });
+    const activeCount = slots.filter((s) => s.status === 'active' || s.status === 'sealed').length;
+    return {
+      explorationPolicy: this.explorationSlots.getPolicy(),
+      activeExplorationSlotCount: activeCount,
+      explorationSlots: slots,
+      activeHostCopySession: this.collabLandingService.getActiveHostCopySessionPublic(),
+      workspaceFiles: this.getWorkspaceFilesSnapshot(),
+      activeMultiMergePlan: this.activeMultiMergePlan,
+      activeMergeStagingSlot: this.activeMergeStagingSlot,
+    };
+  }
+
+  /**
+   * Synchronizes `BatonPass Inbox` and enabled human-authorized `user_share` grants into the
+   * unified generation-monotonic `DesiredMountTable` without ever disturbing active `explore_slot`
+   * or `merge_slot` entries.
+   */
+  private syncMountTableFromGrants(precomputedInboxDir?: string | null): void {
+    const inboxDir =
+      precomputedInboxDir !== undefined ? precomputedInboxDir : this.ensureMembraneInboxDirSafe();
+    if (inboxDir) {
+      try {
+        this.mountTable.setSystemInbox(inboxDir, false);
+        this.membraneInboxMounted = true;
+      } catch (err) {
+        console.error(
+          '[batonpass:vm] setSystemInbox failed:',
+          err instanceof Error ? err.message : err,
+        );
+      }
+    }
+    const baseShares = buildInitialVmFolders(
+      this.folderStore.toActiveVmShares(),
+      null,
+      MEMBRANE_INBOX_MOUNT_NAME,
+    );
+    const grantsByMountName = new Map(
+      this.folderStore
+        .list()
+        .filter((g) => g.enabled)
+        .map((g) => [g.mountName.toLowerCase(), g]),
+    );
+    const validUserShares: UserShareMountInput[] = [];
+    for (const share of baseShares) {
+      if (inboxDir && isSystemInboxGrantPath(share.hostPath, inboxDir)) continue;
+      try {
+        const st = fs.lstatSync(share.hostPath);
+        if (st.isSymbolicLink() || !st.isDirectory()) continue;
+      } catch {
+        continue;
+      }
+      const grant = grantsByMountName.get(share.mountName.toLowerCase());
+      validUserShares.push({
+        mountName: share.mountName,
+        hostPath: share.hostPath,
+        readOnly: share.readOnly,
+        ...(grant ? { grantId: grant.id } : {}),
+      });
+    }
+    try {
+      this.mountTable.syncUserShares(validUserShares, {
+        grantGeneration: this.folderGrantGeneration,
+      });
+    } catch (err) {
+      console.error(
+        '[batonpass:vm] DesiredMountTable.syncUserShares failed, keeping previous user shares:',
+        err instanceof Error ? err.message : err,
+      );
+    }
+  }
+
+  /**
+   * Hot-syncs the unified generation-monotonic `DesiredMountTable` (`BatonPass Inbox` + enabled
+   * `user_share` grants + active `explore_slot`s + active `merge_slot`s) to the running VM with
+   * strict out-of-order rejection (`applyRemoteAck`).
+   */
+  async syncFoldersToRunningVm(opts?: { skipGrantResync?: boolean }): Promise<void> {
+    if (!opts?.skipGrantResync) {
+      this.syncMountTableFromGrants();
+    }
     if (!this.vmProc || (this.state !== 'running' && this.state !== 'paused')) {
       return;
     }
-    const inboxDir = this.ensureMembraneInboxDirSafe();
-    if (inboxDir) {
-      this.membraneInboxMounted = true;
+    if (this.mountSyncInFlight) {
+      return;
     }
-    const folders = buildInitialVmFolders(
-      this.folderStore.toActiveVmShares(),
-      inboxDir,
-      MEMBRANE_INBOX_MOUNT_NAME,
-    );
-    await this.sendVmRpc('vm.set_folders', { folders });
+    this.mountSyncInFlight = true;
+    try {
+      for (let pass = 0; pass < 4; pass += 1) {
+        const targetGen = this.mountTable.getMountGeneration();
+        if (!this.mountTable.shouldApplyGeneration(targetGen) && this.mountTable.isSynced()) {
+          break;
+        }
+        const folders = this.mountTable.toVmHostShares();
+        await this.sendVmRpc('vm.set_folders', { folders });
+        this.mountTable.applyRemoteAck(targetGen);
+        if (this.mountTable.isSynced()) {
+          break;
+        }
+      }
+    } finally {
+      this.mountSyncInFlight = false;
+    }
   }
 
   /** Pushes live folder count & pending change count to the native VM GlassPanel HUD bar (#134). */
@@ -2867,6 +3157,7 @@ export class VmManager {
       const floorBefore = this.agentController.getFloorSnapshot();
       if (floorBefore.epoch !== handoffStartEpoch) return;
       let handoffCommitted = true;
+      let handoffRecordFailureWarning: string | null = null;
       if (floorBefore.state === 'Human' || floorBefore.state === 'Paused') {
         try {
           const handoffRes = await this.agentController.completeHumanHandoff();
@@ -2877,21 +3168,29 @@ export class VmManager {
           ) {
             const pos = this.processTree.getPositions();
             const wsRev = this.agentController.getTimelineState().workspaceRevision;
-            for (const edit of handoffRes.delta.pinnedHumanEdits) {
-              try {
-                this.humanDecisionStore.recordDecision({
-                  source: 'human_edit',
-                  provenance: 'system_observed',
-                  summary: edit,
-                  branchId: pos.liveBranchId,
-                  anchorNodeId: pos.liveHeadNodeId,
-                  workspaceRevision: wsRev,
-                  scope: 'this_branch',
-                  status: 'confirmed',
-                  evidence: `deltaVersion=${handoffRes.delta.deltaVersion}`,
-                });
-              } catch {}
+            const persistRes = recordObservedHandoffEdits({
+              edits: handoffRes.delta.pinnedHumanEdits,
+              branchId: pos.liveBranchId,
+              anchorNodeId: pos.liveHeadNodeId,
+              workspaceRevision: wsRev,
+              deltaVersion: handoffRes.delta.deltaVersion,
+              recordDecision: (input) => this.humanDecisionStore.recordDecision(input),
+            });
+            if (persistRes.failedCount > 0 && persistRes.warningMessage) {
+              handoffRecordFailureWarning = persistRes.warningMessage;
+              this.handoffRecordWriteFailed = {
+                message: persistRes.warningMessage,
+                at: Date.now(),
+              };
+              console.error(
+                '[batonpass:vm] failed to persist observed human_edit handoff records:',
+                persistRes.errorMessages.join(' ; '),
+              );
+            } else {
+              this.handoffRecordWriteFailed = null;
             }
+          } else {
+            this.handoffRecordWriteFailed = null;
           }
         } catch (err) {
           handoffCommitted = false;
@@ -2912,11 +3211,15 @@ export class VmManager {
       });
       if (this.vmHumanTakeover) return;
 
-      this.setVmHandoffNotice(
-        changed > 0
-          ? `已交还并生成人类改动摘要（共享目录 ${changed} 处改动）— 等待 Agent 确认 ack_delta 或点【🤝 交接摘要】`
-          : '已交还控制权并生成改动摘要（不抢宿主机焦点）— 等待 Agent 确认 ack_delta 后恢复写入',
-      );
+      if (handoffRecordFailureWarning) {
+        this.setVmHandoffNotice(handoffRecordFailureWarning, 15_000);
+      } else {
+        this.setVmHandoffNotice(
+          changed > 0
+            ? `已交还并生成人类改动摘要（共享目录 ${changed} 处改动）— 等待 Agent 确认 ack_delta 或点【🤝 交接摘要】`
+            : '已交还控制权并生成改动摘要（不抢宿主机焦点）— 等待 Agent 确认 ack_delta 后恢复写入',
+        );
+      }
       this.emitStateUpdate();
       this.onRequestRestoreHostFocus?.();
     } finally {
@@ -2998,6 +3301,9 @@ export class VmManager {
           break;
         case 'open_handoff':
           await this.openStudioWindow({ autoOpenHandoff: true });
+          break;
+        case 'open_collab_desk':
+          await this.openCollabDeskWindow();
           break;
         case 'show_guest_agent_guide':
           await this.openStudioWindow({ showGuestAgentGuide: true });
@@ -3544,6 +3850,9 @@ export class VmManager {
           return { ok: false, cancelled: true };
         }
         const grant = this.folderStore.add(picked.filePaths[0]!, mode);
+        this.folderGrantGeneration += 1;
+        this.mountTable.bumpGrantGeneration(this.folderGrantGeneration);
+        this.invalidateWorkspaceFilesCache();
         this.syncFolderRadar();
         await this.syncFoldersToRunningVm();
         await this.syncHudInfoToRunningVm();
@@ -3556,6 +3865,13 @@ export class VmManager {
           return { ok: false, error: 'Invalid folder mode parameters' };
         }
         const grant = this.folderStore.setMode(req.id, req.mode);
+        this.folderGrantGeneration += 1;
+        this.mountTable.bumpGrantGeneration(this.folderGrantGeneration);
+        if (req.mode === 'ro') {
+          this.explorationSlots.revokeSlotsForGrant(req.id, this.folderGrantGeneration);
+          this.revokeActiveMergesForGrant(req.id);
+        }
+        this.invalidateWorkspaceFilesCache();
         this.syncFolderRadar();
         await this.syncFoldersToRunningVm();
         await this.syncHudInfoToRunningVm();
@@ -3568,6 +3884,13 @@ export class VmManager {
           return { ok: false, error: 'Invalid folder enabled parameters' };
         }
         const grant = this.folderStore.setEnabled(req.id, req.enabled);
+        this.folderGrantGeneration += 1;
+        this.mountTable.bumpGrantGeneration(this.folderGrantGeneration);
+        if (!req.enabled) {
+          this.explorationSlots.revokeSlotsForGrant(req.id, this.folderGrantGeneration);
+          this.revokeActiveMergesForGrant(req.id);
+        }
+        this.invalidateWorkspaceFilesCache();
         this.syncFolderRadar();
         await this.syncFoldersToRunningVm();
         await this.syncHudInfoToRunningVm();
@@ -3580,6 +3903,11 @@ export class VmManager {
           return { ok: false, error: 'Missing folder grant id' };
         }
         const removed = this.folderStore.remove(req.id);
+        this.folderGrantGeneration += 1;
+        this.mountTable.bumpGrantGeneration(this.folderGrantGeneration);
+        this.explorationSlots.revokeSlotsForGrant(req.id, this.folderGrantGeneration);
+        this.revokeActiveMergesForGrant(req.id);
+        this.invalidateWorkspaceFilesCache();
         this.syncFolderRadar();
         await this.syncFoldersToRunningVm();
         await this.syncHudInfoToRunningVm();
@@ -3752,12 +4080,20 @@ export class VmManager {
     pendingRewind: VmRewindDirective | null;
     liveAction: VmLiveActionState | null;
     processTree: ProcessTreeState;
+    explorationPolicy: ExplorationPolicyConfig;
+    activeExplorationSlotCount: number;
+    explorationSlots: ExplorationSlotPublicView[];
+    activeHostCopySession: SanitizedHostCopySessionView | null;
+    workspaceFiles: WorkspaceFileShortEntry[];
+    activeMultiMergePlan: Omit<MultiNodeMergePlan, 'privateStagingDir'> | null;
+    activeMergeStagingSlot: AgentMergeStagingSlotPublicView | null;
   } {
     const timeline = this.agentController.getTimelineState();
     const counts = this.agentController.getTimelineCounts();
     const guest = this.agentController.getGuestState();
     const workspaceRevision = timeline.workspaceRevision ?? counts.workspaceRevision;
     const processTree = this.buildSanitizedProcessTree();
+    const stage7 = this.buildStage7UiSummary();
     return {
       vmState: this.state,
       humanTakeover: this.vmHumanTakeover,
@@ -3774,6 +4110,7 @@ export class VmManager {
       pendingRewind: timeline.pendingRewind ?? null,
       liveAction: this.agentController.getLiveAction(),
       processTree,
+      ...stage7,
     };
   }
 
@@ -3834,6 +4171,8 @@ export class VmManager {
       getSeatInstanceId: () => this.agentController.getFloorSnapshot().seatInstanceId,
       getWorkspaceRevision: () => this.agentController.getTimelineState().workspaceRevision,
       getControlOwner: () => this.agentController.getFloorSnapshot().state,
+      getFloorEpoch: () => this.agentController.getFloorSnapshot().epoch,
+      getThumbnailGeneration: () => this.thumbnailToggleGeneration,
       getActiveApp: () => this.agentController.getGuestState().activeApp,
       observeGuestScreenshot: () =>
         this.sendVmRpc(
@@ -3953,6 +4292,7 @@ export class VmManager {
 
       case 'set_tree_thumbnails': {
         this.treeThumbnailsEnabled = Boolean(req?.enabled);
+        this.thumbnailToggleGeneration += 1;
         this.emitStateUpdate();
         return {
           ok: true,
@@ -4161,8 +4501,1040 @@ export class VmManager {
         return { ok: true, payload: this.buildTimelineWindowPayload() };
       }
 
+      // ---- Stage 7 (#367): Unified Process Tree Inline Collaboration & Multi-Harness Exploration ----
+
+      case 'list_workspace_files': {
+        const workspaceFiles = this.getWorkspaceFilesSnapshot(true);
+        return { ok: true, workspaceFiles, payload: this.buildTimelineWindowPayload() };
+      }
+
+      case 'open_delivery_drawer': {
+        await this.openCollabDeskWindow();
+        return { ok: true };
+      }
+
+      case 'tree_host_edit_start': {
+        const resolved = this.resolveWorkspaceFileFromRequest(req, false);
+        const createRes = await this.collabLandingService.handleInvoke({
+          action: 'm1_create_host_copy',
+          sourceFilePath: resolved.hostFilePath,
+          ...(typeof req?.targetLabel === 'string' && req.targetLabel.trim()
+            ? { targetLabel: req.targetLabel.trim().slice(0, 80) }
+            : { targetLabel: resolved.fileName }),
+          ...(typeof req?.scopeSummary === 'string' && req.scopeSummary.trim()
+            ? { scopeSummary: req.scopeSummary.trim().slice(0, 120) }
+            : { scopeSummary: '仅当前过程树节点' }),
+          branchId: this.processTree.getPositions().liveBranchId,
+        });
+        if (!createRes.ok) {
+          return {
+            ok: false,
+            error: String(createRes.error ?? '创建宿主副本失败'),
+            code: createRes.code,
+          };
+        }
+        const sessionRec = createRes.session as Parameters<typeof sanitizeHostCopySessionForUi>[0];
+        let openedInHostApp = false;
+        if (req?.openInHostApp !== false) {
+          const openRes = await this.collabLandingService.handleInvoke({
+            action: 'm1_open_host_copy',
+            sessionId: sessionRec.sessionId,
+          });
+          openedInHostApp = Boolean(openRes.ok);
+        }
+        this.setVmHandoffNotice(
+          `✏️ 已创建宿主私有副本「${resolved.fileName}」（虚拟机后台工作不中断）`,
+          6_000,
+        );
+        this.emitStateUpdate();
+        return {
+          ok: true,
+          session: sanitizeHostCopySessionForUi(sessionRec),
+          openedInHostApp,
+          payload: this.buildTimelineWindowPayload(),
+        };
+      }
+
+      case 'tree_host_edit_open': {
+        const sessionId = typeof req?.sessionId === 'string' ? req.sessionId.trim() : '';
+        if (!sessionId) return { ok: false, error: 'Missing sessionId' };
+        const res = await this.collabLandingService.handleInvoke({
+          action: 'm1_open_host_copy',
+          sessionId,
+          useDemoTrialCopy: req?.useDemoTrialCopy === true,
+        });
+        if (!res.ok) return { ok: false, error: String(res.error ?? '打开副本失败'), code: res.code };
+        return {
+          ok: true,
+          opened: true,
+          session: this.collabLandingService.getActiveHostCopySessionPublic(),
+          payload: this.buildTimelineWindowPayload(),
+        };
+      }
+
+      case 'tree_host_edit_demo_copy': {
+        const sessionId = typeof req?.sessionId === 'string' ? req.sessionId.trim() : '';
+        if (!sessionId) return { ok: false, error: 'Missing sessionId' };
+        const res = await this.collabLandingService.handleInvoke({
+          action: 'm1_create_demo_trial_copy',
+          sessionId,
+        });
+        if (!res.ok) return { ok: false, error: String(res.error ?? '创建试用副本失败'), code: res.code };
+        this.emitStateUpdate();
+        return {
+          ok: true,
+          autoPromoted: false,
+          session: this.collabLandingService.getActiveHostCopySessionPublic(),
+          payload: this.buildTimelineWindowPayload(),
+        };
+      }
+
+      case 'tree_host_edit_preview': {
+        const sessionId = typeof req?.sessionId === 'string' ? req.sessionId.trim() : '';
+        if (!sessionId) return { ok: false, error: 'Missing sessionId' };
+        const res = await this.collabLandingService.handleInvoke({
+          action: 'm1_preview_handback',
+          sessionId,
+          ...(typeof req?.templateId === 'string' ? { templateId: req.templateId } : {}),
+        });
+        if (!res.ok) return { ok: false, error: String(res.error ?? '预览交还差异失败'), code: res.code };
+        return {
+          ok: true,
+          preview: stripHostSecretsForGuest(
+            this.stripExtraHostPathsForUi(res.preview),
+          ),
+          session: this.collabLandingService.getActiveHostCopySessionPublic(),
+          payload: this.buildTimelineWindowPayload(),
+        };
+      }
+
+      case 'tree_host_edit_commit': {
+        const sessionId = typeof req?.sessionId === 'string' ? req.sessionId.trim() : '';
+        if (!sessionId) return { ok: false, error: 'Missing sessionId' };
+        const res = await this.collabLandingService.handleInvoke({
+          action: 'm1_commit_handback',
+          sessionId,
+          ...(typeof req?.reason === 'string' && req.reason.trim()
+            ? { reason: req.reason.trim().slice(0, 200) }
+            : {}),
+          ...(req?.forceOverwriteAfterConflictReview === true
+            ? { forceOverwriteAfterConflictReview: true }
+            : {}),
+          ...(typeof req?.templateId === 'string' ? { templateId: req.templateId } : {}),
+        });
+        if (!res.ok) return { ok: false, error: String(res.error ?? '交还写回失败'), code: res.code };
+        this.invalidateWorkspaceFilesCache();
+        this.setVmHandoffNotice('✅ 宿主副本修改已核验交还并记录到过程树', 6_000);
+        this.emitStateUpdate();
+        return {
+          ok: true,
+          result: stripHostSecretsForGuest(this.stripExtraHostPathsForUi(res.result)),
+          ...(res.treeNode ? { treeNode: res.treeNode } : {}),
+          payload: this.buildTimelineWindowPayload(),
+        };
+      }
+
+      case 'tree_host_edit_discard': {
+        const sessionId = typeof req?.sessionId === 'string' ? req.sessionId.trim() : '';
+        if (!sessionId) return { ok: false, error: 'Missing sessionId' };
+        const res = await this.collabLandingService.handleInvoke({
+          action: 'm1_discard_host_copy',
+          sessionId,
+        });
+        if (!res.ok) return { ok: false, error: String(res.error ?? '放弃副本失败'), code: res.code };
+        this.emitStateUpdate();
+        return {
+          ok: true,
+          session: this.collabLandingService.getActiveHostCopySessionPublic(),
+          payload: this.buildTimelineWindowPayload(),
+        };
+      }
+
+      case 'tree_create_file_candidate': {
+        const premise = typeof req?.premise === 'string' ? req.premise.trim().slice(0, 240) : '';
+        if (!premise) return { ok: false, error: '请填写候选分支的探索前提（premise）' };
+        if (req?.mode === 'directory_slot') {
+          const created = await this.createExplorationSlotFlow({
+            ...(typeof req?.nodeId === 'string' && req.nodeId.trim()
+              ? { baseNodeId: req.nodeId.trim() }
+              : {}),
+            ...(typeof req?.grantId === 'string' && req.grantId.trim()
+              ? { sourceGrantId: req.grantId.trim() }
+              : {}),
+            premise,
+            ...(typeof req?.candidateLabel === 'string' && req.candidateLabel.trim()
+              ? { label: req.candidateLabel.trim().slice(0, 80) }
+              : {}),
+            initiatedBy: 'host_user',
+          });
+          return {
+            ok: true,
+            mode: 'directory_slot',
+            slot: created.slot,
+            branch: created.branch,
+            rootNode: created.rootNode,
+            payload: this.buildTimelineWindowPayload(),
+          };
+        }
+        const resolved = this.resolveWorkspaceFileFromRequest(req, true);
+        const res = await this.collabLandingService.handleInvoke({
+          action: 'm2_create_candidate',
+          sourceFilePath: resolved.hostFilePath,
+          declaredPremise: premise,
+          ...(typeof req?.candidateLabel === 'string' && req.candidateLabel.trim()
+            ? { candidateLabel: req.candidateLabel.trim().slice(0, 80) }
+            : {}),
+          ...(typeof req?.nodeId === 'string' && req.nodeId.trim()
+            ? { baseNodeId: req.nodeId.trim() }
+            : {}),
+        });
+        if (!res.ok) return { ok: false, error: String(res.error ?? '创建单文件候选失败'), code: res.code };
+        this.invalidateWorkspaceFilesCache();
+        this.setVmHandoffNotice('🌿 已创建同目录单文件候选并挂载至过程树', 6_000);
+        this.emitStateUpdate();
+        return {
+          ok: true,
+          mode: 'single_file',
+          candidate: stripHostSecretsForGuest(this.stripExtraHostPathsForUi(res.candidate)),
+          ...(res.treeBranch ? { treeBranch: res.treeBranch } : {}),
+          ...(res.treeNode ? { treeNode: res.treeNode } : {}),
+          payload: this.buildTimelineWindowPayload(),
+        };
+      }
+
+      case 'tree_set_exploration_policy': {
+        const patch: Partial<ExplorationPolicyConfig> = {};
+        if (typeof req?.enabled === 'boolean') patch.enabled = req.enabled;
+        if (typeof req?.maxConcurrentSlots === 'number' && Number.isFinite(req.maxConcurrentSlots)) {
+          patch.maxConcurrentSlots = Math.floor(req.maxConcurrentSlots);
+        }
+        if (typeof req?.maxBranchesPerTask === 'number' && Number.isFinite(req.maxBranchesPerTask)) {
+          patch.maxBranchesPerTask = Math.floor(req.maxBranchesPerTask);
+        }
+        if (typeof req?.defaultSlotTtlMs === 'number' && Number.isFinite(req.defaultSlotTtlMs)) {
+          patch.defaultSlotTtlMs = Math.floor(req.defaultSlotTtlMs);
+        }
+        if (typeof req?.allowMultiHarnessParallel === 'boolean') {
+          patch.allowMultiHarnessParallel = req.allowMultiHarnessParallel;
+        }
+        const policy = this.explorationSlots.setPolicy(patch);
+        this.emitStateUpdate();
+        return { ok: true, policy, payload: this.buildTimelineWindowPayload() };
+      }
+
+      case 'tree_create_explore_slot': {
+        const premise = typeof req?.premise === 'string' ? req.premise.trim().slice(0, 240) : '';
+        if (!premise) return { ok: false, error: '请填写探索前提（premise）' };
+        const harnessLabel =
+          typeof req?.harnessLabel === 'string' && req.harnessLabel.trim()
+            ? req.harnessLabel.trim().slice(0, 48)
+            : undefined;
+        const created = await this.createExplorationSlotFlow({
+          ...(typeof req?.baseNodeId === 'string' && req.baseNodeId.trim()
+            ? { baseNodeId: req.baseNodeId.trim() }
+            : typeof req?.nodeId === 'string' && req.nodeId.trim()
+              ? { baseNodeId: req.nodeId.trim() }
+              : {}),
+          premise,
+          ...(typeof req?.label === 'string' && req.label.trim()
+            ? { label: req.label.trim().slice(0, 80) }
+            : {}),
+          ...(typeof req?.grantId === 'string' && req.grantId.trim()
+            ? { sourceGrantId: req.grantId.trim() }
+            : {}),
+          ...(harnessLabel
+            ? {
+                assignedHarness: {
+                  agentId: `ui_${harnessLabel.toLowerCase().replace(/[^a-z0-9_-]/g, '_')}`,
+                  harness: harnessLabel,
+                  label: harnessLabel,
+                },
+              }
+            : {}),
+          initiatedBy: 'host_user',
+        });
+        return {
+          ok: true,
+          slot: created.slot,
+          branch: created.branch,
+          rootNode: created.rootNode,
+          policy: this.explorationSlots.getPolicy(),
+          payload: this.buildTimelineWindowPayload(),
+        };
+      }
+
+      case 'tree_release_explore_slot': {
+        const slotId = typeof req?.slotId === 'string' ? req.slotId.trim() : '';
+        if (!slotId) return { ok: false, error: 'Missing slotId' };
+        const released = await this.releaseExplorationSlotFlow({
+          slotId,
+          ...(typeof req?.reason === 'string' ? { reason: req.reason.slice(0, 200) } : {}),
+          ...(typeof req?.sealLabel === 'string' ? { sealLabel: req.sealLabel.slice(0, 80) } : {}),
+          ...(typeof req?.sealCheckpoint === 'boolean'
+            ? { sealCheckpoint: req.sealCheckpoint }
+            : {}),
+        });
+        return {
+          ok: true,
+          slot: released.slot,
+          ...(released.sealedNodeId ? { sealedNodeId: released.sealedNodeId } : {}),
+          payload: this.buildTimelineWindowPayload(),
+        };
+      }
+
+      case 'tree_list_slots': {
+        try {
+          this.explorationSlots.expireStaleSlots();
+        } catch {}
+        const slots = this.explorationSlots.listSlots({
+          ...(typeof req?.status === 'string' && req.status !== 'all'
+            ? { status: req.status as ExplorationSlotPublicView['status'] }
+            : {}),
+          ...(req?.includeReleased === true ? { includeInactive: true } : {}),
+        });
+        return {
+          ok: true,
+          slots,
+          policy: this.explorationSlots.getPolicy(),
+          payload: this.buildTimelineWindowPayload(),
+        };
+      }
+
+      case 'tree_plan_multi_merge':
+      case 'tree_toggle_merge_file':
+      case 'tree_resolve_merge_conflict':
+      case 'tree_commit_multi_merge':
+      case 'tree_open_agent_merge_slot':
+      case 'tree_verify_agent_merge_slot':
+      case 'tree_cancel_multi_merge': {
+        return await this.handleTimelineMultiMergeAction(action, req);
+      }
+
       default:
         return { ok: false, error: `Unknown Timeline action: "${action}"` };
+    }
+  }
+
+  private stripExtraHostPathsForUi<T>(value: T): T {
+    const SENSITIVE_KEYS = new Set([
+      'sourceFilePath',
+      'privateCopyPath',
+      'demoTrialCopyPath',
+      'stagingCopyPath',
+      'candidateFilePath',
+      'sharedFilePath',
+      'conflictSharedSnapshotPath',
+      'hostPath',
+      'hostSlotDir',
+      'privateStagingDir',
+      'draftRootPath',
+    ]);
+    if (Array.isArray(value)) {
+      return value.map((v) => this.stripExtraHostPathsForUi(v)) as unknown as T;
+    }
+    if (value && typeof value === 'object') {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        if (SENSITIVE_KEYS.has(k)) continue;
+        out[k] = this.stripExtraHostPathsForUi(v);
+      }
+      return out as T;
+    }
+    return value;
+  }
+
+  private resolveWorkspaceFileFromRequest(
+    req: Record<string, unknown> | null,
+    requireWritable: boolean,
+  ): { grant: SharedFolderGrant; relativePath: string; hostFilePath: string; fileName: string } {
+    let grantId = typeof req?.grantId === 'string' ? req.grantId.trim() : '';
+    let relativePath = typeof req?.relativePath === 'string' ? req.relativePath.trim() : '';
+
+    if (!grantId || !relativePath) {
+      const files = this.getWorkspaceFilesSnapshot(true);
+      const preferred =
+        files.find((f) => (!requireWritable || !f.readOnly) && (!grantId || f.grantId === grantId)) ??
+        files[0];
+      if (!preferred) {
+        throw new Error('请先授权共享目录并选择需要操作的工作区文件');
+      }
+      grantId = grantId || preferred.grantId;
+      relativePath = relativePath || preferred.relativePath;
+    }
+
+    const grant = this.folderStore.get(grantId);
+    if (!grant || !grant.enabled) {
+      throw new Error('所选共享目录未启用或授权已撤销');
+    }
+    if (requireWritable && grant.mode !== 'rw') {
+      throw new Error(`共享目录「${grant.mountName}」当前为只读（RO），无法执行写操作`);
+    }
+    if (
+      !relativePath ||
+      path.isAbsolute(relativePath) ||
+      relativePath.includes('\0') ||
+      relativePath.split(/[\\/]/).includes('..')
+    ) {
+      throw new Error('非法的相对文件路径');
+    }
+    const rootReal = fs.realpathSync(grant.hostPath);
+    const candidatePath = path.resolve(rootReal, relativePath);
+    const relCheck = path.relative(rootReal, candidatePath);
+    if (!relCheck || relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
+      throw new Error('拒绝访问共享目录范围之外的路径');
+    }
+    const st = fs.lstatSync(candidatePath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new Error('拒绝打开符号链接或非普通文件');
+    }
+    return {
+      grant,
+      relativePath: relCheck.replace(/\\/g, '/'),
+      hostFilePath: candidatePath,
+      fileName: path.basename(candidatePath),
+    };
+  }
+
+  private resolveSourceGrantForExploration(opts: {
+    sourceGrantId?: string;
+    sourceMountName?: string;
+    baseNode?: ProcessTreeNode | null;
+  }): SharedFolderGrant {
+    const allEnabled = this.folderStore.list().filter((g) => g.enabled);
+    if (opts.sourceGrantId) {
+      const found = allEnabled.find((g) => g.id === opts.sourceGrantId);
+      if (!found) {
+        throw Object.assign(new Error(`共享目录授权 "${opts.sourceGrantId}" 不存在或已停用`), {
+          code: 'GRANT_NOT_FOUND',
+        });
+      }
+      return found;
+    }
+    if (opts.sourceMountName) {
+      const found = allEnabled.find(
+        (g) => g.mountName.toLowerCase() === opts.sourceMountName!.toLowerCase(),
+      );
+      if (!found) {
+        throw Object.assign(new Error(`共享目录 "${opts.sourceMountName}" 不存在或已停用`), {
+          code: 'GRANT_NOT_FOUND',
+        });
+      }
+      return found;
+    }
+    if (opts.baseNode?.sharedFolderSnapshots?.length) {
+      for (const snap of opts.baseNode.sharedFolderSnapshots) {
+        const grant = allEnabled.find((g) => g.id === snap.grantId && g.mode === 'rw');
+        if (grant) return grant;
+      }
+    }
+    const firstRw = allEnabled.find((g) => g.mode === 'rw');
+    if (firstRw) return firstRw;
+    const firstAny = allEnabled[0];
+    if (firstAny) return firstAny;
+    throw Object.assign(new Error('请先在设置中授权至少一个读写共享目录再开启探索槽'), {
+      code: 'GRANT_NOT_FOUND',
+    });
+  }
+
+  private async createExplorationSlotFlow(input: {
+    baseNodeId?: string;
+    premise: string;
+    label?: string;
+    sourceGrantId?: string;
+    sourceMountName?: string;
+    taskId?: string;
+    ttlMs?: number;
+    assignedHarness?: AgentSessionIdentity;
+    initiatedBy: 'agent' | 'host_user';
+  }) {
+    const positions = this.processTree.getPositions();
+    let baseNodeId = input.baseNodeId ?? positions.liveHeadNodeId ?? undefined;
+    let baseNode = baseNodeId ? this.processTree.getNode(baseNodeId) : null;
+    if (!baseNode) {
+      // Ensure at least one sealed baseline node exists before branching an exploration slot
+      const cp = await this.captureTimelineCheckpoint('baseline', '探索基线');
+      baseNode =
+        this.processTree
+          .toSanitizedState({
+            steps: [],
+            workspaceGeneration: 1,
+            controlOwner: this.agentController.getFloorSnapshot().state,
+          })
+          .nodes.find((n) => n.checkpointId === cp.checkpointId) ?? null;
+      baseNodeId = baseNode?.nodeId ?? this.processTree.getPositions().liveHeadNodeId ?? undefined;
+    }
+    if (!baseNodeId || !baseNode) {
+      throw Object.assign(new Error('当前过程树尚无可用基线节点，无法开启并行探索槽'), {
+        code: 'NODE_NOT_FOUND',
+      });
+    }
+
+    const grant = this.resolveSourceGrantForExploration({
+      ...(input.sourceGrantId ? { sourceGrantId: input.sourceGrantId } : {}),
+      ...(input.sourceMountName ? { sourceMountName: input.sourceMountName } : {}),
+      baseNode,
+    });
+    const baseSnapRef = baseNode.sharedFolderSnapshots.find((s) => s.grantId === grant.id);
+    const branchLabel =
+      input.label ??
+      (input.assignedHarness?.label || input.assignedHarness?.harness
+        ? `探索 · ${input.assignedHarness.label || input.assignedHarness.harness}`
+        : `探索 · ${input.premise.slice(0, 18)}`);
+
+    const slot = await this.explorationSlots.createExplorationSlot({
+      sourceGrantId: grant.id,
+      baseNodeId,
+      ...(baseSnapRef ? { baseSnapshotId: baseSnapRef.snapshotId } : {}),
+      branchLabel,
+      premise: input.premise,
+      ...(input.taskId ? { taskId: input.taskId } : {}),
+      ...(input.ttlMs !== undefined ? { ttlMs: input.ttlMs } : {}),
+      ...(input.assignedHarness ? { assignedHarness: input.assignedHarness } : {}),
+      initiatedBy: input.initiatedBy,
+      ...(input.initiatedBy === 'host_user' && grant.mode === 'ro'
+        ? { allowFromReadOnlyGrant: true }
+        : {}),
+    });
+
+    let branchResult;
+    try {
+      branchResult = this.processTree.recordExploreSlotBranch({
+        baseNodeId,
+        label: branchLabel,
+        premise: input.premise,
+        slotId: slot.slotId,
+        ...(input.assignedHarness ? { assignedHarness: input.assignedHarness } : {}),
+        exploreMode: 'directory_slot',
+        sharedFolderSnapshots:
+          baseNode.sharedFolderSnapshots.length > 0
+            ? baseNode.sharedFolderSnapshots
+            : [
+                {
+                  grantId: grant.id,
+                  mountName: grant.mountName,
+                  guestPath: `${VM_GUEST_SHARED_ROOT}/${grant.mountName}`,
+                  snapshotId: slot.slotId,
+                  fileCount: 0,
+                  method: 'apfs_clonefile',
+                },
+              ],
+        note: input.premise,
+      });
+    } catch (err) {
+      try {
+        this.explorationSlots.releaseSlot(slot.slotId, 'tree_record_failed');
+      } catch {}
+      throw err;
+    }
+
+    await this.syncFoldersToRunningVm({ skipGrantResync: true });
+    this.setVmHandoffNotice(
+      `🧪 已开出并行探索槽「${slot.mountName}」（${branchLabel} · 原件未改）`,
+      6_000,
+    );
+    this.emitStateUpdate();
+    return {
+      slot,
+      branch: branchResult.branch,
+      rootNode: branchResult.rootNode,
+    };
+  }
+
+  private async releaseExplorationSlotFlow(input: {
+    slotId: string;
+    reason?: string;
+    sealCheckpoint?: boolean;
+    sealLabel?: string;
+    agent?: AgentSessionIdentity;
+  }): Promise<{ slot: ExplorationSlotPublicView; sealedNodeId?: string }> {
+    const existing = this.explorationSlots.getSlot(input.slotId);
+    if (!existing) {
+      throw Object.assign(new Error(`Exploration slot "${input.slotId}" not found`), {
+        code: 'SLOT_NOT_FOUND',
+      });
+    }
+    let sealedNodeId: string | undefined;
+    if (input.sealCheckpoint !== false && existing.status === 'active') {
+      try {
+        const sealed = await this.explorationSlots.sealSlotCheckpoint(
+          input.slotId,
+          input.sealLabel ?? `探索封存 · ${existing.branchLabel}`,
+        );
+        const matchingBranch = this.processTree
+          .toSanitizedState({
+            steps: [],
+            workspaceGeneration: 1,
+            controlOwner: this.agentController.getFloorSnapshot().state,
+          })
+          .branches.find((b) => b.slotId === input.slotId);
+        const recorded = this.processTree.recordHostActionNode({
+          ...(matchingBranch ? { branchId: matchingBranch.branchId } : {}),
+          nodeRole: 'explore_slot',
+          trigger: 'explore_slot',
+          label: sealed.label,
+          slotId: input.slotId,
+          mergeSummary: `槽位 ${existing.mountName} 封存（+${sealed.diff.added.length} / ~${sealed.diff.modified.length} / -${sealed.diff.deleted.length}）`,
+          ...(input.agent ? { agent: input.agent } : {}),
+          sharedFolderSnapshots: [
+            {
+              grantId: sealed.sourceGrantId,
+              mountName: sealed.mountName,
+              guestPath: sealed.guestPath,
+              snapshotId: sealed.snapshotId,
+              fileCount: sealed.fileCount,
+              method: sealed.method,
+            },
+          ],
+        });
+        sealedNodeId = recorded.nodeId;
+      } catch {
+        // Proceed with slot release even if checkpoint sealing is skipped/unavailable
+      }
+    }
+    const released = this.explorationSlots.releaseSlot(
+      input.slotId,
+      input.reason ?? 'released',
+    );
+    await this.syncFoldersToRunningVm({ skipGrantResync: true });
+    this.setVmHandoffNotice(`📦 已封存并释放探索槽「${released.slot.mountName}」`, 5_000);
+    this.emitStateUpdate();
+    return {
+      slot: released.slot,
+      ...(sealedNodeId ? { sealedNodeId } : {}),
+    };
+  }
+
+  private async compareExplorationNodesForGuest(input: {
+    nodeIds?: string[];
+    fromNodeId?: string;
+    toNodeId?: string;
+    baseNodeId?: string;
+    slotId?: string;
+    includeStructuredDiffs?: boolean;
+  }): Promise<Record<string, unknown>> {
+    if (input.slotId) {
+      const changes = await this.explorationSlots.inspectSlotChanges(input.slotId);
+      return {
+        mode: 'slot_changes',
+        changes,
+      };
+    }
+    const nodeIds =
+      input.nodeIds && input.nodeIds.length >= 2
+        ? input.nodeIds
+        : input.fromNodeId && input.toNodeId
+          ? [input.fromNodeId, input.toNodeId]
+          : [];
+    if (nodeIds.length >= 2) {
+      const lca = this.processTree.findLowestCommonAncestor(nodeIds);
+      const diff = await this.processTree.compareNodesAsync({
+        fromNodeId: nodeIds[0]!,
+        toNodeId: nodeIds[1]!,
+        timeMachine: this.timeMachine,
+      });
+      return {
+        mode: 'node_compare',
+        nodeIds,
+        lcaNodeId: lca?.nodeId ?? null,
+        diff,
+      };
+    }
+    const fromId = input.fromNodeId ?? input.nodeIds?.[0] ?? this.processTree.getPositions().liveHeadNodeId;
+    if (!fromId) {
+      throw Object.assign(new Error('至少提供一个 nodeId 或 slotId 才能执行对比'), {
+        code: 'INVALID_TARGET',
+      });
+    }
+    const diff = await this.processTree.compareNodeWithLiveAsync({
+      nodeId: fromId,
+      timeMachine: this.timeMachine,
+      resolveGrant: (id) => this.folderStore.get(id),
+    });
+    return {
+      mode: 'live_compare',
+      diff,
+    };
+  }
+
+  private revokeActiveMergesForGrant(grantId: string): void {
+    try {
+      for (const plan of this.multiNodeMerge.listPlans()) {
+        if (
+          plan.targetGrantId === grantId &&
+          plan.status !== 'committed' &&
+          plan.status !== 'cancelled'
+        ) {
+          try {
+            this.multiNodeMerge.cancelMerge(plan.mergeId, 'source_grant_revoked_or_ro');
+          } catch {}
+        }
+      }
+      this.refreshActiveMultiMergeState();
+    } catch {}
+  }
+
+  private refreshActiveMultiMergeState(preferredMergeId?: string | null): void {
+    if (preferredMergeId === null) {
+      this.activeMultiMergePlan = null;
+      this.activeMergeStagingSlot = null;
+      return;
+    }
+    if (preferredMergeId) {
+      const found = this.multiNodeMerge.getPlan(preferredMergeId);
+      if (found) {
+        const clean = sanitizeMultiNodeMergePlanForPublic(found);
+        this.activeMultiMergePlan = clean;
+        this.activeMergeStagingSlot = clean.agentMergeSlot ?? null;
+        return;
+      }
+    }
+    const plans = this.multiNodeMerge
+      .listPlans()
+      .filter((p) => p.status !== 'committed' && p.status !== 'cancelled')
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    const latest = plans[0];
+    if (latest) {
+      const clean = sanitizeMultiNodeMergePlanForPublic(latest);
+      this.activeMultiMergePlan = clean;
+      this.activeMergeStagingSlot = clean.agentMergeSlot ?? null;
+    } else {
+      this.activeMultiMergePlan = null;
+      this.activeMergeStagingSlot = null;
+    }
+  }
+
+  private normalizeConflictResolutionsInput(
+    raw: unknown,
+  ): MultiNodeConflictResolutionInput[] | undefined {
+    if (!raw) return undefined;
+    if (Array.isArray(raw)) {
+      const out = raw.filter(
+        (item): item is MultiNodeConflictResolutionInput =>
+          Boolean(item && typeof item === 'object' && typeof (item as { relativePath?: unknown }).relativePath === 'string'),
+      );
+      return out.length > 0 ? out : undefined;
+    }
+    if (typeof raw === 'object') {
+      const out: MultiNodeConflictResolutionInput[] = [];
+      for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+        if (val && typeof val === 'object') {
+          const obj = val as Record<string, unknown>;
+          const rel = typeof obj.relativePath === 'string' ? obj.relativePath : key;
+          out.push({
+            relativePath: rel,
+            ...(typeof obj.sectionKey === 'string' ? { sectionKey: obj.sectionKey } : {}),
+            ...(typeof obj.visitId === 'string' ? { visitId: obj.visitId } : {}),
+            ...(typeof obj.companyId === 'string' ? { companyId: obj.companyId } : {}),
+            ...(typeof obj.field === 'string' ? { field: obj.field } : {}),
+            ...(typeof obj.chosenNodeId === 'string' ? { chosenNodeId: obj.chosenNodeId } : {}),
+            ...(typeof obj.customValue === 'string' ? { customValue: obj.customValue } : {}),
+            ...(obj.keepBase === true ? { keepBase: true } : {}),
+            ...(obj.deleteItem === true ? { deleteItem: true } : {}),
+          });
+        } else if (typeof val === 'string' && val.trim()) {
+          // Support shorthand `{ "relativePath::sectionKey": "nodeIdOrAlias" }` or `{ "relativePath": "nodeId" }`
+          const sepIdx = key.indexOf('::');
+          if (sepIdx > 0) {
+            out.push({
+              relativePath: key.slice(0, sepIdx),
+              sectionKey: key.slice(sepIdx + 2),
+              chosenNodeId: val.trim(),
+            });
+          } else {
+            out.push({
+              relativePath: key,
+              chosenNodeId: val.trim(),
+            });
+          }
+        }
+      }
+      return out.length > 0 ? out : undefined;
+    }
+    return undefined;
+  }
+
+  private async handleGuestProposeMerge(input: {
+    mergeId?: string;
+    selectedNodeIds?: string[];
+    instruction?: string;
+    summary?: string;
+    submit?: boolean;
+    agent?: AgentSessionIdentity;
+  }): Promise<{
+    plan?: Omit<MultiNodeMergePlan, 'privateStagingDir'>;
+    slot?: AgentMergeStagingSlotPublicView;
+    status: string;
+    requiresHumanConfirmation: true;
+  }> {
+    // Layer 3 Agent submission flow (`bp merge-propose --merge-id <id> --submit`)
+    if (input.submit === true && input.mergeId) {
+      this.multiNodeMerge.submitAgentMergeOutput(input.mergeId, {
+        ...(input.agent ? { agent: input.agent } : {}),
+        summary: input.summary ?? 'Agent 已在独立合并槽产出候选结果，等待宿主机核验与人工确认',
+      });
+      const verification = this.multiNodeMerge.verifyAgentMergeOutput(input.mergeId);
+      const cleanPlan = sanitizeMultiNodeMergePlanForPublic(verification.plan);
+      this.refreshActiveMultiMergeState(input.mergeId);
+      this.setVmHandoffNotice(
+        '🔀 Agent 已提交合并候选并经宿主机独立核验，请在过程树确认合入',
+        8_000,
+      );
+      this.emitStateUpdate();
+      return {
+        plan: cleanPlan,
+        slot: verification.slot,
+        status: cleanPlan.status,
+        requiresHumanConfirmation: true as const,
+      };
+    }
+
+    const selectedNodeIds = input.selectedNodeIds ?? [];
+    if (selectedNodeIds.length < 2) {
+      throw Object.assign(
+        new Error('bp.tree.propose_merge requires at least 2 selectedNodeIds (or --merge-id + --submit)'),
+        { code: 'INVALID_TARGET' },
+      );
+    }
+    const instruction = input.instruction ?? input.summary ?? '合并所选节点改动';
+    const rawPlan = await this.multiNodeMerge.planMultiNodeMerge({
+      ...(input.mergeId ? { mergeId: input.mergeId } : {}),
+      selectedNodeIds,
+      instruction,
+    });
+    let slot: AgentMergeStagingSlotPublicView | undefined;
+    const needsLayer3 =
+      rawPlan.requiresAgentSlot ||
+      rawPlan.filePlans.some((f) => f.layer === 'agent_semantic_slot' && f.selected);
+    if (needsLayer3) {
+      slot = this.multiNodeMerge.openAgentMergeSlot(rawPlan.mergeId);
+      await this.syncFoldersToRunningVm({ skipGrantResync: true });
+    }
+    const latestPlan = this.multiNodeMerge.getPlan(rawPlan.mergeId) ?? rawPlan;
+    const cleanPlan = sanitizeMultiNodeMergePlanForPublic(latestPlan);
+    this.refreshActiveMultiMergeState(rawPlan.mergeId);
+    this.setVmHandoffNotice(
+      slot
+        ? `🔀 Agent 提交多节点合并提案并挂载隔离槽「${slot.mountName}」（需人工确认才落盘）`
+        : '🔀 Agent 已生成多节点合并草案（需人工在过程树确认才落盘）',
+      8_000,
+    );
+    this.emitStateUpdate();
+    return {
+      plan: cleanPlan,
+      ...(slot ? { slot } : {}),
+      status: cleanPlan.status,
+      requiresHumanConfirmation: true as const,
+    };
+  }
+
+  private async handleTimelineMultiMergeAction(
+    action: string,
+    req: Record<string, unknown> | null,
+  ): Promise<Record<string, unknown>> {
+    switch (action) {
+      case 'tree_plan_multi_merge': {
+        const selectedNodeIds = Array.isArray(req?.selectedNodeIds)
+          ? req.selectedNodeIds.filter(
+              (id): id is string => typeof id === 'string' && id.trim().length > 0,
+            )
+          : [];
+        if (selectedNodeIds.length < 2) {
+          return { ok: false, error: '请至少选择 2 个过程树节点进行合并' };
+        }
+        const instruction =
+          typeof req?.instruction === 'string' ? req.instruction.trim().slice(0, 800) : '';
+        const plan = await this.multiNodeMerge.planMultiNodeMerge({
+          selectedNodeIds,
+          instruction: instruction || '合并选定节点改动',
+          ...(typeof req?.targetBranchId === 'string' && req.targetBranchId.trim()
+            ? { targetBranchId: req.targetBranchId.trim() }
+            : {}),
+          ...(typeof req?.targetGrantId === 'string' && req.targetGrantId.trim()
+            ? { targetGrantId: req.targetGrantId.trim() }
+            : {}),
+          ...(typeof req?.baseNodeId === 'string' && req.baseNodeId.trim()
+            ? { baseNodeId: req.baseNodeId.trim() }
+            : {}),
+        });
+        const cleanPlan = sanitizeMultiNodeMergePlanForPublic(plan);
+        this.refreshActiveMultiMergeState(plan.mergeId);
+        this.emitStateUpdate();
+        return {
+          ok: true,
+          plan: cleanPlan,
+          payload: this.buildTimelineWindowPayload(),
+        };
+      }
+
+      case 'tree_toggle_merge_file': {
+        const mergeId =
+          (typeof req?.mergeId === 'string' && req.mergeId.trim()) ||
+          this.activeMultiMergePlan?.mergeId ||
+          '';
+        const relativePath = typeof req?.relativePath === 'string' ? req.relativePath.trim() : '';
+        if (!mergeId || !relativePath) {
+          return { ok: false, error: 'Missing mergeId or relativePath' };
+        }
+        const updated = this.multiNodeMerge.toggleFileSelection(
+          mergeId,
+          relativePath,
+          typeof req?.selected === 'boolean' ? req.selected : undefined,
+        );
+        const cleanPlan = sanitizeMultiNodeMergePlanForPublic(updated);
+        this.refreshActiveMultiMergeState(mergeId);
+        this.emitStateUpdate();
+        return { ok: true, plan: cleanPlan, payload: this.buildTimelineWindowPayload() };
+      }
+
+      case 'tree_resolve_merge_conflict': {
+        const mergeId =
+          (typeof req?.mergeId === 'string' && req.mergeId.trim()) ||
+          this.activeMultiMergePlan?.mergeId ||
+          '';
+        if (!mergeId) return { ok: false, error: 'Missing mergeId' };
+        const rawResolution =
+          req?.resolution && typeof req.resolution === 'object'
+            ? (req.resolution as Record<string, unknown>)
+            : req ?? {};
+        const relativePath =
+          typeof rawResolution.relativePath === 'string' ? rawResolution.relativePath.trim() : '';
+        if (!relativePath) return { ok: false, error: 'Missing relativePath for conflict resolution' };
+        const updated = this.multiNodeMerge.resolveConflictChoice(mergeId, {
+          relativePath,
+          ...(typeof rawResolution.sectionKey === 'string'
+            ? { sectionKey: rawResolution.sectionKey }
+            : {}),
+          ...(typeof rawResolution.visitId === 'string' ? { visitId: rawResolution.visitId } : {}),
+          ...(typeof rawResolution.companyId === 'string'
+            ? { companyId: rawResolution.companyId }
+            : {}),
+          ...(typeof rawResolution.field === 'string' ? { field: rawResolution.field } : {}),
+          ...(typeof rawResolution.chosenNodeId === 'string'
+            ? { chosenNodeId: rawResolution.chosenNodeId }
+            : {}),
+          ...(typeof rawResolution.customValue === 'string'
+            ? { customValue: rawResolution.customValue }
+            : {}),
+          ...(rawResolution.keepBase === true ? { keepBase: true } : {}),
+          ...(rawResolution.deleteItem === true ? { deleteItem: true } : {}),
+        });
+        const cleanPlan = sanitizeMultiNodeMergePlanForPublic(updated);
+        this.refreshActiveMultiMergeState(mergeId);
+        this.emitStateUpdate();
+        return { ok: true, plan: cleanPlan, payload: this.buildTimelineWindowPayload() };
+      }
+
+      case 'tree_open_agent_merge_slot': {
+        const mergeId =
+          (typeof req?.mergeId === 'string' && req.mergeId.trim()) ||
+          this.activeMultiMergePlan?.mergeId ||
+          '';
+        if (!mergeId) return { ok: false, error: 'Missing mergeId' };
+        const slot = this.multiNodeMerge.openAgentMergeSlot(mergeId);
+        await this.syncFoldersToRunningVm({ skipGrantResync: true });
+        this.refreshActiveMultiMergeState(mergeId);
+        this.setVmHandoffNotice(
+          `🧪 已挂载 Layer 3 语义合并隔离槽「${slot.mountName}」（inputs/ 只读，结果写 output/）`,
+          7_000,
+        );
+        this.emitStateUpdate();
+        return {
+          ok: true,
+          slot,
+          plan: this.activeMultiMergePlan,
+          payload: this.buildTimelineWindowPayload(),
+        };
+      }
+
+      case 'tree_verify_agent_merge_slot': {
+        const mergeId =
+          (typeof req?.mergeId === 'string' && req.mergeId.trim()) ||
+          this.activeMultiMergePlan?.mergeId ||
+          '';
+        if (!mergeId) return { ok: false, error: 'Missing mergeId' };
+        const verification = this.multiNodeMerge.verifyAgentMergeOutput(mergeId);
+        const cleanPlan = sanitizeMultiNodeMergePlanForPublic(verification.plan);
+        this.refreshActiveMultiMergeState(mergeId);
+        this.emitStateUpdate();
+        return {
+          ok: true,
+          verification: stripHostSecretsForGuest(verification),
+          plan: cleanPlan,
+          payload: this.buildTimelineWindowPayload(),
+        };
+      }
+
+      case 'tree_commit_multi_merge': {
+        const mergeId =
+          (typeof req?.mergeId === 'string' && req.mergeId.trim()) ||
+          this.activeMultiMergePlan?.mergeId ||
+          '';
+        if (!mergeId) return { ok: false, error: 'Missing mergeId' };
+        const selectedFiles = Array.isArray(req?.selectedRelativePaths)
+          ? req.selectedRelativePaths.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+          : Array.isArray(req?.selectedFiles)
+            ? req.selectedFiles.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+            : undefined;
+        const conflictResolutions = this.normalizeConflictResolutionsInput(req?.conflictResolutions);
+        const result = await this.multiNodeMerge.commitMultiNodeMerge(mergeId, {
+          humanConfirmed: true,
+          approvalGrantGeneration: this.folderGrantGeneration,
+          expectedWorkspaceRevision: this.agentController.getTimelineState().workspaceRevision ?? 0,
+          ...(selectedFiles && selectedFiles.length > 0 ? { selectedFiles } : {}),
+          ...(conflictResolutions ? { conflictResolutions } : {}),
+          ...(typeof req?.label === 'string' && req.label.trim()
+            ? { label: req.label.trim().slice(0, 100) }
+            : {}),
+          ...(typeof req?.reason === 'string' && req.reason.trim()
+            ? { reason: req.reason.trim().slice(0, 240) }
+            : {}),
+        });
+        await this.syncFoldersToRunningVm({ skipGrantResync: true });
+        this.invalidateWorkspaceFilesCache();
+        if (result.status === 'committed' || result.status === 'no_op') {
+          this.refreshActiveMultiMergeState(null);
+          this.setVmHandoffNotice(
+            `🔀 多节点合并已核验落盘并生成 DAG 汇合节点（原分支完整保留）`,
+            7_000,
+          );
+        } else {
+          this.refreshActiveMultiMergeState(mergeId);
+        }
+        this.emitStateUpdate();
+        const committedOrNoop = result.status === 'committed' || result.status === 'no_op';
+        return {
+          ok: committedOrNoop,
+          ...(committedOrNoop ? {} : { error: result.reason ?? `合并未提交：${result.status}` }),
+          result: stripHostSecretsForGuest({
+            ...result,
+            plan: sanitizeMultiNodeMergePlanForPublic(result.plan),
+          }),
+          payload: this.buildTimelineWindowPayload(),
+        };
+      }
+
+      case 'tree_cancel_multi_merge': {
+        const mergeId =
+          (typeof req?.mergeId === 'string' && req.mergeId.trim()) ||
+          this.activeMultiMergePlan?.mergeId ||
+          '';
+        if (!mergeId) return { ok: false, error: 'Missing mergeId' };
+        const cancelled = this.multiNodeMerge.cancelMerge(
+          mergeId,
+          typeof req?.reason === 'string' ? req.reason.slice(0, 200) : 'cancelled_by_user',
+        );
+        await this.syncFoldersToRunningVm({ skipGrantResync: true });
+        this.refreshActiveMultiMergeState(null);
+        this.emitStateUpdate();
+        return {
+          ok: true,
+          plan: sanitizeMultiNodeMergePlanForPublic(cancelled),
+          payload: this.buildTimelineWindowPayload(),
+        };
+      }
+
+      default:
+        return { ok: false, error: `Unknown multi-merge action: "${action}"` };
     }
   }
 
@@ -5063,6 +6435,11 @@ export class VmManager {
     return grant;
   }
 
+  /** Opens or focuses the human-only trusted Host Collaboration Desk (M1–M3, ZERO MCP exposure). */
+  async openCollabDeskWindow(): Promise<void> {
+    await this.collabDeskHost.openWindow();
+  }
+
   /** Gracefully stops folder watchers, running VM/install child process, and removes private UDS control dirs. */
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
@@ -5083,6 +6460,10 @@ export class VmManager {
     this.guestCallRouter.cancelAll('shutdown');
     this.batonAskManager.dispose();
     this.batonAskCardHost.destroy();
+    this.collabDeskHost.destroy();
+    try {
+      await this.collabLandingService.dispose();
+    } catch {}
     this.commitCardHost.destroy();
     try {
       this.coEditTracker.dispose();

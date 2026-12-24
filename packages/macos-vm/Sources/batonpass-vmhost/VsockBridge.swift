@@ -46,7 +46,7 @@ final class VsockBridge: NSObject, VZVirtioSocketListenerDelegate {
     "guest.read_file_chunk",
   ]
 
-  /// Exact 20 whitelisted Guest->Host reverse RPC methods (`GUEST_CALL_METHODS`).
+  /// Exact 26 whitelisted Guest->Host reverse RPC methods (`GUEST_CALL_METHODS`).
   static let allowedGuestCallMethods: Set<String> = [
     "bp.ping",
     "bp.status",
@@ -61,6 +61,12 @@ final class VsockBridge: NSObject, VZVirtioSocketListenerDelegate {
     "bp.ask_cancel",
     "bp.need_human",
     "bp.tree",
+    "bp.tree.fork_explore",
+    "bp.tree.list_slots",
+    "bp.tree.compare",
+    "bp.tree.propose_merge",
+    "bp.tree.merge_status",
+    "bp.tree.release_slot",
     "bp.milestone",
     "bp.relay.create",
     "bp.relay.list",

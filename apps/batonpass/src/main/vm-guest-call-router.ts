@@ -1,21 +1,25 @@
 /**
- * Stage 6A (#326) + Stage 6B Codex P0-2 / P1-2 / P1-3 / P1-5 (#332):
- * Host-Side 20-Method Reverse RPC Router (`VmGuestCallRouter`)
+ * Stage 6A (#326) + Stage 6B Codex P0-2 / P1-2 / P1-3 / P1-5 (#332) + Stage 7 (#367):
+ * Host-Side 26-Method Reverse RPC Router (`VmGuestCallRouter`)
  * for Guest-Inside Agent Enablement (`bp` CLI & `bp mcp`) over `AF_VSOCK:52910`.
  *
  * Security invariants:
- * - Strictly dispatches ONLY the 20 whitelisted `GUEST_CALL_METHODS` (`bp.*`), governed by an
+ * - Strictly dispatches ONLY the 26 whitelisted `GUEST_CALL_METHODS` (`bp.*`), governed by an
  *   explicit unified `GUEST_CALL_ACCESS_POLICY` table.
+ * - Backward-compatible `bp.tree` `params.action` sub-routing maps seamlessly to the exact same
+ *   access gates and handlers as `bp.tree.{fork_explore,list_slots,compare,propose_merge,merge_status,release_slot}`.
  * - Enforces FloorArbiter privacy blinding & fail-closed pre/post checks (`Human` / `TakingOver` / `Paused`)
- *   across `bp.status`, `bp.context`, `bp.observe`, `bp.tree`, `bp.act`, `bp.exec`, `bp.ack`,
+ *   across `bp.status`, `bp.context`, `bp.observe`, `bp.tree*`, `bp.act`, `bp.exec`, `bp.ack`,
  *   `bp.milestone`, AND all 6 `bp.relay.*` methods (Codex P0-2 / Appendix D).
  * - Anchors every `bp.ask` / `bp.ask_submit` / `bp.need_human` with live `BatonContextAnchor` (`originContext`, P1-2).
  * - Strictly separates host-verified `HumanDecisionStore` records (`verifiedDecisions`) from Agent-reported
  *   `agentNotes` on `bp.relay.create` (Codex P1-3).
- * - Strictly strips `thumbnailBase64`, `hostPath`, `draftRootPath`, and `trustedUiNonce` from all Guest responses.
+ * - Strictly strips `thumbnailBase64`, `hostPath`, `hostSlotDir`, `privateStagingDir`, `draftRootPath`,
+ *   and `trustedUiNonce` from all Guest responses.
  */
 
 import type {
+  AgentMergeStagingSlotPublicView,
   AgentSessionIdentity,
   BatonArtifactRef,
   BatonAskOption,
@@ -24,8 +28,13 @@ import type {
   BatonHandoffStatus,
   BatonRelayTarget,
   BpContextPayload,
+  ExplorationPolicyConfig,
+  ExplorationSlotPublicView,
+  ExplorationSlotStatus,
   GuestCallMethod,
   GuestCallReplyPayload,
+  HumanDecisionRecord,
+  MultiNodeMergePlan,
   ProcessTreeNode,
   ProcessTreeState,
   VmActAction,
@@ -63,8 +72,8 @@ export type GuestCallAccessMode =
   | 'require_vm_unpaused';
 
 /**
- * Codex P0-2 unified access-control matrix for all 20 whitelisted Guest->Host `bp.*` reverse RPCs.
- * Every `bp.relay.*` method fails closed during `Human` / `TakingOver` / `Paused` (both pre- and post-check).
+ * Codex P0-2 + Stage 7 (#367) unified access-control matrix for all 26 whitelisted Guest->Host `bp.*` reverse RPCs.
+ * Every `bp.relay.*` and `bp.tree.*` method fails closed during `Human` / `TakingOver` / `Paused` (pre- & post-check).
  */
 export const GUEST_CALL_ACCESS_POLICY: Readonly<Record<GuestCallMethod, GuestCallAccessMode>> =
   Object.freeze({
@@ -81,6 +90,12 @@ export const GUEST_CALL_ACCESS_POLICY: Readonly<Record<GuestCallMethod, GuestCal
     'bp.ask_cancel': 'require_vm_unpaused',
     'bp.need_human': 'require_vm_unpaused',
     'bp.tree': 'require_observe',
+    'bp.tree.fork_explore': 'require_relay_write',
+    'bp.tree.list_slots': 'require_observe',
+    'bp.tree.compare': 'require_observe',
+    'bp.tree.propose_merge': 'require_relay_write',
+    'bp.tree.merge_status': 'require_observe',
+    'bp.tree.release_slot': 'require_relay_write',
     'bp.milestone': 'require_act',
     'bp.relay.create': 'require_relay_write',
     'bp.relay.list': 'require_relay_read',
@@ -90,11 +105,54 @@ export const GUEST_CALL_ACCESS_POLICY: Readonly<Record<GuestCallMethod, GuestCal
     'bp.relay.cancel': 'require_relay_write',
   });
 
+const BP_TREE_ACTION_TO_METHOD: Readonly<Record<string, GuestCallMethod>> = Object.freeze({
+  fork_explore: 'bp.tree.fork_explore',
+  explore: 'bp.tree.fork_explore',
+  list_slots: 'bp.tree.list_slots',
+  slots: 'bp.tree.list_slots',
+  compare: 'bp.tree.compare',
+  propose_merge: 'bp.tree.propose_merge',
+  merge_propose: 'bp.tree.propose_merge',
+  merge_status: 'bp.tree.merge_status',
+  release_slot: 'bp.tree.release_slot',
+  slot_release: 'bp.tree.release_slot',
+});
+
+const FORBIDDEN_GUEST_EXPORT_KEYS = new Set([
+  'hostPath',
+  'hostSlotDir',
+  'privateStagingDir',
+  'draftRootPath',
+  'thumbnailBase64',
+  'trustedUiNonce',
+]);
+
+/** Recursively strips host-internal paths and private secrets before replying to any Guest RPC. */
+export function stripHostSecretsForGuest<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripHostSecretsForGuest(item)) as unknown as T;
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (FORBIDDEN_GUEST_EXPORT_KEYS.has(k)) continue;
+      out[k] = stripHostSecretsForGuest(v);
+    }
+    return out as T;
+  }
+  return value;
+}
+
 export interface GuestSanitizedTreeNode {
   nodeId: string;
   branchId: string;
   parentNodeId: string | null;
+  mergeParentNodeIds?: string[];
   kind: ProcessTreeNode['kind'];
+  nodeRole?: ProcessTreeNode['nodeRole'];
+  slotId?: string;
+  mergeSummary?: string;
+  humanVerified?: boolean;
   label: string;
   note?: string;
   trigger: ProcessTreeNode['trigger'];
@@ -113,6 +171,10 @@ export interface GuestSanitizedTreeBranch {
   forkedFromNodeId: string | null;
   headNodeId: string | null;
   status: string;
+  premise?: string;
+  slotId?: string;
+  assignedHarness?: AgentSessionIdentity;
+  exploreMode?: 'single_file_candidate' | 'directory_slot';
   createdAt: number;
 }
 
@@ -138,13 +200,24 @@ export function sanitizeProcessTreeForGuest(pt: ProcessTreeState): GuestSanitize
     forkedFromNodeId: b.forkedFromNodeId,
     headNodeId: b.headNodeId,
     status: b.status,
+    ...(b.premise ? { premise: b.premise } : {}),
+    ...(b.slotId ? { slotId: b.slotId } : {}),
+    ...(b.assignedHarness ? { assignedHarness: { ...b.assignedHarness } } : {}),
+    ...(b.exploreMode ? { exploreMode: b.exploreMode } : {}),
     createdAt: b.createdAt,
   }));
   const recentNodes: GuestSanitizedTreeNode[] = pt.nodes.slice(-20).map((n) => ({
     nodeId: n.nodeId,
     branchId: n.branchId,
     parentNodeId: n.parentNodeId,
+    ...(Array.isArray(n.mergeParentNodeIds) && n.mergeParentNodeIds.length > 0
+      ? { mergeParentNodeIds: [...n.mergeParentNodeIds] }
+      : {}),
     kind: n.kind,
+    ...(n.nodeRole ? { nodeRole: n.nodeRole } : {}),
+    ...(n.slotId ? { slotId: n.slotId } : {}),
+    ...(n.mergeSummary ? { mergeSummary: n.mergeSummary } : {}),
+    ...(n.humanVerified === true ? { humanVerified: true } : {}),
     label: n.label,
     ...(n.note ? { note: n.note } : {}),
     trigger: n.trigger,
@@ -176,11 +249,75 @@ export interface GuestMilestoneResult {
   agent?: AgentSessionIdentity;
 }
 
+export interface GuestExplorationHandlers {
+  forkExplore(input: {
+    baseNodeId?: string;
+    premise: string;
+    label?: string;
+    sourceGrantId?: string;
+    sourceMountName?: string;
+    taskId?: string;
+    ttlMs?: number;
+    agent?: AgentSessionIdentity;
+  }): Promise<{
+    slot: ExplorationSlotPublicView;
+    branchId: string;
+    policy: ExplorationPolicyConfig;
+  }>;
+  listSlots(filter?: {
+    status?: ExplorationSlotStatus | 'all';
+    branchId?: string;
+    includeReleased?: boolean;
+    agent?: AgentSessionIdentity;
+  }): Promise<{
+    slots: ExplorationSlotPublicView[];
+    policy: ExplorationPolicyConfig;
+  }>;
+  compareNodes(input: {
+    nodeIds?: string[];
+    fromNodeId?: string;
+    toNodeId?: string;
+    baseNodeId?: string;
+    slotId?: string;
+    includeStructuredDiffs?: boolean;
+  }): Promise<Record<string, unknown>>;
+  proposeMerge(input: {
+    mergeId?: string;
+    selectedNodeIds?: string[];
+    instruction?: string;
+    summary?: string;
+    submit?: boolean;
+    agent?: AgentSessionIdentity;
+  }): Promise<{
+    plan?: Omit<MultiNodeMergePlan, 'privateStagingDir'>;
+    slot?: AgentMergeStagingSlotPublicView;
+    status: string;
+    requiresHumanConfirmation: true;
+  }>;
+  getMergeStatus(input: {
+    mergeId?: string;
+  }): Promise<{
+    plan?: Omit<MultiNodeMergePlan, 'privateStagingDir'> | null;
+    activePlans?: Array<Omit<MultiNodeMergePlan, 'privateStagingDir'>>;
+  }>;
+  releaseSlot(input: {
+    slotId: string;
+    reason?: string;
+    sealCheckpoint?: boolean;
+    sealLabel?: string;
+    agent?: AgentSessionIdentity;
+  }): Promise<{
+    slot: ExplorationSlotPublicView;
+    sealedNodeId?: string;
+  }>;
+}
+
 export interface VmGuestCallRouterDeps {
   agentController: VmAgentController;
   askManager: BatonAskManager;
   relayStore: BatonRelayStore;
   humanDecisionStore?: HumanDecisionStore;
+  explorationHandlers?: GuestExplorationHandlers;
   getVmState: () => VmLifecycleState;
   getProcessTreeSnapshot: () => ProcessTreeState;
   isRecoveryRequired: () => boolean;
@@ -362,7 +499,7 @@ export class VmGuestCallRouter {
     }
 
     if (mode === 'require_relay_read' || mode === 'require_relay_write') {
-      if (floor.state === 'Paused') {
+      if (vmState === 'paused' || floor.state === 'Paused') {
         throw Object.assign(new Error(`Relay method "${method}" blocked while VM floor is Paused`), {
           code: 'VM_PAUSED',
         });
@@ -379,7 +516,7 @@ export class VmGuestCallRouter {
     }
 
     if (mode === 'require_observe') {
-      if (floor.state === 'Paused') {
+      if (vmState === 'paused' || floor.state === 'Paused') {
         throw Object.assign(new Error(`Method "${method}" blocked while VM floor is Paused`), {
           code: 'VM_PAUSED',
         });
@@ -467,11 +604,18 @@ export class VmGuestCallRouter {
         const guestTree = sanitizeProcessTreeForGuest(pt);
         const pendingAsk = this.deps.askManager.getPendingSummary().active;
         const relays = this.deps.relayStore.getSummary();
-        const verifiedDecisions =
-          this.deps.humanDecisionStore?.getActiveForBranch(guestTree.liveBranchId, {
-            includePermanent: true,
-            limit: 24,
-          }) ?? [];
+        const taskId = asString(params.taskId);
+        const grouped = this.deps.humanDecisionStore?.getGroupedForContext({
+          branchId: guestTree.liveBranchId,
+          ...(taskId ? { taskId } : {}),
+          includePermanent: true,
+          now: this.now(),
+          limit: 24,
+        }) ?? {
+          verifiedConfirmed: [],
+          observedOnly: [],
+          attentionRequired: [],
+        };
         const treeForCtx: BpContextPayload['processTree'] = {
           liveBranchId: guestTree.liveBranchId,
           liveBranchLabel: guestTree.liveBranchLabel,
@@ -493,7 +637,9 @@ export class VmGuestCallRouter {
               }
             : null,
           relays,
-          verifiedDecisions,
+          verifiedDecisions: grouped.verifiedConfirmed,
+          observedDecisions: grouped.observedOnly,
+          attentionDecisions: grouped.attentionRequired,
         });
       }
 
@@ -692,8 +838,170 @@ export class VmGuestCallRouter {
       }
 
       case 'bp.tree': {
+        const subAction = asString(params.action);
+        if (subAction) {
+          const delegated = BP_TREE_ACTION_TO_METHOD[subAction.toLowerCase()];
+          if (!delegated) {
+            throw Object.assign(new Error(`Unsupported bp.tree sub-action: "${subAction}"`), {
+              code: 'INVALID_TARGET',
+            });
+          }
+          // Re-run unified access gate for the delegated method (e.g. fork_explore requires write access!)
+          this.assertAccessAllowed(delegated);
+          return await this.dispatchMethod({
+            ...call,
+            method: delegated,
+          });
+        }
         this.assertAccessAllowed('bp.tree');
         return sanitizeProcessTreeForGuest(this.deps.getProcessTreeSnapshot());
+      }
+
+      case 'bp.tree.fork_explore': {
+        const handlers = this.requireExplorationHandlers('bp.tree.fork_explore');
+        if (this.deps.isRecoveryRequired()) {
+          throw Object.assign(
+            new Error('Workspace recovery is required before opening new exploration slots'),
+            { code: 'RECOVERY_REQUIRED' },
+          );
+        }
+        const premise = sanitizeOverlayText(
+          asString(params.premise) ?? asString(params.hypothesis) ?? asString(params.reason) ?? '',
+          240,
+        );
+        if (!premise) {
+          throw Object.assign(new Error('premise is required for bp.tree.fork_explore'), {
+            code: 'INVALID_TARGET',
+          });
+        }
+        const caller = resolveCallerAgent(params, cleanAgent);
+        const ttlMs = asNumber(params.ttlMs);
+        const res = await handlers.forkExplore({
+          ...(asString(params.baseNodeId) ?? asString(params.fromNodeId) ?? asString(params.nodeId)
+            ? {
+                baseNodeId:
+                  asString(params.baseNodeId) ??
+                  asString(params.fromNodeId) ??
+                  asString(params.nodeId),
+              }
+            : {}),
+          premise,
+          ...(asString(params.label) ? { label: sanitizeOverlayText(asString(params.label)!, 80) } : {}),
+          ...(asString(params.sourceGrantId) ?? asString(params.grantId)
+            ? { sourceGrantId: asString(params.sourceGrantId) ?? asString(params.grantId) }
+            : {}),
+          ...(asString(params.sourceMountName) ?? asString(params.mountName)
+            ? { sourceMountName: asString(params.sourceMountName) ?? asString(params.mountName) }
+            : {}),
+          ...(asString(params.taskId) ? { taskId: asString(params.taskId) } : {}),
+          ...(ttlMs !== undefined && ttlMs > 0 ? { ttlMs: Math.floor(ttlMs) } : {}),
+          agent: caller,
+        });
+        this.assertAccessAllowed('bp.tree.fork_explore');
+        this.deps.onStateChanged?.();
+        return stripHostSecretsForGuest(res);
+      }
+
+      case 'bp.tree.list_slots': {
+        const handlers = this.requireExplorationHandlers('bp.tree.list_slots');
+        const statusRaw = asString(params.status) as ExplorationSlotStatus | 'all' | undefined;
+        const res = await handlers.listSlots({
+          ...(statusRaw ? { status: statusRaw } : {}),
+          ...(asString(params.branchId) ? { branchId: asString(params.branchId) } : {}),
+          ...(typeof params.includeReleased === 'boolean'
+            ? { includeReleased: params.includeReleased }
+            : {}),
+          ...(cleanAgent ? { agent: cleanAgent } : {}),
+        });
+        this.assertAccessAllowed('bp.tree.list_slots');
+        return stripHostSecretsForGuest(res);
+      }
+
+      case 'bp.tree.compare': {
+        const handlers = this.requireExplorationHandlers('bp.tree.compare');
+        const nodeIds = asStringArray(params.nodeIds ?? params.nodes);
+        const res = await handlers.compareNodes({
+          ...(nodeIds ? { nodeIds } : {}),
+          ...(asString(params.fromNodeId) ?? asString(params.from)
+            ? { fromNodeId: asString(params.fromNodeId) ?? asString(params.from) }
+            : {}),
+          ...(asString(params.toNodeId) ?? asString(params.to)
+            ? { toNodeId: asString(params.toNodeId) ?? asString(params.to) }
+            : {}),
+          ...(asString(params.baseNodeId) ? { baseNodeId: asString(params.baseNodeId) } : {}),
+          ...(asString(params.slotId) ? { slotId: asString(params.slotId) } : {}),
+          ...(typeof params.includeStructuredDiffs === 'boolean'
+            ? { includeStructuredDiffs: params.includeStructuredDiffs }
+            : {}),
+        });
+        this.assertAccessAllowed('bp.tree.compare');
+        return stripHostSecretsForGuest(res);
+      }
+
+      case 'bp.tree.propose_merge': {
+        const handlers = this.requireExplorationHandlers('bp.tree.propose_merge');
+        if (this.deps.isRecoveryRequired()) {
+          throw Object.assign(
+            new Error('Workspace recovery is required before proposing merges'),
+            { code: 'RECOVERY_REQUIRED' },
+          );
+        }
+        const caller = resolveCallerAgent(params, cleanAgent);
+        const selectedNodeIds = asStringArray(params.selectedNodeIds ?? params.nodeIds ?? params.nodes);
+        const res = await handlers.proposeMerge({
+          ...(asString(params.mergeId) ? { mergeId: asString(params.mergeId) } : {}),
+          ...(selectedNodeIds ? { selectedNodeIds } : {}),
+          ...(asString(params.instruction)
+            ? { instruction: sanitizeOverlayText(asString(params.instruction)!, 400) }
+            : {}),
+          ...(asString(params.summary)
+            ? { summary: sanitizeOverlayText(asString(params.summary)!, 400) }
+            : {}),
+          ...(typeof params.submit === 'boolean' ? { submit: params.submit } : {}),
+          agent: caller,
+        });
+        this.assertAccessAllowed('bp.tree.propose_merge');
+        this.deps.onStateChanged?.();
+        return stripHostSecretsForGuest({
+          ...res,
+          requiresHumanConfirmation: true as const,
+        });
+      }
+
+      case 'bp.tree.merge_status': {
+        const handlers = this.requireExplorationHandlers('bp.tree.merge_status');
+        const res = await handlers.getMergeStatus({
+          ...(asString(params.mergeId) ? { mergeId: asString(params.mergeId) } : {}),
+        });
+        this.assertAccessAllowed('bp.tree.merge_status');
+        return stripHostSecretsForGuest(res);
+      }
+
+      case 'bp.tree.release_slot': {
+        const handlers = this.requireExplorationHandlers('bp.tree.release_slot');
+        const slotId = asString(params.slotId) ?? asString(params.id) ?? '';
+        if (!slotId) {
+          throw Object.assign(new Error('slotId is required for bp.tree.release_slot'), {
+            code: 'INVALID_TARGET',
+          });
+        }
+        const caller = resolveCallerAgent(params, cleanAgent);
+        const res = await handlers.releaseSlot({
+          slotId,
+          ...(asString(params.reason)
+            ? { reason: sanitizeOverlayText(asString(params.reason)!, 200) }
+            : {}),
+          ...(typeof params.sealCheckpoint === 'boolean'
+            ? { sealCheckpoint: params.sealCheckpoint }
+            : {}),
+          ...(asString(params.sealLabel)
+            ? { sealLabel: sanitizeOverlayText(asString(params.sealLabel)!, 80) }
+            : {}),
+          agent: caller,
+        });
+        this.assertAccessAllowed('bp.tree.release_slot');
+        this.deps.onStateChanged?.();
+        return stripHostSecretsForGuest(res);
       }
 
       case 'bp.milestone': {
@@ -740,15 +1048,47 @@ export class VmGuestCallRouter {
         // Re-check floor access AFTER any async milestone capture (Codex P0-2 post-check)
         this.assertAccessAllowed('bp.relay.create');
 
-        const verifiedDecisions =
-          this.deps.humanDecisionStore?.getActiveForBranch(liveBranchId, {
-            includePermanent: true,
-            limit: 24,
-          }) ?? [];
-        const pinnedDecisions = this.deps.agentController.getSessionPinnedHumanEdits();
+        // M0-2: Strictly separate Verified Human Decisions, System-Observed Edits, and Attention Required!
+        const taskId = asString(params.taskId);
+        const grouped = this.deps.humanDecisionStore?.getGroupedForContext({
+          branchId: liveBranchId,
+          ...(taskId ? { taskId } : {}),
+          includePermanent: true,
+          now: this.now(),
+          limit: 24,
+        }) ?? {
+          verifiedConfirmed: [],
+          observedOnly: [],
+          attentionRequired: [],
+        };
+        const verifiedDecisions = grouped.verifiedConfirmed;
+        const observedDecisions: HumanDecisionRecord[] = [...grouped.observedOnly];
+        const observedSummarySet = new Set(observedDecisions.map((d) => d.summary));
+        const nowMs = this.now();
+        let syntheticObservedIdx = 0;
+        for (const edit of this.deps.agentController.getSessionPinnedHumanEdits()) {
+          const clean = sanitizeTrajectoryText(edit, 240);
+          if (!clean || observedSummarySet.has(clean)) continue;
+          observedSummarySet.add(clean);
+          syntheticObservedIdx += 1;
+          observedDecisions.push({
+            decisionId: `obs_edit_${nowMs}_${syntheticObservedIdx}`,
+            source: 'human_edit',
+            provenance: 'system_observed',
+            summary: clean,
+            branchId: liveBranchId,
+            ...(anchorNodeId ? { anchorNodeId } : {}),
+            ...(taskId ? { taskId } : {}),
+            scope: 'this_branch',
+            status: 'observed',
+            createdAt: nowMs,
+            updatedAt: nowMs,
+          });
+        }
+        const attentionDecisions = grouped.attentionRequired;
         const hostVerifiedSummaries = mergeUniqueStrings(
           verifiedDecisions.map((d) => d.summary),
-          pinnedDecisions,
+          [],
         );
 
         const baton = this.deps.relayStore.createBaton({
@@ -761,6 +1101,8 @@ export class VmGuestCallRouter {
           ...(artifacts ? { artifacts } : {}),
           ...(hostVerifiedSummaries.length > 0 ? { humanDecisions: hostVerifiedSummaries } : {}),
           ...(verifiedDecisions.length > 0 ? { verifiedDecisions } : {}),
+          ...(observedDecisions.length > 0 ? { observedDecisions } : {}),
+          ...(attentionDecisions.length > 0 ? { attentionDecisions } : {}),
           ...(mergedAgentNotes.length > 0 ? { agentNotes: mergedAgentNotes } : {}),
           ...(constraints ? { constraints } : {}),
           ...(openQuestions ? { openQuestions } : {}),
@@ -868,6 +1210,16 @@ export class VmGuestCallRouter {
         });
       }
     }
+  }
+
+  private requireExplorationHandlers(method: GuestCallMethod): GuestExplorationHandlers {
+    if (!this.deps.explorationHandlers) {
+      throw Object.assign(
+        new Error(`Exploration/merge handler is not configured on host for "${method}"`),
+        { code: 'EXPLORATION_UNAVAILABLE' },
+      );
+    }
+    return this.deps.explorationHandlers;
   }
 
   private enqueueChoiceAsk(

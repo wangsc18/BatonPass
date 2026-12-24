@@ -26,6 +26,7 @@ contextBridge.exposeInMainWorld('__batonpassGlass', {
     vmAction:
       | 'open_studio'
       | 'open_handoff'
+      | 'open_collab_desk'
       | 'show_guest_agent_guide'
       | 'focus_active_ask'
       | 'send_clipboard'
@@ -163,6 +164,152 @@ contextBridge.exposeInMainWorld('__batonpassGlass', {
   },
   vmTreeAcknowledgeRecovery() {
     return ipcRenderer.invoke('batonpass:timeline:invoke', { action: 'acknowledge_recovery' });
+  },
+  // Stage 7 (#367): Unified Process Tree inline collaboration IPC (host-only, zero MCP exposure)
+  vmTreeInvoke(payload: Record<string, unknown>) {
+    const safe =
+      payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
+    return ipcRenderer.invoke('batonpass:timeline:invoke', safe);
+  },
+  vmTreeListWorkspaceFiles() {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', { action: 'list_workspace_files' });
+  },
+  vmTreeHostEditStart(opts?: {
+    grantId?: string;
+    relativePath?: string;
+    nodeId?: string;
+    targetLabel?: string;
+    scopeSummary?: string;
+    openInHostApp?: boolean;
+  }) {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', {
+      action: 'tree_host_edit_start',
+      ...(opts ?? {}),
+    });
+  },
+  vmTreeHostEditOpen(sessionId: string, opts?: { useDemoTrialCopy?: boolean }) {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', {
+      action: 'tree_host_edit_open',
+      sessionId,
+      ...(opts ?? {}),
+    });
+  },
+  vmTreeHostEditPreview(sessionId: string, opts?: { templateId?: string }) {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', {
+      action: 'tree_host_edit_preview',
+      sessionId,
+      ...(opts ?? {}),
+    });
+  },
+  vmTreeHostEditCommit(
+    sessionId: string,
+    opts?: { reason?: string; forceOverwriteAfterConflictReview?: boolean; templateId?: string },
+  ) {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', {
+      action: 'tree_host_edit_commit',
+      sessionId,
+      ...(opts ?? {}),
+    });
+  },
+  vmTreeHostEditDiscard(sessionId: string) {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', {
+      action: 'tree_host_edit_discard',
+      sessionId,
+    });
+  },
+  vmTreeHostEditDemoCopy(sessionId: string) {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', {
+      action: 'tree_host_edit_demo_copy',
+      sessionId,
+    });
+  },
+  vmTreeCreateFileCandidate(opts: {
+    nodeId?: string;
+    grantId?: string;
+    relativePath?: string;
+    premise: string;
+    candidateLabel?: string;
+    mode?: 'single_file' | 'directory_slot';
+  }) {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', {
+      action: 'tree_create_file_candidate',
+      ...(opts ?? {}),
+    });
+  },
+  vmTreeSetExplorationPolicy(patch: {
+    enabled?: boolean;
+    maxConcurrentSlots?: number;
+    maxBranchesPerTask?: number;
+    defaultSlotTtlMs?: number;
+    allowMultiHarnessParallel?: boolean;
+  }) {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', {
+      action: 'tree_set_exploration_policy',
+      ...(patch ?? {}),
+    });
+  },
+  vmTreeCreateExploreSlot(opts: {
+    baseNodeId?: string;
+    premise: string;
+    label?: string;
+    grantId?: string;
+    harnessLabel?: string;
+  }) {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', {
+      action: 'tree_create_explore_slot',
+      ...(opts ?? {}),
+    });
+  },
+  vmTreeReleaseExploreSlot(slotId: string, opts?: { reason?: string; sealLabel?: string }) {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', {
+      action: 'tree_release_explore_slot',
+      slotId,
+      ...(opts ?? {}),
+    });
+  },
+  vmTreeListSlots(opts?: { status?: string }) {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', {
+      action: 'tree_list_slots',
+      ...(opts ?? {}),
+    });
+  },
+  vmTreePlanMultiMerge(opts: {
+    selectedNodeIds: string[];
+    instruction: string;
+    targetBranchId?: string;
+    targetGrantId?: string;
+  }) {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', {
+      action: 'tree_plan_multi_merge',
+      ...(opts ?? {}),
+    });
+  },
+  vmTreeCommitMultiMerge(opts: {
+    mergeId: string;
+    selectedRelativePaths?: string[];
+    conflictResolutions?: Record<string, unknown>;
+    label?: string;
+    reason?: string;
+  }) {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', {
+      action: 'tree_commit_multi_merge',
+      ...(opts ?? {}),
+    });
+  },
+  vmTreeOpenAgentMergeSlot(mergeId: string) {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', {
+      action: 'tree_open_agent_merge_slot',
+      mergeId,
+    });
+  },
+  vmTreeVerifyAgentMergeSlot(mergeId: string) {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', {
+      action: 'tree_verify_agent_merge_slot',
+      mergeId,
+    });
+  },
+  vmTreeOpenDeliveryDrawer() {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', { action: 'open_delivery_drawer' });
   },
   togglePin() {
     ipcRenderer.send('batonpass:glass:action', { action: 'toggle_pin' });

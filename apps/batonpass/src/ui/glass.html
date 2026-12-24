@@ -106,8 +106,13 @@
               <span class="tree-subbar-title">🌳 协作过程树</span>
               <span class="tree-summary-pill" id="tree-summary-pill">0 节点 · 1 分支</span>
               <span class="tree-summary-pill relay-pill hidden" id="tree-relay-pill"></span>
+              <button class="tree-tiny-btn explore-pill" id="btn-tree-explore-toggle" type="button" aria-pressed="false" title="开关并管理多 Harness 并行探索槽预算">🤖 自主探索 (0/4)</button>
             </div>
             <div class="tree-subbar-actions">
+              <button class="tree-tiny-btn violet" id="btn-tree-merge-mode" type="button" aria-pressed="false" title="选择 2 个及以上节点，用一句话自然语言指令三层合并">🔀 选节点合并</button>
+              <button class="tree-tiny-btn emerald" id="btn-tree-host-edit" type="button" title="M1：在宿主机私有副本直接编辑工作表，Guest 继续第二站">✏️ 在宿主改</button>
+              <button class="tree-tiny-btn" id="btn-tree-fork-route" type="button" title="M2：基于当前节点写一句话前提分出候选路线或探索槽">🌿 分一路试试</button>
+              <button class="tree-tiny-btn amber" id="btn-tree-delivery" type="button" title="M3：打开精简受控交付与收件对账抽屉">📮 准备交付</button>
               <div class="tree-zoom-group" id="tree-zoom-group" aria-label="缩放过程树画布">
                 <button class="tree-zoom-btn" id="btn-tree-zoom-out" type="button" title="缩小过程树（或向下滚动滚轮）">−</button>
                 <button class="tree-zoom-pct" id="btn-tree-zoom-reset" type="button" title="重置缩放到 100%（⌘0）">100%</button>
@@ -118,12 +123,60 @@
                 <button class="tree-tiny-btn" id="btn-tree-more" type="button" aria-haspopup="menu" aria-expanded="false">⋯ 更多</button>
                 <div class="tree-popover-menu hidden" id="tree-more-menu" role="menu">
                   <button class="tree-menu-item" id="btn-tree-save-cp" type="button" role="menuitem">📸 手动保存节点</button>
-                  <button class="tree-menu-item" id="btn-tree-toggle-thumbs" type="button" role="menuitem">🖼 节点桌面缩略图：已开</button>
+                  <button class="tree-menu-item" id="btn-tree-toggle-thumbs" type="button" role="menuitem">🖼 节点桌面缩略图：已关</button>
                   <button class="tree-menu-item" id="btn-tree-toggle-rec" type="button" role="menuitem">⏸ 录制已关</button>
                   <button class="tree-menu-item" id="btn-tree-export-jsonl" type="button" role="menuitem">📄 导出 JSONL</button>
                   <button class="tree-menu-item" id="btn-tree-open-window" type="button" role="menuitem">🪟 独立窗口查看完整步骤</button>
                 </div>
               </div>
+            </div>
+          </div>
+
+          <!-- Stage 7: Lightweight Exploration Slots & Policy Popover Strip -->
+          <div class="tree-inline-drawer hidden" id="tree-explore-drawer" aria-label="并行探索槽与策略管理">
+            <div class="tree-drawer-head">
+              <span class="tree-drawer-title" id="tree-explore-drawer-title">🤖 多 Harness 并行探索槽</span>
+              <span class="tree-drawer-note">隔离分支槽防止并发覆盖与基线串线；同虚拟机内不构成防恶意偷看的强盲测隔离。</span>
+              <div class="tree-drawer-head-actions">
+                <button class="tree-tiny-btn sky" id="btn-tree-explore-policy-flip" type="button">开启自主探索</button>
+                <button class="tree-tiny-btn" id="btn-tree-explore-close" type="button">✕</button>
+              </div>
+            </div>
+            <div class="tree-slot-list" id="tree-explore-slot-list"></div>
+          </div>
+
+          <!-- Stage 7 M1: One-Click Host Edit File Picker Drawer (Zero manual path typing) -->
+          <div class="tree-inline-drawer hidden" id="tree-host-edit-drawer" aria-label="在宿主机编辑共享工作表">
+            <div class="tree-drawer-head">
+              <span class="tree-drawer-title">✏️ 选择要在宿主机打开编辑的工作表（并行仅在宿主副本上成立，Guest 仍为整席互斥）</span>
+              <div class="tree-drawer-head-actions">
+                <button class="tree-tiny-btn" id="btn-tree-host-files-refresh" type="button">↻ 刷新文件</button>
+                <button class="tree-tiny-btn" id="btn-tree-host-edit-close" type="button">✕</button>
+              </div>
+            </div>
+            <div class="tree-file-pills" id="tree-host-file-pills"></div>
+          </div>
+
+          <!-- Stage 7 M2: One-Sentence Premise Fork Drawer -->
+          <div class="tree-inline-drawer hidden" id="tree-fork-route-drawer" aria-label="分一条路线试试">
+            <div class="tree-drawer-head">
+              <span class="tree-drawer-title">🌿 分一条路线试试</span>
+              <span class="tree-drawer-note" id="tree-fork-scope-note">这次只分出这一个文件。同目录其他文件、应用内存和已发出的请求不在分叉里。</span>
+              <button class="tree-tiny-btn" id="btn-tree-fork-route-close" type="button">✕</button>
+            </div>
+            <div class="tree-drawer-form-row">
+              <select class="tree-inline-select" id="tree-fork-file-select" aria-label="选择要分叉的工作表"></select>
+              <input
+                class="tree-inline-input"
+                id="tree-fork-premise-input"
+                type="text"
+                maxlength="180"
+                spellcheck="false"
+                autocomplete="off"
+                placeholder="用一句话写明这条路线的前提，例如：改用楼后访客入口…"
+              >
+              <button class="tree-tiny-btn emerald" id="btn-tree-fork-candidate-go" type="button">🌿 单文件候选</button>
+              <button class="tree-tiny-btn sky" id="btn-tree-fork-slot-go" type="button" title="以 APFS CoW 开独立目录探索槽供并行 Harness 使用">🧪 开探索槽</button>
             </div>
           </div>
 
@@ -145,6 +198,72 @@
               <div class="tree-hover-summary" id="tree-hover-summary"></div>
               <ul class="tree-hover-events hidden" id="tree-hover-events"></ul>
               <div class="tree-hover-files hidden" id="tree-hover-files"></div>
+            </div>
+
+            <!-- Stage 7: Multi-Node Three-Layer Merge Inline Preview Overlay -->
+            <div class="tree-merge-overlay hidden" id="tree-merge-preview-drawer" role="dialog" aria-label="多节点三层合并预览方案">
+              <div class="tree-merge-overlay-head">
+                <div class="tree-merge-overlay-title-wrap">
+                  <span class="tree-merge-overlay-title" id="tree-merge-preview-title">🔀 多节点合并方案预览</span>
+                  <span class="tree-summary-pill" id="tree-merge-preview-badges">0 文件</span>
+                </div>
+                <button class="tree-tiny-btn" id="btn-tree-merge-preview-close" type="button">✕ 关闭预览</button>
+              </div>
+              <div class="tree-merge-overlay-body" id="tree-merge-preview-body">
+                <div class="tree-merge-rules-box hidden" id="tree-merge-rules-box"></div>
+                <div class="tree-merge-conflicts-alert hidden" id="tree-merge-decision-conflicts" role="alert"></div>
+                <div class="tree-merge-files-list" id="tree-merge-files-list"></div>
+                <div class="tree-merge-layer3-box hidden" id="tree-merge-layer3-box"></div>
+              </div>
+              <div class="tree-merge-overlay-foot">
+                <span class="tree-merge-foot-hint" id="tree-merge-foot-hint">请核对勾选的文件与冲突项后确认合入主线（原分支完好保留）</span>
+                <div class="tree-merge-foot-actions">
+                  <button class="tree-tiny-btn" id="btn-tree-merge-cancel-plan" type="button">取消方案</button>
+                  <button class="tree-primary-btn" id="btn-tree-merge-commit" type="button">✅ 确认合入主线</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Stage 7 M1: Minimalist Floating Handback Bar (visible only when an active host copy session exists) -->
+          <div class="tree-handback-float hidden" id="tree-handback-float" role="region" aria-label="宿主副本极简交还条">
+            <div class="tree-handback-float-main">
+              <span class="tree-handback-pill">✏️ 宿主副本编辑中</span>
+              <span class="tree-handback-summary" id="tree-handback-summary">第一站副本已准备就绪，保存后点「交还」写回</span>
+              <div class="tree-handback-btns">
+                <button class="tree-tiny-btn" id="btn-tree-handback-open" type="button">📂 打开</button>
+                <button class="tree-tiny-btn" id="btn-tree-handback-preview" type="button">🔎 刷新改动</button>
+                <button class="tree-tiny-btn emerald" id="btn-tree-handback-commit" type="button">🤝 交还</button>
+                <button class="tree-tiny-btn danger" id="btn-tree-handback-discard" type="button">✕</button>
+              </div>
+            </div>
+            <details class="tree-handback-demo-details" id="tree-handback-demo-details">
+              <summary class="tree-handback-demo-summary">在副本试一次（按需展开 · 仅作用于指定副本，不自动推广）</summary>
+              <div class="tree-handback-demo-body">
+                <button class="tree-tiny-btn sky" id="btn-tree-handback-demo-copy" type="button">🧪 创建示范试验副本</button>
+                <span class="tree-handback-demo-status" id="tree-handback-demo-status">尚未创建示范副本</span>
+              </div>
+            </details>
+          </div>
+
+          <!-- Stage 7: Natural-Language Multi-Node Merge Selection Bar (visible when 🔀 merge mode is ON) -->
+          <div class="tree-merge-bar hidden" id="tree-merge-bar" role="region" aria-label="多节点自然语言合并指令条">
+            <div class="tree-merge-selected-row">
+              <span class="tree-merge-bar-label">🔀 已选合并节点：</span>
+              <div class="tree-merge-selected-chips" id="tree-merge-selected-chips"></div>
+              <button class="tree-tiny-btn" id="btn-tree-merge-clear" type="button">清空重选</button>
+            </div>
+            <div class="tree-merge-input-row">
+              <input
+                class="tree-inline-input"
+                id="tree-merge-instruction"
+                type="text"
+                maxlength="300"
+                spellcheck="false"
+                autocomplete="off"
+                placeholder="用一句话说明各节点保留哪部分，例如：保留 A 的封面和到达时间，取 B 的步行段"
+              >
+              <button class="tree-primary-btn" id="btn-tree-merge-preview" type="button" disabled>🔍 预览合并方案</button>
             </div>
           </div>
 
@@ -192,11 +311,16 @@
               <span class="tree-selected-preview-badge" id="tree-selected-preview-badge">选中节点画面</span>
               <span class="tree-selected-preview-clock" id="tree-selected-preview-clock">--:--:--</span>
             </div>
+            <div class="tree-selected-nophoto-banner hidden" id="tree-selected-nophoto-banner">
+              <span class="tree-nophoto-text">🔒 已关闭桌面像素留存，实时观看不受影响</span>
+              <button class="tree-tiny-btn sky" id="btn-tree-quick-enable-thumbs" type="button">开启缩略图</button>
+            </div>
             <div class="tree-selected-thumb-box" id="tree-selected-thumb-box">
               <img class="tree-selected-thumb-img hidden" id="tree-selected-thumb-img" alt="选中节点桌面缩略图">
               <div class="tree-selected-thumb-empty" id="tree-selected-thumb-empty">点击左侧任意卡片对照历史桌面画面</div>
             </div>
             <div class="tree-selected-preview-title" id="tree-selected-preview-title"></div>
+            <div class="tree-selected-preview-premise hidden" id="tree-selected-preview-premise"></div>
             <div class="tree-selected-preview-summary" id="tree-selected-preview-summary">正在浏览过程树，上方为实时运行中的虚拟桌面</div>
             <div class="tree-selected-preview-files hidden" id="tree-selected-preview-files"></div>
           </div>

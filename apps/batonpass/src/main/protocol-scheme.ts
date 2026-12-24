@@ -28,6 +28,9 @@ const ALLOWED_FILES: Record<string, string> = {
   '/baton-ask.html': 'text/html; charset=utf-8',
   '/baton-ask.css': 'text/css; charset=utf-8',
   '/baton-ask.js': 'text/javascript; charset=utf-8',
+  '/collab-desk.html': 'text/html; charset=utf-8',
+  '/collab-desk.css': 'text/css; charset=utf-8',
+  '/collab-desk.js': 'text/javascript; charset=utf-8',
 };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));

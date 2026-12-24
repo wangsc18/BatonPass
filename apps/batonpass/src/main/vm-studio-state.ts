@@ -23,6 +23,8 @@ import {
   type VmWindowMode,
 } from '@batonpass/protocol';
 import {
+  isReservedSystemMountName,
+  RESERVED_SYSTEM_MOUNT_NAMES,
   sanitizeAgentSessionIdentity,
   type ApfsFolderTimeMachine,
   type ProcessTreeStore,
@@ -1772,25 +1774,140 @@ export function computeVmTakeoverUiState(
   };
 }
 
+export const RESERVED_VM_SYSTEM_MOUNT_NAMES = RESERVED_SYSTEM_MOUNT_NAMES;
+
+export interface ObservedHandoffRecordResult {
+  recordedCount: number;
+  failedCount: number;
+  errorMessages: string[];
+  warningMessage: string | null;
+}
+
+/**
+ * M0-2 (#342): Records observed human edits captured during handoff strictly with
+ * `provenance: 'system_observed'` and `status: 'observed'` (NEVER `'confirmed'`),
+ * and NEVER swallows persistence errors — surfaces explicit `"这次修改未写入交接记录"` warning.
+ */
+export function recordObservedHandoffEdits(params: {
+  edits: readonly string[];
+  branchId: string;
+  anchorNodeId: string | null;
+  workspaceRevision?: number;
+  deltaVersion: number;
+  recordDecision: (input: {
+    source: 'human_edit';
+    provenance: 'system_observed';
+    summary: string;
+    branchId: string;
+    anchorNodeId?: string | null;
+    workspaceRevision?: number;
+    scope: 'this_branch';
+    status: 'observed';
+    evidence: string;
+  }) => unknown;
+}): ObservedHandoffRecordResult {
+  let recordedCount = 0;
+  let failedCount = 0;
+  const errorMessages: string[] = [];
+  for (const edit of params.edits) {
+    try {
+      params.recordDecision({
+        source: 'human_edit',
+        provenance: 'system_observed',
+        summary: edit,
+        branchId: params.branchId,
+        anchorNodeId: params.anchorNodeId,
+        workspaceRevision: params.workspaceRevision,
+        scope: 'this_branch',
+        status: 'observed',
+        evidence: `deltaVersion=${params.deltaVersion}`,
+      });
+      recordedCount += 1;
+    } catch (err) {
+      failedCount += 1;
+      errorMessages.push(err instanceof Error ? err.message : String(err));
+    }
+  }
+  const warningMessage =
+    failedCount > 0
+      ? `⚠️ 这次修改未写入交接记录（${failedCount} 项持久化失败${errorMessages[0] ? `：${errorMessages[0]}` : ''}）`
+      : null;
+  return {
+    recordedCount,
+    failedCount,
+    errorMessages,
+    warningMessage,
+  };
+}
+
+/**
+ * Returns true if `mountName` collides with a BatonPass reserved system mount name
+ * (`BatonPass Inbox`, `BatonPass Tools`, or an explicit `extraReserved` system mount name).
+ */
+export function isReservedVmSystemMountName(mountName: string, extraReserved?: string): boolean {
+  if (typeof mountName !== 'string') return false;
+  if (isReservedSystemMountName(mountName)) return true;
+  const norm = mountName.trim().toLowerCase().replace(/\s+/g, ' ');
+  if (!norm) return false;
+  if (extraReserved) {
+    const extraNorm = extraReserved.trim().toLowerCase().replace(/\s+/g, ' ');
+    if (extraNorm && norm === extraNorm) return true;
+  }
+  return false;
+}
+
+/**
+ * Canonical realpath comparison to determine whether a folder grant points to the host-owned
+ * system `BatonPass Inbox` directory (never relies on display `mountName` alone; Codex M0-5).
+ */
+export function isSystemInboxGrantPath(hostPath: string, systemInboxDir: string): boolean {
+  const rawA = typeof hostPath === 'string' ? hostPath.trim() : '';
+  const rawB = typeof systemInboxDir === 'string' ? systemInboxDir.trim() : '';
+  if (!rawA || !rawB) return false;
+  const canonicalize = (p: string): string => {
+    const resolved = path.resolve(p);
+    try {
+      return fs.realpathSync(resolved);
+    } catch {
+      return resolved;
+    }
+  };
+  const a = canonicalize(rawA);
+  const b = canonicalize(rawB);
+  return process.platform === 'darwin' || process.platform === 'win32'
+    ? a.toLowerCase() === b.toLowerCase()
+    : a === b;
+}
+
 /**
  * Merges active user-authorized folder shares with the private `BatonPass Inbox` (`readOnly: false`)
- * for boot-time `--folders-json` and live `vm.set_folders` syncs, avoiding duplicate mount names (#249).
+ * for boot-time `--folders-json` and live `vm.set_folders` syncs (#249 / Codex M0-5).
+ *
+ * Security invariant (M0-5): strips any user share whose `mountName` collides with reserved
+ * system mount names (`BatonPass Inbox`, `BatonPass Tools`, or `inboxMountName`) so a user folder
+ * can NEVER crowd out the system Inbox or impersonate `BatonPass Tools`.
  */
 export function buildInitialVmFolders(
   activeShares: readonly ActiveVmFolderShare[],
   inboxDir?: string | null,
   inboxMountName = 'BatonPass Inbox',
 ): ActiveVmFolderShare[] {
-  const out: ActiveVmFolderShare[] = activeShares.map((s) => ({
-    mountName: s.mountName,
-    hostPath: s.hostPath,
-    readOnly: Boolean(s.readOnly),
-  }));
   const trimmedInbox = typeof inboxDir === 'string' ? inboxDir.trim() : '';
-  if (
-    trimmedInbox &&
-    !out.some((s) => s.mountName.toLowerCase() === inboxMountName.toLowerCase())
-  ) {
+  const out: ActiveVmFolderShare[] = [];
+  for (const s of activeShares) {
+    if (isReservedVmSystemMountName(s.mountName, inboxMountName)) {
+      continue;
+    }
+    if (trimmedInbox && isSystemInboxGrantPath(s.hostPath, trimmedInbox)) {
+      continue;
+    }
+    out.push({
+      mountName: s.mountName,
+      hostPath: s.hostPath,
+      readOnly: Boolean(s.readOnly),
+    });
+  }
+  if (trimmedInbox) {
     out.push({
       mountName: inboxMountName,
       hostPath: trimmedInbox,
@@ -1813,6 +1930,7 @@ export type VmMoreMenuActionId =
   | 'send_clipboard'
   | 'open_studio'
   | 'open_handoff'
+  | 'open_collab_desk'
   | 'pause_vm'
   | 'resume_vm'
   | 'suspend_vm'
@@ -1990,6 +2108,12 @@ export function buildVmMoreMenuItems(ctx: VmMoreMenuBuildContext): VmMoreMenuIte
       action: 'open_handoff',
       enabled: changedCount > 0,
     },
+    {
+      type: 'normal',
+      label: '🤝 宿主协作台（M1–M3）…',
+      action: 'open_collab_desk',
+      enabled: true,
+    },
     { type: 'separator' },
 
     // Group 3: VM Lifecycle & Window Controls
@@ -2095,6 +2219,96 @@ export function filterMeaningfulFolderDiff(diff: FolderDiffSummary): FolderDiffS
 
 export function countFolderDiffEntries(diff: FolderDiffSummary): number {
   return diff.added.length + diff.modified.length + diff.deleted.length;
+}
+
+export interface WorkspaceFileShortEntry {
+  grantId: string;
+  mountName: string;
+  relativePath: string;
+  fileName: string;
+  ext: string;
+  readOnly: boolean;
+  isWorkbook: boolean;
+  sizeBytes: number;
+  modifiedAt: number;
+}
+
+const SKIP_WORKSPACE_DIR_NAMES = new Set([
+  '.git',
+  'node_modules',
+  '.DS_Store',
+  '__pycache__',
+  '.venv',
+  'dist',
+  '.next',
+]);
+
+/**
+ * Stage 7 (#367): Lists concise, host-path-free file choices across enabled authorized shared
+ * folders (up to depth 2, bounded at 120 files, `.xlsx` workbooks sorted first) so the unified
+ * Process Tree inline collaboration UI never asks users to hand-type paths.
+ */
+export function listWorkspaceFilesInGrants(
+  grants: readonly SharedFolderGrant[],
+  opts?: { maxDepth?: number; maxFiles?: number },
+): WorkspaceFileShortEntry[] {
+  const maxDepth = Math.max(0, Math.min(4, opts?.maxDepth ?? 2));
+  const maxFiles = Math.max(1, Math.min(300, opts?.maxFiles ?? 120));
+  const out: WorkspaceFileShortEntry[] = [];
+
+  for (const grant of grants) {
+    if (!grant.enabled) continue;
+    const walk = (dirPath: string, relPrefix: string, depth: number) => {
+      if (out.length >= maxFiles) return;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dirPath, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (out.length >= maxFiles) break;
+        if (entry.name.startsWith('.') || SKIP_WORKSPACE_DIR_NAMES.has(entry.name)) continue;
+        if (entry.isSymbolicLink()) continue;
+        const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+        const full = path.join(dirPath, entry.name);
+        if (entry.isDirectory()) {
+          if (depth < maxDepth) {
+            walk(full, rel, depth + 1);
+          }
+          continue;
+        }
+        if (!entry.isFile() || isNoisyAutoCheckpointPath(rel)) continue;
+        let st: fs.Stats;
+        try {
+          st = fs.lstatSync(full);
+        } catch {
+          continue;
+        }
+        if (st.isSymbolicLink() || !st.isFile()) continue;
+        const ext = path.extname(entry.name).toLowerCase();
+        out.push({
+          grantId: grant.id,
+          mountName: grant.mountName,
+          relativePath: rel,
+          fileName: entry.name,
+          ext,
+          readOnly: grant.mode === 'ro',
+          isWorkbook: ext === '.xlsx',
+          sizeBytes: st.size,
+          modifiedAt: Math.round(st.mtimeMs),
+        });
+      }
+    };
+    walk(grant.hostPath, '', 0);
+  }
+
+  out.sort((a, b) => {
+    if (a.isWorkbook !== b.isWorkbook) return a.isWorkbook ? -1 : 1;
+    if (a.modifiedAt !== b.modifiedAt) return b.modifiedAt - a.modifiedAt;
+    return a.relativePath.localeCompare(b.relativePath);
+  });
+  return out;
 }
 
 export interface ContentDirtyFolderChange {
@@ -2303,6 +2517,10 @@ export interface HostTreeThumbnailCaptureDeps {
   getWorkspaceRevision?: () => number | undefined;
   /** Codex P1-6: live floor controlOwner; refuses capture if not `'Agent'` or if control changes mid-flight. */
   getControlOwner?: () => string;
+  /** Codex M0-1: floor epoch counter; rejects stale frames if a fast Takeover->Handoff cycle occurred mid-flight. */
+  getFloorEpoch?: () => number;
+  /** Codex M0-1: monotonic toggle/restart generation; rejects stale frames across toggle/restart transitions. */
+  getThumbnailGeneration?: () => number;
   getActiveApp: () => string | null;
   observeGuestScreenshot: () => Promise<Record<string, unknown>>;
   shouldRedact: (obs: Record<string, unknown>, activeApp: string | null) => boolean;
@@ -2310,11 +2528,13 @@ export interface HostTreeThumbnailCaptureDeps {
 }
 
 /**
- * Stage 5B-UX2 (#321) + Stage 6B Codex P1-6 (#332):
+ * Stage 5B-UX2 (#321) + Stage 6B Codex P1-6 (#332) + M0-1 (#342):
  * Captures a host-local 320px JPEG thumbnail at checkpoint creation time ONLY (never retrofits
- * current desktop onto historical nodes), strictly decoupled from passive trajectory recording.
+ * current desktop onto historical nodes), strictly decoupled from passive trajectory recording
+ * and OFF by default until explicitly enabled by the user.
  * - Refuses capture when `controlOwner !== 'Agent'` before or after RPC.
- * - Verifies `seatInstanceId`, `workspaceRevision`, and `treeThumbnailsEnabled` stayed intact mid-flight.
+ * - Verifies `seatInstanceId`, `workspaceRevision`, `floorEpoch`, `thumbnailGeneration`, and
+ *   `treeThumbnailsEnabled` stayed intact mid-flight (blocks stale frames across fast Takeover->Handoff).
  * - Fails closed on sensitive apps, password fields, or unknown/null `focusedElement` (`privacyRedacted: true`).
  * - Enforces `MAX_HOST_TREE_THUMBNAIL_B64 = 98_304` (~72 KiB JPEG); records `thumbnailCapturedAt`.
  */
@@ -2334,6 +2554,8 @@ export async function captureHostTreeThumbnailWithDeps(
   }
   const seatInstanceBefore = deps.getSeatInstanceId();
   const revBefore = deps.getWorkspaceRevision ? (deps.getWorkspaceRevision() ?? null) : null;
+  const floorEpochBefore = deps.getFloorEpoch ? deps.getFloorEpoch() : null;
+  const thumbGenBefore = deps.getThumbnailGeneration ? deps.getThumbnailGeneration() : null;
   try {
     const obs = await deps.observeGuestScreenshot();
     if (!deps.treeThumbnailsEnabled() || deps.isShuttingDown()) {
@@ -2346,6 +2568,16 @@ export async function captureHostTreeThumbnailWithDeps(
       return {};
     }
     if (revBefore !== null && deps.getWorkspaceRevision && (deps.getWorkspaceRevision() ?? null) !== revBefore) {
+      return {};
+    }
+    if (floorEpochBefore !== null && deps.getFloorEpoch && deps.getFloorEpoch() !== floorEpochBefore) {
+      return {};
+    }
+    if (
+      thumbGenBefore !== null &&
+      deps.getThumbnailGeneration &&
+      deps.getThumbnailGeneration() !== thumbGenBefore
+    ) {
       return {};
     }
     if (deps.shouldRedact(obs, deps.getActiveApp())) {

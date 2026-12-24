@@ -509,13 +509,16 @@ let bpValueOptions: Set<String> = [
   "--ack-directives", "--ack-drops", "--ack-coedits", "--ack-rewind",
   "--options", "--option", "--detail", "--preview", "--interval-ms",
   "--note",
+  "--premise", "--from-node", "--grant", "--mount", "--label", "--task", "--ttl", "--ttl-ms",
+  "--branch", "--nodes", "--node", "--base",
+  "--instruction", "--target-branch", "--merge-id", "--slot",
   "--goal", "--summary", "--to-harness", "--to-role", "--to-agent", "--to-model",
   "--artifact", "--decision", "--constraint", "--question", "--criteria",
   "--status", "--limit", "--reason",
 ]
 
 let bpMultiOptions: Set<String> = [
-  "--option", "--preview", "--artifact", "--decision", "--constraint", "--question", "--criteria",
+  "--option", "--preview", "--node", "--artifact", "--decision", "--constraint", "--question", "--criteria",
 ]
 
 func parseArgs(_ raw: [String]) throws -> ParsedArgs {
@@ -637,7 +640,13 @@ func formatTreeText(_ obj: [String: Any]) -> String {
       let id = (b["branchId"] as? String) ?? "?"
       let label = (b["label"] as? String) ?? id
       let status = (b["status"] as? String) ?? "?"
-      lines.append("  - [\(status)] \(id): \(label)")
+      let premise = (b["premise"] as? String) ?? ""
+      let slotId = (b["slotId"] as? String) ?? ""
+      var extra: [String] = []
+      if !slotId.isEmpty { extra.append("slot=\(slotId)") }
+      if !premise.isEmpty { extra.append("premise=\"\(premise)\"") }
+      let suffix = extra.isEmpty ? "" : " (\(extra.joined(separator: ", ")))"
+      lines.append("  - [\(status)] \(id): \(label)\(suffix)")
     }
   }
   if let nodes = obj["nodes"] as? [[String: Any]], !nodes.isEmpty {
@@ -647,8 +656,42 @@ func formatTreeText(_ obj: [String: Any]) -> String {
       let kind = (n["kind"] as? String) ?? "?"
       let label = (n["label"] as? String) ?? ""
       let seq = BpJson.parseInt(n["seq"]) ?? 0
-      lines.append("  - #\(seq) \(id) [\(kind)] \(label)")
+      let mergeParents = (n["mergeParentNodeIds"] as? [String]) ?? []
+      let mergeSuffix = mergeParents.isEmpty ? "" : " <- merge[\(mergeParents.joined(separator: ","))]"
+      lines.append("  - #\(seq) \(id) [\(kind)] \(label)\(mergeSuffix)")
     }
+  }
+  return lines.isEmpty ? (BpJson.encodeCompact(obj) ?? "{}") : lines.joined(separator: "\n")
+}
+
+func formatSlotsText(_ obj: [String: Any]) -> String {
+  var lines: [String] = []
+  if let policy = obj["policy"] as? [String: Any] {
+    let enabled = BpJson.parseBool(policy["enabled"]) ?? false
+    let maxSlots = BpJson.parseInt(policy["maxConcurrentSlots"]) ?? 4
+    lines.append("Exploration Policy: enabled=\(enabled) maxConcurrentSlots=\(maxSlots)")
+  }
+  let slots = (obj["slots"] as? [[String: Any]]) ?? []
+  if slots.isEmpty {
+    lines.append("Active Exploration Slots: 0")
+  } else {
+    lines.append("Exploration Slots (\(slots.count)):")
+    for s in slots {
+      let id = (s["slotId"] as? String) ?? "?"
+      let status = (s["status"] as? String) ?? "?"
+      let branch = (s["branchLabel"] as? String) ?? (s["branchId"] as? String) ?? "?"
+      let guestPath = (s["guestPath"] as? String) ?? "?"
+      let premise = (s["premise"] as? String) ?? ""
+      let changed = BpJson.parseInt(s["changedFileCount"]) ?? 0
+      let harness = ((s["assignedHarness"] as? [String: Any])?["harness"] as? String) ?? "unassigned"
+      lines.append("  - [\(status)] \(id) branch=\(branch) harness=\(harness) changed=\(changed) path=\(guestPath)")
+      if !premise.isEmpty {
+        lines.append("      premise: \(premise)")
+      }
+    }
+  }
+  if let notice = obj["isolationNotice"] as? String, !notice.isEmpty {
+    lines.append("Notice: \(notice)")
   }
   return lines.isEmpty ? (BpJson.encodeCompact(obj) ?? "{}") : lines.joined(separator: "\n")
 }
@@ -674,6 +717,13 @@ func printGuide() {
     bp ask-status <askId> / bp ask-wait <askId> / bp ask-cancel <askId>
     bp need-human "需要登录双因素认证"                       # 请人类接管处理，完成后自动带回人类改动
     bp milestone "完成初稿"         # 在协同过程树标记节点
+    bp explore "改用楼后访客入口" --from-node <nodeId>      # 派生独立 APFS CoW 探索槽（支持多 Harness 并行）
+    bp slots --text                # 查看所有活跃探索槽的 guestPath、前提与变更数
+    bp compare <nodeA> <nodeB>     # 对比多个节点的共同祖先差异（绝不暴露宿主机路径）
+    bp merge-propose --nodes <nA>,<nB> --instruction "保留 A 的时间，取 B 的步行段"   # 发起三层自然语言多节点归并提案
+    bp merge-propose --merge-id <id> --submit --summary "已合并复杂稿件"             # 提交 Layer 3 隔离合入槽产物等宿主核验
+    bp merge-status [mergeId]      # 查看归并提案与 Layer 3 合入槽状态
+    bp slot-release <slotId> --seal --reason "已完成探索"   # 封存并释放探索槽（挂载名永不复用）
     bp relay create --goal "..." --summary "..." --to-harness claude-code --artifact /Volumes/My\\ Shared\\ Files/...
     bp relay list / inspect / claim / complete / cancel
 
@@ -687,9 +737,11 @@ func printGuide() {
   Any MCP-capable harness inside the VM (dsh, Claude Code, Codex, etc.) can register:
     command: "bp"
     args:    ["mcp"]
-  Exposes 19 guest-safe tools (`bp_status`, `bp_context`, `bp_observe` [native image block],
+  Exposes 25 guest-safe tools (`bp_status`, `bp_context`, `bp_observe` [native image block],
   `bp_act`, `bp_exec`, `bp_ack`, `bp_ask_human`, `bp_ask_submit`, `bp_ask_status`, `bp_ask_cancel`,
-  `bp_need_human`, `bp_tree`, `bp_milestone`, `bp_relay_create/list/inspect/claim/complete/cancel`).
+  `bp_need_human`, `bp_tree`, `bp_tree_fork_explore`, `bp_tree_list_slots`, `bp_tree_compare`,
+  `bp_tree_propose_merge`, `bp_tree_merge_status`, `bp_tree_release_slot`, `bp_milestone`,
+  `bp_relay_create/list/inspect/claim/complete/cancel`).
 
   [Dual-MCP Example: dsh + bp mcp + MiniSkydive MCP / 全双工语音与桌面协同示例]
   Enable virtual microphone in BatonPass Studio -> mount both MCP servers in dsh:
@@ -735,10 +787,17 @@ func printUsage() {
     ask-cancel <askId> [--reason "..."]
     need-human <reason> [--detail "..."] [--timeout 600]
     tree [--text]
+    explore <premise> [--from-node <id>] [--grant <id>] [--mount <name>] [--label "..."] [--task <id>] [--ttl <sec>]
+    slots [--status active|sealed|released|revoked|expired] [--branch <id>] [--all] [--text]
+    compare <nodeA> <nodeB> [nodeC...] [--nodes a,b] [--base <id>] [--structured]
+    merge-propose --nodes a,b --instruction "..." [--target-branch <id>] [--base <id>] [--task <id>] [--summary "..."]
+    merge-propose --merge-id <id> --submit [--summary "..."]
+    merge-status [mergeId]
+    slot-release <slotId> [--reason "..."] [--seal] [--label "..."]
     milestone <label> [--note "..."]
     relay create|list|inspect|claim|complete|cancel ...
     guide
-    mcp                    Run non-blocking concurrent JSON-RPC 2.0 stdio MCP server (19 guest-safe tools)
+    mcp                    Run non-blocking concurrent JSON-RPC 2.0 stdio MCP server (25 guest-safe tools)
   """
   fputs(text + "\n", stderr)
   fflush(stderr)
@@ -770,6 +829,12 @@ final class BpMcpServer {
     "bp_ask_cancel": "bp.ask_cancel",
     "bp_need_human": "bp.need_human",
     "bp_tree": "bp.tree",
+    "bp_tree_fork_explore": "bp.tree.fork_explore",
+    "bp_tree_list_slots": "bp.tree.list_slots",
+    "bp_tree_compare": "bp.tree.compare",
+    "bp_tree_propose_merge": "bp.tree.propose_merge",
+    "bp_tree_merge_status": "bp.tree.merge_status",
+    "bp_tree_release_slot": "bp.tree.release_slot",
     "bp_milestone": "bp.milestone",
     "bp_relay_create": "bp.relay.create",
     "bp_relay_list": "bp.relay.list",
@@ -915,6 +980,10 @@ final class BpMcpServer {
       timeoutMs = max(5_000, min(600_000, requested)) + 30_000
     case "bp_act", "bp_exec":
       timeoutMs = 120_000
+    case "bp_tree_fork_explore", "bp_tree_propose_merge":
+      timeoutMs = 60_000
+    case "bp_tree_compare":
+      timeoutMs = 45_000
     default:
       timeoutMs = 30_000
     }
@@ -1249,11 +1318,110 @@ final class BpMcpServer {
       ],
       [
         "name": "bp_tree",
-        "description": "Inspect the collaborative process tree (branches, sealed/marker nodes, three-position state) in read-only mode.",
+        "description": "Inspect the collaborative process tree (branches, sealed/marker/merge DAG nodes, three-position state) in read-only mode.",
         "inputSchema": [
           "type": "object",
           "properties": [String: Any](),
           "additionalProperties": false,
+        ],
+      ],
+      [
+        "name": "bp_tree_fork_explore",
+        "description": "Fork an isolated APFS CoW exploration slot from a process tree node so this harness can explore a declared premise in parallel without overwriting mainline or other harnesses. Returns sanitized guestPath (never hostPath) and isolation notice.",
+        "inputSchema": [
+          "type": "object",
+          "required": ["premise"],
+          "properties": [
+            "premise": ["type": "string"],
+            "baseNodeId": ["type": "string"],
+            "fromNodeId": ["type": "string"],
+            "sourceGrantId": ["type": "string"],
+            "sourceMountName": ["type": "string"],
+            "label": ["type": "string"],
+            "taskId": ["type": "string"],
+            "ttlMs": ["type": "integer", "minimum": 60000, "maximum": 86400000],
+          ],
+        ],
+      ],
+      [
+        "name": "bp_tree_list_slots",
+        "description": "List sanitized exploration slots (guestPath, branchId, premise, assignedHarness, status, changedFileCount, and isolationNotice) without exposing any hostPath.",
+        "inputSchema": [
+          "type": "object",
+          "properties": [
+            "status": ["type": "string", "enum": ["active", "sealed", "released", "revoked", "expired", "all"]],
+            "branchId": ["type": "string"],
+            "includeReleased": ["type": "boolean"],
+          ],
+        ],
+      ],
+      [
+        "name": "bp_tree_compare",
+        "description": "Compare two or more process tree nodes (or an active exploration slot) relative to their Lowest Common Ancestor (LCA) base and return sanitized file/structured diffs without exposing host paths.",
+        "inputSchema": [
+          "type": "object",
+          "properties": [
+            "nodeIds": [
+              "type": "array",
+              "minItems": 2,
+              "items": ["type": "string"],
+            ],
+            "fromNodeId": ["type": "string"],
+            "toNodeId": ["type": "string"],
+            "slotId": ["type": "string"],
+            "baseNodeId": ["type": "string"],
+            "includeStructuredDiffs": ["type": "boolean"],
+          ],
+        ],
+      ],
+      [
+        "name": "bp_tree_propose_merge",
+        "description": "Propose a 3-layer natural-language multi-node merge across 2+ nodes (file assembly, structured deterministic merge, or isolated Layer 3 agent semantic merge slot), or submit completed Layer 3 output for an open mergeId. Never overwrites mainline directly — requires host verification and human confirmation.",
+        "inputSchema": [
+          "type": "object",
+          "properties": [
+            "selectedNodeIds": [
+              "type": "array",
+              "minItems": 2,
+              "items": ["type": "string"],
+            ],
+            "nodeIds": [
+              "type": "array",
+              "minItems": 2,
+              "items": ["type": "string"],
+            ],
+            "instruction": ["type": "string"],
+            "targetBranchId": ["type": "string"],
+            "baseNodeId": ["type": "string"],
+            "taskId": ["type": "string"],
+            "mergeId": ["type": "string"],
+            "submitOutput": ["type": "boolean"],
+            "summary": ["type": "string"],
+          ],
+        ],
+      ],
+      [
+        "name": "bp_tree_merge_status",
+        "description": "Inspect the status of a multi-node merge proposal and any open Layer 3 agent semantic staging slot (read-only input guestPaths, writable output guestPath, mandatory human constraints, and host verification summary).",
+        "inputSchema": [
+          "type": "object",
+          "properties": [
+            "mergeId": ["type": "string"],
+          ],
+        ],
+      ],
+      [
+        "name": "bp_tree_release_slot",
+        "description": "Release an exploration slot (optionally sealing a final checkpoint first) and unmount it from the unified DesiredMountTable. Released slot mount names are permanently retired and never reused.",
+        "inputSchema": [
+          "type": "object",
+          "required": ["slotId"],
+          "properties": [
+            "slotId": ["type": "string"],
+            "reason": ["type": "string"],
+            "sealCheckpoint": ["type": "boolean"],
+            "sealLabel": ["type": "string"],
+          ],
         ],
       ],
       [
@@ -2009,6 +2177,197 @@ func mainEntry() -> Int32 {
       } else {
         emitSuccessResult(res)
       }
+      return 0
+
+    case "explore":
+      let premiseRaw = parsed.single["--premise"] ?? parsed.positional.joined(separator: " ")
+      let premise = premiseRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !premise.isEmpty else {
+        throw BpError.invalidArguments("bp explore requires <premise> (or --premise <text>)")
+      }
+      var params: [String: Any] = ["premise": premise]
+      if let fromNode = parsed.single["--from-node"], !fromNode.isEmpty {
+        params["baseNodeId"] = fromNode
+        params["fromNodeId"] = fromNode
+      }
+      if let grantId = parsed.single["--grant"], !grantId.isEmpty {
+        params["sourceGrantId"] = grantId
+      }
+      if let mountName = parsed.single["--mount"], !mountName.isEmpty {
+        params["sourceMountName"] = mountName
+      }
+      if let label = parsed.single["--label"], !label.isEmpty {
+        params["label"] = label
+      }
+      if let taskId = parsed.single["--task"], !taskId.isEmpty {
+        params["taskId"] = taskId
+      }
+      if let ttlMsStr = parsed.single["--ttl-ms"] {
+        let ttlMs = try requireInt(ttlMsStr, name: "--ttl-ms")
+        params["ttlMs"] = max(60_000, min(86_400_000, ttlMs))
+      } else if let ttlSecStr = parsed.single["--ttl"] {
+        let ttlSec = try requireInt(ttlSecStr, name: "--ttl")
+        params["ttlMs"] = max(60_000, min(86_400_000, ttlSec * 1000))
+      }
+      let res = try unwrapReply(try client.call(method: "bp.tree.fork_explore", params: params, timeoutMs: 60_000))
+      emitSuccessResult(res)
+      return 0
+
+    case "slots":
+      var params: [String: Any] = [:]
+      if let status = parsed.single["--status"], !status.isEmpty {
+        let allowedSlotStatuses: Set<String> = ["active", "sealed", "released", "revoked", "expired", "all"]
+        guard allowedSlotStatuses.contains(status) else {
+          throw BpError.invalidArguments("--status must be active | sealed | released | revoked | expired | all")
+        }
+        params["status"] = status
+      } else if parsed.flags.contains("--all") {
+        params["status"] = "all"
+      }
+      if let branchId = parsed.single["--branch"], !branchId.isEmpty {
+        params["branchId"] = branchId
+      }
+      if parsed.flags.contains("--all") {
+        params["includeReleased"] = true
+      }
+      let res = try unwrapReply(try client.call(method: "bp.tree.list_slots", params: params, timeoutMs: 30_000))
+      if parsed.flags.contains("--text"), let dict = res as? [String: Any] {
+        writeStdoutLine(formatSlotsText(dict))
+      } else {
+        emitSuccessResult(res)
+      }
+      return 0
+
+    case "compare":
+      var collectedNodes: [String] = []
+      var seenNodes = Set<String>()
+      let appendNode = { (rawId: String) in
+        let trimmed = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty, !seenNodes.contains(trimmed) {
+          seenNodes.insert(trimmed)
+          collectedNodes.append(trimmed)
+        }
+      }
+      if let csvNodes = splitCsv(parsed.single["--nodes"]) {
+        for n in csvNodes { appendNode(n) }
+      }
+      if let multiNodes = parsed.multi["--node"] {
+        for n in multiNodes { appendNode(n) }
+      }
+      for n in parsed.positional { appendNode(n) }
+      let slotIdOpt = parsed.single["--slot"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let hasSlot = (slotIdOpt != nil && !slotIdOpt!.isEmpty)
+      guard collectedNodes.count >= 2 || hasSlot else {
+        throw BpError.invalidArguments("bp compare requires at least 2 node IDs (<nodeA> <nodeB> or --nodes a,b) or --slot <slotId>")
+      }
+      var params: [String: Any] = [:]
+      if !collectedNodes.isEmpty {
+        params["nodeIds"] = collectedNodes
+      }
+      if hasSlot, let sid = slotIdOpt {
+        params["slotId"] = sid
+      }
+      if let baseNode = parsed.single["--base"], !baseNode.isEmpty {
+        params["baseNodeId"] = baseNode
+      }
+      if parsed.flags.contains("--structured") {
+        params["includeStructuredDiffs"] = true
+      }
+      let res = try unwrapReply(try client.call(method: "bp.tree.compare", params: params, timeoutMs: 45_000))
+      emitSuccessResult(res)
+      return 0
+
+    case "merge-propose":
+      var collectedNodes: [String] = []
+      var seenNodes = Set<String>()
+      let appendNode = { (rawId: String) in
+        let trimmed = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty, !seenNodes.contains(trimmed) {
+          seenNodes.insert(trimmed)
+          collectedNodes.append(trimmed)
+        }
+      }
+      if let csvNodes = splitCsv(parsed.single["--nodes"]) {
+        for n in csvNodes { appendNode(n) }
+      }
+      if let multiNodes = parsed.multi["--node"] {
+        for n in multiNodes { appendNode(n) }
+      }
+      for n in parsed.positional { appendNode(n) }
+
+      let mergeId = parsed.single["--merge-id"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let submitOutput = parsed.flags.contains("--submit")
+      let instruction = parsed.single["--instruction"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+      var params: [String: Any] = [:]
+      if submitOutput || (mergeId != nil && !mergeId!.isEmpty && collectedNodes.isEmpty) {
+        guard let mid = mergeId, !mid.isEmpty else {
+          throw BpError.invalidArguments("bp merge-propose --submit requires --merge-id <mergeId>")
+        }
+        params["mergeId"] = mid
+        params["submitOutput"] = true
+        if let summary = parsed.single["--summary"], !summary.isEmpty {
+          params["summary"] = summary
+        }
+        if let instr = instruction, !instr.isEmpty {
+          params["instruction"] = instr
+        }
+      } else {
+        guard collectedNodes.count >= 2 else {
+          throw BpError.invalidArguments("bp merge-propose requires at least 2 node IDs (--nodes a,b or <nodeA> <nodeB>)")
+        }
+        guard let instr = instruction, !instr.isEmpty else {
+          throw BpError.invalidArguments("bp merge-propose requires --instruction <text>")
+        }
+        params["nodeIds"] = collectedNodes
+        params["instruction"] = instr
+        if let targetBranch = parsed.single["--target-branch"], !targetBranch.isEmpty {
+          params["targetBranchId"] = targetBranch
+        }
+        if let baseNode = parsed.single["--base"], !baseNode.isEmpty {
+          params["baseNodeId"] = baseNode
+        }
+        if let taskId = parsed.single["--task"], !taskId.isEmpty {
+          params["taskId"] = taskId
+        }
+        if let summary = parsed.single["--summary"], !summary.isEmpty {
+          params["summary"] = summary
+        }
+      }
+      let res = try unwrapReply(try client.call(method: "bp.tree.propose_merge", params: params, timeoutMs: 60_000))
+      emitSuccessResult(res)
+      return 0
+
+    case "merge-status":
+      var params: [String: Any] = [:]
+      if let mid = parsed.single["--merge-id"] ?? parsed.positional.first, !mid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        params["mergeId"] = mid.trimmingCharacters(in: .whitespacesAndNewlines)
+      }
+      let res = try unwrapReply(try client.call(method: "bp.tree.merge_status", params: params, timeoutMs: 30_000))
+      emitSuccessResult(res)
+      return 0
+
+    case "slot-release":
+      let rawSlotId = parsed.single["--slot"] ?? parsed.positional.first ?? ""
+      let slotId = rawSlotId.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !slotId.isEmpty else {
+        throw BpError.invalidArguments("bp slot-release requires <slotId>")
+      }
+      var params: [String: Any] = ["slotId": slotId]
+      if let reason = parsed.single["--reason"], !reason.isEmpty {
+        params["reason"] = reason
+      }
+      if parsed.flags.contains("--seal") {
+        params["sealCheckpoint"] = true
+        if params["sealLabel"] == nil {
+          params["sealLabel"] = parsed.single["--label"] ?? "Sealed exploration slot"
+        }
+      }
+      if let label = parsed.single["--label"], !label.isEmpty {
+        params["sealLabel"] = label
+      }
+      let res = try unwrapReply(try client.call(method: "bp.tree.release_slot", params: params, timeoutMs: 30_000))
+      emitSuccessResult(res)
       return 0
 
     case "milestone":

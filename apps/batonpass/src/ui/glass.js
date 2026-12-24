@@ -33,6 +33,54 @@
   const btnTreeAckRecovery = document.getElementById('btn-tree-ack-recovery');
   const treeSummaryPillEl = document.getElementById('tree-summary-pill');
   const treeRelayPillEl = document.getElementById('tree-relay-pill');
+  const btnTreeExploreToggle = document.getElementById('btn-tree-explore-toggle');
+  const btnTreeMergeMode = document.getElementById('btn-tree-merge-mode');
+  const btnTreeHostEdit = document.getElementById('btn-tree-host-edit');
+  const btnTreeForkRoute = document.getElementById('btn-tree-fork-route');
+  const btnTreeDelivery = document.getElementById('btn-tree-delivery');
+  const treeExploreDrawerEl = document.getElementById('tree-explore-drawer');
+  const treeExploreDrawerTitleEl = document.getElementById('tree-explore-drawer-title');
+  const btnTreeExplorePolicyFlip = document.getElementById('btn-tree-explore-policy-flip');
+  const btnTreeExploreClose = document.getElementById('btn-tree-explore-close');
+  const treeExploreSlotListEl = document.getElementById('tree-explore-slot-list');
+  const treeHostEditDrawerEl = document.getElementById('tree-host-edit-drawer');
+  const btnTreeHostFilesRefresh = document.getElementById('btn-tree-host-files-refresh');
+  const btnTreeHostEditClose = document.getElementById('btn-tree-host-edit-close');
+  const treeHostFilePillsEl = document.getElementById('tree-host-file-pills');
+  const treeForkRouteDrawerEl = document.getElementById('tree-fork-route-drawer');
+  const btnTreeForkRouteClose = document.getElementById('btn-tree-fork-route-close');
+  const treeForkFileSelectEl = document.getElementById('tree-fork-file-select');
+  const treeForkPremiseInputEl = document.getElementById('tree-fork-premise-input');
+  const btnTreeForkCandidateGo = document.getElementById('btn-tree-fork-candidate-go');
+  const btnTreeForkSlotGo = document.getElementById('btn-tree-fork-slot-go');
+  const treeMergePreviewDrawerEl = document.getElementById('tree-merge-preview-drawer');
+  const treeMergePreviewTitleEl = document.getElementById('tree-merge-preview-title');
+  const treeMergePreviewBadgesEl = document.getElementById('tree-merge-preview-badges');
+  const btnTreeMergePreviewClose = document.getElementById('btn-tree-merge-preview-close');
+  const treeMergeRulesBoxEl = document.getElementById('tree-merge-rules-box');
+  const treeMergeDecisionConflictsEl = document.getElementById('tree-merge-decision-conflicts');
+  const treeMergeFilesListEl = document.getElementById('tree-merge-files-list');
+  const treeMergeLayer3BoxEl = document.getElementById('tree-merge-layer3-box');
+  const treeMergeFootHintEl = document.getElementById('tree-merge-foot-hint');
+  const btnTreeMergeCancelPlan = document.getElementById('btn-tree-merge-cancel-plan');
+  const btnTreeMergeCommit = document.getElementById('btn-tree-merge-commit');
+  const treeHandbackFloatEl = document.getElementById('tree-handback-float');
+  const treeHandbackSummaryEl = document.getElementById('tree-handback-summary');
+  const btnTreeHandbackOpen = document.getElementById('btn-tree-handback-open');
+  const btnTreeHandbackPreview = document.getElementById('btn-tree-handback-preview');
+  const btnTreeHandbackCommit = document.getElementById('btn-tree-handback-commit');
+  const btnTreeHandbackDiscard = document.getElementById('btn-tree-handback-discard');
+  const btnTreeHandbackDemoCopy = document.getElementById('btn-tree-handback-demo-copy');
+  const treeHandbackDemoStatusEl = document.getElementById('tree-handback-demo-status');
+  const treeMergeBarEl = document.getElementById('tree-merge-bar');
+  const treeMergeSelectedChipsEl = document.getElementById('tree-merge-selected-chips');
+  const btnTreeMergeClear = document.getElementById('btn-tree-merge-clear');
+  const treeMergeInstructionEl = document.getElementById('tree-merge-instruction');
+  const btnTreeMergePreview = document.getElementById('btn-tree-merge-preview');
+  const treeSelectedNoPhotoBannerEl = document.getElementById('tree-selected-nophoto-banner');
+  const btnTreeQuickEnableThumbs = document.getElementById('btn-tree-quick-enable-thumbs');
+  const treeSelectedThumbBoxEl = document.getElementById('tree-selected-thumb-box');
+  const treeSelectedPreviewPremiseEl = document.getElementById('tree-selected-preview-premise');
   const btnTreeMarkHere = document.getElementById('btn-tree-mark-here');
   const btnTreeMore = document.getElementById('btn-tree-more');
   const treeMoreMenuEl = document.getElementById('tree-more-menu');
@@ -136,6 +184,32 @@
   let treeDiffReqSeq = 0;
   let treeToastText = null;
   let treeToastTimer = null;
+
+  // Stage 7 unified Process Tree state
+  let treeMergeSelectMode = false;
+  let treeMergeSelectedIds = [];
+  let treeWorkspaceFiles = [];
+  let treeActiveHostCopy = null;
+  let treeHostCopySummary = null;
+  let treeActiveMergePlan = null;
+  let treeMergeSelectedPaths = new Set();
+  let treeMergeConflictChoices = new Map();
+  let treeActiveDrawer = null; // 'explore' | 'host_edit' | 'fork_route' | null
+  let treeMergePreviewOpen = false;
+  let treeCurrentCardH = 148;
+
+  const MERGE_ALIASES = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
+  const TREE_ROLE_META = {
+    merge_commit: { icon: '🔀', label: '🔀 合并节点', cls: 'merge', cardCls: 'is-merge-node' },
+    explore_slot: { icon: '🧪', label: '🧪 探索槽', cls: 'explore', cardCls: 'is-explore-node' },
+    host_edit_handback: { icon: '✏️', label: '✏️ 宿主交还', cls: 'handback', cardCls: 'is-handback-node' },
+    delivery_anchor: { icon: '📮', label: '📮 交付锚点', cls: 'delivery', cardCls: 'is-delivery-node' },
+  };
+  const MERGE_LAYER_LABELS = {
+    file_assembly: 'L1 文件组装',
+    structured_deterministic: 'L2 结构化合并',
+    agent_semantic_slot: 'L3 语义合入槽',
+  };
 
   const SVG_NS = 'http://www.w3.org/2000/svg';
   const SAFE_BASE64_RE = /^[A-Za-z0-9+/=]+$/;
@@ -288,8 +362,15 @@
     macosTreeStage.style.setProperty('--tree-live-card-h', `${height}px`);
   }
 
-  function renderTreeSelectedPreview(selectedNode, selBranchLabel, isLiveHead, isStale) {
+  function renderTreeSelectedPreview(selectedNode, selBranch, isLiveHead, isStale, thumbsOn) {
     if (!treeSelectedPreviewEl) return;
+    const selBranchLabel = selBranch ? selBranch.label : '主分支';
+    if (treeSelectedNoPhotoBannerEl) {
+      treeSelectedNoPhotoBannerEl.classList.toggle('hidden', Boolean(thumbsOn));
+    }
+    if (treeSelectedThumbBoxEl) {
+      treeSelectedThumbBoxEl.classList.toggle('hidden', !thumbsOn);
+    }
     if (!selectedNode) {
       if (treeSelectedPreviewBadgeEl) {
         treeSelectedPreviewBadgeEl.textContent = isStale ? '⚠️ 卡片已过期' : '选中节点对照';
@@ -306,6 +387,10 @@
           : '点击左侧任意节点卡片，在此与上方实时桌面上下对照';
       }
       if (treeSelectedPreviewTitleEl) treeSelectedPreviewTitleEl.textContent = '';
+      if (treeSelectedPreviewPremiseEl) {
+        treeSelectedPreviewPremiseEl.textContent = '';
+        treeSelectedPreviewPremiseEl.classList.add('hidden');
+      }
       if (treeSelectedPreviewSummaryEl) {
         treeSelectedPreviewSummaryEl.textContent = isStale
           ? '请重新点击左侧节点后再查看画面或切换分支'
@@ -318,9 +403,12 @@
       return;
     }
 
+    const roleMeta = selectedNode.nodeRole && TREE_ROLE_META[selectedNode.nodeRole];
     const kindTag = isLiveHead
       ? '● 当前位置'
-      : TREE_KIND_BADGES[selectedNode.kind] || selectedNode.kind || '节点';
+      : roleMeta
+        ? roleMeta.label
+        : TREE_KIND_BADGES[selectedNode.kind] || selectedNode.kind || '节点';
     const agentTag =
       selectedNode.agent && (selectedNode.agent.label || selectedNode.agent.harness)
         ? ` · 🤖 ${selectedNode.agent.label || selectedNode.agent.harness}`
@@ -331,27 +419,36 @@
     if (treeSelectedPreviewClockEl) {
       treeSelectedPreviewClockEl.textContent = formatTreeClock(selectedNode.timestamp);
     }
-    const validThumb = hasValidNodeThumbnail(selectedNode);
-    if (treeSelectedThumbImgEl && treeSelectedThumbEmptyEl) {
-      if (validThumb) {
-        treeSelectedThumbImgEl.src = `data:image/jpeg;base64,${selectedNode.thumbnailBase64}`;
-        treeSelectedThumbImgEl.alt = selectedNode.label || selectedNode.nodeId;
-        treeSelectedThumbImgEl.classList.remove('hidden');
-        treeSelectedThumbEmptyEl.classList.add('hidden');
-      } else {
-        treeSelectedThumbImgEl.classList.add('hidden');
-        treeSelectedThumbImgEl.removeAttribute('src');
-        treeSelectedThumbEmptyEl.classList.remove('hidden');
-        treeSelectedThumbEmptyEl.textContent = selectedNode.privacyRedacted
-          ? '🔒 敏感画面已隐藏（密码框或隐私应用）'
-          : '🖥 历史节点（暂未捕获桌面缩略图）';
+    if (thumbsOn) {
+      const validThumb = hasValidNodeThumbnail(selectedNode);
+      if (treeSelectedThumbImgEl && treeSelectedThumbEmptyEl) {
+        if (validThumb) {
+          treeSelectedThumbImgEl.src = `data:image/jpeg;base64,${selectedNode.thumbnailBase64}`;
+          treeSelectedThumbImgEl.alt = selectedNode.label || selectedNode.nodeId;
+          treeSelectedThumbImgEl.classList.remove('hidden');
+          treeSelectedThumbEmptyEl.classList.add('hidden');
+        } else {
+          treeSelectedThumbImgEl.classList.add('hidden');
+          treeSelectedThumbImgEl.removeAttribute('src');
+          treeSelectedThumbEmptyEl.classList.remove('hidden');
+          treeSelectedThumbEmptyEl.textContent = selectedNode.privacyRedacted
+            ? '🔒 敏感画面已隐藏（密码框或隐私应用）'
+            : '🖥 历史节点（暂未捕获桌面缩略图）';
+        }
       }
     }
     if (treeSelectedPreviewTitleEl) {
-      treeSelectedPreviewTitleEl.textContent = `#${selectedNode.seq} · ${selectedNode.label || selectedNode.nodeId}`;
+      const verifiedMark = selectedNode.humanVerified ? ' · ✓ 人工确认' : '';
+      treeSelectedPreviewTitleEl.textContent = `#${selectedNode.seq} · ${selectedNode.label || selectedNode.nodeId}${verifiedMark}`;
+    }
+    if (treeSelectedPreviewPremiseEl) {
+      const premiseText = selBranch && selBranch.premise ? `前提：${selBranch.premise}` : '';
+      treeSelectedPreviewPremiseEl.classList.toggle('hidden', !premiseText);
+      treeSelectedPreviewPremiseEl.textContent = premiseText;
     }
     if (treeSelectedPreviewSummaryEl) {
       treeSelectedPreviewSummaryEl.textContent =
+        selectedNode.mergeSummary ||
         selectedNode.coreEventSummary ||
         selectedNode.note ||
         (selectedNode.kind === 'marker'
@@ -445,7 +542,7 @@
           : 420;
       const scaledX = Math.round(anchorX * treeZoom);
       const scaledY = Math.round(anchorY * treeZoom);
-      const scaledCardH = Math.round(148 * treeZoom);
+      const scaledCardH = Math.round(treeCurrentCardH * treeZoom);
       const rawLeft = scaledX - scrollLeft + 16;
       const rawTop = scaledY - scrollTop + scaledCardH + 14;
       const clampedLeft = Math.max(12, Math.min(Math.max(12, wsW - 304), rawLeft));
@@ -666,12 +763,54 @@
     if (btnTreeMarkHere) btnTreeMarkHere.disabled = treeActionBusy;
     if (btnTreeSaveCp) btnTreeSaveCp.disabled = treeActionBusy || !isRunningOrPaused || hasRecovery;
     if (btnTreeToggleThumbs) {
-      const thumbsOn = vm?.treeThumbnailsEnabled !== false;
+      const thumbsOn = vm?.treeThumbnailsEnabled === true;
       btnTreeToggleThumbs.textContent = thumbsOn
         ? '🖼 节点桌面缩略图：已开'
         : '🖼 节点桌面缩略图：已关';
       btnTreeToggleThumbs.disabled = treeActionBusy;
     }
+    const thumbsOn = vm?.treeThumbnailsEnabled === true;
+
+    // Stage 7 subbar badges & state sync
+    const expPolicy = vm && vm.explorationPolicy && typeof vm.explorationPolicy === 'object'
+      ? vm.explorationPolicy
+      : { enabled: false, maxConcurrentSlots: 4 };
+    const expSlots = Array.isArray(vm?.explorationSlots) ? vm.explorationSlots : [];
+    const activeSlotCount =
+      typeof vm?.activeExplorationSlotCount === 'number'
+        ? vm.activeExplorationSlotCount
+        : expSlots.filter((s) => s && s.status === 'active').length;
+    const maxSlots = typeof expPolicy.maxConcurrentSlots === 'number' ? expPolicy.maxConcurrentSlots : 4;
+    if (btnTreeExploreToggle) {
+      btnTreeExploreToggle.classList.toggle('enabled', Boolean(expPolicy.enabled));
+      btnTreeExploreToggle.setAttribute('aria-pressed', expPolicy.enabled ? 'true' : 'false');
+      btnTreeExploreToggle.textContent = expPolicy.enabled
+        ? `🤖 自主探索 (${activeSlotCount}/${maxSlots})`
+        : `🤖 自主探索已关 (${activeSlotCount}/${maxSlots})`;
+      btnTreeExploreToggle.disabled = treeActionBusy;
+    }
+    if (btnTreeMergeMode) {
+      btnTreeMergeMode.classList.toggle('active', treeMergeSelectMode);
+      btnTreeMergeMode.setAttribute('aria-pressed', treeMergeSelectMode ? 'true' : 'false');
+      btnTreeMergeMode.textContent = treeMergeSelectMode
+        ? `🔀 退出合并选择 (${treeMergeSelectedIds.length})`
+        : '🔀 选节点合并';
+      btnTreeMergeMode.disabled = treeActionBusy;
+    }
+    if (btnTreeHostEdit) btnTreeHostEdit.disabled = treeActionBusy || hasRecovery;
+    if (btnTreeForkRoute) btnTreeForkRoute.disabled = treeActionBusy || hasRecovery;
+    if (btnTreeDelivery) btnTreeDelivery.disabled = treeActionBusy;
+
+    if (Array.isArray(vm?.workspaceFiles) && vm.workspaceFiles.length > 0) {
+      treeWorkspaceFiles = vm.workspaceFiles;
+    }
+    if (vm && 'activeHostCopySession' in vm) {
+      treeActiveHostCopy = vm.activeHostCopySession || null;
+    }
+    if (vm && vm.activeMultiMergePlan && !treeActiveMergePlan) {
+      syncActiveMergePlan(vm.activeMultiMergePlan);
+    }
+    renderStage7DrawersAndBars(vm, nodes, branchById, expPolicy, expSlots, hasRecovery);
     if (btnTreeToggleRec) {
       const recStatus = vm?.trajectoryRecordingStatus || (vm?.trajectoryRecordingEnabled ? 'on' : 'off');
       btnTreeToggleRec.textContent =
@@ -691,19 +830,20 @@
     // 3. Resolve selected node (preserving Stage 5A/5B stale-selection invariant)
     const { node: selectedNode, missingSelectedId } = resolveInlineSelectedNode(pt);
 
-    // 4. Render Card-Based Branching SVG Tree Graph
+    // 4. Render Card-Based Branching DAG SVG Tree Graph (Compact Text vs 16:10 Desktop Thumbnail Mode)
     if (treeSvgEl && treeCardsLayerEl && treeGraphCanvasEl) {
       treeSvgEl.textContent = '';
       treeCardsLayerEl.textContent = '';
 
       const laneIndexByBranch = new Map();
       branches.forEach((b, idx) => laneIndexByBranch.set(b.branchId, idx));
-      const laneHeight = 168;
+      const cardW = thumbsOn ? 196 : 212;
+      const cardH = thumbsOn ? 148 : 102;
+      const laneHeight = thumbsOn ? 168 : 126;
       const laneOffsetY = 12;
-      const cardW = 196;
-      const cardH = 148;
-      const colStepX = 228;
-      const startX = 136;
+      const colStepX = thumbsOn ? 228 : 244;
+      const startX = 148;
+      treeCurrentCardH = cardH;
 
       const colByNodeId = new Map();
       let globalCol = 0;
@@ -711,6 +851,13 @@
         let col = globalCol;
         if (n.parentNodeId && colByNodeId.has(n.parentNodeId)) {
           col = Math.max(col, colByNodeId.get(n.parentNodeId) + 1);
+        }
+        if (Array.isArray(n.mergeParentNodeIds)) {
+          for (const mpId of n.mergeParentNodeIds) {
+            if (mpId && colByNodeId.has(mpId)) {
+              col = Math.max(col, colByNodeId.get(mpId) + 1);
+            }
+          }
         }
         colByNodeId.set(n.nodeId, col);
         globalCol = Math.max(globalCol + 1, col + 1);
@@ -725,7 +872,8 @@
         const laneChip = document.createElement('div');
         laneChip.className = 'tree-lane-chip';
         if (laneChip.style) {
-          laneChip.style.top = `${y + 44}px`;
+          laneChip.style.top = `${y + (thumbsOn ? 34 : 14)}px`;
+          laneChip.style.width = '132px';
           laneChip.style.borderLeftWidth = '3px';
           laneChip.style.borderLeftColor = color;
         }
@@ -737,8 +885,37 @@
         stateEl.textContent =
           branch.branchId === pos.liveBranchId
             ? '⚡ 当前活分支'
-            : TREE_BRANCH_STATUS_LABELS[branch.status] || branch.status;
+            : branch.slotId
+              ? '🧪 探索槽活跃'
+              : TREE_BRANCH_STATUS_LABELS[branch.status] || branch.status;
         laneChip.append(nameEl, stateEl);
+
+        if (branch.premise) {
+          const premEl = document.createElement('span');
+          premEl.className = 'tree-lane-premise';
+          premEl.textContent = `前提：${branch.premise}`;
+          premEl.title = branch.premise;
+          laneChip.appendChild(premEl);
+        }
+        const hasHarness = Boolean(branch.assignedHarness && (branch.assignedHarness.label || branch.assignedHarness.harness));
+        if (hasHarness || branch.slotId) {
+          const metaRow = document.createElement('div');
+          metaRow.className = 'tree-lane-meta-row';
+          if (hasHarness) {
+            const hb = document.createElement('span');
+            hb.className = 'tree-lane-badge harness';
+            hb.textContent = `🤖 ${branch.assignedHarness.label || branch.assignedHarness.harness}`;
+            metaRow.appendChild(hb);
+          }
+          if (branch.slotId) {
+            const sb = document.createElement('span');
+            sb.className = 'tree-lane-badge';
+            sb.textContent = '🧪 探索槽';
+            sb.title = `独立 CoW 探索槽 ${branch.slotId}`;
+            metaRow.appendChild(sb);
+          }
+          laneChip.appendChild(metaRow);
+        }
         treeCardsLayerEl.appendChild(laneChip);
       });
 
@@ -751,23 +928,59 @@
         if (x + cardW + 48 > maxRightX) maxRightX = x + cardW + 48;
       }
 
-      // Draw smooth SVG cubic Bezier branch curves
+      // Draw smooth SVG cubic Bezier branch curves + true DAG multi-parent merge convergence curves
       for (const n of nodes) {
-        if (!n.parentNodeId) continue;
-        const from = coordById.get(n.parentNodeId);
         const to = coordById.get(n.nodeId);
-        if (!from || !to) continue;
-        const x1 = from.x + cardW;
-        const y1 = from.y + Math.round(cardH / 2);
-        const x2 = to.x;
-        const y2 = to.y + Math.round(cardH / 2);
-        const midX = Math.round((x1 + x2) / 2);
-        const edge = createSvgEl('path');
-        edge.setAttribute('d', `M ${x1} ${y1} C ${midX} ${y1}, ${midX} ${y2}, ${x2} ${y2}`);
-        const isFork = from.laneIdx !== to.laneIdx;
-        edge.setAttribute('class', 'tree-edge' + (isFork ? ' fork' : ''));
-        edge.setAttribute('stroke', BRANCH_COLORS[to.laneIdx % BRANCH_COLORS.length]);
-        treeSvgEl.appendChild(edge);
+        if (!to) continue;
+        if (n.parentNodeId) {
+          const from = coordById.get(n.parentNodeId);
+          if (from) {
+            const x1 = from.x + cardW;
+            const y1 = from.y + Math.round(cardH / 2);
+            const x2 = to.x;
+            const y2 = to.y + Math.round(cardH / 2);
+            const midX = Math.round((x1 + x2) / 2);
+            const edge = createSvgEl('path');
+            edge.setAttribute('d', `M ${x1} ${y1} C ${midX} ${y1}, ${midX} ${y2}, ${x2} ${y2}`);
+            const isFork = from.laneIdx !== to.laneIdx;
+            edge.setAttribute('class', 'tree-edge' + (isFork ? ' fork' : ''));
+            edge.setAttribute('stroke', BRANCH_COLORS[to.laneIdx % BRANCH_COLORS.length]);
+            treeSvgEl.appendChild(edge);
+          }
+        }
+        if (Array.isArray(n.mergeParentNodeIds) && n.mergeParentNodeIds.length > 0) {
+          const seenParents = new Set();
+          if (n.parentNodeId) seenParents.add(n.parentNodeId);
+          let drewMergeCurve = false;
+          for (const mpId of n.mergeParentNodeIds) {
+            if (!mpId || seenParents.has(mpId)) continue;
+            seenParents.add(mpId);
+            const from = coordById.get(mpId);
+            if (!from) continue;
+            const x1 = from.x + cardW;
+            const y1 = from.y + Math.round(cardH / 2);
+            const x2 = to.x;
+            const y2 = to.y + Math.round(cardH / 2);
+            const c1x = Math.round(x1 + (x2 - x1) * 0.58);
+            const c2x = Math.round(x1 + (x2 - x1) * 0.42);
+            const mEdge = createSvgEl('path');
+            mEdge.setAttribute('d', `M ${x1} ${y1} C ${c1x} ${y1}, ${c2x} ${y2}, ${x2} ${y2}`);
+            mEdge.setAttribute('class', 'tree-edge merge');
+            mEdge.setAttribute('stroke', '#a78bfa');
+            mEdge.setAttribute('data-merge-from', mpId);
+            mEdge.setAttribute('data-merge-to', n.nodeId);
+            treeSvgEl.appendChild(mEdge);
+            drewMergeCurve = true;
+          }
+          if (drewMergeCurve) {
+            const dot = createSvgEl('circle');
+            dot.setAttribute('class', 'tree-merge-dot');
+            dot.setAttribute('cx', String(to.x));
+            dot.setAttribute('cy', String(to.y + Math.round(cardH / 2)));
+            dot.setAttribute('r', '4.5');
+            treeSvgEl.appendChild(dot);
+          }
+        }
       }
 
       if (nodes.length === 0) {
@@ -777,7 +990,7 @@
         treeCardsLayerEl.appendChild(empty);
       }
 
-      // Render true 16:10 miniature desktop thumbnail cards (196×148: 108px full-bleed preview + 40px body)
+      // Render cards: 16:10 Desktop Thumbnail Cards (when thumbsOn) OR Compact Pure-Text Event Cards (when thumbsOff)
       for (const n of nodes) {
         const coord = coordById.get(n.nodeId);
         if (!coord) continue;
@@ -786,73 +999,161 @@
         const laneColor = BRANCH_COLORS[coord.laneIdx % BRANCH_COLORS.length];
         const isSelected = Boolean(selectedNode && selectedNode.nodeId === n.nodeId);
         const isLiveHead = pos.liveHeadNodeId === n.nodeId;
+        const isMergeNode =
+          n.nodeRole === 'merge_commit' ||
+          (Array.isArray(n.mergeParentNodeIds) && n.mergeParentNodeIds.length > 0);
+        const roleMeta = (n.nodeRole && TREE_ROLE_META[n.nodeRole]) || (isMergeNode ? TREE_ROLE_META.merge_commit : null);
+        const mergePickIdx = treeMergeSelectMode ? treeMergeSelectedIds.indexOf(n.nodeId) : -1;
 
         const card = document.createElement('button');
         card.type = 'button';
         card.className =
           'tree-node-card' +
+          (!thumbsOn ? ' compact-text-mode' : '') +
+          (roleMeta ? ` ${roleMeta.cardCls}` : '') +
           (isSelected ? ' selected' : '') +
           (isLiveHead ? ' is-live-head' : '') +
+          (mergePickIdx >= 0 ? ' merge-picked' : '') +
           (n.rejected ? ' is-rejected' : '');
         card.dataset.nodeId = n.nodeId;
         card.dataset.branchId = n.branchId;
         card.dataset.kind = n.kind || 'sealed';
+        if (n.nodeRole) card.dataset.role = n.nodeRole;
         if (card.style) {
           card.style.left = `${coord.x}px`;
           card.style.top = `${coord.y}px`;
+          if (!thumbsOn) {
+            card.style.borderTop = `2.5px solid ${laneColor}`;
+          }
         }
 
-        // Top 108px: full-bleed 16:10 desktop screenshot thumbnail OR clean centered placeholder (no text/files clutter!)
-        const preview = document.createElement('div');
-        preview.className = 'tree-card-preview';
-        const validThumb = hasValidNodeThumbnail(n);
-        if (validThumb) {
-          const img = document.createElement('img');
-          img.className = 'tree-card-thumb';
-          img.alt = n.label || n.nodeId;
-          img.src = `data:image/jpeg;base64,${n.thumbnailBase64}`;
-          preview.appendChild(img);
+        const flagStr = `${n.starred ? '⭐' : ''}${n.rejected ? '🚫' : ''}${n.humanVerified ? '✓' : ''}`;
+
+        if (thumbsOn) {
+          // Thumbnail-ON mode: full-bleed 16:10 desktop screenshot card (196×148)
+          const preview = document.createElement('div');
+          preview.className = 'tree-card-preview';
+          const validThumb = hasValidNodeThumbnail(n);
+          if (validThumb) {
+            const img = document.createElement('img');
+            img.className = 'tree-card-thumb';
+            img.alt = n.label || n.nodeId;
+            img.src = `data:image/jpeg;base64,${n.thumbnailBase64}`;
+            preview.appendChild(img);
+          } else {
+            const ph = document.createElement('div');
+            ph.className = 'tree-card-placeholder';
+            ph.textContent = n.privacyRedacted ? '🔒 敏感画面已隐藏' : '🖥 历史节点';
+            preview.appendChild(ph);
+          }
+
+          const cornerTl = document.createElement('span');
+          cornerTl.className = 'tree-card-corner-tl' + (isLiveHead ? ' live' : '');
+          if (isLiveHead) {
+            const dot = document.createElement('span');
+            dot.className = 'tree-live-dot';
+            const lbl = document.createElement('span');
+            lbl.textContent = flagStr ? `当前 ${flagStr}` : '当前';
+            cornerTl.append(dot, lbl);
+          } else {
+            const icon = (roleMeta && roleMeta.icon) || TREE_KIND_ICONS[n.kind] || '📦';
+            cornerTl.textContent = flagStr ? `${icon} ${flagStr}` : icon;
+          }
+          const cornerTr = document.createElement('span');
+          cornerTr.className = 'tree-card-corner-tr';
+          cornerTr.textContent = formatTreeShortTime(n.timestamp);
+          preview.append(cornerTl, cornerTr);
+
+          const body = document.createElement('div');
+          body.className = 'tree-card-body';
+          if (body.style) {
+            body.style.borderTop = `2px solid ${laneColor}`;
+          }
+          const titleEl = document.createElement('div');
+          titleEl.className = 'tree-card-title';
+          titleEl.textContent = n.label || n.nodeId;
+          const foot = document.createElement('div');
+          foot.className = 'tree-card-foot';
+          foot.textContent = `#${n.seq} · ${branchLabel}`;
+          body.append(titleEl, foot);
+          card.append(preview, body);
         } else {
-          const ph = document.createElement('div');
-          ph.className = 'tree-card-placeholder';
-          ph.textContent = n.privacyRedacted ? '🔒 敏感画面已隐藏' : '🖥 历史节点';
-          preview.appendChild(ph);
+          // Thumbnail-OFF mode: compact pure-text event card (212×102, ZERO empty grey photo box!)
+          const headRow = document.createElement('div');
+          headRow.className = 'tree-compact-head';
+          const rolePill = document.createElement('span');
+          rolePill.className =
+            'tree-compact-role-pill' +
+            (isLiveHead ? ' live' : roleMeta ? ` ${roleMeta.cls}` : '');
+          if (isLiveHead) {
+            const dot = document.createElement('span');
+            dot.className = 'tree-live-dot';
+            const lbl = document.createElement('span');
+            lbl.textContent = flagStr ? `当前 ${flagStr}` : '当前';
+            rolePill.append(dot, lbl);
+          } else {
+            const badgeText = roleMeta
+              ? roleMeta.label
+              : TREE_KIND_BADGES[n.kind] || '📦 节点';
+            rolePill.textContent = flagStr ? `${badgeText} ${flagStr}` : badgeText;
+          }
+          const clockEl = document.createElement('span');
+          clockEl.className = 'tree-compact-clock';
+          clockEl.textContent = formatTreeShortTime(n.timestamp);
+          headRow.append(rolePill, clockEl);
+
+          const titleEl = document.createElement('div');
+          titleEl.className = 'tree-compact-title';
+          titleEl.textContent = n.label || n.nodeId;
+
+          const sumEl = document.createElement('div');
+          sumEl.className = 'tree-compact-summary';
+          sumEl.textContent =
+            n.mergeSummary ||
+            n.coreEventSummary ||
+            (branch && branch.premise ? `前提：${branch.premise}` : '') ||
+            n.note ||
+            branchLabel;
+
+          const metaRow = document.createElement('div');
+          metaRow.className = 'tree-compact-meta';
+          const harnessText =
+            (n.agent && (n.agent.label || n.agent.harness)) ||
+            (branch && branch.assignedHarness && (branch.assignedHarness.label || branch.assignedHarness.harness)) ||
+            null;
+          if (harnessText) {
+            const hChip = document.createElement('span');
+            hChip.className = 'tree-compact-harness';
+            hChip.textContent = `🤖 ${harnessText}`;
+            metaRow.appendChild(hChip);
+          }
+          const files = Array.isArray(n.keyFiles) ? n.keyFiles.filter(Boolean).slice(0, 2) : [];
+          for (const f of files) {
+            const fChip = document.createElement('span');
+            fChip.className = 'tree-card-file-chip';
+            fChip.textContent = String(f);
+            metaRow.appendChild(fChip);
+          }
+          const seqEl = document.createElement('span');
+          seqEl.className = 'tree-compact-seq';
+          seqEl.textContent = `#${n.seq}`;
+          metaRow.appendChild(seqEl);
+
+          card.append(headRow, titleEl, sumEl, metaRow);
         }
 
-        const cornerTl = document.createElement('span');
-        cornerTl.className = 'tree-card-corner-tl' + (isLiveHead ? ' live' : '');
-        const flagStr = `${n.starred ? '⭐' : ''}${n.rejected ? '🚫' : ''}`;
-        if (isLiveHead) {
-          const dot = document.createElement('span');
-          dot.className = 'tree-live-dot';
-          const lbl = document.createElement('span');
-          lbl.textContent = flagStr ? `当前 ${flagStr}` : '当前';
-          cornerTl.append(dot, lbl);
-        } else {
-          const icon = TREE_KIND_ICONS[n.kind] || '📦';
-          cornerTl.textContent = flagStr ? `${icon} ${flagStr}` : icon;
+        if (mergePickIdx >= 0) {
+          const aliasBadge = document.createElement('span');
+          aliasBadge.className = 'tree-card-merge-badge';
+          aliasBadge.textContent = MERGE_ALIASES[mergePickIdx] || String(mergePickIdx + 1);
+          card.appendChild(aliasBadge);
         }
-        const cornerTr = document.createElement('span');
-        cornerTr.className = 'tree-card-corner-tr';
-        cornerTr.textContent = formatTreeShortTime(n.timestamp);
-        preview.append(cornerTl, cornerTr);
-
-        // Bottom 40px: 2px branch accent bar + 1-line title + #seq · branch
-        const body = document.createElement('div');
-        body.className = 'tree-card-body';
-        if (body.style) {
-          body.style.borderTop = `2px solid ${laneColor}`;
-        }
-        const titleEl = document.createElement('div');
-        titleEl.className = 'tree-card-title';
-        titleEl.textContent = n.label || n.nodeId;
-        const foot = document.createElement('div');
-        foot.className = 'tree-card-foot';
-        foot.textContent = `#${n.seq} · ${branchLabel}`;
-        body.append(titleEl, foot);
-        card.append(preview, body);
 
         card.addEventListener('click', () => {
+          if (treeMergeSelectMode) {
+            toggleMergeNodeSelection(n.nodeId);
+            return;
+          }
           selectInlineTreeNode(n.nodeId);
         });
         card.addEventListener('mouseenter', () => {
@@ -879,10 +1180,10 @@
       applyTreeZoomVisual();
     }
 
-    // 5. Right-column Selected Node Large 16:10 Comparison Card + Minimalist Bottom Action Bar
+    // 5. Right-column Selected Node Comparison Card + Minimalist Bottom Action Bar
     if (!selectedNode) {
       const isStale = Boolean(missingSelectedId);
-      renderTreeSelectedPreview(null, liveBranch.label, false, isStale);
+      renderTreeSelectedPreview(null, liveBranch, false, isStale, thumbsOn);
       treePrimarySpec = isStale
         ? { kind: 'disabled', nodeId: null, branchId: null }
         : { kind: 'return', nodeId: null, branchId: null };
@@ -910,7 +1211,7 @@
     const selBranch = branchById.get(selectedNode.branchId);
     const selBranchLabel = selBranch ? selBranch.label : selectedNode.branchId;
     const isLiveHead = selectedNode.nodeId === pos.liveHeadNodeId;
-    renderTreeSelectedPreview(selectedNode, selBranchLabel, isLiveHead, false);
+    renderTreeSelectedPreview(selectedNode, selBranch || { label: selBranchLabel }, isLiveHead, false, thumbsOn);
     const isSameLiveBranch = selectedNode.branchId === pos.liveBranchId;
     const isTargetBranchTip = Boolean(selBranch && selBranch.headNodeId === selectedNode.nodeId);
     const isSealed =
@@ -1056,8 +1357,11 @@
   };
 
   function buildMacosGuideText(vm) {
-    if (treeToastText) return treeToastText;
     if (!vm) return '隔离 macOS 虚拟桌面 — 点击按钮一键部署或管理共享文件夹';
+    if (vm.handoffRecordWriteFailed) {
+      return vm.handoffRecordError || '⚠️ 这次修改未写入交接记录（请人工确认交接摘要）';
+    }
+    if (treeToastText) return treeToastText;
     if (vm.processTreeOpen) {
       return '🌳 协作过程树视图 — 右上角为实时桌面卡片（点击卡片或按 Esc 随时返回桌面）；切换分支自动保留原进度';
     }
@@ -1787,7 +2091,7 @@
     treeActionBusy = true;
     if (latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
     try {
-      const next = latestVm.treeThumbnailsEnabled === false;
+      const next = latestVm.treeThumbnailsEnabled !== true;
       const res = await window.__batonpassGlass?.vmTreeSetThumbnails(next);
       if (res && res.ok) {
         latestVm.treeThumbnailsEnabled = next;
@@ -2014,6 +2318,22 @@
     document.addEventListener('keydown', (e) => {
       if (!e || currentSurface !== 'macos' || !latestVm || !latestVm.processTreeOpen) return;
       if (e.key === 'Escape') {
+        if (treeMergePreviewOpen) {
+          treeMergePreviewOpen = false;
+          if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+          return;
+        }
+        if (treeActiveDrawer) {
+          treeActiveDrawer = null;
+          if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+          return;
+        }
+        if (treeMergeSelectMode) {
+          treeMergeSelectMode = false;
+          treeMergeSelectedIds = [];
+          if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+          return;
+        }
         window.__batonpassGlass?.vmAction('exit_process_tree');
       } else if ((e.metaKey || e.ctrlKey) && e.key === '0') {
         if (typeof e.preventDefault === 'function') e.preventDefault();
@@ -2058,6 +2378,994 @@
     const normalized = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw) ? raw : `https://${raw}`;
     window.__batonpassGlass?.navigate(normalized);
     addressBar.blur();
+  });
+
+  // -------------------------------------------------------------------------
+  // Stage 7: Unified Process Tree Inline Collaboration & Three-Layer Merge
+  // -------------------------------------------------------------------------
+
+  function syncActiveMergePlan(plan) {
+    const prevMergeId = treeActiveMergePlan && treeActiveMergePlan.mergeId ? treeActiveMergePlan.mergeId : null;
+    const nextMergeId = plan && plan.mergeId ? plan.mergeId : null;
+    const samePlan = Boolean(prevMergeId && nextMergeId && prevMergeId === nextMergeId);
+    treeActiveMergePlan = plan || null;
+    treeMergeSelectedPaths = new Set();
+    if (!samePlan) {
+      treeMergeConflictChoices = new Map();
+    }
+    if (plan && Array.isArray(plan.filePlans)) {
+      for (const fp of plan.filePlans) {
+        if (fp && fp.selected !== false) {
+          treeMergeSelectedPaths.add(fp.relativePath);
+        }
+      }
+    }
+  }
+
+  function toggleMergeNodeSelection(nodeId) {
+    if (!nodeId) return;
+    const idx = treeMergeSelectedIds.indexOf(nodeId);
+    if (idx >= 0) {
+      treeMergeSelectedIds.splice(idx, 1);
+    } else if (treeMergeSelectedIds.length < MERGE_ALIASES.length) {
+      treeMergeSelectedIds.push(nodeId);
+    } else {
+      setInlineTreeToast(`最多同时勾选 ${MERGE_ALIASES.length} 个合并节点`);
+    }
+    if (latestVm && latestVm.processTreeOpen) {
+      renderInlineProcessTree(latestVm);
+    }
+  }
+
+  async function refreshTreeWorkspaceFiles() {
+    const bridge = window.__batonpassGlass;
+    const fn = bridge?.vmTreeListWorkspaceFiles;
+    if (typeof fn !== 'function') return;
+    try {
+      const res = await fn();
+      const list =
+        res && res.ok
+          ? Array.isArray(res.workspaceFiles)
+            ? res.workspaceFiles
+            : Array.isArray(res.files)
+              ? res.files
+              : null
+          : null;
+      if (list) {
+        treeWorkspaceFiles = list;
+      }
+    } catch {}
+    if (latestVm && latestVm.processTreeOpen) {
+      renderInlineProcessTree(latestVm);
+    }
+  }
+
+  function renderStage7DrawersAndBars(vm, nodes, branchById, expPolicy, expSlots, hasRecovery) {
+    // 1. Exploration slots & policy drawer
+    if (treeExploreDrawerEl) {
+      treeExploreDrawerEl.classList.toggle('hidden', treeActiveDrawer !== 'explore');
+      if (treeActiveDrawer === 'explore') {
+        if (treeExploreDrawerTitleEl) {
+          const maxS = typeof expPolicy.maxConcurrentSlots === 'number' ? expPolicy.maxConcurrentSlots : 4;
+          treeExploreDrawerTitleEl.textContent = `🤖 多 Harness 并行探索槽（上限 ${maxS} 槽）`;
+        }
+        if (btnTreeExplorePolicyFlip) {
+          btnTreeExplorePolicyFlip.textContent = expPolicy.enabled ? '关闭自主探索' : '开启自主探索';
+          btnTreeExplorePolicyFlip.disabled = treeActionBusy;
+        }
+        if (treeExploreSlotListEl) {
+          treeExploreSlotListEl.textContent = '';
+          const activeSlots = expSlots.filter((s) => s && s.status === 'active');
+          if (activeSlots.length === 0) {
+            const empty = document.createElement('span');
+            empty.className = 'tree-drawer-note';
+            empty.textContent = '当前没有活跃探索槽。点「🌿 分一路试试 → 🧪 开探索槽」或允许 Agent 通过 bp explore 创建。';
+            treeExploreSlotListEl.appendChild(empty);
+          } else {
+            for (const slot of activeSlots) {
+              const chip = document.createElement('div');
+              chip.className = 'tree-slot-chip';
+              const hLabel =
+                slot.assignedHarness && (slot.assignedHarness.label || slot.assignedHarness.harness)
+                  ? `🤖 ${slot.assignedHarness.label || slot.assignedHarness.harness} · `
+                  : '';
+              const txt = document.createElement('span');
+              txt.textContent = `${hLabel}${slot.branchLabel || slot.mountName}（${slot.premise || '探索中'} · ${slot.changedFileCount || 0} 改动）`;
+              const relBtn = document.createElement('button');
+              relBtn.type = 'button';
+              relBtn.className = 'tree-tiny-btn danger';
+              relBtn.textContent = '释放槽位';
+              relBtn.disabled = treeActionBusy;
+              relBtn.addEventListener('click', async () => {
+                if (treeActionBusy) return;
+                treeActionBusy = true;
+                if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+                try {
+                  const res = await window.__batonpassGlass?.vmTreeReleaseExploreSlot?.(slot.slotId, {
+                    reason: '宿主机过程树手动释放探索槽',
+                  });
+                  setInlineTreeToast(res && res.ok ? `🧪 已释放探索槽 ${slot.branchLabel || slot.slotId}` : res?.error || '释放探索槽失败');
+                } catch (err) {
+                  setInlineTreeToast(String(err));
+                } finally {
+                  treeActionBusy = false;
+                  if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+                }
+              });
+              chip.append(txt, relBtn);
+              treeExploreSlotListEl.appendChild(chip);
+            }
+          }
+        }
+      }
+    }
+
+    // 2. M1 One-click Host Edit file picker drawer (zero manual path typing)
+    if (treeHostEditDrawerEl) {
+      treeHostEditDrawerEl.classList.toggle('hidden', treeActiveDrawer !== 'host_edit');
+      if (treeActiveDrawer === 'host_edit' && treeHostFilePillsEl) {
+        treeHostFilePillsEl.textContent = '';
+        if (treeWorkspaceFiles.length === 0) {
+          const empty = document.createElement('span');
+          empty.className = 'tree-drawer-note';
+          empty.textContent = '共享目录中暂未发现可编辑文件（点击右上角「↻ 刷新文件」或在 VM 设置授权可写目录）。';
+          treeHostFilePillsEl.appendChild(empty);
+        } else {
+          for (const wf of treeWorkspaceFiles.slice(0, 16)) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'tree-tiny-btn sky';
+            const displayName = wf.relativePath || wf.fileName || '工作表';
+            btn.textContent = `📄 ${wf.mountName ? `${wf.mountName}/` : ''}${displayName}`;
+            btn.disabled = treeActionBusy;
+            btn.addEventListener('click', async () => {
+              if (treeActionBusy) return;
+              treeActionBusy = true;
+              if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+              try {
+                const res = await window.__batonpassGlass?.vmTreeHostEditStart?.({
+                  grantId: wf.grantId,
+                  relativePath: wf.relativePath,
+                  nodeId: selectedTreeNodeId || undefined,
+                  targetLabel: wf.fileName || displayName,
+                  scopeSummary: '仅这次拜访',
+                  openInHostApp: true,
+                });
+                if (res && res.ok) {
+                  treeActiveHostCopy = res.session || treeActiveHostCopy;
+                  treeHostCopySummary = null;
+                  treeActiveDrawer = null;
+                  setInlineTreeToast(`✏️ 已在宿主机打开私有副本「${wf.fileName || displayName}」（Guest 仍为整席互斥，第二站继续运行）`);
+                } else {
+                  setInlineTreeToast(res?.error || '创建宿主副本失败');
+                }
+              } catch (err) {
+                setInlineTreeToast(String(err));
+              } finally {
+                treeActionBusy = false;
+                if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+              }
+            });
+            treeHostFilePillsEl.appendChild(btn);
+          }
+        }
+      }
+    }
+
+    // 3. M2 One-sentence premise fork drawer
+    if (treeForkRouteDrawerEl) {
+      treeForkRouteDrawerEl.classList.toggle('hidden', treeActiveDrawer !== 'fork_route');
+      if (treeActiveDrawer === 'fork_route' && treeForkFileSelectEl) {
+        const prevVal = treeForkFileSelectEl.value;
+        treeForkFileSelectEl.textContent = '';
+        if (treeWorkspaceFiles.length === 0) {
+          const opt = document.createElement('option');
+          opt.value = '';
+          opt.textContent = '自动使用当前工作表';
+          treeForkFileSelectEl.appendChild(opt);
+        } else {
+          for (const wf of treeWorkspaceFiles.slice(0, 20)) {
+            const opt = document.createElement('option');
+            opt.value = `${wf.grantId || ''}::${wf.relativePath || wf.fileName || ''}`;
+            opt.textContent = `${wf.mountName ? `${wf.mountName}/` : ''}${wf.relativePath || wf.fileName}`;
+            treeForkFileSelectEl.appendChild(opt);
+          }
+          if (prevVal) treeForkFileSelectEl.value = prevVal;
+        }
+        if (btnTreeForkCandidateGo) btnTreeForkCandidateGo.disabled = treeActionBusy || hasRecovery;
+        if (btnTreeForkSlotGo) btnTreeForkSlotGo.disabled = treeActionBusy || hasRecovery;
+      }
+    }
+
+    // 4. M1 Minimalist Floating Handback Bar
+    const showHandback = Boolean(
+      treeActiveHostCopy &&
+        treeActiveHostCopy.status !== 'committed' &&
+        treeActiveHostCopy.status !== 'discarded',
+    );
+    if (treeHandbackFloatEl) {
+      treeHandbackFloatEl.classList.toggle('hidden', !showHandback);
+      if (showHandback) {
+        if (treeHandbackSummaryEl) {
+          treeHandbackSummaryEl.textContent =
+            treeHostCopySummary ||
+            `${treeActiveHostCopy.targetLabel || '宿主副本'} 编辑中（${treeActiveHostCopy.scopeSummary || '仅这次拜访'}）— 保存后点「交还」写回共享文件`;
+        }
+        if (treeHandbackDemoStatusEl) {
+          treeHandbackDemoStatusEl.textContent = treeActiveHostCopy.demoTrialCopyPath
+            ? '已创建示范试验副本（仅作用于此副本，不自动推广范围）'
+            : '尚未创建示范副本';
+        }
+        if (btnTreeHandbackOpen) btnTreeHandbackOpen.disabled = treeActionBusy;
+        if (btnTreeHandbackPreview) btnTreeHandbackPreview.disabled = treeActionBusy;
+        if (btnTreeHandbackCommit) btnTreeHandbackCommit.disabled = treeActionBusy || hasRecovery;
+        if (btnTreeHandbackDiscard) btnTreeHandbackDiscard.disabled = treeActionBusy;
+        if (btnTreeHandbackDemoCopy) btnTreeHandbackDemoCopy.disabled = treeActionBusy;
+      }
+    }
+
+    // 5. Stage 7 Natural-Language Multi-Node Merge Bar
+    if (treeMergeBarEl) {
+      treeMergeBarEl.classList.toggle('hidden', !treeMergeSelectMode);
+      if (treeMergeSelectMode) {
+        if (treeMergeSelectedChipsEl) {
+          treeMergeSelectedChipsEl.textContent = '';
+          if (treeMergeSelectedIds.length === 0) {
+            const hint = document.createElement('span');
+            hint.className = 'tree-drawer-note';
+            hint.textContent = '请依次点击上方 2 张及以上节点卡片打上 A / B / C 编号';
+            treeMergeSelectedChipsEl.appendChild(hint);
+          } else {
+            treeMergeSelectedIds.forEach((nid, i) => {
+              const foundNode = nodes.find((x) => x && x.nodeId === nid);
+              const alias = MERGE_ALIASES[i] || String(i + 1);
+              const chip = document.createElement('span');
+              chip.className = 'tree-merge-node-chip';
+              chip.textContent = `${alias}: ${foundNode ? `#${foundNode.seq} ${foundNode.label}` : nid}`;
+              treeMergeSelectedChipsEl.appendChild(chip);
+            });
+          }
+        }
+        if (btnTreeMergePreview) {
+          btnTreeMergePreview.disabled = treeActionBusy || hasRecovery || treeMergeSelectedIds.length < 2;
+        }
+      }
+    }
+
+    // 6. Stage 7 Inline Multi-Node Merge Preview Overlay
+    renderMultiMergePreviewOverlay(hasRecovery);
+    void vm;
+    void branchById;
+  }
+
+  function renderMultiMergePreviewOverlay(hasRecovery) {
+    if (!treeMergePreviewDrawerEl) return;
+    const plan = treeActiveMergePlan;
+    const visible = Boolean(treeMergePreviewOpen && plan);
+    treeMergePreviewDrawerEl.classList.toggle('hidden', !visible);
+    if (!visible || !plan) return;
+
+    if (treeMergePreviewTitleEl) {
+      const nodeNames = Array.isArray(plan.selectedNodes)
+        ? plan.selectedNodes.map((n) => `${n.alias}(${n.nodeLabel})`).join(' + ')
+        : '';
+      treeMergePreviewTitleEl.textContent = `🔀 多节点三层合并方案：${nodeNames || plan.mergeId}`;
+    }
+    if (treeMergePreviewBadgesEl) {
+      const lc = plan.layerCounts || { fileAssembly: 0, structuredDeterministic: 0, agentSemanticSlot: 0, conflicts: 0 };
+      treeMergePreviewBadgesEl.textContent =
+        `L1 文件:${lc.fileAssembly || 0} · L2 结构:${lc.structuredDeterministic || 0} · L3 语义:${lc.agentSemanticSlot || 0} · 冲突:${lc.conflicts || 0}`;
+    }
+
+    // Parsed natural-language rules (auditable transparency)
+    if (treeMergeRulesBoxEl) {
+      const rules = Array.isArray(plan.parsedRules) ? plan.parsedRules : [];
+      treeMergeRulesBoxEl.classList.toggle('hidden', rules.length === 0);
+      treeMergeRulesBoxEl.textContent = '';
+      if (rules.length > 0) {
+        const title = document.createElement('strong');
+        title.textContent = `指令解析（原话：「${plan.instruction || ''}」）：`;
+        treeMergeRulesBoxEl.appendChild(title);
+        for (const r of rules) {
+          const row = document.createElement('div');
+          const targetPart = r.targetAlias ? `→ 节点 ${r.targetAlias}` : '→ 全局规则';
+          const intentPart = r.intent === 'exclude' ? '排除' : r.intent === 'prefer' ? '保留/取用' : '说明';
+          const kwParts = [...(r.fileKeywords || []), ...(r.fieldKeywords || [])].join('、');
+          row.textContent = `• [${intentPart}] ${targetPart}${kwParts ? ` (${kwParts})` : ''} — ${r.rawClause}`;
+          treeMergeRulesBoxEl.appendChild(row);
+        }
+      }
+    }
+
+    // Active human decision conflicts (NEVER auto-revert)
+    if (treeMergeDecisionConflictsEl) {
+      const dcs = Array.isArray(plan.decisionConflicts) ? plan.decisionConflicts : [];
+      treeMergeDecisionConflictsEl.classList.toggle('hidden', dcs.length === 0);
+      treeMergeDecisionConflictsEl.textContent = '';
+      if (dcs.length > 0) {
+        const hdr = document.createElement('strong');
+        hdr.textContent = '⚠️ 与活跃人类决定存在差异（仅指出差异，绝不静默改回）：';
+        treeMergeDecisionConflictsEl.appendChild(hdr);
+        for (const dc of dcs) {
+          const line = document.createElement('div');
+          line.textContent = `• ${dc.summary || dc.decisionId}：已确认=${dc.decisionValue} vs 候选=${dc.incomingValue} — ${dc.message || ''}`;
+          treeMergeDecisionConflictsEl.appendChild(line);
+        }
+      }
+    }
+
+    // File & Cell Checkbox Table
+    let unresolvedConflicts = 0;
+    if (treeMergeFilesListEl) {
+      treeMergeFilesListEl.textContent = '';
+      const filePlans = Array.isArray(plan.filePlans) ? plan.filePlans : [];
+      if (filePlans.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'tree-drawer-note';
+        empty.textContent = '所选节点相对共同基线没有可合并的文件差异。';
+        treeMergeFilesListEl.appendChild(empty);
+      }
+      for (const fp of filePlans) {
+        const card = document.createElement('div');
+        card.className = 'tree-merge-file-card';
+
+        const head = document.createElement('div');
+        head.className = 'tree-merge-file-head';
+        const left = document.createElement('div');
+        left.className = 'tree-merge-file-left';
+
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        const isChecked = treeMergeSelectedPaths.has(fp.relativePath);
+        cb.checked = isChecked;
+        cb.addEventListener('change', async () => {
+          if (cb.checked) {
+            treeMergeSelectedPaths.add(fp.relativePath);
+          } else {
+            treeMergeSelectedPaths.delete(fp.relativePath);
+          }
+          renderMultiMergePreviewOverlay(hasRecovery);
+          try {
+            const res = await window.__batonpassGlass?.vmTreeInvoke?.({
+              action: 'tree_toggle_merge_file',
+              mergeId: plan.mergeId,
+              relativePath: fp.relativePath,
+              selected: cb.checked,
+            });
+            if (res && res.ok && res.plan) {
+              syncActiveMergePlan(res.plan);
+              renderMultiMergePreviewOverlay(hasRecovery);
+            }
+          } catch {}
+        });
+
+        const pathSpan = document.createElement('span');
+        pathSpan.className = 'tree-merge-file-path';
+        pathSpan.textContent = fp.relativePath;
+
+        const layerPill = document.createElement('span');
+        layerPill.className = 'tree-summary-pill';
+        layerPill.textContent = MERGE_LAYER_LABELS[fp.layer] || fp.layer;
+
+        left.append(cb, pathSpan, layerPill);
+
+        const right = document.createElement('span');
+        right.className = 'tree-drawer-note';
+        right.textContent = fp.chosenAlias
+          ? `取自节点 ${fp.chosenAlias} · ${fp.reason || ''}`
+          : fp.reason || fp.action;
+
+        head.append(left, right);
+        card.appendChild(head);
+
+        // Layer 2 .xlsx cell-level table (zero manual visitId/companyId typing!)
+        const xlsxCells = Array.isArray(fp.xlsxCellPlans) ? fp.xlsxCellPlans : [];
+        if (xlsxCells.length > 0 && isChecked) {
+          const tbl = document.createElement('table');
+          tbl.className = 'tree-merge-cells-table';
+          const thead = document.createElement('thead');
+          const htr = document.createElement('tr');
+          for (const h of ['业务对象', '字段', '基线', '目标', '候选来源', '判定 / 冲突选择']) {
+            const th = document.createElement('th');
+            th.textContent = h;
+            htr.appendChild(th);
+          }
+          thead.appendChild(htr);
+          const tbody = document.createElement('tbody');
+          for (const cell of xlsxCells) {
+            const tr = document.createElement('tr');
+            const cKey = `${fp.relativePath}::${cell.visitId}:${cell.companyId}:${cell.field}`;
+            const cols = [
+              `${cell.visitId} / ${cell.companyId}`,
+              cell.field,
+              cell.baseValue ?? '',
+              cell.targetValue ?? '',
+              cell.sourceValue ?? '',
+            ];
+            for (const val of cols) {
+              const td = document.createElement('td');
+              td.textContent = String(val);
+              tr.appendChild(td);
+            }
+            const actTd = document.createElement('td');
+            if (cell.outcome === 'hold_conflict') {
+              const chosen = treeMergeConflictChoices.get(cKey);
+              if (!chosen) unresolvedConflicts += 1;
+              const sel = document.createElement('select');
+              sel.className = 'tree-inline-select';
+              const o0 = document.createElement('option');
+              o0.value = '';
+              o0.textContent = '⚠️ 冲突待选择…';
+              const o1 = document.createElement('option');
+              o1.value = 'keep_target';
+              o1.textContent = `保留目标：${cell.targetValue}`;
+              const o2 = document.createElement('option');
+              o2.value = 'take_source';
+              o2.textContent = `采用来源：${cell.sourceValue}`;
+              sel.append(o0, o1, o2);
+              sel.value = chosen ? chosen.choice : '';
+              sel.addEventListener('change', async () => {
+                if (sel.value) {
+                  treeMergeConflictChoices.set(cKey, { choice: sel.value });
+                  renderMultiMergePreviewOverlay(hasRecovery);
+                  try {
+                    const res = await window.__batonpassGlass?.vmTreeInvoke?.({
+                      action: 'tree_resolve_merge_conflict',
+                      mergeId: plan.mergeId,
+                      relativePath: fp.relativePath,
+                      key: `${cell.visitId}:${cell.companyId}:${cell.field}`,
+                      choice: sel.value,
+                    });
+                    if (res && res.ok && res.plan) {
+                      syncActiveMergePlan(res.plan);
+                      renderMultiMergePreviewOverlay(hasRecovery);
+                    }
+                  } catch {}
+                } else {
+                  treeMergeConflictChoices.delete(cKey);
+                  renderMultiMergePreviewOverlay(hasRecovery);
+                }
+              });
+              actTd.appendChild(sel);
+            } else {
+              actTd.textContent = cell.chosenValue !== undefined ? `✅ ${cell.chosenValue}` : cell.outcome;
+            }
+            tr.appendChild(actTd);
+            tbody.appendChild(tr);
+          }
+          tbl.append(thead, tbody);
+          card.appendChild(tbl);
+        }
+
+        // Layer 2 JSON / Markdown section table
+        const sections = Array.isArray(fp.structuredSectionPlans) ? fp.structuredSectionPlans : [];
+        if (sections.length > 0 && isChecked) {
+          const tbl = document.createElement('table');
+          tbl.className = 'tree-merge-cells-table';
+          const thead = document.createElement('thead');
+          const htr = document.createElement('tr');
+          for (const h of ['键 / 章节', '基线', '各节点值', '判定 / 冲突选择']) {
+            const th = document.createElement('th');
+            th.textContent = h;
+            htr.appendChild(th);
+          }
+          thead.appendChild(htr);
+          const tbody = document.createElement('tbody');
+          for (const sec of sections) {
+            const tr = document.createElement('tr');
+            const sKey = `${fp.relativePath}::${sec.sectionKey}`;
+            const tdKey = document.createElement('td');
+            tdKey.textContent = sec.sectionKey;
+            const tdBase = document.createElement('td');
+            tdBase.textContent = String(sec.baseValue ?? '').slice(0, 48);
+            const tdVals = document.createElement('td');
+            const nodeEntries = sec.nodeValues && typeof sec.nodeValues === 'object' ? Object.entries(sec.nodeValues) : [];
+            tdVals.textContent = nodeEntries.map(([k, v]) => `${k}=${String(v).slice(0, 32)}`).join(' | ');
+            const tdAct = document.createElement('td');
+            if (sec.outcome === 'hold_conflict') {
+              const chosen = treeMergeConflictChoices.get(sKey);
+              if (!chosen) unresolvedConflicts += 1;
+              const sel = document.createElement('select');
+              sel.className = 'tree-inline-select';
+              const o0 = document.createElement('option');
+              o0.value = '';
+              o0.textContent = '⚠️ 冲突待选择…';
+              sel.appendChild(o0);
+              for (const [nodeRef, val] of nodeEntries) {
+                const o = document.createElement('option');
+                o.value = nodeRef;
+                o.textContent = `取 ${nodeRef}：${String(val).slice(0, 28)}`;
+                sel.appendChild(o);
+              }
+              sel.value = chosen ? chosen.nodeId || chosen.choice || '' : '';
+              sel.addEventListener('change', async () => {
+                if (sel.value) {
+                  treeMergeConflictChoices.set(sKey, { choice: 'take_node', nodeId: sel.value });
+                  renderMultiMergePreviewOverlay(hasRecovery);
+                  try {
+                    const res = await window.__batonpassGlass?.vmTreeInvoke?.({
+                      action: 'tree_resolve_merge_conflict',
+                      mergeId: plan.mergeId,
+                      relativePath: fp.relativePath,
+                      key: sec.sectionKey,
+                      choice: sel.value,
+                    });
+                    if (res && res.ok && res.plan) {
+                      syncActiveMergePlan(res.plan);
+                      renderMultiMergePreviewOverlay(hasRecovery);
+                    }
+                  } catch {}
+                } else {
+                  treeMergeConflictChoices.delete(sKey);
+                  renderMultiMergePreviewOverlay(hasRecovery);
+                }
+              });
+              tdAct.appendChild(sel);
+            } else {
+              tdAct.textContent = sec.chosenValue !== undefined ? `✅ ${String(sec.chosenValue).slice(0, 40)}` : sec.outcome;
+            }
+            tr.append(tdKey, tdBase, tdVals, tdAct);
+            tbody.appendChild(tr);
+          }
+          tbl.append(thead, tbody);
+          card.appendChild(tbl);
+        }
+
+        treeMergeFilesListEl.appendChild(card);
+      }
+    }
+
+    // Layer 3 Agent Semantic Slot box
+    let waitingLayer3 = false;
+    if (treeMergeLayer3BoxEl) {
+      const needsL3 = Boolean(plan.requiresAgentSlot);
+      treeMergeLayer3BoxEl.classList.toggle('hidden', !needsL3);
+      treeMergeLayer3BoxEl.textContent = '';
+      if (needsL3) {
+        const slot = plan.agentMergeSlot || null;
+        const head = document.createElement('strong');
+        head.textContent = '🤖 Layer 3 · 复杂 / 非结构化文件语义合入槽（Harness 写入隔离 output/，宿主机核验后再由你确认落主线）';
+        treeMergeLayer3BoxEl.appendChild(head);
+
+        if (!slot) {
+          waitingLayer3 = true;
+          const desc = document.createElement('div');
+          desc.textContent = '检测到多节点同时改动了复杂文档/演示文稿/跨块文件。请先开隔离合入槽（只读 inputs/ + 独立可写 output/）交由 Harness 语义融合。';
+          const openBtn = document.createElement('button');
+          openBtn.type = 'button';
+          openBtn.className = 'tree-tiny-btn violet';
+          openBtn.textContent = '🤖 开隔离合入槽交由 Harness 语义合并';
+          openBtn.disabled = treeActionBusy;
+          openBtn.addEventListener('click', async () => {
+            if (treeActionBusy) return;
+            treeActionBusy = true;
+            renderMultiMergePreviewOverlay(hasRecovery);
+            try {
+              const res = await window.__batonpassGlass?.vmTreeOpenAgentMergeSlot?.(plan.mergeId);
+              if (res && res.ok) {
+                if (res.plan) syncActiveMergePlan(res.plan);
+                else if (res.slot) plan.agentMergeSlot = res.slot;
+                setInlineTreeToast('🤖 已创建隔离合入槽（只读 inputs/ + 可写 output/），等待 Harness 提交产出');
+              } else {
+                setInlineTreeToast(res?.error || '打开隔离合入槽失败');
+              }
+            } catch (err) {
+              setInlineTreeToast(String(err));
+            } finally {
+              treeActionBusy = false;
+              renderMultiMergePreviewOverlay(hasRecovery);
+            }
+          });
+          treeMergeLayer3BoxEl.append(desc, openBtn);
+        } else {
+          waitingLayer3 = slot.status !== 'verified_ready' && slot.status !== 'committed';
+          const meta = document.createElement('div');
+          meta.textContent = `槽位 ${slot.mountName} · 状态：${slot.status} · 可写出口：${slot.writableOutputGuestPath}`;
+          treeMergeLayer3BoxEl.appendChild(meta);
+          if (slot.verificationSummary) {
+            const ver = document.createElement('div');
+            ver.textContent = `宿主机核验结果：${slot.verificationSummary}`;
+            treeMergeLayer3BoxEl.appendChild(ver);
+          }
+          if (waitingLayer3) {
+            const verBtn = document.createElement('button');
+            verBtn.type = 'button';
+            verBtn.className = 'tree-tiny-btn sky';
+            verBtn.textContent = '🔍 核验 Harness 合入槽产出';
+            verBtn.disabled = treeActionBusy;
+            verBtn.addEventListener('click', async () => {
+              if (treeActionBusy) return;
+              treeActionBusy = true;
+              renderMultiMergePreviewOverlay(hasRecovery);
+              try {
+                const res = await window.__batonpassGlass?.vmTreeVerifyAgentMergeSlot?.(plan.mergeId);
+                if (res && res.ok) {
+                  if (res.plan) syncActiveMergePlan(res.plan);
+                  else if (res.slot) plan.agentMergeSlot = res.slot;
+                  setInlineTreeToast('✅ 宿主机已完成合入槽产出核验，可确认合入主线');
+                } else {
+                  setInlineTreeToast(res?.error || '核验合入槽产出失败');
+                }
+              } catch (err) {
+                setInlineTreeToast(String(err));
+              } finally {
+                treeActionBusy = false;
+                renderMultiMergePreviewOverlay(hasRecovery);
+              }
+            });
+            treeMergeLayer3BoxEl.appendChild(verBtn);
+          }
+        }
+      }
+    }
+
+    if (btnTreeMergeCommit) {
+      btnTreeMergeCommit.disabled =
+        treeActionBusy || hasRecovery || unresolvedConflicts > 0 || waitingLayer3;
+    }
+    if (treeMergeFootHintEl) {
+      treeMergeFootHintEl.textContent =
+        unresolvedConflicts > 0
+          ? `还有 ${unresolvedConflicts} 处冲突未人工选择（选择前绝不静默覆盖）`
+          : waitingLayer3
+            ? '需先完成 Layer 3 隔离合入槽产出并经宿主机核验，才可确认合入主线'
+            : '确认后经持久操作日志原子发布，并在过程树长出汇聚连线的 🔀 Merge 节点（原分支完好保留）';
+    }
+  }
+
+  // Stage 7 event bindings
+  btnTreeQuickEnableThumbs?.addEventListener('click', async () => {
+    if (treeActionBusy || !latestVm) return;
+    treeActionBusy = true;
+    renderInlineProcessTree(latestVm);
+    try {
+      const res = await window.__batonpassGlass?.vmTreeSetThumbnails?.(true);
+      if (res && res.ok) {
+        latestVm.treeThumbnailsEnabled = true;
+        setInlineTreeToast('🖼 已开启节点桌面缩略图（已切回 16:10 封面卡片）');
+      } else {
+        setInlineTreeToast(res?.error || '开启缩略图失败');
+      }
+    } catch (err) {
+      setInlineTreeToast(String(err));
+    } finally {
+      treeActionBusy = false;
+      if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+    }
+  });
+
+  btnTreeExploreToggle?.addEventListener('click', async () => {
+    closeTreePopovers();
+    treeActiveDrawer = treeActiveDrawer === 'explore' ? null : 'explore';
+    if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+    if (treeActiveDrawer === 'explore') {
+      try {
+        const res = await window.__batonpassGlass?.vmTreeListSlots?.();
+        if (res && res.ok && latestVm) {
+          if (Array.isArray(res.slots)) latestVm.explorationSlots = res.slots;
+          if (res.policy) latestVm.explorationPolicy = res.policy;
+          if (latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+        }
+      } catch {}
+    }
+  });
+  btnTreeExploreClose?.addEventListener('click', () => {
+    treeActiveDrawer = null;
+    if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+  });
+  btnTreeExplorePolicyFlip?.addEventListener('click', async () => {
+    if (treeActionBusy || !latestVm) return;
+    const curEnabled = Boolean(latestVm.explorationPolicy && latestVm.explorationPolicy.enabled);
+    treeActionBusy = true;
+    renderInlineProcessTree(latestVm);
+    try {
+      const res = await window.__batonpassGlass?.vmTreeSetExplorationPolicy?.({ enabled: !curEnabled });
+      if (res && res.ok) {
+        latestVm.explorationPolicy = res.policy || { ...(latestVm.explorationPolicy || {}), enabled: !curEnabled };
+        setInlineTreeToast(!curEnabled ? '🤖 已开启多 Harness 自主并行探索' : '已关闭 Agent 自主探索（宿主机手动分叉不受影响）');
+      } else {
+        setInlineTreeToast(res?.error || '更新探索策略失败');
+      }
+    } catch (err) {
+      setInlineTreeToast(String(err));
+    } finally {
+      treeActionBusy = false;
+      if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+    }
+  });
+
+  btnTreeHostEdit?.addEventListener('click', async () => {
+    closeTreePopovers();
+    treeActiveDrawer = treeActiveDrawer === 'host_edit' ? null : 'host_edit';
+    if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+    if (treeActiveDrawer === 'host_edit') {
+      await refreshTreeWorkspaceFiles();
+    }
+  });
+  btnTreeHostEditClose?.addEventListener('click', () => {
+    treeActiveDrawer = null;
+    if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+  });
+  btnTreeHostFilesRefresh?.addEventListener('click', () => {
+    void refreshTreeWorkspaceFiles();
+  });
+
+  btnTreeForkRoute?.addEventListener('click', async () => {
+    closeTreePopovers();
+    treeActiveDrawer = treeActiveDrawer === 'fork_route' ? null : 'fork_route';
+    if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+    if (treeActiveDrawer === 'fork_route') {
+      await refreshTreeWorkspaceFiles();
+    }
+  });
+  btnTreeForkRouteClose?.addEventListener('click', () => {
+    treeActiveDrawer = null;
+    if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+  });
+  btnTreeForkCandidateGo?.addEventListener('click', async () => {
+    if (treeActionBusy) return;
+    const premise = (treeForkPremiseInputEl?.value || '').trim();
+    if (!premise) {
+      setInlineTreeToast('请先写一句话说明这条路线的前提');
+      return;
+    }
+    const rawPick = treeForkFileSelectEl?.value || '';
+    const sepIdx = rawPick.indexOf('::');
+    const grantId = sepIdx >= 0 ? rawPick.slice(0, sepIdx) : undefined;
+    const relativePath = sepIdx >= 0 ? rawPick.slice(sepIdx + 2) : undefined;
+    treeActionBusy = true;
+    if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+    try {
+      const res = await window.__batonpassGlass?.vmTreeCreateFileCandidate?.({
+        nodeId: selectedTreeNodeId || undefined,
+        ...(grantId ? { grantId } : {}),
+        ...(relativePath ? { relativePath } : {}),
+        premise,
+        mode: 'single_file',
+      });
+      if (res && res.ok) {
+        if (treeForkPremiseInputEl) treeForkPremiseInputEl.value = '';
+        treeActiveDrawer = null;
+        setInlineTreeToast(`🌿 已分出单文件候选路线（前提：${premise}）`);
+      } else {
+        setInlineTreeToast(res?.error || '创建单文件候选失败');
+      }
+    } catch (err) {
+      setInlineTreeToast(String(err));
+    } finally {
+      treeActionBusy = false;
+      if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+    }
+  });
+  btnTreeForkSlotGo?.addEventListener('click', async () => {
+    if (treeActionBusy) return;
+    const premise = (treeForkPremiseInputEl?.value || '').trim();
+    if (!premise) {
+      setInlineTreeToast('请先写一句话说明探索槽的前提');
+      return;
+    }
+    const rawPick = treeForkFileSelectEl?.value || '';
+    const sepIdx = rawPick.indexOf('::');
+    const grantId = sepIdx >= 0 ? rawPick.slice(0, sepIdx) : undefined;
+    treeActionBusy = true;
+    if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+    try {
+      const res = await window.__batonpassGlass?.vmTreeCreateExploreSlot?.({
+        baseNodeId: selectedTreeNodeId || undefined,
+        ...(grantId ? { grantId } : {}),
+        premise,
+      });
+      if (res && res.ok) {
+        if (treeForkPremiseInputEl) treeForkPremiseInputEl.value = '';
+        treeActiveDrawer = null;
+        setInlineTreeToast(`🧪 已开独立 CoW 探索槽（前提：${premise}）`);
+      } else {
+        setInlineTreeToast(res?.error || '开启探索槽失败');
+      }
+    } catch (err) {
+      setInlineTreeToast(String(err));
+    } finally {
+      treeActionBusy = false;
+      if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+    }
+  });
+
+  btnTreeDelivery?.addEventListener('click', async () => {
+    closeTreePopovers();
+    if (typeof window.__batonpassGlass?.vmTreeOpenDeliveryDrawer === 'function') {
+      try {
+        await window.__batonpassGlass.vmTreeOpenDeliveryDrawer();
+        return;
+      } catch {}
+    }
+    window.__batonpassGlass?.vmAction('open_collab_desk');
+  });
+
+  // M1 Floating Handback Bar events
+  btnTreeHandbackOpen?.addEventListener('click', async () => {
+    if (!treeActiveHostCopy || treeActionBusy) return;
+    try {
+      const res = await window.__batonpassGlass?.vmTreeHostEditOpen?.(treeActiveHostCopy.sessionId);
+      setInlineTreeToast(res && res.ok ? '📂 已在宿主表格软件中打开副本' : res?.error || '打开副本失败');
+    } catch (err) {
+      setInlineTreeToast(String(err));
+    }
+  });
+  btnTreeHandbackPreview?.addEventListener('click', async () => {
+    if (!treeActiveHostCopy || treeActionBusy) return;
+    treeActionBusy = true;
+    if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+    try {
+      const res = await window.__batonpassGlass?.vmTreeHostEditPreview?.(treeActiveHostCopy.sessionId);
+      if (res && res.ok && res.preview) {
+        treeHostCopySummary = res.preview.humanSummary || treeHostCopySummary;
+        setInlineTreeToast(res.preview.humanSummary || '已刷新宿主副本改动摘要');
+      } else {
+        setInlineTreeToast(res?.error || '预览改动失败');
+      }
+    } catch (err) {
+      setInlineTreeToast(String(err));
+    } finally {
+      treeActionBusy = false;
+      if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+    }
+  });
+  btnTreeHandbackCommit?.addEventListener('click', async () => {
+    if (!treeActiveHostCopy || treeActionBusy) return;
+    treeActionBusy = true;
+    if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+    try {
+      const res = await window.__batonpassGlass?.vmTreeHostEditCommit?.(treeActiveHostCopy.sessionId, {
+        reason: treeActiveHostCopy.scopeSummary || '仅这次拜访',
+      });
+      if (res && res.ok) {
+        if (res.result && res.result.status === 'conflict_locked') {
+          treeHostCopySummary = '⚠️ 共享源文件发生并发变动，已保留双份等待人工核对（未静默覆盖）';
+          setInlineTreeToast(treeHostCopySummary);
+        } else {
+          const summary = (res.result && res.result.humanSummary) || '已安全交还并记录确认决定';
+          treeActiveHostCopy = null;
+          treeHostCopySummary = null;
+          setInlineTreeToast(`🤝 ${summary}`);
+        }
+      } else {
+        setInlineTreeToast(res?.error || '交还宿主副本失败');
+      }
+    } catch (err) {
+      setInlineTreeToast(String(err));
+    } finally {
+      treeActionBusy = false;
+      if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+    }
+  });
+  btnTreeHandbackDiscard?.addEventListener('click', async () => {
+    if (!treeActiveHostCopy || treeActionBusy) return;
+    treeActionBusy = true;
+    if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+    try {
+      const res = await window.__batonpassGlass?.vmTreeHostEditDiscard?.(treeActiveHostCopy.sessionId);
+      if (res && res.ok) {
+        treeActiveHostCopy = null;
+        treeHostCopySummary = null;
+        setInlineTreeToast('已放弃宿主副本（共享原件未改动）');
+      } else {
+        setInlineTreeToast(res?.error || '放弃副本失败');
+      }
+    } catch (err) {
+      setInlineTreeToast(String(err));
+    } finally {
+      treeActionBusy = false;
+      if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+    }
+  });
+  btnTreeHandbackDemoCopy?.addEventListener('click', async () => {
+    if (!treeActiveHostCopy || treeActionBusy) return;
+    treeActionBusy = true;
+    if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+    try {
+      const res = await window.__batonpassGlass?.vmTreeHostEditDemoCopy?.(treeActiveHostCopy.sessionId);
+      if (res && res.ok) {
+        const nextSession = res.session || (res.result && res.result.session) || null;
+        if (nextSession) treeActiveHostCopy = nextSession;
+        setInlineTreeToast('🧪 已创建示范试验副本（仅作用于此副本，不自动推广范围）');
+      } else {
+        setInlineTreeToast(res?.error || '创建示范副本失败');
+      }
+    } catch (err) {
+      setInlineTreeToast(String(err));
+    } finally {
+      treeActionBusy = false;
+      if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+    }
+  });
+
+  // Stage 7 Multi-Node Merge Mode & Preview events
+  btnTreeMergeMode?.addEventListener('click', () => {
+    closeTreePopovers();
+    treeMergeSelectMode = !treeMergeSelectMode;
+    if (!treeMergeSelectMode) {
+      treeMergeSelectedIds = [];
+      treeMergePreviewOpen = false;
+    } else if (selectedTreeNodeId && treeMergeSelectedIds.length === 0) {
+      treeMergeSelectedIds = [selectedTreeNodeId];
+    }
+    if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+  });
+  btnTreeMergeClear?.addEventListener('click', () => {
+    treeMergeSelectedIds = [];
+    if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+  });
+  btnTreeMergePreview?.addEventListener('click', async () => {
+    if (treeActionBusy || treeMergeSelectedIds.length < 2) return;
+    const instruction = (treeMergeInstructionEl?.value || '').trim();
+    treeActionBusy = true;
+    if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+    try {
+      const res = await window.__batonpassGlass?.vmTreePlanMultiMerge?.({
+        selectedNodeIds: [...treeMergeSelectedIds],
+        instruction,
+      });
+      if (res && res.ok && res.plan) {
+        syncActiveMergePlan(res.plan);
+        treeMergePreviewOpen = true;
+        setInlineTreeToast('🔍 已生成三层多节点合并预览方案，请勾选确认后合入主线');
+      } else {
+        setInlineTreeToast(res?.error || '生成多节点合并方案失败');
+      }
+    } catch (err) {
+      setInlineTreeToast(String(err));
+    } finally {
+      treeActionBusy = false;
+      if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+    }
+  });
+  btnTreeMergePreviewClose?.addEventListener('click', () => {
+    treeMergePreviewOpen = false;
+    if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+  });
+  btnTreeMergeCancelPlan?.addEventListener('click', () => {
+    treeMergePreviewOpen = false;
+    treeActiveMergePlan = null;
+    if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+  });
+  btnTreeMergeCommit?.addEventListener('click', async () => {
+    if (treeActionBusy || !treeActiveMergePlan) return;
+    treeActionBusy = true;
+    renderMultiMergePreviewOverlay(Boolean(latestVm?.recoveryRequired));
+    try {
+      const conflictResolutions = {};
+      for (const [k, v] of treeMergeConflictChoices.entries()) {
+        conflictResolutions[k] = v;
+      }
+      const res = await window.__batonpassGlass?.vmTreeCommitMultiMerge?.({
+        mergeId: treeActiveMergePlan.mergeId,
+        selectedRelativePaths: [...treeMergeSelectedPaths],
+        ...(Object.keys(conflictResolutions).length > 0 ? { conflictResolutions } : {}),
+        reason: treeActiveMergePlan.instruction || '过程树人工确认多节点合并',
+      });
+      if (res && res.ok) {
+        const newNodeId =
+          (res.mergeNode && res.mergeNode.nodeId) ||
+          (res.treeNode && res.treeNode.nodeId) ||
+          (res.node && res.node.nodeId) ||
+          (res.plan && res.plan.committedNodeId) ||
+          null;
+        if (newNodeId) selectedTreeNodeId = newNodeId;
+        treeMergePreviewOpen = false;
+        treeActiveMergePlan = null;
+        treeMergeSelectMode = false;
+        treeMergeSelectedIds = [];
+        if (treeMergeInstructionEl) treeMergeInstructionEl.value = '';
+        setInlineTreeToast('🔀 已合入主线并在过程树生成汇聚 Merge 节点（原分支均完好保留）');
+      } else {
+        setInlineTreeToast(res?.error || '合入主线失败');
+      }
+    } catch (err) {
+      setInlineTreeToast(String(err));
+    } finally {
+      treeActionBusy = false;
+      if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+    }
   });
 
   window.__batonpassGlass?.onState(render);
