@@ -562,6 +562,26 @@ function cloneIntent(rec: OperationIntentRecord): OperationIntentRecord {
   };
 }
 
+function normalizeFsLockPath(targetRef: string): string | null {
+  if (!path.isAbsolute(targetRef)) return null;
+  let resolved = path.resolve(targetRef);
+  try {
+    resolved = fs.realpathSync(resolved);
+  } catch {
+    // Keep path.resolve() result when target no longer exists on disk
+  }
+  const normalized = resolved.replace(/\\/g, '/').replace(/\/+$/, '') || '/';
+  return process.platform === 'darwin' || process.platform === 'win32'
+    ? normalized.toLowerCase()
+    : normalized;
+}
+
+function doFsLockPathsOverlap(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (a === '/' || b === '/') return true;
+  return a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
 function cloneTargetLock(lock: TargetLockRecord): TargetLockRecord {
   return {
     targetRef: lock.targetRef,
@@ -1161,12 +1181,26 @@ export class DurableOperationLog {
     return existing;
   }
 
+  private findBlockingLock(targetRef: string): TargetLockRecord | undefined {
+    const exact = this.lockedTargets.get(targetRef);
+    if (exact) return exact;
+    const candNorm = normalizeFsLockPath(targetRef);
+    if (!candNorm) return undefined;
+    for (const lock of this.lockedTargets.values()) {
+      const lockNorm = normalizeFsLockPath(lock.targetRef);
+      if (lockNorm && doFsLockPathsOverlap(candNorm, lockNorm)) {
+        return lock;
+      }
+    }
+    return undefined;
+  }
+
   private assertTargetUnlocked(targetRef: string, context: string): void {
-    const lock = this.lockedTargets.get(targetRef);
+    const lock = this.findBlockingLock(targetRef);
     if (lock) {
       throw new OperationLogError(
         'TARGET_LOCKED',
-        `Refusing ${context}: target "${targetRef}" is indeterminate_locked by tx "${lock.lockedByTxId}" (${lock.reason})`,
+        `Refusing ${context}: target "${targetRef}" is indeterminate_locked by tx "${lock.lockedByTxId}" on "${lock.targetRef}" (${lock.reason})`,
       );
     }
   }
@@ -1649,7 +1683,20 @@ export class DurableOperationLog {
     const cleanTarget = normalizeRequiredText(targetRef, 'targetRef', 2048);
     const cleanNote = normalizeRequiredText(resolutionNote, 'resolutionNote', 2048);
     const ts = this.now();
-    const previousLock = this.lockedTargets.get(cleanTarget);
+    let matchedKey = cleanTarget;
+    let previousLock = this.lockedTargets.get(cleanTarget);
+    if (!previousLock) {
+      const candNorm = normalizeFsLockPath(cleanTarget);
+      if (candNorm) {
+        for (const [key, lock] of this.lockedTargets.entries()) {
+          if (normalizeFsLockPath(key) === candNorm) {
+            matchedKey = key;
+            previousLock = lock;
+            break;
+          }
+        }
+      }
+    }
     if (!previousLock) {
       return {
         unlocked: false,
@@ -1661,11 +1708,14 @@ export class DurableOperationLog {
 
     const nextIntents = new Map<string, OperationIntentRecord>(this.intents);
     const nextLocks = new Map<string, TargetLockRecord>(this.lockedTargets);
-    nextLocks.delete(cleanTarget);
+    nextLocks.delete(matchedKey);
 
     // Annotate locking intent(s) for audit trail while preserving historical `indeterminate_locked` status.
     for (const [id, rec] of nextIntents.entries()) {
-      if (rec.targetRef === cleanTarget && rec.status === 'indeterminate_locked') {
+      if (
+        (rec.targetRef === matchedKey || rec.targetRef === cleanTarget) &&
+        rec.status === 'indeterminate_locked'
+      ) {
         const noteTag = `human_resolution: ${cleanNote}`;
         const combinedEvidence = rec.evidence ? `${rec.evidence}; ${noteTag}` : noteTag;
         nextIntents.set(id, {
@@ -1679,12 +1729,12 @@ export class DurableOperationLog {
     this.commitCandidateState(nextIntents, [...this.order], nextLocks, {
       action: 'unlock_target',
       txId: previousLock.lockedByTxId,
-      targetRef: cleanTarget,
+      targetRef: matchedKey,
     });
 
     return {
       unlocked: true,
-      targetRef: cleanTarget,
+      targetRef: matchedKey,
       previousLock: cloneTargetLock(previousLock),
       resolvedAt: ts,
       resolutionNote: cleanNote,
@@ -1698,7 +1748,7 @@ export class DurableOperationLog {
   isTargetLocked(targetRef: string): boolean {
     const clean = normalizeText(targetRef, 2048);
     if (!clean) return false;
-    return this.lockedTargets.has(clean);
+    return this.findBlockingLock(clean) !== undefined;
   }
 
   getLockedTargets(): string[] {
@@ -1708,7 +1758,7 @@ export class DurableOperationLog {
   getTargetLock(targetRef: string): TargetLockRecord | undefined {
     const clean = normalizeText(targetRef, 2048);
     if (!clean) return undefined;
-    const found = this.lockedTargets.get(clean);
+    const found = this.findBlockingLock(clean);
     return found ? cloneTargetLock(found) : undefined;
   }
 
@@ -2059,20 +2109,23 @@ export class DurableOperationLog {
           continue;
         }
 
-        // If targetRef is already locked (e.g. by an earlier indeterminate tx), fail closed without mutating views.
-        if (this.lockedTargets.has(current.targetRef)) {
-          const lock = this.lockedTargets.get(current.targetRef)!;
-          const reason = `Target "${current.targetRef}" is already indeterminate_locked by tx "${lock.lockedByTxId}"`;
+        // If targetRef (or an overlapping parent dir / child file) is already locked, fail closed without mutating views.
+        const blockingLock = this.findBlockingLock(current.targetRef);
+        if (blockingLock) {
+          const reason = `Target "${current.targetRef}" is already indeterminate_locked by tx "${blockingLock.lockedByTxId}" on "${blockingLock.targetRef}"`;
           this.markIndeterminateLocked(current.txId, reason, {
-            preservedCandidatePath: current.candidatePath ?? lock.preservedCandidatePath,
+            preservedCandidatePath: current.candidatePath ?? blockingLock.preservedCandidatePath,
           });
           entries.push({
             txId: current.txId,
             targetRef: current.targetRef,
             outcome: 'indeterminate_locked',
             reason,
-            ...(current.candidatePath ?? lock.preservedCandidatePath
-              ? { preservedCandidatePath: current.candidatePath ?? lock.preservedCandidatePath }
+            ...(current.candidatePath ?? blockingLock.preservedCandidatePath
+              ? {
+                  preservedCandidatePath:
+                    current.candidatePath ?? blockingLock.preservedCandidatePath,
+                }
               : {}),
           });
           continue;

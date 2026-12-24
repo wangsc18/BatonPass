@@ -282,19 +282,26 @@ contextBridge.exposeInMainWorld('__batonpassGlass', {
     mergeMode?: 'auto' | 'agent_semantic';
     targetBranchId?: string;
     targetGrantId?: string;
+    taskId?: string;
+    copyToClipboard?: boolean;
   }) {
     return ipcRenderer.invoke('batonpass:timeline:invoke', {
       action: 'tree_plan_multi_merge',
       ...(opts ?? {}),
     });
   },
-  vmTreePromoteMergeToAgent(mergeId: string, instruction?: string) {
+  vmTreePromoteMergeToAgent(
+    mergeId: string,
+    instruction?: string,
+    opts?: { copyToClipboard?: boolean },
+  ) {
     return ipcRenderer.invoke('batonpass:timeline:invoke', {
       action: 'tree_promote_merge_to_agent',
       mergeId,
       ...(typeof instruction === 'string' && instruction.trim()
         ? { instruction: instruction.trim().slice(0, 800) }
         : {}),
+      ...(opts?.copyToClipboard === true ? { copyToClipboard: true } : {}),
     });
   },
   vmTreeSendMergeBriefToGuest(mergeId: string) {
@@ -307,6 +314,8 @@ contextBridge.exposeInMainWorld('__batonpassGlass', {
     mergeId: string;
     selectedRelativePaths?: string[];
     conflictResolutions?: Record<string, unknown>;
+    approvalToken?: string;
+    ignoreDependencyDrift?: boolean;
     label?: string;
     reason?: string;
   }) {

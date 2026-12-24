@@ -564,6 +564,8 @@ export class VmManager {
       humanDecisionStore: this.humanDecisionStore,
       processTree: this.processTree,
       relayStore: this.batonRelayStore,
+      timeMachine: this.timeMachine,
+      mountTable: this.mountTable,
       getGrantGeneration: () => this.folderGrantGeneration,
       getWorkspaceRevision: () => this.agentController.getTimelineState().workspaceRevision ?? 0,
       openPathFn: async (filePath) => await this.collabDeskHost.openHostFile(filePath),
@@ -701,6 +703,7 @@ export class VmManager {
         releaseSlot: async (input) => {
           const released = await this.releaseExplorationSlotFlow({
             slotId: input.slotId,
+            ...(input.slotLeaseId ? { slotLeaseId: input.slotLeaseId } : {}),
             ...(input.reason ? { reason: input.reason } : {}),
             ...(input.sealCheckpoint !== undefined
               ? { sealCheckpoint: input.sealCheckpoint }
@@ -711,6 +714,7 @@ export class VmManager {
           return {
             slot: released.slot,
             ...(released.sealedNodeId ? { sealedNodeId: released.sealedNodeId } : {}),
+            ...(released.sealError ? { sealError: released.sealError, sealFailed: true } : {}),
           };
         },
       },
@@ -4875,6 +4879,8 @@ export class VmManager {
           ok: true,
           slot: released.slot,
           ...(released.sealedNodeId ? { sealedNodeId: released.sealedNodeId } : {}),
+          ...(released.prunedBranchId ? { prunedBranchId: released.prunedBranchId } : {}),
+          ...(released.sealError ? { sealError: released.sealError, sealFailed: true } : {}),
           payload: this.buildTimelineWindowPayload(),
         };
       }
@@ -5240,20 +5246,35 @@ export class VmManager {
     initiatedBy: 'agent' | 'host_user';
   }) {
     const positions = this.processTree.getPositions();
-    let baseNodeId = input.baseNodeId ?? positions.liveHeadNodeId ?? undefined;
-    let baseNode = baseNodeId ? this.processTree.getNode(baseNodeId) : null;
-    if (!baseNode) {
-      // Ensure at least one sealed baseline node exists before branching an exploration slot
-      const cp = await this.captureTimelineCheckpoint('baseline', '探索基线');
-      baseNode =
-        this.processTree
-          .toSanitizedState({
-            steps: [],
-            workspaceGeneration: 1,
-            controlOwner: this.agentController.getFloorSnapshot().state,
-          })
-          .nodes.find((n) => n.checkpointId === cp.checkpointId) ?? null;
-      baseNodeId = baseNode?.nodeId ?? this.processTree.getPositions().liveHeadNodeId ?? undefined;
+    let baseNodeId: string | undefined;
+    let baseNode: ProcessTreeNode | null = null;
+    if (input.baseNodeId) {
+      // Stage 7.3 Q1: fail-closed when caller specifies a baseNodeId that does not exist (never silently substitute!)
+      const explicitNode = this.processTree.getNode(input.baseNodeId);
+      if (!explicitNode) {
+        throw Object.assign(
+          new Error(`指定的基线节点 "${input.baseNodeId}" 在过程树中不存在，拒绝静默新建替代基线`),
+          { code: 'NODE_NOT_FOUND' },
+        );
+      }
+      baseNodeId = explicitNode.nodeId;
+      baseNode = explicitNode;
+    } else {
+      baseNodeId = positions.liveHeadNodeId ?? undefined;
+      baseNode = baseNodeId ? this.processTree.getNode(baseNodeId) : null;
+      if (!baseNode) {
+        // Only auto-create an initial baseline when caller omitted baseNodeId AND no live head exists yet
+        const cp = await this.captureTimelineCheckpoint('baseline', '探索基线');
+        baseNode =
+          this.processTree
+            .toSanitizedState({
+              steps: [],
+              workspaceGeneration: 1,
+              controlOwner: this.agentController.getFloorSnapshot().state,
+            })
+            .nodes.find((n) => n.checkpointId === cp.checkpointId) ?? null;
+        baseNodeId = baseNode?.nodeId ?? this.processTree.getPositions().liveHeadNodeId ?? undefined;
+      }
     }
     if (!baseNodeId || !baseNode) {
       throw Object.assign(new Error('当前过程树尚无可用基线节点，无法开启并行探索槽'), {
@@ -5357,19 +5378,50 @@ export class VmManager {
 
   private async releaseExplorationSlotFlow(input: {
     slotId: string;
+    slotLeaseId?: string;
     reason?: string;
     sealCheckpoint?: boolean;
     sealLabel?: string;
     agent?: AgentSessionIdentity;
-  }): Promise<{ slot: ExplorationSlotPublicView; sealedNodeId?: string; prunedBranchId?: string }> {
+  }): Promise<{
+    slot: ExplorationSlotPublicView;
+    sealedNodeId?: string;
+    prunedBranchId?: string;
+    sealError?: string;
+    sealFailed?: boolean;
+  }> {
     const existing = this.explorationSlots.getSlot(input.slotId);
     if (!existing) {
       throw Object.assign(new Error(`Exploration slot "${input.slotId}" not found`), {
         code: 'SLOT_NOT_FOUND',
       });
     }
+    if (input.slotLeaseId) {
+      const leaseCheck = this.explorationSlots.validateSlotLease(input.slotId, input.slotLeaseId);
+      if (!leaseCheck.valid) {
+        throw Object.assign(
+          new Error(leaseCheck.reason ?? `Slot lease mismatch for "${input.slotId}"`),
+          { code: 'INVALID_SLOT_LEASE' },
+        );
+      }
+    }
+
+    // Stage 7.3 P0-5: Check real directory changes BEFORE releasing when caller skips sealing
+    let hasRealUncommittedChanges = true;
+    if (input.sealCheckpoint === false) {
+      try {
+        hasRealUncommittedChanges = await this.explorationSlots.hasUncommittedChanges(input.slotId);
+      } catch {
+        hasRealUncommittedChanges = true; // Fail-closed: never prune when directory state is unknown
+      }
+    }
+
     let sealedNodeId: string | undefined;
-    if (input.sealCheckpoint !== false && existing.status === 'active') {
+    let sealError: string | undefined;
+    if (
+      input.sealCheckpoint !== false &&
+      (existing.status === 'active' || existing.status === 'expired')
+    ) {
       try {
         const sealed = await this.explorationSlots.sealSlotCheckpoint(
           input.slotId,
@@ -5398,13 +5450,22 @@ export class VmManager {
         let recordedMethod = sealed.method;
         if (sourceGrant && sealedDataDir) {
           try {
+            // Stage 7.3 P1-2: ALWAYS pass protectedSnapshotIds & record bidirectional checkpoint<->snapshot alias!
             const tmSnap = await this.timeMachine.createSnapshot(
               { ...sourceGrant, hostPath: sealedDataDir },
               sealed.label,
+              { protectedSnapshotIds: this.getProtectedSnapshotIdsForGrant(sourceGrant.id) },
             );
             recordedSnapshotId = tmSnap.snapshotId;
             recordedFileCount = tmSnap.fileCount;
             recordedMethod = tmSnap.method;
+            try {
+              this.explorationSlots.registerTimeMachineSnapshotAlias(
+                input.slotId,
+                sealed.checkpointId,
+                tmSnap.snapshotId,
+              );
+            } catch {}
           } catch {
             // Fall back to ExplorationSlotManager checkpoint dir via resolveExtraSnapshotDir
           }
@@ -5433,19 +5494,32 @@ export class VmManager {
           ],
         });
         sealedNodeId = recorded.nodeId;
-      } catch {
-        // Proceed with slot release even if checkpoint sealing is skipped/unavailable
+      } catch (err) {
+        // Stage 7.3 P0-5: NEVER silently swallow seal failures or claim "已封存并释放" — keep recovery copy & report honestly!
+        sealError = err instanceof Error ? err.message : String(err);
+        console.error(
+          `[batonpass:vm] exploration slot "${input.slotId}" seal failed (preserving host recovery copy):`,
+          sealError,
+        );
       }
     }
     const released = this.explorationSlots.releaseSlot(
       input.slotId,
-      input.reason ?? 'released',
+      sealError ? `seal_failed_unmounted:${input.reason ?? 'released'}` : (input.reason ?? 'released'),
     );
 
-    // Auto-prune pure empty aborted exploration branches (`sealCheckpoint: false`, no sealed progress,
-    // zero file changes) so cancelled/retried slots don't leave ghost duplicate branches on the canvas.
+    // Auto-prune pure empty aborted exploration branches ONLY when:
+    // 1. Caller explicitly requested `sealCheckpoint: false`,
+    // 2. No seal failure occurred and no sealed progress exists,
+    // 3. Real working directory comparison (`hasUncommittedChanges`) confirmed ZERO edits!
     let prunedBranchId: string | undefined;
-    if (input.sealCheckpoint === false && !sealedNodeId && !existing.lastSealedNodeId) {
+    if (
+      input.sealCheckpoint === false &&
+      !sealedNodeId &&
+      !sealError &&
+      !existing.lastSealedNodeId &&
+      !hasRealUncommittedChanges
+    ) {
       const treeStateAfter = this.processTree.toSanitizedState({
         steps: [],
         workspaceGeneration: 1,
@@ -5482,16 +5556,21 @@ export class VmManager {
     await this.syncFoldersToRunningVm({ skipGrantResync: true });
     await this.warmRemainingGuestSlots();
     this.setVmHandoffNotice(
-      prunedBranchId
-        ? `🧹 已取消并清理空探索槽「${released.slot.mountName}」`
-        : `📦 已封存并释放探索槽「${released.slot.mountName}」`,
-      5_000,
+      sealError
+        ? `⚠️ 探索槽「${released.slot.mountName}」已卸载，但封存失败（${sealError}）——宿主机副本与分支已保留待恢复`
+        : prunedBranchId
+          ? `🧹 已取消并清理空探索槽「${released.slot.mountName}」`
+          : sealedNodeId
+            ? `📦 已封存并释放探索槽「${released.slot.mountName}」`
+            : `📦 已释放探索槽「${released.slot.mountName}」（未新建封存节点，分支与本地副本已保留）`,
+      sealError ? 10_000 : 5_000,
     );
     this.emitStateUpdate();
     return {
       slot: released.slot,
       ...(sealedNodeId ? { sealedNodeId } : {}),
       ...(prunedBranchId ? { prunedBranchId } : {}),
+      ...(sealError ? { sealError, sealFailed: true } : {}),
     };
   }
 
@@ -5650,6 +5729,7 @@ export class VmManager {
 
   private async handleGuestProposeMerge(input: {
     mergeId?: string;
+    taskId?: string;
     selectedNodeIds?: string[];
     instruction?: string;
     summary?: string;
@@ -5671,7 +5751,9 @@ export class VmManager {
       const cleanPlan = sanitizeMultiNodeMergePlanForPublic(verification.plan);
       this.refreshActiveMultiMergeState(input.mergeId);
       this.setVmHandoffNotice(
-        '🔀 Agent 已提交合并候选并经宿主机独立核验，请在过程树确认合入',
+        verification.slot.noEffectiveChanges
+          ? 'ℹ️ Agent 提交的融合产出相对主线无有效改动，请复查 output/ 后重新提交'
+          : '🔀 Agent 已提交合并候选并经宿主机独立核验（不可变候选已冻结），请在过程树确认合入',
         8_000,
       );
       this.emitStateUpdate();
@@ -5693,6 +5775,7 @@ export class VmManager {
     const instruction = input.instruction ?? input.summary ?? '合并所选节点改动';
     const rawPlan = await this.multiNodeMerge.planMultiNodeMerge({
       ...(input.mergeId ? { mergeId: input.mergeId } : {}),
+      ...(input.taskId ? { taskId: input.taskId } : {}),
       selectedNodeIds,
       instruction,
     });
@@ -5795,10 +5878,15 @@ export class VmManager {
         const instruction =
           typeof req?.instruction === 'string' ? req.instruction.trim().slice(0, 800) : '';
         const mergeMode = req?.mergeMode === 'agent_semantic' ? 'agent_semantic' : 'auto';
+        const taskId =
+          typeof req?.taskId === 'string' && req.taskId.trim()
+            ? req.taskId.trim().slice(0, 80)
+            : undefined;
         const plan = await this.multiNodeMerge.planMultiNodeMerge({
           selectedNodeIds,
           instruction: instruction || '合并选定节点改动',
           mergeMode,
+          ...(taskId ? { taskId } : {}),
           ...(typeof req?.targetBranchId === 'string' && req.targetBranchId.trim()
             ? { targetBranchId: req.targetBranchId.trim() }
             : {}),
@@ -5833,12 +5921,15 @@ export class VmManager {
             this.emitStateUpdate();
             throw mountErr;
           }
-          const synced = await this.copyMergeBriefToClipboards(openedSlot);
-          clipboardSync = { hostSynced: synced.hostSynced, guestSynced: synced.guestSynced };
+          // Stage 7.3 Q2: Do NOT silently overwrite host/guest clipboard unless explicitly requested; expose via bp.context inbox by default
+          if (req?.copyToClipboard === true) {
+            const synced = await this.copyMergeBriefToClipboards(openedSlot);
+            clipboardSync = { hostSynced: synced.hostSynced, guestSynced: synced.guestSynced };
+          }
           this.setVmHandoffNotice(
-            synced.guestSynced
-              ? `🤖 已挂载深度融合槽「${openedSlot.mountName}」并同步指令到虚拟机剪贴板（回到 DSH 按 ⌘V 发送即可）`
-              : `🤖 已挂载深度融合槽「${openedSlot.mountName}」（inputs/ 只读，结果写 output/）`,
+            clipboardSync?.guestSynced
+              ? `🤖 已挂载深度融合槽「${openedSlot.mountName}」并复制融合任务单到剪贴板（待领取，回 DSH 按 ⌘V 发送）`
+              : `🤖 已挂载深度融合槽「${openedSlot.mountName}」（任务单已入 bp.context 收件箱待领取；inputs/ 只读，结果写 output/）`,
             8_000,
           );
         }
@@ -5938,19 +6029,23 @@ export class VmManager {
           this.emitStateUpdate();
           throw mountErr;
         }
-        const synced = await this.copyMergeBriefToClipboards(slot);
+        let clipboardSync: { hostSynced: boolean; guestSynced: boolean } | undefined;
+        if (req?.copyToClipboard === true) {
+          const synced = await this.copyMergeBriefToClipboards(slot);
+          clipboardSync = { hostSynced: synced.hostSynced, guestSynced: synced.guestSynced };
+        }
         this.refreshActiveMultiMergeState(mergeId);
         this.setVmHandoffNotice(
-          synced.guestSynced
-            ? `🤖 已挂载深度融合槽「${slot.mountName}」并同步指令到虚拟机剪贴板（回 DSH 按 ⌘V 发送）`
-            : `🧪 已挂载 Layer 3 语义合并隔离槽「${slot.mountName}」（inputs/ 只读，结果写 output/）`,
+          clipboardSync?.guestSynced
+            ? `🤖 已挂载深度融合槽「${slot.mountName}」并复制融合任务单到剪贴板（待领取，回 DSH 按 ⌘V 发送）`
+            : `🧪 已挂载 Layer 3 语义合并隔离槽「${slot.mountName}」（任务单已入 bp.context 收件箱待领取；inputs/ 只读，结果写 output/）`,
           7_000,
         );
         this.emitStateUpdate();
         return {
           ok: true,
           slot,
-          clipboardSync: { hostSynced: synced.hostSynced, guestSynced: synced.guestSynced },
+          ...(clipboardSync ? { clipboardSync } : {}),
           plan: this.activeMultiMergePlan,
           payload: this.buildTimelineWindowPayload(),
         };
@@ -5987,19 +6082,24 @@ export class VmManager {
           this.emitStateUpdate();
           throw mountErr;
         }
-        const synced = await this.copyMergeBriefToClipboards(promoted.slot);
+        // Stage 7.3 Q2: Only sync clipboard when explicitly requested via `copyToClipboard: true`
+        let clipboardSync: { hostSynced: boolean; guestSynced: boolean } | undefined;
+        if (req?.copyToClipboard === true) {
+          const synced = await this.copyMergeBriefToClipboards(promoted.slot);
+          clipboardSync = { hostSynced: synced.hostSynced, guestSynced: synced.guestSynced };
+        }
         this.refreshActiveMultiMergeState(mergeId);
         this.setVmHandoffNotice(
-          synced.guestSynced
-            ? `🤖 已升级为 Agent 深度语义融合并同步指令到虚拟机剪贴板（回 DSH 按 ⌘V 发送）`
-            : `🤖 已升级为 Agent 深度语义融合（槽位「${promoted.slot.mountName}」已就绪）`,
+          clipboardSync?.guestSynced
+            ? `🤖 已升级为 Agent 深度语义融合并复制任务单到剪贴板（待领取，回 DSH 按 ⌘V 发送）`
+            : `🤖 已升级为 Agent 深度语义融合（槽位「${promoted.slot.mountName}」已就绪，任务单已入 bp.context 收件箱待领取）`,
           8_000,
         );
         this.emitStateUpdate();
         return {
           ok: true,
           slot: promoted.slot,
-          clipboardSync: { hostSynced: synced.hostSynced, guestSynced: synced.guestSynced },
+          ...(clipboardSync ? { clipboardSync } : {}),
           plan: this.activeMultiMergePlan,
           payload: this.buildTimelineWindowPayload(),
         };
@@ -6019,8 +6119,8 @@ export class VmManager {
         const synced = await this.copyMergeBriefToClipboards(slot);
         this.setVmHandoffNotice(
           synced.guestSynced
-            ? '📋 已同步融合指令到宿主机与虚拟机剪贴板，回到 DSH 按 ⌘V 发送即可'
-            : '📋 已复制融合指令到宿主机剪贴板（虚拟机未连接时可手动粘贴）',
+            ? '📋 已复制融合任务单（待领取）到宿主机与虚拟机剪贴板，回到 DSH 按 ⌘V 发送'
+            : '📋 已复制融合任务单（待领取）到宿主机剪贴板（虚拟机未连接时可手动粘贴）',
           6_000,
         );
         this.emitStateUpdate();
@@ -6060,41 +6160,117 @@ export class VmManager {
             ? req.selectedFiles.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
             : undefined;
         const conflictResolutions = this.normalizeConflictResolutionsInput(req?.conflictResolutions);
-        const result = await this.multiNodeMerge.commitMultiNodeMerge(mergeId, {
-          humanConfirmed: true,
-          approvalGrantGeneration: this.folderGrantGeneration,
-          expectedWorkspaceRevision: this.agentController.getTimelineState().workspaceRevision ?? 0,
-          ...(selectedFiles && selectedFiles.length > 0 ? { selectedFiles } : {}),
-          ...(conflictResolutions ? { conflictResolutions } : {}),
-          ...(typeof req?.label === 'string' && req.label.trim()
-            ? { label: req.label.trim().slice(0, 100) }
-            : {}),
-          ...(typeof req?.reason === 'string' && req.reason.trim()
-            ? { reason: req.reason.trim().slice(0, 240) }
-            : {}),
+        const approvalToken =
+          typeof req?.approvalToken === 'string' && req.approvalToken.trim()
+            ? req.approvalToken.trim()
+            : undefined;
+        const ignoreDependencyDrift = req?.ignoreDependencyDrift === true;
+
+        // Stage 7.3 P0-1 / §2B: Ensure startup reconciliation finished AND serialize multi-node
+        // merge commit inside WorkspaceCoordinator so it never races with switch_branch / rewind!
+        await this.collabLandingService.waitForStartupReconcile();
+        return await this.workspaceCoordinator.runExclusive(async () => {
+          const prePlan = this.multiNodeMerge.getPlan(mergeId);
+          if (prePlan?.targetBranchId) {
+            const positions = this.processTree.getPositions();
+            const targetBranch = this.processTree.getBranch(prePlan.targetBranchId);
+            if (targetBranch && positions.liveBranchId !== prePlan.targetBranchId) {
+              const cleanPre = sanitizeMultiNodeMergePlanForPublic(prePlan);
+              this.refreshActiveMultiMergeState(mergeId);
+              this.emitStateUpdate();
+              return {
+                ok: false,
+                code: 'STALE_TARGET_BRANCH',
+                error: '当前活跃分支在预览后已切换，禁止向旧预览目标写入；请切换回目标分支或重新预览后再合入',
+                plan: cleanPre,
+                payload: this.buildTimelineWindowPayload(),
+              };
+            }
+            if (
+              targetBranch &&
+              prePlan.targetHeadNodeId &&
+              targetBranch.headNodeId &&
+              targetBranch.headNodeId !== prePlan.targetHeadNodeId
+            ) {
+              const cleanPre = sanitizeMultiNodeMergePlanForPublic(prePlan);
+              this.refreshActiveMultiMergeState(mergeId);
+              this.emitStateUpdate();
+              return {
+                ok: false,
+                code: 'STALE_TARGET_HEAD',
+                error: '目标分支头节点在预览后已推进变化，请重新预览并核验后再合入主线',
+                plan: cleanPre,
+                payload: this.buildTimelineWindowPayload(),
+              };
+            }
+          }
+
+          const result = await this.multiNodeMerge.commitMultiNodeMerge(mergeId, {
+            humanConfirmed: true,
+            approvalGrantGeneration: this.folderGrantGeneration,
+            expectedWorkspaceRevision: this.agentController.getTimelineState().workspaceRevision ?? 0,
+            ...(approvalToken ? { approvalToken } : {}),
+            ...(ignoreDependencyDrift ? { ignoreDependencyDrift: true } : {}),
+            ...(selectedFiles && selectedFiles.length > 0 ? { selectedFiles } : {}),
+            ...(conflictResolutions ? { conflictResolutions } : {}),
+            ...(typeof req?.label === 'string' && req.label.trim()
+              ? { label: req.label.trim().slice(0, 100) }
+              : {}),
+            ...(typeof req?.reason === 'string' && req.reason.trim()
+              ? { reason: req.reason.trim().slice(0, 240) }
+              : {}),
+          });
+          await this.syncFoldersToRunningVm({ skipGrantResync: true });
+          this.invalidateWorkspaceFilesCache();
+          const cleanPlan = sanitizeMultiNodeMergePlanForPublic(result.plan);
+          const committedWithWrites =
+            result.status === 'committed' && result.appliedFiles.length > 0;
+          const isNoOp =
+            result.status === 'no_op' ||
+            (result.status === 'committed' && result.appliedFiles.length === 0);
+
+          if (committedWithWrites) {
+            this.refreshActiveMultiMergeState(null);
+            this.setVmHandoffNotice(
+              `🔀 多节点合并已核验落盘（写入 ${result.appliedFiles.length} 个文件并生成 DAG 汇合节点，原分支完整保留）`,
+              7_000,
+            );
+          } else if (isNoOp) {
+            this.refreshActiveMultiMergeState(null);
+            this.setVmHandoffNotice(
+              'ℹ️ 本次合并无实际改动（目标主线已与所选内容一致，未写入新文件）',
+              6_000,
+            );
+          } else {
+            this.refreshActiveMultiMergeState(mergeId);
+            if (
+              result.status === 'rejected_approval_stale' ||
+              result.status === 'rejected_dependency_drifted'
+            ) {
+              this.setVmHandoffNotice(
+                '⚠️ 确认版本或上下文依赖已变化，请重新核验预览后再确认合入',
+                8_000,
+              );
+            }
+          }
+          this.emitStateUpdate();
+          const committedOrNoop = result.status === 'committed' || result.status === 'no_op';
+          return {
+            ok: committedOrNoop,
+            ...(committedOrNoop
+              ? {}
+              : {
+                  code: result.status,
+                  error: result.reason ?? `合并未提交：${result.status}`,
+                }),
+            result: stripHostSecretsForGuest({
+              ...result,
+              plan: cleanPlan,
+            }),
+            plan: cleanPlan,
+            payload: this.buildTimelineWindowPayload(),
+          };
         });
-        await this.syncFoldersToRunningVm({ skipGrantResync: true });
-        this.invalidateWorkspaceFilesCache();
-        if (result.status === 'committed' || result.status === 'no_op') {
-          this.refreshActiveMultiMergeState(null);
-          this.setVmHandoffNotice(
-            `🔀 多节点合并已核验落盘并生成 DAG 汇合节点（原分支完整保留）`,
-            7_000,
-          );
-        } else {
-          this.refreshActiveMultiMergeState(mergeId);
-        }
-        this.emitStateUpdate();
-        const committedOrNoop = result.status === 'committed' || result.status === 'no_op';
-        return {
-          ok: committedOrNoop,
-          ...(committedOrNoop ? {} : { error: result.reason ?? `合并未提交：${result.status}` }),
-          result: stripHostSecretsForGuest({
-            ...result,
-            plan: sanitizeMultiNodeMergePlanForPublic(result.plan),
-          }),
-          payload: this.buildTimelineWindowPayload(),
-        };
       }
 
       case 'tree_cancel_multi_merge': {

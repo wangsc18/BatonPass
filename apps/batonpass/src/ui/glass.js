@@ -58,6 +58,7 @@
   const treeMergePreviewTitleEl = document.getElementById('tree-merge-preview-title');
   const treeMergePreviewBadgesEl = document.getElementById('tree-merge-preview-badges');
   const btnTreeMergePreviewClose = document.getElementById('btn-tree-merge-preview-close');
+  const treeMergeStatusAlertsEl = document.getElementById('tree-merge-status-alerts');
   const treeMergeRulesBoxEl = document.getElementById('tree-merge-rules-box');
   const treeMergeDecisionConflictsEl = document.getElementById('tree-merge-decision-conflicts');
   const treeMergeFilesListEl = document.getElementById('tree-merge-files-list');
@@ -214,6 +215,7 @@
   let treeMergeConflictChoices = new Map();
   let treeActiveDrawer = null; // 'explore' | 'host_edit' | 'fork_route' | null
   let treeMergePreviewOpen = false;
+  let treeMergeDiffsExpanded = false;
   let treeCurrentCardH = 148;
   // Stage 7.1 inline node edit & delete/prune confirm state
   let treeNodeEditState = null; // { nodeId, branchId, origLabel, origNote, origPremise } | null
@@ -858,7 +860,8 @@
       if (
         !treeActiveMergePlan ||
         (treeActiveMergePlan.mergeId === incoming.mergeId &&
-          (incoming.updatedAt || 0) > (treeActiveMergePlan.updatedAt || 0))
+          ((incoming.updatedAt || 0) > (treeActiveMergePlan.updatedAt || 0) ||
+            (incoming.planRevision || 0) > (treeActiveMergePlan.planRevision || 0)))
       ) {
         const prevSlotStatus = treeActiveMergePlan?.agentMergeSlot?.status;
         syncActiveMergePlan(incoming);
@@ -2533,6 +2536,7 @@
     treeMergeSelectedPaths = new Set();
     if (!samePlan) {
       treeMergeConflictChoices = new Map();
+      treeMergeDiffsExpanded = false;
     }
     if (plan && Array.isArray(plan.filePlans)) {
       for (const fp of plan.filePlans) {
@@ -2799,6 +2803,63 @@
       const lc = plan.layerCounts || { fileAssembly: 0, structuredDeterministic: 0, agentSemanticSlot: 0, conflicts: 0 };
       treeMergePreviewBadgesEl.textContent =
         `L1 文件:${lc.fileAssembly || 0} · L2 结构:${lc.structuredDeterministic || 0} · L3 语义:${lc.agentSemanticSlot || 0} · 冲突:${lc.conflicts || 0}`;
+    }
+
+    const activeSlot = plan.agentMergeSlot || null;
+    const staleReasons = Array.isArray(plan.staleReasons)
+      ? plan.staleReasons.filter((r) => typeof r === 'string' && r.trim().length > 0)
+      : [];
+    const hasStaleReasons = staleReasons.length > 0;
+    const isNoEffectiveChanges = Boolean(activeSlot && activeSlot.noEffectiveChanges === true);
+    const baseMode = plan.baseResolutionMode || 'unique_lca';
+    const hasBaseResolutionWarn =
+      baseMode === 'ambiguous_lca' || baseMode === 'disjoint_side_by_side';
+
+    // Stage 7.3 P0-1 & P1-1: Top-of-preview alert banner (staleReasons / noEffectiveChanges / LCA certainty)
+    if (treeMergeStatusAlertsEl) {
+      treeMergeStatusAlertsEl.textContent = '';
+      const hasAlerts = hasStaleReasons || isNoEffectiveChanges || hasBaseResolutionWarn;
+      treeMergeStatusAlertsEl.classList.toggle('hidden', !hasAlerts);
+      if (hasStaleReasons) {
+        const box = document.createElement('div');
+        box.className = 'tree-merge-status-alert danger';
+        const title = document.createElement('strong');
+        title.textContent = '⚠️ 当前核验快照已失效，请重新核验后再确认合入：';
+        box.appendChild(title);
+        for (const reason of staleReasons) {
+          const row = document.createElement('div');
+          row.textContent = `• ${reason}`;
+          box.appendChild(row);
+        }
+        treeMergeStatusAlertsEl.appendChild(box);
+      }
+      if (isNoEffectiveChanges) {
+        const box = document.createElement('div');
+        box.className = 'tree-merge-status-alert warn';
+        const title = document.createElement('strong');
+        title.textContent = 'ℹ️ 当前融合输出相对目标主线无有效文件改动（无变化）';
+        const detail = document.createElement('div');
+        detail.textContent =
+          'output/ 与当前目标主线内容一致，为避免空提交已暂停合入按钮；请先确认 Agent 是否写入了预期改动后重新核验。';
+        box.append(title, detail);
+        treeMergeStatusAlertsEl.appendChild(box);
+      }
+      if (hasBaseResolutionWarn) {
+        const box = document.createElement('div');
+        box.className = 'tree-merge-status-alert info';
+        const title = document.createElement('strong');
+        title.textContent =
+          baseMode === 'ambiguous_lca'
+            ? '⚠️ 共同基线存在多解（ambiguous_lca）'
+            : '⚠️ 所选节点无共同祖先（disjoint_side_by_side）';
+        const detail = document.createElement('div');
+        detail.textContent =
+          baseMode === 'ambiguous_lca'
+            ? '所选节点在 DAG 中存在多个最低共同祖先，请逐项核对下方差异后再决定保留内容。'
+            : '所选节点缺少可证明的共同祖先，当前仅作并排比较展示，请人工逐项确认取舍。';
+        box.append(title, detail);
+        treeMergeStatusAlertsEl.appendChild(box);
+      }
     }
 
     // Parsed natural-language rules (auditable transparency)
@@ -3180,6 +3241,21 @@
             ver.textContent = `🛡 宿主机核验：${slot.verificationSummary}`;
             treeMergeLayer3BoxEl.appendChild(ver);
           }
+          if (
+            slot.status === 'verified_ready' &&
+            slot.approvalToken &&
+            !hasStaleReasons &&
+            !isNoEffectiveChanges
+          ) {
+            const frozenBadge = document.createElement('div');
+            frozenBadge.className = 'tree-merge-frozen-pill';
+            const shortDigest =
+              typeof slot.frozenCandidateDigest === 'string' && slot.frozenCandidateDigest.length >= 12
+                ? ` · 摘要 ${slot.frozenCandidateDigest.slice(0, 12)}`
+                : '';
+            frozenBadge.textContent = `🔒 已冻结不可变候选版本（仅发布当前审阅版本${shortDigest}）`;
+            treeMergeLayer3BoxEl.appendChild(frozenBadge);
+          }
 
           const actionsRow = document.createElement('div');
           actionsRow.className = 'tree-merge-l3-actions';
@@ -3210,11 +3286,16 @@
             actionsRow.appendChild(copyBtn);
           }
 
-          if (waitingLayer3) {
+          if (
+            slot.status !== 'committed' &&
+            slot.status !== 'cancelled' &&
+            (waitingLayer3 || hasStaleReasons || isNoEffectiveChanges)
+          ) {
             const verBtn = document.createElement('button');
             verBtn.type = 'button';
             verBtn.className = 'tree-tiny-btn sky';
-            verBtn.textContent = '🔍 核验 Agent 融合产出';
+            verBtn.textContent =
+              hasStaleReasons || isNoEffectiveChanges ? '🔄 重新核验 Agent 融合产出' : '🔍 核验 Agent 融合产出';
             verBtn.disabled = treeActionBusy;
             verBtn.addEventListener('click', async () => {
               if (treeActionBusy) return;
@@ -3225,7 +3306,12 @@
                 if (res && res.ok) {
                   if (res.plan) syncActiveMergePlan(res.plan);
                   else if (res.slot) plan.agentMergeSlot = res.slot;
-                  setInlineTreeToast('✅ 宿主机已完成融合产出核验，可审阅下方 Diff 并确认合入主线');
+                  const updatedSlot = (treeActiveMergePlan && treeActiveMergePlan.agentMergeSlot) || res.slot || slot;
+                  if (updatedSlot && updatedSlot.noEffectiveChanges === true) {
+                    setInlineTreeToast('ℹ️ 核验完成：融合输出与目标主线无有效改动，未进入可合入状态');
+                  } else {
+                    setInlineTreeToast('✅ 宿主机已完成融合产出核验并冻结不可变候选，可审阅下方 Diff 并确认合入主线');
+                  }
                 } else {
                   setInlineTreeToast(res?.error || '核验合入槽产出失败');
                 }
@@ -3239,22 +3325,53 @@
             actionsRow.appendChild(verBtn);
           }
 
-          if (actionsRow.childNodes.length > 0) {
+          if ((actionsRow.children && actionsRow.children.length > 0) || (actionsRow.childNodes && actionsRow.childNodes.length > 0)) {
             treeMergeLayer3BoxEl.appendChild(actionsRow);
           }
 
-          if (Array.isArray(slot.verifiedFileDiffs) && slot.verifiedFileDiffs.length > 0) {
+          const allVerifiedDiffs = Array.isArray(slot.verifiedFileDiffs) ? slot.verifiedFileDiffs : [];
+          const totalDiffCount =
+            typeof slot.totalVerifiedDiffCount === 'number' && Number.isFinite(slot.totalVerifiedDiffCount)
+              ? Math.max(allVerifiedDiffs.length, Math.floor(slot.totalVerifiedDiffCount))
+              : allVerifiedDiffs.length;
+          if (allVerifiedDiffs.length > 0 || totalDiffCount > 0) {
+            const DIFF_PREVIEW_CAP = 16;
+            const diffsHeader = document.createElement('div');
+            diffsHeader.className = 'tree-merge-diffs-header';
+            diffsHeader.textContent =
+              totalDiffCount > allVerifiedDiffs.length
+                ? `📋 已核验改动清单：共 ${totalDiffCount} 项（含 ${allVerifiedDiffs.length} 项详细预览）`
+                : `📋 已核验改动清单：共 ${totalDiffCount} 项`;
+            treeMergeLayer3BoxEl.appendChild(diffsHeader);
+
             const diffsWrap = document.createElement('div');
             diffsWrap.className = 'tree-merge-verified-diffs';
-            for (const d of slot.verifiedFileDiffs.slice(0, 16)) {
+            const visibleDiffs = treeMergeDiffsExpanded
+              ? allVerifiedDiffs
+              : allVerifiedDiffs.slice(0, DIFF_PREVIEW_CAP);
+            for (const d of visibleDiffs) {
               const item = document.createElement('div');
               item.className = 'tree-merge-diff-item';
               const dHead = document.createElement('div');
               dHead.className = 'tree-merge-diff-head';
               const badge = document.createElement('span');
-              badge.className = `tree-merge-diff-badge ${d.status === 'added' ? 'added' : d.status === 'deleted' ? 'deleted' : 'modified'}`;
+              const statusCls =
+                d.status === 'added'
+                  ? 'added'
+                  : d.status === 'deleted'
+                    ? 'deleted'
+                    : d.status === 'unchanged'
+                      ? 'unchanged'
+                      : 'modified';
+              badge.className = `tree-merge-diff-badge ${statusCls}`;
               badge.textContent =
-                d.status === 'added' ? '新增' : d.status === 'deleted' ? '删除' : '修改';
+                d.status === 'added'
+                  ? '新增'
+                  : d.status === 'deleted'
+                    ? '删除'
+                    : d.status === 'unchanged'
+                      ? '无变化'
+                      : '修改';
               const fPath = document.createElement('strong');
               fPath.textContent = d.relativePath;
               const sum = document.createElement('span');
@@ -3270,6 +3387,26 @@
               diffsWrap.appendChild(item);
             }
             treeMergeLayer3BoxEl.appendChild(diffsWrap);
+
+            if (allVerifiedDiffs.length > DIFF_PREVIEW_CAP || totalDiffCount > DIFF_PREVIEW_CAP) {
+              const toggleBtn = document.createElement('button');
+              toggleBtn.type = 'button';
+              toggleBtn.id = 'btn-tree-merge-diffs-toggle';
+              toggleBtn.className = 'tree-tiny-btn sky tree-merge-diffs-toggle';
+              if (allVerifiedDiffs.length > DIFF_PREVIEW_CAP) {
+                toggleBtn.textContent = treeMergeDiffsExpanded
+                  ? `收起改动（当前已展开全部 ${totalDiffCount} 项）`
+                  : `展开全部 ${totalDiffCount} 项改动（当前显示前 ${DIFF_PREVIEW_CAP} 项）`;
+                toggleBtn.addEventListener('click', () => {
+                  treeMergeDiffsExpanded = !treeMergeDiffsExpanded;
+                  renderMultiMergePreviewOverlay(hasRecovery);
+                });
+              } else {
+                toggleBtn.textContent = `展开全部 ${totalDiffCount} 项改动（已返回 ${allVerifiedDiffs.length} 项）`;
+                toggleBtn.disabled = true;
+              }
+              treeMergeLayer3BoxEl.appendChild(toggleBtn);
+            }
           }
         }
       }
@@ -3277,15 +3414,24 @@
 
     if (btnTreeMergeCommit) {
       btnTreeMergeCommit.disabled =
-        treeActionBusy || hasRecovery || unresolvedConflicts > 0 || waitingLayer3;
+        treeActionBusy ||
+        hasRecovery ||
+        unresolvedConflicts > 0 ||
+        waitingLayer3 ||
+        hasStaleReasons ||
+        isNoEffectiveChanges;
     }
     if (treeMergeFootHintEl) {
       treeMergeFootHintEl.textContent =
-        unresolvedConflicts > 0
-          ? `还有 ${unresolvedConflicts} 处冲突未人工选择（选择前绝不静默覆盖）`
-          : waitingLayer3
-            ? '需先完成 Layer 3 隔离合入槽产出并经宿主机核验，才可确认合入主线'
-            : '确认后经持久操作日志原子发布，并在过程树长出汇聚连线的 🔀 Merge 节点（原分支完好保留）';
+        hasStaleReasons
+          ? '核验快照已过期（可能存在迟到保存、撤回决定或依赖文件变更），请先重新核验后再合入'
+          : isNoEffectiveChanges
+            ? '当前融合输出相对主线无有效改动（noEffectiveChanges），不可执行空提交'
+            : unresolvedConflicts > 0
+              ? `还有 ${unresolvedConflicts} 处冲突未人工选择（选择前绝不静默覆盖）`
+              : waitingLayer3
+                ? '需先完成 Layer 3 隔离合入槽产出并经宿主机核验，才可确认合入主线'
+                : '确认后仅发布已冻结核验版本，经持久操作日志原子落盘并在过程树长出汇聚 🔀 Merge 节点（原分支完好保留）';
     }
   }
 
@@ -3674,13 +3820,29 @@
       for (const [k, v] of treeMergeConflictChoices.entries()) {
         conflictResolutions[k] = v;
       }
+      const approvalToken =
+        (typeof treeActiveMergePlan.approvalToken === 'string' && treeActiveMergePlan.approvalToken.trim()) ||
+        (typeof treeActiveMergePlan.agentMergeSlot?.approvalToken === 'string' &&
+          treeActiveMergePlan.agentMergeSlot.approvalToken.trim()) ||
+        undefined;
       const res = await window.__batonpassGlass?.vmTreeCommitMultiMerge?.({
         mergeId: treeActiveMergePlan.mergeId,
         selectedRelativePaths: [...treeMergeSelectedPaths],
         ...(Object.keys(conflictResolutions).length > 0 ? { conflictResolutions } : {}),
+        ...(approvalToken ? { approvalToken } : {}),
         reason: treeActiveMergePlan.instruction || '过程树人工确认多节点合并',
       });
       if (res && res.ok) {
+        const commitResult = res.result && typeof res.result === 'object' ? res.result : null;
+        const appliedFiles = Array.isArray(commitResult?.appliedFiles)
+          ? commitResult.appliedFiles
+          : Array.isArray(res.appliedFiles)
+            ? res.appliedFiles
+            : null;
+        const isNoOp =
+          commitResult?.status === 'noop_already_matched' ||
+          res.status === 'noop_already_matched' ||
+          (Array.isArray(appliedFiles) && appliedFiles.length === 0);
         const newNodeId =
           (res.mergeNode && res.mergeNode.nodeId) ||
           (res.treeNode && res.treeNode.nodeId) ||
@@ -3690,12 +3852,33 @@
         if (newNodeId) selectedTreeNodeId = newNodeId;
         treeMergePreviewOpen = false;
         treeActiveMergePlan = null;
+        treeMergeDiffsExpanded = false;
         treeMergeSelectMode = false;
         treeMergeSelectedIds = [];
         if (treeMergeInstructionEl) treeMergeInstructionEl.value = '';
-        setInlineTreeToast('🔀 已合入主线并在过程树生成汇聚 Merge 节点（原分支均完好保留）');
+        if (isNoOp) {
+          setInlineTreeToast(
+            (commitResult && commitResult.humanSummary) ||
+              'ℹ️ 本次合并无实际改动（目标主线已与所选内容一致，未写入新文件）',
+          );
+        } else {
+          setInlineTreeToast(
+            Array.isArray(appliedFiles) && appliedFiles.length > 0
+              ? `🔀 已合入主线（写入 ${appliedFiles.length} 项文件）并在过程树生成汇聚 Merge 节点（原分支均完好保留）`
+              : '🔀 已合入主线并在过程树生成汇聚 Merge 节点（原分支均完好保留）',
+          );
+        }
       } else {
-        setInlineTreeToast(res?.error || '合入主线失败');
+        if (res && res.plan) {
+          syncActiveMergePlan(res.plan);
+        }
+        const failMsg =
+          res?.code === 'rejected_approval_stale'
+            ? res?.error || '⚠️ 核验确认已过期（内容或活跃决定已变化），请重新核验后再合入'
+            : res?.code === 'rejected_dependency_drifted'
+              ? res?.error || '⚠️ 关联依赖文件在核验后发生改动，请重新核验确认一致性'
+              : res?.error || '合入主线失败';
+        setInlineTreeToast(failMsg);
       }
     } catch (err) {
       setInlineTreeToast(String(err));

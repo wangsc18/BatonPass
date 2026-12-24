@@ -13,11 +13,15 @@ import { ApfsFolderTimeMachine } from '../src/apfs-clone.js';
 import { HumanDecisionStore } from '../src/human-decisions.js';
 import { DesiredMountTable } from '../src/mount-table.js';
 import {
+  backfillMultiNodeMergeView,
   createMultiNodeMergeStartupVerifier,
+  isMultiNodeMergeIntent,
   MultiNodeMergeError,
   MultiNodeMergeOrchestrator,
   parseNaturalLanguageMergeDirective,
+  reconcileMultiNodeMergeRecovery,
   sanitizeMultiNodeMergePlanForPublic,
+  verifyMultiNodeMergeIntent,
 } from '../src/multi-node-merge.js';
 import { DurableOperationLog } from '../src/operation-log.js';
 import { MAIN_BRANCH_ID, ProcessTreeStore } from '../src/process-tree.js';
@@ -1258,5 +1262,716 @@ describe('Stage 7 · MultiNodeMergeOrchestrator & Natural-Language Directive Par
     );
     assert.equal(fx.tree.listNodes().length, nodesBeforeCrash + 1);
     assert.equal(fx.decisions.listDecisions().length, decisionsBeforeCrash + 1);
+  });
+
+  it('7. Stage 7.3 P0-1: freezes unmounted immutable Layer 3 candidate (defeats late-save & output deletion), enforces single-use approvalToken, and invalidates on selection/conflict edits', async () => {
+    const root = makeTempDir('bp-mmerge-p0-1-');
+    const baseDir = path.join(root, 'base');
+    const dirA = path.join(root, 'A');
+    const dirB = path.join(root, 'B');
+    const targetDir = path.join(root, 'target');
+    const stagingDir = path.join(root, 'staging');
+    const logDir = path.join(root, 'oplog');
+    fs.mkdirSync(baseDir, { recursive: true });
+    fs.mkdirSync(dirA, { recursive: true });
+    fs.mkdirSync(dirB, { recursive: true });
+    fs.mkdirSync(targetDir, { recursive: true });
+
+    // Binary/complex file modified by both A & B (Layer 3) + Layer 1 file modified only by A
+    fs.writeFileSync(path.join(baseDir, 'deck.bin'), Buffer.from('base-binary'));
+    fs.writeFileSync(path.join(dirA, 'deck.bin'), Buffer.from('A-binary'));
+    fs.writeFileSync(path.join(dirA, 'extra-a.txt'), 'extra from A\n', 'utf8');
+    fs.writeFileSync(path.join(dirB, 'deck.bin'), Buffer.from('B-binary'));
+    fs.writeFileSync(path.join(targetDir, 'deck.bin'), Buffer.from('base-binary'));
+
+    const operationLog = new DurableOperationLog({ logDir });
+    const mountTable = new DesiredMountTable({
+      homeDir: root,
+      statePath: path.join(root, 'mount-table.json'),
+    });
+    const orch = new MultiNodeMergeOrchestrator({
+      stagingDir,
+      mountTable,
+      operationLog,
+    });
+
+    const plan = await orch.planMultiNodeMerge({
+      mergeId: 'stage73_late_save',
+      targetGrantId: 'grant_p01',
+      targetMountName: 'work',
+      targetHostPath: targetDir,
+      selectedNodeIds: ['node_A', 'node_B'],
+      snapshotDirOverrides: { base: baseDir, node_A: dirA, node_B: dirB },
+      instruction: '合并 deck.bin 与 extra-a.txt',
+    });
+    assert.equal(plan.planRevision, 1);
+    assert.equal(plan.requiresAgentSlot, true);
+
+    const slot = orch.openAgentMergeSlot(plan.mergeId);
+    const hostPaths = orch.getAgentMergeSlotHostPaths(plan.mergeId)!;
+
+    // Harness writes reviewed bytes into output/
+    fs.writeFileSync(path.join(hostPaths.outputDir, 'deck.bin'), Buffer.from('reviewed-v1'));
+    orch.submitAgentMergeOutput(plan.mergeId, { summary: 'reviewed v1 ready' });
+    const verified = orch.verifyAgentMergeOutput(plan.mergeId);
+    assert.equal(verified.readyForHumanConfirm, true);
+    assert.equal(verified.slot.status, 'verified_ready');
+    assert.equal(verified.slot.totalVerifiedDiffCount, 1);
+    assert.equal(verified.slot.noEffectiveChanges, false);
+    assert.ok(verified.slot.approvalToken);
+    assert.equal(verified.plan.approvalToken, verified.slot.approvalToken);
+    assert.ok(verified.slot.frozenCandidateDigest);
+    assert.ok((verified.plan.planRevision ?? 0) > (plan.planRevision ?? 0));
+
+    // Frozen immutable candidate dir MUST live outside mounted `slot/` with 0o500/0o400 permissions
+    const verifiedCandidatesRoot = path.join(stagingDir, plan.mergeId, 'verified-candidates');
+    const frozenCandidateDir = path.join(verifiedCandidatesRoot, verified.slot.approvalToken!);
+    assert.ok(fs.existsSync(path.join(frozenCandidateDir, 'files', 'deck.bin')));
+    assert.equal(frozenCandidateDir.startsWith(hostPaths.slotRootDir), false);
+    if (typeof process.getuid === 'function') {
+      assert.equal(fs.lstatSync(frozenCandidateDir).mode & 0o777, 0o500);
+      assert.equal(fs.lstatSync(path.join(frozenCandidateDir, 'files', 'deck.bin')).mode & 0o777, 0o400);
+    }
+
+    // Strictly ZERO host paths in sanitized public view
+    const publicJson = JSON.stringify(sanitizeMultiNodeMergePlanForPublic(verified.plan));
+    assert.equal(publicJson.includes(stagingDir), false);
+    assert.equal(publicJson.includes(targetDir), false);
+    assert.equal(publicJson.includes('verified-candidates'), false);
+
+    // Toggling a Layer 1 file bumps planRevision and invalidates old approvalToken!
+    const oldToken = verified.slot.approvalToken!;
+    const revBeforeToggle = verified.plan.planRevision!;
+    const toggled = orch.toggleFileSelection(plan.mergeId, 'extra-a.txt', false);
+    assert.ok((toggled.planRevision ?? 0) > revBeforeToggle);
+    assert.notEqual(toggled.approvalToken, oldToken);
+    assert.ok(toggled.approvalToken);
+
+    // Passing stale oldToken MUST be rejected with rejected_approval_stale
+    const staleReject = await orch.commitMultiNodeMerge(plan.mergeId, {
+      humanConfirmed: true,
+      approvalToken: oldToken,
+    });
+    assert.equal(staleReject.status, 'rejected_approval_stale');
+    assert.equal(fs.readFileSync(path.join(targetDir, 'deck.bin'), 'utf8'), 'base-binary');
+
+    // Re-enable extra-a.txt and also verify resolveConflictChoice bumps planRevision & invalidates previous token
+    const reEnabled = orch.toggleFileSelection(plan.mergeId, 'extra-a.txt', true);
+    const tokenBeforeResolve = reEnabled.approvalToken!;
+    assert.notEqual(tokenBeforeResolve, oldToken);
+    const revBeforeResolve = reEnabled.planRevision!;
+    const resolvedChoice = orch.resolveConflictChoice(plan.mergeId, {
+      relativePath: 'extra-a.txt',
+      chosenNodeId: 'A',
+    });
+    assert.ok((resolvedChoice.planRevision ?? 0) > revBeforeResolve);
+    assert.notEqual(resolvedChoice.approvalToken, tokenBeforeResolve);
+    const staleAfterResolve = await orch.commitMultiNodeMerge(plan.mergeId, {
+      humanConfirmed: true,
+      approvalToken: tokenBeforeResolve,
+    });
+    assert.equal(staleAfterResolve.status, 'rejected_approval_stale');
+    const activeToken = resolvedChoice.approvalToken!;
+    assert.notEqual(activeToken, oldToken);
+
+    // P0-1 late-save attack: Harness overwrites writable `output/deck.bin` AFTER verify (and even deletes it)!
+    fs.writeFileSync(path.join(hostPaths.outputDir, 'deck.bin'), Buffer.from('late-save-poison'));
+    const commitRes = await orch.commitMultiNodeMerge(plan.mergeId, {
+      humanConfirmed: true,
+      approvalToken: activeToken,
+    });
+    assert.equal(commitRes.status, 'committed');
+    assert.equal(commitRes.readbackVerified, true);
+    // Live target MUST receive the reviewed frozen bytes, NEVER the late save!
+    assert.equal(fs.readFileSync(path.join(targetDir, 'deck.bin'), 'utf8'), 'reviewed-v1');
+    assert.equal(fs.readFileSync(path.join(targetDir, 'extra-a.txt'), 'utf8'), 'extra from A\n');
+    // Verified candidates dir cleaned up after commit and approvalToken consumed
+    assert.equal(fs.existsSync(verifiedCandidatesRoot), false);
+    assert.equal(commitRes.plan.approvalToken, undefined);
+
+    // Sub-case B: Missing output/ file MUST fail verify (never silently turn into deletion),
+    // and tampering with frozen candidate dir MUST fail closed with rejected_approval_stale!
+    const targetDir2 = path.join(root, 'target2');
+    fs.mkdirSync(targetDir2, { recursive: true });
+    fs.writeFileSync(path.join(targetDir2, 'deck.bin'), Buffer.from('base-binary'));
+    const plan2 = await orch.planMultiNodeMerge({
+      mergeId: 'stage73_tamper_test',
+      targetGrantId: 'grant_p01_2',
+      targetMountName: 'work2',
+      targetHostPath: targetDir2,
+      selectedNodeIds: ['node_A', 'node_B'],
+      snapshotDirOverrides: { base: baseDir, node_A: dirA, node_B: dirB },
+      instruction: '合并 deck.bin',
+    });
+    orch.openAgentMergeSlot(plan2.mergeId);
+    const hp2 = orch.getAgentMergeSlotHostPaths(plan2.mergeId)!;
+
+    // Delete expected file in output/ -> verifyAgentMergeOutput MUST refuse!
+    fs.unlinkSync(path.join(hp2.outputDir, 'deck.bin'));
+    const verifyMissing = orch.verifyAgentMergeOutput(plan2.mergeId);
+    assert.equal(verifyMissing.readyForHumanConfirm, false);
+    assert.notEqual(verifyMissing.slot.status, 'verified_ready');
+    assert.equal(verifyMissing.slot.approvalToken, undefined);
+    const commitMissing = await orch.commitMultiNodeMerge(plan2.mergeId, { humanConfirmed: true });
+    assert.equal(commitMissing.status, 'rejected_awaiting_agent_output');
+    assert.equal(fs.existsSync(path.join(targetDir2, 'deck.bin')), true);
+
+    // Now write reviewed bytes, verify, then tamper frozen candidate on disk -> rejected_approval_stale!
+    fs.writeFileSync(path.join(hp2.outputDir, 'deck.bin'), Buffer.from('reviewed-v2'));
+    const verifyOk = orch.verifyAgentMergeOutput(plan2.mergeId);
+    assert.equal(verifyOk.readyForHumanConfirm, true);
+    const frozenFile2 = path.join(
+      stagingDir,
+      plan2.mergeId,
+      'verified-candidates',
+      verifyOk.slot.approvalToken!,
+      'files',
+      'deck.bin',
+    );
+    makeWritableRecursive(path.dirname(frozenFile2));
+    fs.writeFileSync(frozenFile2, Buffer.from('tampered-on-disk'));
+    const tamperRes = await orch.commitMultiNodeMerge(plan2.mergeId, {
+      humanConfirmed: true,
+      approvalToken: verifyOk.slot.approvalToken,
+    });
+    assert.equal(tamperRes.status, 'rejected_approval_stale');
+    assert.ok((tamperRes.plan.staleReasons?.length ?? 0) > 0);
+    assert.equal(fs.readFileSync(path.join(targetDir2, 'deck.bin'), 'utf8'), 'base-binary');
+  });
+
+  it('8. Stage 7.3 P1-1: blocks zero-change Layer 3 output (noEffectiveChanges) and blocks commit when non-written workspace context file (theme.json) drifts', async () => {
+    const root = makeTempDir('bp-mmerge-p1-1-');
+    const baseDir = path.join(root, 'base');
+    const dirA = path.join(root, 'A');
+    const dirB = path.join(root, 'B');
+    const targetDir = path.join(root, 'target');
+    const stagingDir = path.join(root, 'staging');
+    const logDir = path.join(root, 'oplog');
+    for (const d of [baseDir, dirA, dirB, targetDir]) fs.mkdirSync(d, { recursive: true });
+
+    // `theme.json` is an unchanged companion context file (NOT in write set); `deck.bin` is Layer 3
+    for (const d of [baseDir, dirA, dirB, targetDir]) {
+      fs.writeFileSync(path.join(d, 'theme.json'), '{"color":"blue"}\n', 'utf8');
+    }
+    fs.writeFileSync(path.join(baseDir, 'deck.bin'), Buffer.from('base'));
+    fs.writeFileSync(path.join(dirA, 'deck.bin'), Buffer.from('A-edit'));
+    fs.writeFileSync(path.join(dirB, 'deck.bin'), Buffer.from('B-edit'));
+    fs.writeFileSync(path.join(targetDir, 'deck.bin'), Buffer.from('base'));
+
+    const operationLog = new DurableOperationLog({ logDir });
+    const orch = new MultiNodeMergeOrchestrator({ stagingDir, operationLog });
+
+    const plan = await orch.planMultiNodeMerge({
+      mergeId: 'stage73_noop_and_context',
+      targetGrantId: 'grant_p11',
+      targetMountName: 'work',
+      targetHostPath: targetDir,
+      selectedNodeIds: ['A', 'B'],
+      snapshotDirOverrides: { base: baseDir, A: dirA, B: dirB },
+      instruction: '合并 deck.bin',
+    });
+    orch.openAgentMergeSlot(plan.mergeId);
+    const hp = orch.getAgentMergeSlotHostPaths(plan.mergeId)!;
+
+    // 1. `unchanged` repro: submit without editing output/ -> readyForHumanConfirm MUST be false!
+    orch.submitAgentMergeOutput(plan.mergeId, { summary: 'no changes made' });
+    const verifyNoOp = orch.verifyAgentMergeOutput(plan.mergeId);
+    assert.equal(verifyNoOp.readyForHumanConfirm, false);
+    assert.equal(verifyNoOp.slot.totalVerifiedDiffCount, 0);
+    assert.equal(verifyNoOp.slot.noEffectiveChanges, true);
+    assert.notEqual(verifyNoOp.slot.status, 'verified_ready');
+    assert.equal(verifyNoOp.slot.approvalToken, undefined);
+    assert.ok((verifyNoOp.plan.staleReasons?.length ?? 0) > 0);
+    const commitNoOpBlocked = await orch.commitMultiNodeMerge(plan.mergeId, { humanConfirmed: true });
+    assert.equal(commitNoOpBlocked.status, 'rejected_awaiting_agent_output');
+
+    // 2. `context-change` repro: edit deck.bin, verify (captures theme.json digest), then edit theme.json!
+    fs.writeFileSync(path.join(hp.outputDir, 'deck.bin'), Buffer.from('merged-for-blue-theme'));
+    orch.submitAgentMergeOutput(plan.mergeId, { summary: 'merged for blue theme' });
+    const verify1 = orch.verifyAgentMergeOutput(plan.mergeId);
+    assert.equal(verify1.readyForHumanConfirm, true);
+    assert.equal(verify1.slot.noEffectiveChanges, false);
+    assert.equal(verify1.slot.totalVerifiedDiffCount, 1);
+    assert.ok(verify1.slot.verifiedDependencyDigests?.['theme.json']);
+
+    // User modifies non-written companion file `theme.json` AFTER verification!
+    fs.writeFileSync(path.join(targetDir, 'theme.json'), '{"color":"green"}\n', 'utf8');
+    const driftReject = await orch.commitMultiNodeMerge(plan.mergeId, {
+      humanConfirmed: true,
+      approvalToken: verify1.slot.approvalToken,
+    });
+    assert.equal(driftReject.status, 'rejected_dependency_drifted');
+    assert.ok(driftReject.plan.staleReasons?.some((r) => r.includes('theme.json')));
+    assert.equal(driftReject.plan.approvalToken, undefined);
+    assert.equal(fs.readFileSync(path.join(targetDir, 'deck.bin'), 'utf8'), 'base');
+
+    // Re-verifying acknowledges new theme.json digest & mints fresh token -> commit succeeds!
+    const verify2 = orch.verifyAgentMergeOutput(plan.mergeId);
+    assert.equal(verify2.readyForHumanConfirm, true);
+    assert.notEqual(
+      verify2.slot.verifiedDependencyDigests?.['theme.json'],
+      verify1.slot.verifiedDependencyDigests?.['theme.json'],
+    );
+    const committed = await orch.commitMultiNodeMerge(plan.mergeId, {
+      humanConfirmed: true,
+      approvalToken: verify2.slot.approvalToken,
+    });
+    assert.equal(committed.status, 'committed');
+    assert.equal(fs.readFileSync(path.join(targetDir, 'deck.bin'), 'utf8'), 'merged-for-blue-theme');
+  });
+
+  it('9. Stage 7.3 P0-2: retracted human decisions never resurrect in openAgentMergeSlot/MERGE_BRIEF and post-verify retraction invalidates approval', async () => {
+    const root = makeTempDir('bp-mmerge-p0-2-');
+    const baseDir = path.join(root, 'base');
+    const dirA = path.join(root, 'A');
+    const dirB = path.join(root, 'B');
+    const targetDir = path.join(root, 'target');
+    const stagingDir = path.join(root, 'staging');
+    const logDir = path.join(root, 'oplog');
+    for (const d of [baseDir, dirA, dirB, targetDir]) fs.mkdirSync(d, { recursive: true });
+
+    fs.writeFileSync(path.join(baseDir, 'deck.bin'), Buffer.from('base'));
+    fs.writeFileSync(path.join(dirA, 'deck.bin'), Buffer.from('A'));
+    fs.writeFileSync(path.join(dirB, 'deck.bin'), Buffer.from('B'));
+    fs.writeFileSync(path.join(targetDir, 'deck.bin'), Buffer.from('base'));
+
+    const decisions = new HumanDecisionStore({
+      storePath: path.join(root, 'human-decisions.json'),
+    });
+    const operationLog = new DurableOperationLog({ logDir });
+    const orch = new MultiNodeMergeOrchestrator({
+      stagingDir,
+      humanDecisions: decisions,
+      operationLog,
+    });
+
+    // Record dec1 BEFORE planMultiNodeMerge, then retract BEFORE openAgentMergeSlot (Codex §2 decision repro)
+    decisions.recordDecision({
+      decisionId: 'dec_retract_before_slot',
+      branchId: MAIN_BRANCH_ID,
+      source: 'human_edit',
+      provenance: 'human_verified',
+      status: 'confirmed',
+      scope: 'this_branch',
+      summary: 'Use blue theme',
+    });
+
+    const plan = await orch.planMultiNodeMerge({
+      mergeId: 'stage73_decision_retract',
+      targetGrantId: 'grant_p02',
+      targetMountName: 'work',
+      targetBranchId: MAIN_BRANCH_ID,
+      targetHostPath: targetDir,
+      selectedNodeIds: ['A', 'B'],
+      snapshotDirOverrides: { base: baseDir, A: dirA, B: dirB },
+      instruction: '合并 deck.bin',
+    });
+
+    decisions.retractDecision('dec_retract_before_slot', 'user changed mind');
+
+    const slot = orch.openAgentMergeSlot(plan.mergeId);
+    assert.deepEqual(slot.mandatoryConstraints, []);
+    const hp = orch.getAgentMergeSlotHostPaths(plan.mergeId)!;
+    const briefContent = fs.readFileSync(hp.briefFilePath, 'utf8');
+    assert.equal(briefContent.includes('dec_retract_before_slot'), false);
+    assert.equal(briefContent.includes('Use blue theme'), false);
+
+    // Record dec2, verify output (captures dec2 in verifiedActiveDecisionIds), then retract dec2 BEFORE commit!
+    decisions.recordDecision({
+      decisionId: 'dec_retract_after_verify',
+      branchId: MAIN_BRANCH_ID,
+      source: 'human_edit',
+      provenance: 'human_verified',
+      status: 'confirmed',
+      scope: 'this_branch',
+      summary: 'Keep executive summary concise',
+    });
+    fs.writeFileSync(path.join(hp.outputDir, 'deck.bin'), Buffer.from('merged-with-dec2'));
+    orch.submitAgentMergeOutput(plan.mergeId, { summary: 'merged honoring dec2' });
+    const verified = orch.verifyAgentMergeOutput(plan.mergeId);
+    assert.equal(verified.readyForHumanConfirm, true);
+    assert.deepEqual(verified.slot.verifiedActiveDecisionIds, ['dec_retract_after_verify']);
+
+    decisions.retractDecision('dec_retract_after_verify', 'no longer needed');
+
+    const staleCommit = await orch.commitMultiNodeMerge(plan.mergeId, {
+      humanConfirmed: true,
+      approvalToken: verified.slot.approvalToken,
+    });
+    assert.equal(staleCommit.status, 'rejected_approval_stale');
+    assert.ok(staleCommit.plan.staleReasons?.some((r) => r.includes('dec_retract_after_verify')));
+    assert.equal(fs.readFileSync(path.join(targetDir, 'deck.bin'), 'utf8'), 'base');
+
+    // Re-verify picks up live empty decision set and allows commit!
+    const reVerified = orch.verifyAgentMergeOutput(plan.mergeId);
+    assert.equal(reVerified.readyForHumanConfirm, true);
+    assert.deepEqual(reVerified.slot.verifiedActiveDecisionIds, []);
+    assert.deepEqual(reVerified.slot.mandatoryConstraints, []);
+    const committed = await orch.commitMultiNodeMerge(plan.mergeId, {
+      humanConfirmed: true,
+      approvalToken: reVerified.slot.approvalToken,
+    });
+    assert.equal(committed.status, 'committed');
+    assert.equal(fs.readFileSync(path.join(targetDir, 'deck.bin'), 'utf8'), 'merged-with-dec2');
+  });
+
+  it('10. Stage 7.3 P0-3: reconciles standalone synthetic-node merge crash via isMultiNodeMergeIntent + reconcileMultiNodeMergeRecovery with recordHostActionNode fallback & manifest.json compat', async () => {
+    const root = makeTempDir('bp-mmerge-p0-3-restart-');
+    const baseDir = path.join(root, 'base');
+    const dirA = path.join(root, 'A');
+    const dirB = path.join(root, 'B');
+    const targetDir = path.join(root, 'target');
+    const stagingDir = path.join(root, 'staging');
+    const logDir = path.join(root, 'oplog');
+    const treePath = path.join(root, 'process-tree.json');
+    const decPath = path.join(root, 'human-decisions.json');
+    for (const d of [baseDir, dirA, dirB, targetDir]) fs.mkdirSync(d, { recursive: true });
+
+    fs.writeFileSync(path.join(baseDir, 'a.txt'), 'base\n', 'utf8');
+    fs.writeFileSync(path.join(dirA, 'a.txt'), 'from A\n', 'utf8');
+    fs.writeFileSync(path.join(dirB, 'a.txt'), 'base\n', 'utf8');
+    fs.writeFileSync(path.join(targetDir, 'a.txt'), 'base\n', 'utf8');
+
+    const opLog1 = new DurableOperationLog({ logDir });
+    // Standalone orchestrator WITHOUT ProcessTreeStore and synthetic selectedNodeIds ['A', 'B'] (Codex §2 restart repro)
+    const orch1 = new MultiNodeMergeOrchestrator({ stagingDir, operationLog: opLog1 });
+    const plan = await orch1.planMultiNodeMerge({
+      mergeId: 'stage73_restart_synth',
+      targetGrantId: 'grant_p03',
+      targetMountName: 'work',
+      targetBranchId: MAIN_BRANCH_ID,
+      targetHostPath: targetDir,
+      selectedNodeIds: ['A', 'B'],
+      snapshotDirOverrides: { base: baseDir, A: dirA, B: dirB },
+      instruction: '采用 A 的 a.txt',
+    });
+
+    await assert.rejects(
+      () =>
+        orch1.commitMultiNodeMerge(plan.mergeId, {
+          humanConfirmed: true,
+          crashHook: (stage) => {
+            if (stage === 'after_publish_before_tree') throw new Error('SIMULATED_RESTART_CRASH');
+          },
+        }),
+      /SIMULATED_RESTART_CRASH/,
+    );
+    assert.equal(fs.readFileSync(path.join(targetDir, 'a.txt'), 'utf8'), 'from A\n');
+
+    // Verify intent classification & explicit bundleKind evidence tag
+    const opLog2 = new DurableOperationLog({ logDir });
+    const unsettled = opLog2.listIntents({ unsettledOnly: true });
+    assert.equal(unsettled.length, 1);
+    const intent = unsettled[0]!;
+    assert.equal(isMultiNodeMergeIntent(intent), true);
+    assert.ok(intent.evidence?.includes('bundleKind=multi_node_merge_dir'));
+
+    // Also test manifest.json fallback compatibility by renaming bundle-manifest.json -> manifest.json
+    const bundleManifestPath = path.join(intent.candidatePath!, 'bundle-manifest.json');
+    const altManifestPath = path.join(intent.candidatePath!, 'manifest.json');
+    fs.renameSync(bundleManifestPath, altManifestPath);
+    assert.equal(isMultiNodeMergeIntent(intent), true);
+
+    // Restart into fresh ProcessTreeStore (does NOT contain synthetic nodes 'A' / 'B'!)
+    const tree2 = new ProcessTreeStore({ storePath: treePath, draftsDir: path.join(root, 'drafts') });
+    const decisions2 = new HumanDecisionStore({ storePath: decPath });
+    const checkBefore = verifyMultiNodeMergeIntent(intent, {
+      processTree: tree2,
+      humanDecisions: decisions2,
+    });
+    assert.equal(checkBefore.effect, 'executed');
+
+    const report1 = await reconcileMultiNodeMergeRecovery({
+      operationLog: opLog2,
+      processTree: tree2,
+      humanDecisions: decisions2,
+    });
+    assert.deepEqual(
+      report1.entries.map((e) => e.outcome),
+      ['reconciled_backfilled'],
+    );
+    assert.deepEqual(report1.lockedTargets, []);
+    assert.equal(report1.requiresHumanReview, false);
+    assert.deepEqual(opLog2.getLockedTargets(), []);
+    assert.equal(opLog2.getIntent(intent.txId)?.status, 'reconciled');
+
+    const treeNodesAfter1 = tree2.listNodes();
+    assert.ok(treeNodesAfter1.some((n) => n.nodeRole === 'merge_commit'));
+    assert.ok(decisions2.getDecision(intent.decisionRef!));
+
+    // Double-restart idempotency: second reconcile + direct backfill call produce ZERO duplicates!
+    const opLog3 = new DurableOperationLog({ logDir });
+    const tree3 = new ProcessTreeStore({ storePath: treePath, draftsDir: path.join(root, 'drafts') });
+    const decisions3 = new HumanDecisionStore({ storePath: decPath });
+    const report2 = await reconcileMultiNodeMergeRecovery({
+      operationLog: opLog3,
+      processTree: tree3,
+      humanDecisions: decisions3,
+    });
+    assert.deepEqual(
+      report2.entries.map((e) => e.outcome),
+      ['already_settled'],
+    );
+    assert.deepEqual(report2.lockedTargets, []);
+    assert.equal(tree3.listNodes().length, treeNodesAfter1.length);
+    const idempotentBackfill = await backfillMultiNodeMergeView(intent, 'process_tree', {
+      processTree: tree3,
+      humanDecisions: decisions3,
+    });
+    assert.equal(idempotentBackfill.backfilled, true);
+    assert.ok(idempotentBackfill.evidence?.startsWith('already_exists:'));
+    assert.equal(tree3.listNodes().length, treeNodesAfter1.length);
+  });
+
+  it('11. Stage 7.3 P0-3 & P1-2: validates frozen bundle & slot mounts across restarts and compacts/prunes terminal records in plans.json', async () => {
+    const root = makeTempDir('bp-mmerge-restart-compact-');
+    const baseDir = path.join(root, 'base');
+    const dirA = path.join(root, 'A');
+    const dirB = path.join(root, 'B');
+    const targetDir = path.join(root, 'target');
+    const stagingDir = path.join(root, 'staging');
+    const logDir = path.join(root, 'oplog');
+    for (const d of [baseDir, dirA, dirB, targetDir]) fs.mkdirSync(d, { recursive: true });
+
+    fs.writeFileSync(path.join(baseDir, 'doc.md'), '# Title\nbase line\n', 'utf8');
+    fs.writeFileSync(path.join(dirA, 'doc.md'), '# Title\nA line\n', 'utf8');
+    fs.writeFileSync(path.join(dirB, 'doc.md'), '# Title\nB line\n', 'utf8');
+    fs.writeFileSync(path.join(targetDir, 'doc.md'), '# Title\nbase line\n', 'utf8');
+
+    const opLog = new DurableOperationLog({ logDir });
+    const mountTable1 = new DesiredMountTable({
+      homeDir: root,
+      statePath: path.join(root, 'mt1.json'),
+    });
+    const orch1 = new MultiNodeMergeOrchestrator({
+      stagingDir,
+      mountTable: mountTable1,
+      operationLog: opLog,
+    });
+
+    const plan = await orch1.planMultiNodeMerge({
+      mergeId: 'stage73_restart_bundle',
+      targetGrantId: 'grant_rc',
+      targetMountName: 'work',
+      targetHostPath: targetDir,
+      selectedNodeIds: ['A', 'B'],
+      mergeMode: 'agent_semantic',
+      snapshotDirOverrides: { base: baseDir, A: dirA, B: dirB },
+      instruction: '语义融合 doc.md',
+    });
+    const slot1 = orch1.openAgentMergeSlot(plan.mergeId);
+    const hp1 = orch1.getAgentMergeSlotHostPaths(plan.mergeId)!;
+    fs.writeFileSync(path.join(hp1.outputDir, 'doc.md'), '# Title\nFused line 1\nFused line 2\n', 'utf8');
+    orch1.submitAgentMergeOutput(plan.mergeId, { summary: 'fused doc' });
+    const verified = orch1.verifyAgentMergeOutput(plan.mergeId);
+    assert.equal(verified.slot.status, 'verified_ready');
+    assert.ok((verified.slot.verifiedFileDiffs?.[0]?.previewLines?.length ?? 0) > 0);
+
+    // Simulate restart where verified-candidates/ disappeared on disk AND mountTable was recreated fresh!
+    const verifiedDir = path.join(stagingDir, plan.mergeId, 'verified-candidates');
+    makeWritableRecursive(verifiedDir);
+    fs.rmSync(verifiedDir, { recursive: true, force: true });
+
+    const mountTable2 = new DesiredMountTable({
+      homeDir: root,
+      statePath: path.join(root, 'mt2.json'),
+    });
+    const orch2 = new MultiNodeMergeOrchestrator({
+      stagingDir,
+      mountTable: mountTable2,
+      operationLog: opLog,
+    });
+    const reloaded = orch2.getPlan(plan.mergeId)!;
+    assert.equal(reloaded.approvalToken, undefined);
+    assert.equal(reloaded.agentMergeSlot?.status, 'agent_submitted');
+    assert.equal(reloaded.status, 'awaiting_agent_output');
+    assert.ok((reloaded.staleReasons?.length ?? 0) > 0);
+
+    // Calling openAgentMergeSlot detects old slot is NOT mounted in mountTable2 and creates a fresh mounted slot!
+    const slot2 = orch2.openAgentMergeSlot(plan.mergeId);
+    assert.notEqual(slot2.slotId, slot1.slotId);
+    assert.ok(mountTable2.getEntryBySlotId(slot2.slotId));
+
+    // Re-write, verify, commit, and verify terminal compaction strips previewLines on disk!
+    const hp2 = orch2.getAgentMergeSlotHostPaths(plan.mergeId)!;
+    fs.writeFileSync(path.join(hp2.outputDir, 'doc.md'), '# Title\nCommitted line 1\nCommitted line 2\n', 'utf8');
+    orch2.submitAgentMergeOutput(plan.mergeId, { summary: 're-fused after restart' });
+    const reVerified = orch2.verifyAgentMergeOutput(plan.mergeId);
+    const committed = await orch2.commitMultiNodeMerge(plan.mergeId, {
+      humanConfirmed: true,
+      approvalToken: reVerified.slot.approvalToken,
+    });
+    assert.equal(committed.status, 'committed');
+
+    const rawRegistry = JSON.parse(fs.readFileSync(path.join(stagingDir, 'plans.json'), 'utf8')) as {
+      records: Array<{ plan: { mergeId: string; agentMergeSlot?: { totalVerifiedDiffCount?: number; verifiedFileDiffs?: Array<{ previewLines?: string[] }> } } }>;
+    };
+    const committedOnDisk = rawRegistry.records.find((r) => r.plan.mergeId === plan.mergeId);
+    assert.ok(committedOnDisk);
+    assert.equal(committedOnDisk.plan.agentMergeSlot?.totalVerifiedDiffCount, 1);
+    assert.equal(committedOnDisk.plan.agentMergeSlot?.verifiedFileDiffs?.[0]?.previewLines, undefined);
+
+    // Verify staged registry byte-cap compaction prunes oldest terminal plans while preserving active plans!
+    const compactStaging = path.join(root, 'compact-staging');
+    const orchCompact = new MultiNodeMergeOrchestrator({
+      stagingDir: compactStaging,
+      operationLog: opLog,
+      maxRegistryBytes: 4200,
+    });
+    const t1 = await orchCompact.planMultiNodeMerge({
+      mergeId: 'term_1',
+      targetGrantId: 'g1',
+      targetMountName: 'w',
+      targetHostPath: targetDir,
+      selectedNodeIds: ['A', 'B'],
+      snapshotDirOverrides: { base: baseDir, A: dirA, B: dirB },
+      instruction: '旧取消记录 1 ' + 'x'.repeat(200),
+    });
+    orchCompact.cancelMerge(t1.mergeId, 'cancelled 1');
+    const t2 = await orchCompact.planMultiNodeMerge({
+      mergeId: 'term_2',
+      targetGrantId: 'g1',
+      targetMountName: 'w',
+      targetHostPath: targetDir,
+      selectedNodeIds: ['A', 'B'],
+      snapshotDirOverrides: { base: baseDir, A: dirA, B: dirB },
+      instruction: '旧取消记录 2 ' + 'y'.repeat(200),
+    });
+    orchCompact.cancelMerge(t2.mergeId, 'cancelled 2');
+    const activePlan = await orchCompact.planMultiNodeMerge({
+      mergeId: 'active_keep',
+      targetGrantId: 'g1',
+      targetMountName: 'w',
+      targetHostPath: targetDir,
+      selectedNodeIds: ['A', 'B'],
+      snapshotDirOverrides: { base: baseDir, A: dirA, B: dirB },
+      instruction: '当前活跃计划必须保留',
+    });
+    const compactBytes = fs.lstatSync(path.join(compactStaging, 'plans.json')).size;
+    assert.ok(compactBytes <= 4200);
+    assert.ok(orchCompact.getPlan(activePlan.mergeId));
+    assert.equal(orchCompact.getPlan(t1.mergeId), null);
+  });
+
+  it('12. Stage 7.3 §2D: populates plan.baseResolutionMode accurately for unique_lca, ambiguous_lca (criss-cross DAG), and disjoint_side_by_side', async () => {
+    const fx = await createWorkspaceFixture('bp-mmerge-lca-mode-');
+
+    fs.writeFileSync(path.join(fx.workspaceDir, 'note.txt'), 'root\n', 'utf8');
+    const rootNode = await fx.sealCheckpoint(MAIN_BRANCH_ID, '根基线', 1);
+
+    // Branch A & Branch B fork from rootNode -> unique_lca
+    fs.writeFileSync(path.join(fx.workspaceDir, 'note.txt'), 'A1\n', 'utf8');
+    const nodeA = await fx.sealCheckpoint(MAIN_BRANCH_ID, 'A1', 2);
+
+    const brB = fx.tree.recordExploreSlotBranch({ baseNodeId: rootNode.nodeId, label: '分支B' });
+    fs.writeFileSync(path.join(fx.workspaceDir, 'note.txt'), 'B1\n', 'utf8');
+    const nodeB = await fx.sealCheckpoint(brB.branch.branchId, 'B1', 3);
+
+    const orch = new MultiNodeMergeOrchestrator({
+      stagingDir: fx.stagingDir,
+      processTree: fx.tree,
+      timeMachine: fx.timeMachine,
+      mountTable: fx.mountTable,
+      operationLog: fx.operationLog,
+      resolveGrant: (id) => (id === fx.grant.id ? fx.grant : null),
+    });
+
+    const uniquePlan = await orch.planMultiNodeMerge({
+      mergeId: 'lca_unique',
+      targetGrantId: fx.grant.id,
+      targetBranchId: MAIN_BRANCH_ID,
+      selectedNodeIds: [nodeA.nodeId, nodeB.nodeId],
+      instruction: '',
+    });
+    assert.equal(uniquePlan.baseResolutionMode, 'unique_lca');
+    assert.equal(uniquePlan.baseNodeId, rootNode.nodeId);
+
+    // Create a criss-cross merge DAG: m1 merges [nodeA, nodeB] on main, m2 merges [nodeB, nodeA] on brB
+    fs.writeFileSync(path.join(fx.workspaceDir, 'note.txt'), 'M1\n', 'utf8');
+    const snapM1 = await fx.timeMachine.createSnapshot(fx.grant, 'M1');
+    const m1 = fx.tree.recordMergeNode({
+      targetBranchId: MAIN_BRANCH_ID,
+      mergeParentNodeIds: [nodeA.nodeId, nodeB.nodeId],
+      label: 'M1',
+      checkpoint: {
+        checkpointId: 'cp_m1',
+        seq: 4,
+        timestamp: Date.now() + 10,
+        label: 'M1',
+        trigger: 'manual',
+        sharedFolderSnapshots: [
+          {
+            grantId: fx.grant.id,
+            mountName: fx.grant.mountName,
+            guestPath: `/Volumes/My Shared Files/${fx.grant.mountName}`,
+            snapshotId: snapM1.snapshotId,
+            fileCount: snapM1.fileCount,
+            method: snapM1.method,
+          },
+        ],
+        changedFileCount: 1,
+      },
+    });
+
+    fs.writeFileSync(path.join(fx.workspaceDir, 'note.txt'), 'M2\n', 'utf8');
+    const snapM2 = await fx.timeMachine.createSnapshot(fx.grant, 'M2');
+    const m2 = fx.tree.recordMergeNode({
+      targetBranchId: brB.branch.branchId,
+      mergeParentNodeIds: [nodeB.nodeId, nodeA.nodeId],
+      label: 'M2',
+      checkpoint: {
+        checkpointId: 'cp_m2',
+        seq: 5,
+        timestamp: Date.now() + 20,
+        label: 'M2',
+        trigger: 'manual',
+        sharedFolderSnapshots: [
+          {
+            grantId: fx.grant.id,
+            mountName: fx.grant.mountName,
+            guestPath: `/Volumes/My Shared Files/${fx.grant.mountName}`,
+            snapshotId: snapM2.snapshotId,
+            fileCount: snapM2.fileCount,
+            method: snapM2.method,
+          },
+        ],
+        changedFileCount: 1,
+      },
+    });
+
+    const ambig1 = await orch.planMultiNodeMerge({
+      mergeId: 'lca_ambig_1',
+      targetGrantId: fx.grant.id,
+      targetBranchId: MAIN_BRANCH_ID,
+      selectedNodeIds: [m1.nodeId, m2.nodeId],
+      instruction: '',
+    });
+    const ambig2 = await orch.planMultiNodeMerge({
+      mergeId: 'lca_ambig_2',
+      targetGrantId: fx.grant.id,
+      targetBranchId: MAIN_BRANCH_ID,
+      selectedNodeIds: [m2.nodeId, m1.nodeId],
+      instruction: '',
+    });
+    assert.equal(ambig1.baseResolutionMode, 'ambiguous_lca');
+    assert.equal(ambig2.baseResolutionMode, 'ambiguous_lca');
+    assert.equal(ambig1.baseNodeId, ambig2.baseNodeId);
+
+    // Disjoint side-by-side (standalone orchestrator with no base override)
+    const standalone = new MultiNodeMergeOrchestrator({
+      stagingDir: path.join(path.dirname(fx.stagingDir), 'disjoint-staging'),
+      operationLog: fx.operationLog,
+    });
+    const disjointPlan = await standalone.planMultiNodeMerge({
+      mergeId: 'lca_disjoint',
+      targetGrantId: fx.grant.id,
+      targetMountName: fx.grant.mountName,
+      targetHostPath: fx.workspaceDir,
+      selectedNodeIds: ['X', 'Y'],
+      snapshotDirOverrides: { X: fx.workspaceDir, Y: fx.workspaceDir },
+      instruction: '',
+    });
+    assert.equal(disjointPlan.baseResolutionMode, 'disjoint_side_by_side');
+    assert.equal(disjointPlan.baseNodeId, null);
   });
 });

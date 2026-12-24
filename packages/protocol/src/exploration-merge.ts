@@ -219,14 +219,32 @@ export interface AgentMergeStagingSlotPublicView {
   verificationSummary?: string;
   /** Host-independently verified per-file diffs & sanitized previews from `output/`. */
   verifiedFileDiffs?: VerifiedMergeSlotFileDiff[];
+  /** True total verified file diff count (never silently truncated to UI preview cap). */
+  totalVerifiedDiffCount?: number;
+  /** True when `output/` currently has zero effective file changes vs live target (Stage 7.3 P1-1). */
+  noEffectiveChanges?: boolean;
+  /** Single-use confirmation token bound to the frozen unmounted immutable candidate bundle (Stage 7.3 P0-1). */
+  approvalToken?: string;
+  /** SHA-256 digest of the frozen immutable candidate bundle (strictly ZERO hostPath). */
+  frozenCandidateDigest?: string;
+  /** Timestamp when the immutable candidate bundle was frozen & verified. */
+  verifiedAt?: number;
+  /** Active verified human decision IDs at verification time (detects post-verify retractions, Stage 7.3 P0-2). */
+  verifiedActiveDecisionIds?: string[];
+  /** SHA-256 digests of non-written workspace dependency files audited during verification (Stage 7.3 P1-1). */
+  verifiedDependencyDigests?: Record<string, string>;
   createdAt: number;
   updatedAt: number;
 }
+
+export type MergeBaseResolutionMode = 'unique_lca' | 'ambiguous_lca' | 'disjoint_side_by_side';
 
 export interface MultiNodeMergePlan {
   version: 1;
   mergeId: string;
   taskId?: string;
+  /** Monotonic revision incremented on selection, conflict choice, verification, or invalidation (Stage 7.3). */
+  planRevision?: number;
   /** `'auto'` runs Layer 1/2/3 hybrid; `'agent_semantic'` routes all changed files to Layer 3 Harness deep fusion. */
   mergeMode?: MultiNodeMergeMode;
   targetGrantId: string;
@@ -235,6 +253,8 @@ export interface MultiNodeMergePlan {
   targetHeadNodeId: string;
   /** Lowest common ancestor sealed node across all selected nodes (null if disjoint root). */
   baseNodeId: string | null;
+  /** Provenance/certainty of `baseNodeId` (Stage 7.3 §2D: ambiguous/disjoint surfaces side-by-side warning). */
+  baseResolutionMode?: MergeBaseResolutionMode;
   selectedNodes: MultiNodeSelectedRef[];
   /** Human natural-language merge instruction (verbatim). */
   instruction: string;
@@ -249,6 +269,12 @@ export interface MultiNodeMergePlan {
   };
   requiresAgentSlot: boolean;
   agentMergeSlot?: AgentMergeStagingSlotPublicView;
+  /** Single-use approval token bound to the currently reviewed candidate / Layer 1-2 staged manifest (Stage 7.3 P0-1). */
+  approvalToken?: string;
+  /** Non-written audited context/dependency file digests (Stage 7.3 P1-1). */
+  dependencyDigests?: Record<string, string>;
+  /** Human-readable invalidation notices (e.g. retracted decision or modified dependency file). */
+  staleReasons?: string[];
   /** Host-internal private staging root (strictly stripped before Guest/MCP export). */
   privateStagingDir?: string;
   status: MultiNodeMergeStatus;

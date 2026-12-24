@@ -1777,4 +1777,132 @@ describe('Stage 5B: Collaborative Three-Position ProcessTreeStore & buildSemanti
       }
     });
   });
+
+  it('Stage 7.3 P0-5: findLowestCommonAncestorDetailed classifies unique_lca, ambiguous_lca (criss-cross merge), and disjoint_side_by_side deterministically regardless of nodeIds order', async () => {
+    await withTempTreeEnv(async ({ homeDir, snapsDir, storePath, draftsDir }) => {
+      const repoDir = path.join(homeDir, 'workspace-lca-detailed');
+      fs.mkdirSync(repoDir, { recursive: true });
+      fs.writeFileSync(path.join(repoDir, 'plan.md'), '# Root\n');
+
+      const grant = makeGrant('grant_lca_det', repoDir, 'Project');
+      const tm = new ApfsFolderTimeMachine({ snapshotsDir: snapsDir, homeDir });
+      let clock = 1_760_600_000_000;
+      const store = new ProcessTreeStore({ storePath, draftsDir, now: () => (clock += 500) });
+
+      const snapRef = (s: { snapshotId: string; fileCount: number; method: 'apfs_clonefile' | 'copy_fallback' }) => [
+        {
+          grantId: grant.id,
+          mountName: grant.mountName,
+          guestPath: `/Volumes/My Shared Files/${grant.mountName}`,
+          snapshotId: s.snapshotId,
+          fileCount: s.fileCount,
+          method: s.method,
+        },
+      ];
+
+      try {
+        // 1. Disjoint / empty / missing inputs -> disjoint_side_by_side
+        assert.deepEqual(store.findLowestCommonAncestorDetailed([]), {
+          lca: null,
+          mode: 'disjoint_side_by_side',
+          candidates: [],
+        });
+
+        // Root marker without snapshots -> no sealed common ancestor yet
+        const rootMarker = store.recordBookmark({ label: '无快照根', seq: 1 });
+        const rootOnlyUnsealed = store.findLowestCommonAncestorDetailed([rootMarker.nodeId]);
+        assert.equal(rootOnlyUnsealed.mode, 'disjoint_side_by_side');
+        assert.equal(rootOnlyUnsealed.lca, null);
+        assert.deepEqual(rootOnlyUnsealed.candidates, []);
+
+        // 2. Build root R -> branches A and B -> unique_lca
+        const sR = await tm.createSnapshot(grant, 'R');
+        const nodeR = store.recordSealedCheckpoint(
+          makeCheckpoint('cp_lca_r', 2, 'Root R', snapRef(sR)),
+        );
+        const brA = store.recordExploreSlotBranch({
+          baseNodeId: nodeR.nodeId,
+          label: 'Branch A',
+          premise: 'A',
+          slotId: 'slot_lca_a',
+        });
+        const brB = store.recordExploreSlotBranch({
+          baseNodeId: nodeR.nodeId,
+          label: 'Branch B',
+          premise: 'B',
+          slotId: 'slot_lca_b',
+        });
+
+        fs.writeFileSync(path.join(repoDir, 'plan.md'), '# A1\n');
+        const sA1 = await tm.createSnapshot(grant, 'A1');
+        const nodeA1 = store.recordSealedCheckpoint(
+          makeCheckpoint('cp_lca_a1', 3, 'Node A1', snapRef(sA1)),
+          { branchId: brA.branch.branchId },
+        );
+
+        fs.writeFileSync(path.join(repoDir, 'plan.md'), '# B1\n');
+        const sB1 = await tm.createSnapshot(grant, 'B1');
+        const nodeB1 = store.recordSealedCheckpoint(
+          makeCheckpoint('cp_lca_b1', 4, 'Node B1', snapRef(sB1)),
+          { branchId: brB.branch.branchId },
+        );
+
+        const uniqueAB = store.findLowestCommonAncestorDetailed([nodeA1.nodeId, nodeB1.nodeId]);
+        const uniqueBA = store.findLowestCommonAncestorDetailed([nodeB1.nodeId, nodeA1.nodeId]);
+        assert.equal(uniqueAB.mode, 'unique_lca');
+        assert.equal(uniqueAB.lca?.nodeId, nodeR.nodeId);
+        assert.deepEqual(uniqueAB.candidates.map((c) => c.nodeId), [nodeR.nodeId]);
+        assert.equal(uniqueBA.mode, 'unique_lca');
+        assert.equal(uniqueBA.lca?.nodeId, uniqueAB.lca?.nodeId);
+        assert.equal(store.findLowestCommonAncestor([nodeA1.nodeId, nodeB1.nodeId])?.nodeId, nodeR.nodeId);
+
+        // 3. Criss-cross DAG merge -> ambiguous_lca with 2 incomparable minimal common ancestors (A1 & B1)!
+        //    M1 on branch A merges [A1, B1]; M2 on branch B merges [B1, A1]
+        fs.writeFileSync(path.join(repoDir, 'plan.md'), '# M1\n');
+        const sM1 = await tm.createSnapshot(grant, 'M1');
+        const nodeM1 = store.recordMergeNode({
+          targetBranchId: brA.branch.branchId,
+          mergeParentNodeIds: [nodeA1.nodeId, nodeB1.nodeId],
+          checkpoint: makeCheckpoint('cp_lca_m1', 5, 'Criss-Cross M1', snapRef(sM1)),
+        });
+
+        fs.writeFileSync(path.join(repoDir, 'plan.md'), '# M2\n');
+        const sM2 = await tm.createSnapshot(grant, 'M2');
+        const nodeM2 = store.recordMergeNode({
+          targetBranchId: brB.branch.branchId,
+          mergeParentNodeIds: [nodeB1.nodeId, nodeA1.nodeId],
+          checkpoint: makeCheckpoint('cp_lca_m2', 6, 'Criss-Cross M2', snapRef(sM2)),
+        });
+
+        const ambig12 = store.findLowestCommonAncestorDetailed([nodeM1.nodeId, nodeM2.nodeId]);
+        const ambig21 = store.findLowestCommonAncestorDetailed([nodeM2.nodeId, nodeM1.nodeId]);
+        assert.equal(ambig12.mode, 'ambiguous_lca');
+        assert.equal(ambig12.candidates.length, 2);
+        assert.deepEqual(
+          ambig12.candidates.map((c) => c.nodeId).sort(),
+          [nodeA1.nodeId, nodeB1.nodeId].sort(),
+        );
+        // Strictly order-invariant across [M1, M2] vs [M2, M1]!
+        assert.equal(ambig21.mode, 'ambiguous_lca');
+        assert.equal(ambig21.lca?.nodeId, ambig12.lca?.nodeId);
+        assert.deepEqual(
+          ambig21.candidates.map((c) => c.nodeId),
+          ambig12.candidates.map((c) => c.nodeId),
+        );
+        // Backward-compatible findLowestCommonAncestor returns the exact primary lca
+        assert.equal(
+          store.findLowestCommonAncestor([nodeM1.nodeId, nodeM2.nodeId])?.nodeId,
+          ambig12.lca?.nodeId,
+        );
+
+        // Missing node still returns disjoint_side_by_side
+        const missing = store.findLowestCommonAncestorDetailed([nodeM1.nodeId, 'node_nonexistent']);
+        assert.equal(missing.mode, 'disjoint_side_by_side');
+        assert.equal(missing.lca, null);
+        assert.deepEqual(missing.candidates, []);
+      } finally {
+        tm.dispose();
+      }
+    });
+  });
 });

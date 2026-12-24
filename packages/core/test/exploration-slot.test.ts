@@ -851,4 +851,288 @@ describe('Stage 7: ExplorationSlotManager (multi-Harness parallelism, Codex §1 
       assert.equal(table2.getEntryBySlotId(hostSlot.slotId), null);
     });
   });
+
+  it('Stage 7.3 P0-4: atomically reserves concurrency, task-branch, and harness limits BEFORE async verifyLiveContext (Codex Appendix §3)', async () => {
+    await withTempSlotEnv(async (env) => {
+      let clock = 1_760_000_000_000;
+      const grant = makeGrant('fld_alpha', env.projectADir, 'project-alpha');
+
+      // 1. Codex Appendix §3 exact reproduction: maxConcurrentSlots=1, maxBranchesPerTask=1, both liveCheck=false and liveCheck=true
+      for (const liveCheck of [false, true]) {
+        const table = new DesiredMountTable({ homeDir: env.homeDir, now: () => clock });
+        const slots = new ExplorationSlotManager({
+          slotsDir: path.join(env.homeDir, '.batonpass', `slots-p04-${String(liveCheck)}`),
+          mountTable: table,
+          resolveGrant: (id) => (id === grant.id ? grant : null),
+          now: () => clock,
+          initialPolicy: { enabled: true, maxConcurrentSlots: 1, maxBranchesPerTask: 1 },
+          cloneDir: (src, dst) => {
+            fs.cpSync(src, dst, { recursive: true });
+            return 'copy_fallback';
+          },
+        });
+
+        const create = () =>
+          slots.createExplorationSlot({
+            sourceGrantId: grant.id,
+            baseNodeId: 'n1',
+            taskId: 't1',
+            branchLabel: 'draft',
+            premise: 'room B',
+            ttlMs: 1_000,
+            ...(liveCheck ? { verifyLiveContext: async () => true } : {}),
+          });
+
+        const results = await Promise.allSettled([create(), create()]);
+        const summary = results.map((r) =>
+          r.status === 'fulfilled'
+            ? 'created'
+            : r.reason instanceof ExplorationSlotError
+              ? r.reason.code
+              : String(r.reason),
+        );
+        assert.deepEqual(
+          summary,
+          ['created', 'CONCURRENT_SLOT_LIMIT_EXCEEDED'],
+          `liveCheck=${String(liveCheck)} must strictly allow only 1 slot`,
+        );
+        assert.equal(slots.listSlots().length, 1);
+      }
+
+      // 2. Concurrent task-branch budget enforcement with async verifyLiveContext (maxConcurrentSlots=4, maxBranchesPerTask=1)
+      {
+        const table = new DesiredMountTable({ homeDir: env.homeDir, now: () => clock });
+        const slots = new ExplorationSlotManager({
+          slotsDir: path.join(env.homeDir, '.batonpass', 'slots-p04-task-cap'),
+          mountTable: table,
+          resolveGrant: (id) => (id === grant.id ? grant : null),
+          now: () => clock,
+          initialPolicy: { enabled: true, maxConcurrentSlots: 4, maxBranchesPerTask: 1 },
+          cloneDir: (src, dst) => {
+            fs.cpSync(src, dst, { recursive: true });
+            return 'copy_fallback';
+          },
+        });
+        const createForTask = () =>
+          slots.createExplorationSlot({
+            sourceGrantId: grant.id,
+            baseNodeId: 'n1',
+            taskId: 'task_single_branch',
+            branchLabel: 'task-cap',
+            premise: 'single branch budget',
+            verifyLiveContext: async () => true,
+          });
+        const results = await Promise.allSettled([createForTask(), createForTask()]);
+        const summary = results.map((r) =>
+          r.status === 'fulfilled'
+            ? 'created'
+            : r.reason instanceof ExplorationSlotError
+              ? r.reason.code
+              : String(r.reason),
+        );
+        assert.deepEqual(summary, ['created', 'TASK_BRANCH_LIMIT_EXCEEDED']);
+      }
+
+      // 3. Concurrent multi-harness gate + early-exit reservation release on failing verifyLiveContext
+      {
+        const table = new DesiredMountTable({ homeDir: env.homeDir, now: () => clock });
+        const slots = new ExplorationSlotManager({
+          slotsDir: path.join(env.homeDir, '.batonpass', 'slots-p04-early-exit'),
+          mountTable: table,
+          resolveGrant: (id) => (id === grant.id ? grant : null),
+          now: () => clock,
+          initialPolicy: {
+            enabled: true,
+            maxConcurrentSlots: 1,
+            maxBranchesPerTask: 1,
+            allowMultiHarnessParallel: false,
+          },
+          cloneDir: (src, dst) => {
+            fs.cpSync(src, dst, { recursive: true });
+            return 'copy_fallback';
+          },
+        });
+
+        // Early-exit failure during before_prepare must release the reservation cleanly!
+        await assert.rejects(
+          () =>
+            slots.createExplorationSlot({
+              sourceGrantId: grant.id,
+              baseNodeId: 'n1',
+              taskId: 't_recover',
+              branchLabel: 'aborted',
+              premise: 'will fail live context',
+              verifyLiveContext: async () => false,
+            }),
+          (err: unknown) =>
+            err instanceof ExplorationSlotError && err.code === 'GRANT_REVOKED_DURING_CLONE',
+        );
+
+        // Next call immediately succeeds because reservation was returned in finally
+        const okSlot = await slots.createExplorationSlot({
+          sourceGrantId: grant.id,
+          baseNodeId: 'n1',
+          taskId: 't_recover',
+          branchLabel: 'recovered',
+          premise: 'succeeds after failed reservation',
+          verifyLiveContext: async () => true,
+        });
+        assert.equal(okSlot.status, 'active');
+
+        // Different harness blocked concurrently even when maxConcurrentSlots=2
+        slots.setPolicy({ maxConcurrentSlots: 2, maxBranchesPerTask: 4 });
+        const secondTable = new DesiredMountTable({ homeDir: env.homeDir, now: () => clock });
+        const multiGateSlots = new ExplorationSlotManager({
+          slotsDir: path.join(env.homeDir, '.batonpass', 'slots-p04-multi-harness'),
+          mountTable: secondTable,
+          resolveGrant: (id) => (id === grant.id ? grant : null),
+          now: () => clock,
+          initialPolicy: {
+            enabled: true,
+            maxConcurrentSlots: 2,
+            maxBranchesPerTask: 4,
+            allowMultiHarnessParallel: false,
+          },
+          cloneDir: (src, dst) => {
+            fs.cpSync(src, dst, { recursive: true });
+            return 'copy_fallback';
+          },
+        });
+        const rMulti = await Promise.allSettled([
+          multiGateSlots.createExplorationSlot({
+            sourceGrantId: grant.id,
+            baseNodeId: 'n1',
+            branchLabel: 'dsh-branch',
+            premise: 'dsh',
+            assignedHarness: { agentId: 'dsh-1', harness: 'dsh' },
+            verifyLiveContext: async () => true,
+          }),
+          multiGateSlots.createExplorationSlot({
+            sourceGrantId: grant.id,
+            baseNodeId: 'n1',
+            branchLabel: 'cc-branch',
+            premise: 'claude',
+            assignedHarness: { agentId: 'cc-1', harness: 'claude-code' },
+            verifyLiveContext: async () => true,
+          }),
+        ]);
+        assert.equal(rMulti[0]!.status, 'fulfilled');
+        assert.equal(rMulti[1]!.status, 'rejected');
+        assert.ok(
+          rMulti[1]!.status === 'rejected' &&
+            rMulti[1]!.reason instanceof ExplorationSlotError &&
+            rMulti[1]!.reason.code === 'MULTI_HARNESS_PARALLEL_DISABLED',
+        );
+      }
+    });
+  });
+
+  it('Stage 7.3 P0-5: safely seals expired slots without expanding Guest mount access, verifies real uncommitted changes, and preserves bidirectional TimeMachine snapshot aliases across restarts', async () => {
+    await withTempSlotEnv(async (env) => {
+      let clock = 1_760_000_000_000;
+      const grants = new Map<string, SharedFolderGrant>([
+        ['fld_alpha', makeGrant('fld_alpha', env.projectADir, 'project-alpha')],
+      ]);
+      const table = new DesiredMountTable({ homeDir: env.homeDir, now: () => clock });
+      table.syncUserShares([
+        { mountName: 'project-alpha', hostPath: env.projectADir, readOnly: false, grantId: 'fld_alpha' },
+      ]);
+      const slots = new ExplorationSlotManager({
+        slotsDir: env.slotsDir,
+        mountTable: table,
+        resolveGrant: (id) => grants.get(id),
+        now: () => clock,
+        initialPolicy: { enabled: true, maxConcurrentSlots: 4, maxBranchesPerTask: 8 },
+        cloneDir: (src, dst) => {
+          fs.cpSync(src, dst, { recursive: true });
+          return 'copy_fallback';
+        },
+      });
+
+      const slot = await slots.createExplorationSlot({
+        sourceGrantId: 'fld_alpha',
+        baseNodeId: 'node_base',
+        taskId: 't_p05',
+        branchLabel: 'draft-ttl',
+        premise: 'room B',
+        ttlMs: 1_000,
+      });
+
+      // 1. hasUncommittedChanges verifies real disk content vs baseline-manifest.json
+      assert.equal(await slots.hasUncommittedChanges(slot.slotId), false);
+      const workDir = slots.getSlotHostDir(slot.slotId)!;
+      const routePath = path.join(workDir, 'route.md');
+      const originalContent = fs.readFileSync(routePath, 'utf8');
+      fs.writeFileSync(routePath, 'edited after creation\n', 'utf8');
+      assert.equal(await slots.hasUncommittedChanges(slot.slotId), true);
+
+      // Reverting back to baseline bytes returns false
+      fs.writeFileSync(routePath, originalContent, 'utf8');
+      assert.equal(await slots.hasUncommittedChanges(slot.slotId), false);
+
+      // Re-apply edit before TTL expires
+      fs.writeFileSync(routePath, 'edited before TTL expiry\n', 'utf8');
+      assert.equal(await slots.hasUncommittedChanges(slot.slotId), true);
+
+      // 2. Codex Appendix §3: Advance clock past TTL -> sealSlotCheckpoint safely preserves edits
+      //    while keeping the slot expired & unmounted (zero Guest mount expansion!)
+      clock += 1_001;
+      const sealedAfterTtl = await slots.sealSlotCheckpoint(slot.slotId, 'save');
+      assert.equal(sealedAfterTtl.slot.status, 'expired');
+      assert.equal(sealedAfterTtl.slot.lastSealedNodeId, sealedAfterTtl.checkpointId);
+      assert.deepEqual(sealedAfterTtl.diff.modified, ['route.md']);
+      assert.equal(table.getEntryBySlotId(slot.slotId), null, 'Expired slot must stay unmounted in DesiredMountTable');
+      assert.equal(slots.validateSlotLease(slot.slotId, slot.slotLeaseId).valid, false);
+
+      const sealedDir = slots.getSealedCheckpointDir(slot.slotId, sealedAfterTtl.checkpointId);
+      assert.ok(sealedDir);
+      assert.equal(fs.readFileSync(path.join(sealedDir, 'route.md'), 'utf8'), 'edited before TTL expiry\n');
+      assert.equal(await slots.hasUncommittedChanges(slot.slotId, { since: 'last_seal' }), false);
+
+      // 3. Bidirectional TimeMachine snapshot alias registration survives restart even after TimeMachine pruning!
+      const tmSnapId = 'snap_1760000001001_a1b2c3d4';
+      slots.registerTimeMachineSnapshotAlias(slot.slotId, sealedAfterTtl.checkpointId, tmSnapId);
+      assert.equal(slots.findSealedCheckpointDir(sealedAfterTtl.checkpointId), sealedDir);
+      assert.equal(slots.findSealedCheckpointDir(tmSnapId), sealedDir);
+      assert.equal(slots.findSealedCheckpointDir(tmSnapId, slot.slotId), sealedDir);
+      assert.equal(slots.getSealedCheckpointDir(slot.slotId, tmSnapId), sealedDir);
+      assert.deepEqual(slots.resolveTimeMachineSnapshotAlias(tmSnapId), {
+        slotId: slot.slotId,
+        checkpointId: sealedAfterTtl.checkpointId,
+        tmSnapshotId: tmSnapId,
+      });
+      assert.deepEqual(slots.resolveTimeMachineSnapshotAlias(sealedAfterTtl.checkpointId), {
+        slotId: slot.slotId,
+        checkpointId: sealedAfterTtl.checkpointId,
+        tmSnapshotId: tmSnapId,
+      });
+
+      // Reload from disk -> alias & expired sealed checkpoint still resolve cleanly!
+      const reloadedTable = new DesiredMountTable({ homeDir: env.homeDir, now: () => clock });
+      const reloaded = new ExplorationSlotManager({
+        slotsDir: env.slotsDir,
+        mountTable: reloadedTable,
+        resolveGrant: (id) => grants.get(id),
+        now: () => clock,
+      });
+      assert.equal(reloaded.findSealedCheckpointDir(tmSnapId), sealedDir);
+      assert.equal(reloaded.findSealedCheckpointDir(sealedAfterTtl.checkpointId), sealedDir);
+
+      // 4. Fail-closed checks:
+      //    (a) If source grant is disabled/revoked, even an expired slot CANNOT be sealed!
+      grants.get('fld_alpha')!.enabled = false;
+      await assert.rejects(
+        () => reloaded.sealSlotCheckpoint(slot.slotId, 'should-fail-grant-disabled'),
+        (err: unknown) => err instanceof ExplorationSlotError && err.code === 'SLOT_NOT_ACTIVE',
+      );
+
+      //    (b) Unknown slot throws SLOT_NOT_FOUND; unverifiable/missing workDir returns true (fail-closed)
+      await assert.rejects(
+        () => reloaded.hasUncommittedChanges('slot_does_not_exist'),
+        (err: unknown) => err instanceof ExplorationSlotError && err.code === 'SLOT_NOT_FOUND',
+      );
+      fs.rmSync(workDir, { recursive: true, force: true });
+      assert.equal(await reloaded.hasUncommittedChanges(slot.slotId), true);
+    });
+  });
 });

@@ -285,6 +285,7 @@ export interface GuestExplorationHandlers {
   }): Promise<Record<string, unknown>>;
   proposeMerge(input: {
     mergeId?: string;
+    taskId?: string;
     selectedNodeIds?: string[];
     instruction?: string;
     summary?: string;
@@ -304,6 +305,7 @@ export interface GuestExplorationHandlers {
   }>;
   releaseSlot(input: {
     slotId: string;
+    slotLeaseId?: string;
     reason?: string;
     sealCheckpoint?: boolean;
     sealLabel?: string;
@@ -311,6 +313,8 @@ export interface GuestExplorationHandlers {
   }): Promise<{
     slot: ExplorationSlotPublicView;
     sealedNodeId?: string;
+    sealError?: string;
+    sealFailed?: boolean;
   }>;
 }
 
@@ -529,6 +533,54 @@ export class VmGuestCallRouter {
           { code: 'OBSERVATION_BLOCKED' },
         );
       }
+    }
+  }
+
+  /**
+   * Stage 7.3 Q4 guard: write/dispatch tree operations (`bp.tree.fork_explore`, `propose_merge`,
+   * `release_slot`) require `floor.canAgentAct` (blocking `Reconciling` in addition to
+   * `Human`/`TakingOver`/`Paused`) and bind the originating `floor.epoch`.
+   */
+  private assertTreeWriteActAllowed(method: GuestCallMethod): number {
+    this.assertAccessAllowed(method);
+    const floor = this.deps.agentController.getFloorSnapshot();
+    if (!floor.canAgentAct) {
+      const code =
+        floor.state === 'Human' || floor.state === 'TakingOver'
+          ? 'HUMAN_ACTIVE'
+          : floor.state === 'Paused'
+            ? 'VM_PAUSED'
+            : 'FLOOR_PREEMPTED';
+      throw Object.assign(
+        new Error(`Write method "${method}" requires canAgentAct (current floor="${floor.state}")`),
+        { code },
+      );
+    }
+    return floor.epoch;
+  }
+
+  private assertTreeWriteEpochUnchanged(method: GuestCallMethod, expectedEpoch: number): void {
+    this.assertAccessAllowed(method);
+    const floor = this.deps.agentController.getFloorSnapshot();
+    if (!floor.canAgentAct) {
+      const code =
+        floor.state === 'Human' || floor.state === 'TakingOver'
+          ? 'HUMAN_ACTIVE'
+          : floor.state === 'Paused'
+            ? 'VM_PAUSED'
+            : 'FLOOR_PREEMPTED';
+      throw Object.assign(
+        new Error(`Write method "${method}" invalidated because floor entered "${floor.state}"`),
+        { code },
+      );
+    }
+    if (floor.epoch !== expectedEpoch) {
+      throw Object.assign(
+        new Error(
+          `Write method "${method}" rejected late response after floor epoch advanced (${expectedEpoch} -> ${floor.epoch})`,
+        ),
+        { code: 'FLOOR_EPOCH_CHANGED' },
+      );
     }
   }
 
@@ -943,6 +995,7 @@ export class VmGuestCallRouter {
       }
 
       case 'bp.tree.fork_explore': {
+        const dispatchEpoch = this.assertTreeWriteActAllowed('bp.tree.fork_explore');
         const handlers = this.requireExplorationHandlers('bp.tree.fork_explore');
         if (this.deps.isRecoveryRequired()) {
           throw Object.assign(
@@ -982,7 +1035,7 @@ export class VmGuestCallRouter {
           ...(ttlMs !== undefined && ttlMs > 0 ? { ttlMs: Math.floor(ttlMs) } : {}),
           agent: caller,
         });
-        this.assertAccessAllowed('bp.tree.fork_explore');
+        this.assertTreeWriteEpochUnchanged('bp.tree.fork_explore', dispatchEpoch);
         this.deps.onStateChanged?.();
         return stripHostSecretsForGuest(res);
       }
@@ -1024,6 +1077,7 @@ export class VmGuestCallRouter {
       }
 
       case 'bp.tree.propose_merge': {
+        const dispatchEpoch = this.assertTreeWriteActAllowed('bp.tree.propose_merge');
         const handlers = this.requireExplorationHandlers('bp.tree.propose_merge');
         if (this.deps.isRecoveryRequired()) {
           throw Object.assign(
@@ -1035,6 +1089,7 @@ export class VmGuestCallRouter {
         const selectedNodeIds = asStringArray(params.selectedNodeIds ?? params.nodeIds ?? params.nodes);
         const res = await handlers.proposeMerge({
           ...(asString(params.mergeId) ? { mergeId: asString(params.mergeId) } : {}),
+          ...(asString(params.taskId) ? { taskId: asString(params.taskId) } : {}),
           ...(selectedNodeIds ? { selectedNodeIds } : {}),
           ...(asString(params.instruction)
             ? { instruction: sanitizeOverlayText(asString(params.instruction)!, 400) }
@@ -1045,7 +1100,7 @@ export class VmGuestCallRouter {
           ...(typeof params.submit === 'boolean' ? { submit: params.submit } : {}),
           agent: caller,
         });
-        this.assertAccessAllowed('bp.tree.propose_merge');
+        this.assertTreeWriteEpochUnchanged('bp.tree.propose_merge', dispatchEpoch);
         this.deps.onStateChanged?.();
         return stripHostSecretsForGuest({
           ...res,
@@ -1063,6 +1118,7 @@ export class VmGuestCallRouter {
       }
 
       case 'bp.tree.release_slot': {
+        const dispatchEpoch = this.assertTreeWriteActAllowed('bp.tree.release_slot');
         const handlers = this.requireExplorationHandlers('bp.tree.release_slot');
         const slotId = asString(params.slotId) ?? asString(params.id) ?? '';
         if (!slotId) {
@@ -1070,9 +1126,11 @@ export class VmGuestCallRouter {
             code: 'INVALID_TARGET',
           });
         }
+        const slotLeaseId = asString(params.slotLeaseId) ?? asString(params.leaseId);
         const caller = resolveCallerAgent(params, cleanAgent);
         const res = await handlers.releaseSlot({
           slotId,
+          ...(slotLeaseId ? { slotLeaseId } : {}),
           ...(asString(params.reason)
             ? { reason: sanitizeOverlayText(asString(params.reason)!, 200) }
             : {}),
@@ -1084,7 +1142,7 @@ export class VmGuestCallRouter {
             : {}),
           agent: caller,
         });
-        this.assertAccessAllowed('bp.tree.release_slot');
+        this.assertTreeWriteEpochUnchanged('bp.tree.release_slot', dispatchEpoch);
         this.deps.onStateChanged?.();
         return stripHostSecretsForGuest(res);
       }

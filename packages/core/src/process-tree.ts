@@ -22,6 +22,7 @@ import path from 'node:path';
 import type {
   AgentSessionIdentity,
   FloorSnapshot,
+  MergeBaseResolutionMode,
   ProcessTreeBranch,
   ProcessTreeBranchDiffSummary,
   ProcessTreeBranchStatus,
@@ -208,6 +209,23 @@ export interface RecordHostActionNodeParams {
   timestamp?: number;
   thumbnailBase64?: string;
   privacyRedacted?: boolean;
+}
+
+export interface LowestCommonAncestorDetailedResult {
+  /** Deterministically selected primary LCA node (or `null` when disjoint / invalid input). */
+  lca: ProcessTreeNode | null;
+  /**
+   * Certainty classification for multi-node merge baseline resolution (Stage 7.3 §2D):
+   * - `'unique_lca'`: single unambiguous lowest common ancestor in the DAG.
+   * - `'ambiguous_lca'`: 2+ mutually incomparable minimal common ancestors (e.g., criss-cross merge).
+   * - `'disjoint_side_by_side'`: no common ancestor exists (side-by-side comparison only).
+   */
+  mode: MergeBaseResolutionMode;
+  /**
+   * All minimal (undominated) common ancestor candidates ordered deterministically independent of
+   * input `nodeIds` ordering (`[]` for disjoint, 1 item for unique, `>= 2` items for ambiguous).
+   */
+  candidates: ProcessTreeNode[];
 }
 
 export interface ForkBranchFromNodeParams {
@@ -2825,16 +2843,19 @@ export class ProcessTreeStore {
   }
 
   /**
-   * Stage 7 DAG Lowest Common Ancestor (LCA) finder supporting `N >= 2` nodes (and `N === 1`):
-   * traverses BOTH `parentNodeId` and `mergeParentNodeIds` upward across the DAG, intersects all
-   * ancestor sets, eliminates non-minimal ancestors (ancestors of another common ancestor), and
-   * returns the closest `'sealed'` ancestor (or any ancestor when `opts.sealedOnly === false`).
-   * Returns `null` if any requested nodeId is missing or no common sealed ancestor exists.
+   * Stage 7.3 DAG Lowest Common Ancestor (LCA) detailed resolver supporting `N >= 2` nodes
+   * (and `N === 1`): traverses BOTH `parentNodeId` and `mergeParentNodeIds` upward across the DAG,
+   * intersects all ancestor sets, eliminates dominated ancestors, and classifies certainty into:
+   * - `'unique_lca'`: exactly 1 minimal common ancestor;
+   * - `'ambiguous_lca'`: 2+ mutually incomparable minimal common ancestors (e.g., criss-cross merge);
+   * - `'disjoint_side_by_side'`: no common ancestor exists (or missing/empty inputs).
+   *
+   * Candidate ordering is strictly deterministic and invariant to the order of `nodeIds`.
    */
-  findLowestCommonAncestor(
+  findLowestCommonAncestorDetailed(
     nodeIds: readonly string[],
     opts?: { sealedOnly?: boolean },
-  ): ProcessTreeNode | null {
+  ): LowestCommonAncestorDetailedResult {
     const sealedOnly = opts?.sealedOnly !== false;
     const uniqueIds: string[] = [];
     const seenInput = new Set<string>();
@@ -2845,9 +2866,13 @@ export class ProcessTreeStore {
         uniqueIds.push(rawId);
       }
     }
-    if (uniqueIds.length === 0) return null;
+    if (uniqueIds.length === 0) {
+      return { lca: null, mode: 'disjoint_side_by_side', candidates: [] };
+    }
     for (const id of uniqueIds) {
-      if (!this.nodes.has(id)) return null;
+      if (!this.nodes.has(id)) {
+        return { lca: null, mode: 'disjoint_side_by_side', candidates: [] };
+      }
     }
 
     const collectAncestorDistances = (startId: string): Map<string, number> => {
@@ -2885,7 +2910,9 @@ export class ProcessTreeStore {
       }
       commonIds.push(candidateId);
     }
-    if (commonIds.length === 0) return null;
+    if (commonIds.length === 0) {
+      return { lca: null, mode: 'disjoint_side_by_side', candidates: [] };
+    }
 
     // Eliminate any candidate that is a strict DAG ancestor of another candidate
     const commonSet = new Set(commonIds);
@@ -2906,6 +2933,7 @@ export class ProcessTreeStore {
       orderIndex.set(this.nodeOrder[i]!, i);
     }
 
+    // Strictly symmetric & order-independent tie-breaking (`[A, B]` === `[B, A]`)
     pool.sort((aId, bId) => {
       const aMax = Math.max(...distMaps.map((m) => m.get(aId)!));
       const bMax = Math.max(...distMaps.map((m) => m.get(bId)!));
@@ -2917,11 +2945,32 @@ export class ProcessTreeStore {
       const bNode = this.nodes.get(bId)!;
       if (aNode.timestamp !== bNode.timestamp) return bNode.timestamp - aNode.timestamp;
       if (aNode.seq !== bNode.seq) return bNode.seq - aNode.seq;
-      return (orderIndex.get(bId) ?? 0) - (orderIndex.get(aId) ?? 0);
+      const orderDiff = (orderIndex.get(bId) ?? 0) - (orderIndex.get(aId) ?? 0);
+      if (orderDiff !== 0) return orderDiff;
+      return aId.localeCompare(bId);
     });
 
-    const winner = this.nodes.get(pool[0]!)!;
-    return this.materializeNodeCopy(winner, true);
+    const candidates = pool.map((id) => this.materializeNodeCopy(this.nodes.get(id)!, true));
+    const mode: MergeBaseResolutionMode = candidates.length === 1 ? 'unique_lca' : 'ambiguous_lca';
+    return {
+      lca: candidates[0]!,
+      mode,
+      candidates,
+    };
+  }
+
+  /**
+   * Stage 7 DAG Lowest Common Ancestor (LCA) finder supporting `N >= 2` nodes (and `N === 1`):
+   * traverses BOTH `parentNodeId` and `mergeParentNodeIds` upward across the DAG, intersects all
+   * ancestor sets, eliminates non-minimal ancestors (ancestors of another common ancestor), and
+   * returns the closest `'sealed'` ancestor (or any ancestor when `opts.sealedOnly === false`).
+   * Returns `null` if any requested nodeId is missing or no common sealed ancestor exists.
+   */
+  findLowestCommonAncestor(
+    nodeIds: readonly string[],
+    opts?: { sealedOnly?: boolean },
+  ): ProcessTreeNode | null {
+    return this.findLowestCommonAncestorDetailed(nodeIds, opts).lca;
   }
 
   /**

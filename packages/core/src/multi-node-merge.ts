@@ -45,6 +45,7 @@ import type {
   FolderSnapshotMeta,
   HumanDecisionRecord,
   HumanDecisionStatus,
+  MergeBaseResolutionMode,
   MultiNodeFileAction,
   MultiNodeFilePlanItem,
   MultiNodeMergeLayer,
@@ -53,6 +54,7 @@ import type {
   MultiNodeMergeStatus,
   MultiNodeSelectedRef,
   OperationIntentRecord,
+  OperationReconcileReport,
   OperationSelectedObjectRef,
   OperationViewBackfillTarget,
   ParsedMergeInstructionRule,
@@ -88,10 +90,15 @@ import {
 } from './mount-table.js';
 import {
   computeCanonicalDigest,
+  type DurableOperationLog,
   type OperationStartupVerifier,
   type OperationVerificationCheck,
 } from './operation-log.js';
-import type { RecordMergeNodeParams } from './process-tree.js';
+import type {
+  LowestCommonAncestorDetailedResult,
+  RecordHostActionNodeParams,
+  RecordMergeNodeParams,
+} from './process-tree.js';
 import {
   DEFAULT_VISIT_TEMPLATE_V2,
   parseTemplateWorkbook,
@@ -334,11 +341,17 @@ export interface MultiNodeProcessTreePort {
   getNode(nodeId: string, opts?: { includeThumbnail?: boolean }): ProcessTreeNode | null;
   getBranch(branchId: string): ProcessTreeBranch | null;
   getPositions(): ProcessTreeThreePositions;
+  listNodes?(): ProcessTreeNode[];
   findLowestCommonAncestor?(
     nodeIds: readonly string[],
     opts?: { sealedOnly?: boolean },
   ): ProcessTreeNode | null;
+  findLowestCommonAncestorDetailed?(
+    nodeIds: readonly string[],
+    opts?: { sealedOnly?: boolean },
+  ): LowestCommonAncestorDetailedResult;
   recordMergeNode?(params: RecordMergeNodeParams): ProcessTreeNode;
+  recordHostActionNode?(params: RecordHostActionNodeParams): ProcessTreeNode;
   recordSealedCheckpoint?(
     checkpoint: VmTimelineCheckpoint,
     opts?: {
@@ -441,6 +454,8 @@ export interface MultiNodeMergeOrchestratorOptions {
   ) => GrantValidityCheckResult;
   spreadsheetAdapter?: FieldMergeSpreadsheetAdapter;
   structuredDiffHelpers?: MultiNodeStructuredDiffPort;
+  /** Override maximum registry file size in bytes (defaults to `MAX_MERGE_REGISTRY_BYTES` 8 MiB; mainly for tests). */
+  maxRegistryBytes?: number;
   now?: () => number;
 }
 
@@ -521,6 +536,14 @@ export interface AgentMergeSlotHostPaths {
   outputDir: string;
 }
 
+export interface VerifyAgentMergeOutputOptions {
+  /**
+   * When `true`, explicitly permits confirming a Layer 3 merge even when `output/` currently has
+   * zero effective file changes relative to the live target (default `false`, Stage 7.3 P1-1).
+   */
+  allowNoOp?: boolean;
+}
+
 export interface VerifyAgentMergeOutputResult {
   plan: MultiNodeMergePlan;
   slot: AgentMergeStagingSlotPublicView;
@@ -568,6 +591,12 @@ export interface CommitMultiNodeMergeOptions {
   selectedFiles?: readonly string[];
   /** Optional one-shot conflict resolutions applied right before commit. */
   conflictResolutions?: readonly MultiNodeConflictResolutionInput[];
+  /** Single-use approval token minted by preview or `verifyAgentMergeOutput` (Stage 7.3 P0-1). */
+  approvalToken?: string;
+  /** Strictly require `approvalToken` even if omitted (default `false` for backward compatibility). */
+  requireApprovalToken?: boolean;
+  /** Explicitly acknowledge and bypass non-written workspace dependency drift check (default `false`, Stage 7.3 P1-1). */
+  ignoreDependencyDrift?: boolean;
   /** Record a `human_verified` decision into `HumanDecisionStore` (default `true` when store configured). */
   recordHumanDecision?: boolean;
   /** Deterministic hook invoked right before final pre-publish recheck (for concurrent-edit / revocation tests). */
@@ -586,6 +615,8 @@ export interface CommitMultiNodeMergeResult {
     | 'rejected_cancelled'
     | 'rejected_unresolved_conflict'
     | 'rejected_awaiting_agent_output'
+    | 'rejected_approval_stale'
+    | 'rejected_dependency_drifted'
     | 'rejected_grant_invalid'
     | 'rejected_target_locked'
     | 'rejected_stale_target'
@@ -643,6 +674,23 @@ interface InternalBundleManifest {
   baselineTargetDigests: Record<string, FileDigestEntry>;
 }
 
+interface FrozenCandidateFileEntry {
+  relativePath: string;
+  sha256: string;
+  size: number;
+}
+
+interface FrozenCandidateBundle {
+  approvalToken: string;
+  /** Unmounted private host directory (`<stagingDir>/<mergeId>/verified-candidates/<approvalToken>`), `0o500`/`0o400`. */
+  candidateDir: string;
+  frozenCandidateDigest: string;
+  files: Record<string, FrozenCandidateFileEntry>;
+  verifiedAt: number;
+  verifiedActiveDecisionIds: string[];
+  verifiedDependencyDigests: Record<string, string>;
+}
+
 interface StoredMergeRecord {
   plan: MultiNodeMergePlan;
   targetHostPath: string;
@@ -655,8 +703,14 @@ interface StoredMergeRecord {
   baselineTargetDigests: Record<string, FileDigestEntry>;
   /** Canonical digest over the full live target directory at plan time. */
   baselineTargetDirDigest: string;
-  /** Active human decisions snapshot captured at plan time. */
+  /** Historical active human decisions snapshot captured at plan/recompute time (NEVER used to resurrect retracted store decisions). */
   capturedDecisions: Array<FieldMergeActiveDecision | HumanDecisionRecord>;
+  /** Explicit caller-supplied inline decisions from `input.activeDecisions` (kept separate from `HumanDecisionStore` live queries). */
+  explicitInputDecisions?: Array<FieldMergeActiveDecision | HumanDecisionRecord>;
+  /** Active verified human decision IDs observed during latest plan/recompute/verify (Stage 7.3 P0-2). */
+  planActiveDecisionIds?: string[];
+  /** Audited non-written workspace dependency digests at latest plan/verify time (Stage 7.3 P1-1). */
+  verifiedDependencyDigests?: Record<string, string>;
   spreadsheetMapping?: TemplateColumnMapping;
   /** Explicit user conflict overrides persisted across interactive edits. */
   explicitXlsxChoices: Record<string, Record<string, XlsxCellResolutionChoice>>;
@@ -668,6 +722,8 @@ interface StoredMergeRecord {
   /** Host-internal slot directories if Layer 3 slot was opened. */
   slotHostPaths?: AgentMergeSlotHostPaths;
   slotGrantGeneration?: number;
+  /** Immutable unmounted Layer 3 frozen candidate bundle created on `verifyAgentMergeOutput` pass (Stage 7.3 P0-1). */
+  frozenCandidateBundle?: FrozenCandidateBundle;
 }
 
 interface PersistedMergeRegistryFile {
@@ -2297,6 +2353,21 @@ function cloneSlotPublicView(
           })),
         }
       : {}),
+    ...(slot.totalVerifiedDiffCount !== undefined
+      ? { totalVerifiedDiffCount: slot.totalVerifiedDiffCount }
+      : {}),
+    ...(slot.noEffectiveChanges !== undefined
+      ? { noEffectiveChanges: slot.noEffectiveChanges }
+      : {}),
+    ...(slot.approvalToken ? { approvalToken: slot.approvalToken } : {}),
+    ...(slot.frozenCandidateDigest ? { frozenCandidateDigest: slot.frozenCandidateDigest } : {}),
+    ...(slot.verifiedAt !== undefined ? { verifiedAt: slot.verifiedAt } : {}),
+    ...(slot.verifiedActiveDecisionIds
+      ? { verifiedActiveDecisionIds: [...slot.verifiedActiveDecisionIds] }
+      : {}),
+    ...(slot.verifiedDependencyDigests
+      ? { verifiedDependencyDigests: { ...slot.verifiedDependencyDigests } }
+      : {}),
   };
 }
 
@@ -2408,12 +2479,14 @@ export function sanitizeMultiNodeMergePlanForPublic(
     version: 1,
     mergeId: plan.mergeId,
     ...(plan.taskId ? { taskId: plan.taskId } : {}),
+    ...(plan.planRevision !== undefined ? { planRevision: plan.planRevision } : {}),
     ...(plan.mergeMode ? { mergeMode: plan.mergeMode } : {}),
     targetGrantId: plan.targetGrantId,
     targetMountName: plan.targetMountName,
     targetBranchId: plan.targetBranchId,
     targetHeadNodeId: plan.targetHeadNodeId,
     baseNodeId: plan.baseNodeId,
+    ...(plan.baseResolutionMode ? { baseResolutionMode: plan.baseResolutionMode } : {}),
     selectedNodes: plan.selectedNodes.map((n) => ({ ...n })),
     instruction: plan.instruction,
     parsedRules: plan.parsedRules.map((r) => ({
@@ -2426,6 +2499,11 @@ export function sanitizeMultiNodeMergePlanForPublic(
     layerCounts: { ...plan.layerCounts },
     requiresAgentSlot: plan.requiresAgentSlot,
     ...(plan.agentMergeSlot ? { agentMergeSlot: cloneSlotPublicView(plan.agentMergeSlot) } : {}),
+    ...(plan.approvalToken ? { approvalToken: plan.approvalToken } : {}),
+    ...(plan.dependencyDigests ? { dependencyDigests: { ...plan.dependencyDigests } } : {}),
+    ...(plan.staleReasons && plan.staleReasons.length > 0
+      ? { staleReasons: [...plan.staleReasons] }
+      : {}),
     status: plan.status,
     ...(plan.committedNodeId ? { committedNodeId: plan.committedNodeId } : {}),
     ...(plan.committedTxId ? { committedTxId: plan.committedTxId } : {}),
@@ -2433,6 +2511,303 @@ export function sanitizeMultiNodeMergePlanForPublic(
     updatedAt: plan.updatedAt,
   };
   return copy;
+}
+
+const MAX_AUDITED_DEPENDENCY_FILES = 256;
+
+function isRealDirectoryNoSymlink(dirPath: string): boolean {
+  try {
+    const st = fs.lstatSync(path.resolve(dirPath));
+    return !st.isSymbolicLink() && st.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function isDecisionActiveVerified(
+  raw: FieldMergeActiveDecision | HumanDecisionRecord,
+  now: number,
+): boolean {
+  if (!raw || typeof raw.decisionId !== 'string' || !raw.decisionId.trim()) return false;
+  if (raw.status === 'retracted' || raw.status === 'conflict') return false;
+  if (raw.provenance && raw.provenance !== 'human_verified') return false;
+  if (raw.status && !ACTIVE_CONFIRMED_DECISION_STATUSES.has(raw.status)) return false;
+  if (typeof raw.expiresAt === 'number' && raw.expiresAt <= now) return false;
+  if (raw.supersededBy) return false;
+  return true;
+}
+
+function extractActiveDecisionIds(
+  decisions: readonly (FieldMergeActiveDecision | HumanDecisionRecord)[],
+  now: number,
+): string[] {
+  const ids = new Set<string>();
+  for (const d of decisions) {
+    if (isDecisionActiveVerified(d, now)) {
+      ids.add(d.decisionId);
+    }
+  }
+  return Array.from(ids).sort();
+}
+
+function formatMandatoryConstraintsFromDecisions(
+  decisions: readonly (FieldMergeActiveDecision | HumanDecisionRecord)[],
+  now: number,
+): string[] {
+  const out: string[] = [];
+  for (const raw of decisions) {
+    if (!isDecisionActiveVerified(raw, now)) continue;
+    const objSuffix = raw.objectId
+      ? ` [对象: ${raw.objectId}${raw.targetObject ? `.${raw.targetObject}` : ''}${raw.value ? `=${raw.value}` : ''}]`
+      : raw.value
+        ? ` [约定值: ${raw.value}]`
+        : '';
+    out.push(`[${raw.decisionId}] ${raw.summary}${objSuffix}`);
+  }
+  return out;
+}
+
+function stringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Computes SHA-256 digests of non-written context/dependency files in the live workspace
+ * (e.g., `theme.json`, config/doc companions) so Stage 7.3 P1-1 detects post-verify drift.
+ */
+function computeWorkspaceDependencyDigestsFromScan(
+  liveFiles: ReadonlyMap<string, ScannedFileInfo>,
+  writeSetPaths: ReadonlySet<string>,
+): Record<string, string> {
+  const candidates: Array<{ rel: string; sha256: string; priority: number }> = [];
+  for (const [rel, info] of liveFiles.entries()) {
+    if (writeSetPaths.has(rel)) continue;
+    const ext = path.extname(rel).toLowerCase();
+    const priority =
+      PLAIN_TEXT_AUDIT_EXTS.has(ext) ||
+      STRUCTURED_XLSX_EXTS.has(ext) ||
+      OOXML_TEXT_AUDIT_EXTS.has(ext)
+        ? 0
+        : 1;
+    candidates.push({ rel, sha256: info.sha256, priority });
+  }
+  candidates.sort((a, b) => {
+    if (a.priority !== b.priority) return a.priority - b.priority;
+    return a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0;
+  });
+  const selected = candidates.slice(0, MAX_AUDITED_DEPENDENCY_FILES);
+  selected.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
+  const out: Record<string, string> = {};
+  for (const item of selected) {
+    out[item.rel] = item.sha256;
+  }
+  return out;
+}
+
+function detectDependencyDigestDrifts(
+  targetHostPath: string,
+  expectedDigests: Readonly<Record<string, string>> | undefined,
+  excludeWriteSet: ReadonlySet<string>,
+): string[] {
+  if (!expectedDigests) return [];
+  const drifted: string[] = [];
+  const keys = Object.keys(expectedDigests).sort();
+  for (const rel of keys) {
+    if (excludeWriteSet.has(rel)) continue;
+    const expectedSha = expectedDigests[rel];
+    if (!expectedSha) continue;
+    let absPath: string;
+    try {
+      absPath = assertNoSymlinkPathInsideRoot(targetHostPath, rel);
+    } catch {
+      drifted.push(`${rel}（路径不可用）`);
+      continue;
+    }
+    try {
+      const actual = sha256RegularFileNoFollow(absPath);
+      if (actual.sha256 !== expectedSha) {
+        drifted.push(`${rel}（内容已变更）`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        drifted.push(`${rel}（文件已删除）`);
+      } else {
+        drifted.push(`${rel}（无法校验）`);
+      }
+    }
+  }
+  return drifted;
+}
+
+function verifyFrozenCandidateBundleOnDisk(
+  bundle: FrozenCandidateBundle | undefined,
+  requiredRelativePaths?: readonly string[],
+): { valid: boolean; reason?: string } {
+  if (!bundle || !bundle.approvalToken || !bundle.candidateDir || !bundle.frozenCandidateDigest) {
+    return { valid: false, reason: '冻结的不可变候选产物元数据缺失' };
+  }
+  if (!isRealDirectoryNoSymlink(bundle.candidateDir)) {
+    return { valid: false, reason: '冻结的不可变候选目录缺失或非法' };
+  }
+  const filesRoot = path.join(bundle.candidateDir, 'files');
+  if (!isRealDirectoryNoSymlink(filesRoot)) {
+    return { valid: false, reason: '冻结的不可变候选 files/ 目录缺失' };
+  }
+
+  const normalizedManifest: Record<string, { sha256: string; size: number }> = {};
+  const recordedPaths = Object.keys(bundle.files).sort();
+  for (const rel of recordedPaths) {
+    const entry = bundle.files[rel]!;
+    let absPath: string;
+    try {
+      absPath = assertNoSymlinkPathInsideRoot(filesRoot, rel);
+    } catch {
+      return { valid: false, reason: `冻结候选路径不安全：${rel}` };
+    }
+    try {
+      const actual = sha256RegularFileNoFollow(absPath);
+      if (actual.sha256 !== entry.sha256 || actual.size !== entry.size) {
+        return { valid: false, reason: `冻结候选文件校验和不一致（可能被篡改）：${rel}` };
+      }
+      normalizedManifest[rel] = { sha256: actual.sha256, size: actual.size };
+    } catch {
+      return { valid: false, reason: `冻结候选文件缺失或不可读：${rel}` };
+    }
+  }
+
+  const recomputedDigest = computeCanonicalDigest(normalizedManifest);
+  if (recomputedDigest !== bundle.frozenCandidateDigest) {
+    return { valid: false, reason: '冻结候选包总体摘要校验失败' };
+  }
+
+  if (requiredRelativePaths) {
+    for (const rel of requiredRelativePaths) {
+      const norm = normalizeSafeRelativePath(rel);
+      if (!norm || !bundle.files[norm]) {
+        return { valid: false, reason: `冻结候选包不包含所选 Layer 3 文件：${rel}` };
+      }
+    }
+  }
+
+  return { valid: true };
+}
+
+function compactTerminalRecordForDisk(
+  rec: StoredMergeRecord,
+  aggressive: boolean,
+): StoredMergeRecord {
+  const isTerminal = rec.plan.status === 'committed' || rec.plan.status === 'cancelled';
+  if (!isTerminal) return rec;
+
+  const planCopy: MultiNodeMergePlan = {
+    ...rec.plan,
+    filePlans: rec.plan.filePlans.map((fp) => {
+      if (!aggressive) return cloneFilePlanItem(fp);
+      return {
+        relativePath: fp.relativePath,
+        layer: fp.layer,
+        action: fp.action,
+        changedByNodeIds: [...fp.changedByNodeIds],
+        ...(fp.chosenNodeId ? { chosenNodeId: fp.chosenNodeId } : {}),
+        ...(fp.chosenAlias ? { chosenAlias: fp.chosenAlias } : {}),
+        reason: fp.reason,
+        selected: fp.selected,
+        conflictCount: fp.conflictCount,
+      };
+    }),
+    decisionConflicts: aggressive ? [] : rec.plan.decisionConflicts.map((c) => ({ ...c })),
+    ...(rec.plan.agentMergeSlot
+      ? {
+          agentMergeSlot: (() => {
+            const slotCopy = cloneSlotPublicView(rec.plan.agentMergeSlot);
+            delete slotCopy.approvalToken;
+            delete slotCopy.verifiedDependencyDigests;
+            if (aggressive) {
+              delete slotCopy.verifiedFileDiffs;
+              delete slotCopy.handoffPrompt;
+            } else if (slotCopy.verifiedFileDiffs) {
+              slotCopy.verifiedFileDiffs = slotCopy.verifiedFileDiffs.map((d) => ({
+                relativePath: d.relativePath,
+                status: d.status,
+                summary: d.summary,
+              }));
+            }
+            return slotCopy;
+          })(),
+        }
+      : {}),
+  };
+  delete planCopy.approvalToken;
+  delete planCopy.dependencyDigests;
+
+  return {
+    plan: planCopy,
+    targetHostPath: rec.targetHostPath,
+    targetMountName: rec.targetMountName,
+    frozenSnapshotDirs: {},
+    frozenDirsByAlias: {},
+    baselineTargetDigests: {},
+    baselineTargetDirDigest: rec.baselineTargetDirDigest,
+    capturedDecisions: [],
+    explicitXlsxChoices: {},
+    explicitJsonChoices: {},
+    explicitMdChoices: {},
+    explicitFileChoices: {},
+    stagedCandidateFiles: {},
+  };
+}
+
+function serializeMergeRegistryWithinLimit(
+  orderedRecords: readonly StoredMergeRecord[],
+  maxBytes: number,
+): { payload: Buffer; prunedTerminalMergeIds: string[] } {
+  const prunedTerminalMergeIds: string[] = [];
+
+  // Stage 0: always compact terminal records (strip previewLines & bulky cached snapshots)
+  const stage0: PersistedMergeRegistryFile = {
+    version: 1,
+    records: orderedRecords.map((r) => compactTerminalRecordForDisk(r, false)),
+  };
+  let buf = Buffer.from(`${JSON.stringify(stage0, null, 2)}\n`, 'utf8');
+  if (buf.length <= maxBytes) {
+    return { payload: buf, prunedTerminalMergeIds };
+  }
+
+  // Stage 1: drop pretty indentation whitespace
+  buf = Buffer.from(`${JSON.stringify(stage0)}\n`, 'utf8');
+  if (buf.length <= maxBytes) {
+    return { payload: buf, prunedTerminalMergeIds };
+  }
+
+  // Stage 2: aggressive compaction on terminal records (strip cell plans / verifiedFileDiffs arrays while keeping counts)
+  let workingRecords = orderedRecords.map((r) => compactTerminalRecordForDisk(r, true));
+  buf = Buffer.from(`${JSON.stringify({ version: 1, records: workingRecords })}\n`, 'utf8');
+  if (buf.length <= maxBytes) {
+    return { payload: buf, prunedTerminalMergeIds };
+  }
+
+  // Stage 3: progressively prune oldest terminal records (never drop active non-terminal plans)
+  const terminalOrdered = workingRecords
+    .filter((r) => r.plan.status === 'committed' || r.plan.status === 'cancelled')
+    .sort((a, b) => a.plan.updatedAt - b.plan.updatedAt);
+
+  for (const term of terminalOrdered) {
+    prunedTerminalMergeIds.push(term.plan.mergeId);
+    workingRecords = workingRecords.filter((r) => r.plan.mergeId !== term.plan.mergeId);
+    buf = Buffer.from(`${JSON.stringify({ version: 1, records: workingRecords })}\n`, 'utf8');
+    if (buf.length <= maxBytes) {
+      return { payload: buf, prunedTerminalMergeIds };
+    }
+  }
+
+  throw new MultiNodeMergeError(
+    'INVALID_STORE',
+    `Merge registry payload (${buf.length} bytes) exceeds symmetric limit (${maxBytes} bytes)`,
+  );
 }
 
 function clonePlanForHost(plan: MultiNodeMergePlan): MultiNodeMergePlan {
@@ -2444,15 +2819,17 @@ function clonePlanForHost(plan: MultiNodeMergePlan): MultiNodeMergePlan {
 }
 
 // ---------------------------------------------------------------------------
-// Fallback DAG LCA Resolver (when ProcessTreePort omits findLowestCommonAncestor)
+// Fallback DAG LCA Resolver (when ProcessTreePort omits findLowestCommonAncestorDetailed)
 // ---------------------------------------------------------------------------
 
-function resolveLowestCommonAncestorFallback(
+function resolveLowestCommonAncestorDetailedFallback(
   processTree: MultiNodeProcessTreePort,
   nodeIds: readonly string[],
-): ProcessTreeNode | null {
+): LowestCommonAncestorDetailedResult {
   const uniqueIds = [...new Set(nodeIds.filter((id) => typeof id === 'string' && id.trim()))];
-  if (uniqueIds.length === 0) return null;
+  if (uniqueIds.length === 0) {
+    return { lca: null, mode: 'disjoint_side_by_side', candidates: [] };
+  }
 
   const collectAncestorDistances = (startId: string): Map<string, number> => {
     const dist = new Map<string, number>();
@@ -2488,7 +2865,9 @@ function resolveLowestCommonAncestorFallback(
       common.push(node);
     }
   }
-  if (common.length === 0) return null;
+  if (common.length === 0) {
+    return { lca: null, mode: 'disjoint_side_by_side', candidates: [] };
+  }
 
   const commonSet = new Set(common.map((n) => n.nodeId));
   const dominated = new Set<string>();
@@ -2506,9 +2885,19 @@ function resolveLowestCommonAncestorFallback(
     const aMax = Math.max(...distMaps.map((m) => m.get(a.nodeId)!));
     const bMax = Math.max(...distMaps.map((m) => m.get(b.nodeId)!));
     if (aMax !== bMax) return aMax - bMax;
-    return b.timestamp - a.timestamp;
+    const aSum = distMaps.reduce((acc, m) => acc + m.get(a.nodeId)!, 0);
+    const bSum = distMaps.reduce((acc, m) => acc + m.get(b.nodeId)!, 0);
+    if (aSum !== bSum) return aSum - bSum;
+    if (a.timestamp !== b.timestamp) return b.timestamp - a.timestamp;
+    if (a.seq !== b.seq) return b.seq - a.seq;
+    return a.nodeId.localeCompare(b.nodeId);
   });
-  return pool[0] ?? null;
+  const mode: MergeBaseResolutionMode = pool.length === 1 ? 'unique_lca' : 'ambiguous_lca';
+  return {
+    lca: pool[0] ?? null,
+    mode,
+    candidates: pool,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -2535,6 +2924,7 @@ export class MultiNodeMergeOrchestrator {
   ) => GrantValidityCheckResult;
   private readonly spreadsheetAdapter: FieldMergeSpreadsheetAdapter;
   private readonly structuredDiffHelpers: MultiNodeStructuredDiffPort;
+  private readonly maxRegistryBytes: number;
   private readonly now: () => number;
 
   private readonly records = new Map<string, StoredMergeRecord>();
@@ -2559,11 +2949,73 @@ export class MultiNodeMergeOrchestrator {
     this.defaultVerifyGrantValid = opts.verifyGrantValid;
     this.spreadsheetAdapter = opts.spreadsheetAdapter ?? DEFAULT_FIELD_MERGE_SPREADSHEET_ADAPTER;
     this.structuredDiffHelpers = opts.structuredDiffHelpers ?? DEFAULT_STRUCTURED_DIFF_PORT;
+    this.maxRegistryBytes =
+      typeof opts.maxRegistryBytes === 'number' &&
+      Number.isFinite(opts.maxRegistryBytes) &&
+      opts.maxRegistryBytes >= 1024
+        ? Math.floor(opts.maxRegistryBytes)
+        : MAX_MERGE_REGISTRY_BYTES;
     this.now = opts.now ?? (() => Date.now());
 
     ensurePrivateUserDir(this.stagingDir);
     ensurePrivateUserDir(path.dirname(this.storePath));
     this.loadFromDisk();
+  }
+
+  private mintApprovalToken(): string {
+    return `appr_${this.now().toString(36)}_${crypto.randomBytes(12).toString('hex')}`;
+  }
+
+  private appendStaleReason(plan: MultiNodeMergePlan, reason: string): void {
+    const clean = sanitizeTrajectoryText(reason, 280);
+    if (!clean) return;
+    if (!plan.staleReasons) {
+      plan.staleReasons = [clean];
+    } else if (!plan.staleReasons.includes(clean)) {
+      plan.staleReasons.push(clean);
+    }
+  }
+
+  private bumpPlanRevision(plan: MultiNodeMergePlan): number {
+    plan.planRevision = (plan.planRevision ?? 0) + 1;
+    return plan.planRevision;
+  }
+
+  private invalidatePlanApproval(
+    rec: StoredMergeRecord,
+    opts?: {
+      reason?: string;
+      clearFrozenCandidate?: boolean;
+      downgradeSlotStatus?: boolean;
+    },
+  ): void {
+    delete rec.plan.approvalToken;
+    if (rec.plan.agentMergeSlot) {
+      delete rec.plan.agentMergeSlot.approvalToken;
+    }
+    if (opts?.clearFrozenCandidate) {
+      if (rec.frozenCandidateBundle?.candidateDir) {
+        removeStagingSubtreeSafe(rec.frozenCandidateBundle.candidateDir);
+      }
+      delete rec.frozenCandidateBundle;
+      if (rec.plan.agentMergeSlot) {
+        delete rec.plan.agentMergeSlot.frozenCandidateDigest;
+        delete rec.plan.agentMergeSlot.verifiedAt;
+        delete rec.plan.agentMergeSlot.verifiedActiveDecisionIds;
+        delete rec.plan.agentMergeSlot.verifiedDependencyDigests;
+      }
+    }
+    if (opts?.downgradeSlotStatus && rec.plan.agentMergeSlot?.status === 'verified_ready') {
+      rec.plan.agentMergeSlot.status = rec.plan.agentMergeSlot.submittedSummary
+        ? 'agent_submitted'
+        : 'open';
+      rec.plan.agentMergeSlot.updatedAt = this.now();
+    }
+    if (opts?.reason) {
+      this.appendStaleReason(rec.plan, opts.reason);
+    }
+    this.bumpPlanRevision(rec.plan);
+    rec.plan.updatedAt = this.now();
   }
 
   private loadFromDisk(): void {
@@ -2586,10 +3038,10 @@ export class MultiNodeMergeOrchestrator {
         `Merge registry has overly broad permissions (0${(lst.mode & 0o777).toString(8)}); expected 0600`,
       );
     }
-    if (lst.size > MAX_MERGE_REGISTRY_BYTES) {
+    if (lst.size > this.maxRegistryBytes) {
       throw new MultiNodeMergeError(
         'INVALID_STORE',
-        `Merge registry exceeds ${MAX_MERGE_REGISTRY_BYTES} bytes`,
+        `Merge registry exceeds ${this.maxRegistryBytes} bytes`,
       );
     }
     const raw = fs.readFileSync(this.storePath, 'utf8');
@@ -2607,6 +3059,71 @@ export class MultiNodeMergeOrchestrator {
     }
     for (const rec of parsed.records) {
       if (!rec?.plan?.mergeId) continue;
+      if (rec.plan.planRevision === undefined) {
+        rec.plan.planRevision = 1;
+      }
+
+      // Stage 7.3 P0-3: Validate non-terminal slotHostPaths & frozenCandidateBundle on restart
+      const isTerminal = rec.plan.status === 'committed' || rec.plan.status === 'cancelled';
+      if (!isTerminal) {
+        const slot = rec.plan.agentMergeSlot;
+        let invalidatedOnRestart = false;
+
+        if (rec.slotHostPaths) {
+          const slotDirsValid =
+            isRealDirectoryNoSymlink(rec.slotHostPaths.slotRootDir) &&
+            isRealDirectoryNoSymlink(rec.slotHostPaths.outputDir);
+          if (!slotDirsValid) {
+            delete rec.slotHostPaths;
+            invalidatedOnRestart = true;
+          }
+        }
+
+        if (slot?.status === 'verified_ready' || rec.frozenCandidateBundle) {
+          const selectedLayer3Paths = rec.plan.filePlans
+            .filter((fp) => fp.selected && fp.layer === 'agent_semantic_slot')
+            .map((fp) => fp.relativePath);
+          const check = verifyFrozenCandidateBundleOnDisk(
+            rec.frozenCandidateBundle,
+            selectedLayer3Paths,
+          );
+          if (!check.valid) {
+            delete rec.frozenCandidateBundle;
+            delete rec.plan.approvalToken;
+            if (slot) {
+              delete slot.approvalToken;
+              delete slot.frozenCandidateDigest;
+              delete slot.verifiedAt;
+              if (slot.status === 'verified_ready') {
+                slot.status = slot.submittedSummary ? 'agent_submitted' : 'open';
+              }
+            }
+            this.appendStaleReason(
+              rec.plan,
+              `重启恢复检测到不可变冻结候选失效（${check.reason ?? '文件缺失'}），请重新核验后再确认合入`,
+            );
+            invalidatedOnRestart = true;
+          }
+        }
+
+        if (invalidatedOnRestart) {
+          if (!rec.plan.staleReasons || rec.plan.staleReasons.length === 0) {
+            this.appendStaleReason(
+              rec.plan,
+              '重启恢复检测到隔离融合槽目录缺失或已失效，请重新打开融合槽并核验',
+            );
+          }
+          delete rec.plan.approvalToken;
+          if (slot) {
+            delete slot.approvalToken;
+            if (slot.status === 'verified_ready') {
+              slot.status = slot.submittedSummary ? 'agent_submitted' : 'open';
+            }
+          }
+          this.recomputePlanSummaryStatus(rec.plan);
+        }
+      }
+
       this.records.set(rec.plan.mergeId, rec);
       if (!this.order.includes(rec.plan.mergeId)) {
         this.order.push(rec.plan.mergeId);
@@ -2615,20 +3132,25 @@ export class MultiNodeMergeOrchestrator {
   }
 
   private persistRegistry(): void {
-    const payload: PersistedMergeRegistryFile = {
-      version: 1,
-      records: this.order
-        .map((id) => this.records.get(id))
-        .filter((r): r is StoredMergeRecord => Boolean(r)),
-    };
-    const buf = Buffer.from(`${JSON.stringify(payload, null, 2)}\n`, 'utf8');
-    if (buf.length > MAX_MERGE_REGISTRY_BYTES) {
-      throw new MultiNodeMergeError(
-        'INVALID_STORE',
-        `Merge registry payload exceeds ${MAX_MERGE_REGISTRY_BYTES} bytes`,
-      );
+    const orderedRecords = this.order
+      .map((id) => this.records.get(id))
+      .filter((r): r is StoredMergeRecord => Boolean(r));
+    const { payload, prunedTerminalMergeIds } = serializeMergeRegistryWithinLimit(
+      orderedRecords,
+      this.maxRegistryBytes,
+    );
+    writeFileAtomicSync(this.storePath, payload, { mode: 0o600, privateDirCheck: true });
+    if (prunedTerminalMergeIds.length > 0) {
+      const prunedSet = new Set(prunedTerminalMergeIds);
+      for (const id of prunedTerminalMergeIds) {
+        this.records.delete(id);
+      }
+      for (let i = this.order.length - 1; i >= 0; i -= 1) {
+        if (prunedSet.has(this.order[i]!)) {
+          this.order.splice(i, 1);
+        }
+      }
     }
-    writeFileAtomicSync(this.storePath, buf, { mode: 0o600, privateDirCheck: true });
   }
 
   getPlan(mergeId: string, opts?: { includeInternalPaths?: boolean }): MultiNodeMergePlan | null {
@@ -2708,11 +3230,20 @@ export class MultiNodeMergeOrchestrator {
     await this.timeMachine.materializeSnapshotToDraftDir(grantId, snapRef.snapshotId, dstDir);
   }
 
+  /**
+   * Authoritative active human decisions resolver (Stage 7.3 P0-2):
+   * - When `HumanDecisionStore` is configured, its live query (`getActiveForBranch`) is the SOLE
+   *   authoritative source for store-managed decisions — retracted/expired/superseded decisions are
+   *   NEVER resurrected from historical `capturedDecisions`.
+   * - `explicitInputDecisions` (caller-supplied inline decisions) are merged only if active and not
+   *   superseded/retracted in `HumanDecisionStore`.
+   */
   private gatherActiveDecisions(
     targetBranchId: string,
     taskId: string | undefined,
-    extraDecisions?: readonly (FieldMergeActiveDecision | HumanDecisionRecord)[],
+    explicitInputDecisions?: readonly (FieldMergeActiveDecision | HumanDecisionRecord)[],
   ): Array<FieldMergeActiveDecision | HumanDecisionRecord> {
+    const now = this.now();
     const out: Array<FieldMergeActiveDecision | HumanDecisionRecord> = [];
     const seen = new Set<string>();
 
@@ -2721,7 +3252,7 @@ export class MultiNodeMergeOrchestrator {
         taskId,
         verifiedOnly: true,
         includePermanent: true,
-        now: this.now(),
+        now,
       });
       for (const d of fromStore) {
         if (!seen.has(d.decisionId)) {
@@ -2730,13 +3261,27 @@ export class MultiNodeMergeOrchestrator {
         }
       }
     }
-    for (const d of extraDecisions ?? []) {
-      if (!seen.has(d.decisionId)) {
-        seen.add(d.decisionId);
-        out.push(d);
+    for (const d of explicitInputDecisions ?? []) {
+      if (!d || typeof d.decisionId !== 'string' || seen.has(d.decisionId)) continue;
+      // Never resurrect a store-owned decision that is no longer active (e.g. retracted/expired/superseded)
+      if (this.humanDecisions?.getDecision && this.humanDecisions.getDecision(d.decisionId)) {
+        continue;
       }
+      if (!isDecisionActiveVerified(d, now)) continue;
+      seen.add(d.decisionId);
+      out.push(d);
     }
     return out;
+  }
+
+  private getInlineDecisionsForRecord(
+    rec: StoredMergeRecord,
+  ): readonly (FieldMergeActiveDecision | HumanDecisionRecord)[] | undefined {
+    if (rec.explicitInputDecisions !== undefined) {
+      return rec.explicitInputDecisions;
+    }
+    // Legacy persisted plans created before Stage 7.3: when store exists, live store is sole authority!
+    return this.humanDecisions ? undefined : rec.capturedDecisions;
   }
 
   /**
@@ -2834,17 +3379,43 @@ export class MultiNodeMergeOrchestrator {
       );
     }
 
-    // 3. Determine LCA Base node (or fallback to first selected node snapshot when disjoint)
+    // 3. Determine LCA Base node & certainty mode (Stage 7.3 §2D: unique / ambiguous / disjoint)
     let baseNodeId: string | null;
+    let baseResolutionMode: MergeBaseResolutionMode;
     if (input.baseNodeId !== undefined) {
       baseNodeId = input.baseNodeId;
+      baseResolutionMode = baseNodeId ? 'unique_lca' : 'disjoint_side_by_side';
     } else if (this.processTree) {
-      const lca = this.processTree.findLowestCommonAncestor
-        ? this.processTree.findLowestCommonAncestor(uniqueNodeIds, { sealedOnly: true })
-        : resolveLowestCommonAncestorFallback(this.processTree, uniqueNodeIds);
-      baseNodeId = lca ? lca.nodeId : null;
+      if (this.processTree.findLowestCommonAncestorDetailed) {
+        const detailed = this.processTree.findLowestCommonAncestorDetailed(uniqueNodeIds, {
+          sealedOnly: true,
+        });
+        baseNodeId = detailed.lca ? detailed.lca.nodeId : null;
+        baseResolutionMode = detailed.mode;
+      } else {
+        const fallbackDetailed = resolveLowestCommonAncestorDetailedFallback(
+          this.processTree,
+          uniqueNodeIds,
+        );
+        if (fallbackDetailed.lca) {
+          baseNodeId = fallbackDetailed.lca.nodeId;
+          baseResolutionMode = fallbackDetailed.mode;
+        } else if (this.processTree.findLowestCommonAncestor) {
+          const lca = this.processTree.findLowestCommonAncestor(uniqueNodeIds, {
+            sealedOnly: true,
+          });
+          baseNodeId = lca ? lca.nodeId : null;
+          baseResolutionMode = lca ? 'unique_lca' : 'disjoint_side_by_side';
+        } else {
+          baseNodeId = null;
+          baseResolutionMode = 'disjoint_side_by_side';
+        }
+      }
     } else {
       baseNodeId = input.snapshotDirOverrides?.base ? 'base_override' : null;
+      baseResolutionMode = input.snapshotDirOverrides?.base
+        ? 'unique_lca'
+        : 'disjoint_side_by_side';
     }
 
     // 4. Freeze Base + all selected node snapshots into app-private persistent staging directory
@@ -2919,22 +3490,28 @@ export class MultiNodeMergeOrchestrator {
       allRelativePaths,
     );
 
+    const explicitInputDecisions = input.activeDecisions
+      ? input.activeDecisions.map((d) => ({ ...d }))
+      : [];
     const capturedDecisions = this.gatherActiveDecisions(
       targetBranchId,
       input.taskId,
-      input.activeDecisions,
+      explicitInputDecisions,
     );
+    const planActiveDecisionIds = extractActiveDecisionIds(capturedDecisions, ts);
 
     const plan: MultiNodeMergePlan = {
       version: 1,
       mergeId,
       ...(input.taskId ? { taskId: sanitizeTrajectoryText(input.taskId, 96) } : {}),
+      planRevision: 1,
       mergeMode: input.mergeMode === 'agent_semantic' ? 'agent_semantic' : 'auto',
       targetGrantId,
       targetMountName,
       targetBranchId,
       targetHeadNodeId,
       baseNodeId: baseNodeId === 'base_override' ? null : baseNodeId,
+      baseResolutionMode,
       selectedNodes,
       instruction,
       parsedRules,
@@ -2962,6 +3539,8 @@ export class MultiNodeMergeOrchestrator {
       baselineTargetDigests,
       baselineTargetDirDigest,
       capturedDecisions,
+      explicitInputDecisions,
+      planActiveDecisionIds,
       ...(input.spreadsheetMapping ? { spreadsheetMapping: input.spreadsheetMapping } : {}),
       explicitXlsxChoices: {},
       explicitJsonChoices: {},
@@ -2972,6 +3551,22 @@ export class MultiNodeMergeOrchestrator {
 
     // 7. Run 3-layer classification & build Layer 1/2/3 file plans
     this.recomputeFilePlans(record, allRelativePaths, stagedRoot);
+
+    // Capture non-written workspace dependency digests (Stage 7.3 P1-1) and mint initial approvalToken if Layer 1/2 ready
+    const initialWriteSet = new Set(
+      record.plan.filePlans
+        .filter((f) => f.selected && f.action !== 'skip_unchanged')
+        .map((f) => f.relativePath),
+    );
+    const initialDepDigests = computeWorkspaceDependencyDigestsFromScan(
+      liveTargetScan,
+      initialWriteSet,
+    );
+    record.verifiedDependencyDigests = initialDepDigests;
+    record.plan.dependencyDigests = { ...initialDepDigests };
+    if (record.plan.status === 'planned' && !record.plan.requiresAgentSlot) {
+      record.plan.approvalToken = this.mintApprovalToken();
+    }
 
     this.records.set(mergeId, record);
     if (!this.order.includes(mergeId)) {
@@ -2991,8 +3586,16 @@ export class MultiNodeMergeOrchestrator {
     allRelativePaths: readonly string[],
     stagedRoot: string,
   ): void {
-    const { plan, frozenSnapshotDirs, capturedDecisions } = record;
+    const { plan, frozenSnapshotDirs } = record;
     const ts = this.now();
+    // Always query authoritative live human decisions (Stage 7.3 P0-2)
+    const capturedDecisions = this.gatherActiveDecisions(
+      plan.targetBranchId,
+      plan.taskId,
+      this.getInlineDecisionsForRecord(record),
+    );
+    record.capturedDecisions = capturedDecisions;
+    record.planActiveDecisionIds = extractActiveDecisionIds(capturedDecisions, ts);
     const baseDir = frozenSnapshotDirs.base!;
     const baseFiles = scanDirectoryFilesStrict(baseDir);
     const nodeFilesById = new Map<string, Map<string, ScannedFileInfo>>();
@@ -3887,7 +4490,56 @@ export class MultiNodeMergeOrchestrator {
       );
     }
     item.selected = selected !== undefined ? Boolean(selected) : !item.selected;
+
+    // Stage 7.3 P0-1: Any selection mutation invalidates old approvalToken & increments planRevision.
+    // If a Layer 3 file is newly selected without a matching frozen candidate entry, downgrade slot verification.
+    const needsFreshLayer3Verify =
+      item.layer === 'agent_semantic_slot' &&
+      item.selected &&
+      !rec.frozenCandidateBundle?.files[normalized];
+    this.invalidatePlanApproval(rec, {
+      clearFrozenCandidate: needsFreshLayer3Verify,
+      downgradeSlotStatus: needsFreshLayer3Verify,
+    });
     this.recomputePlanSummaryStatus(rec.plan);
+
+    // Refresh dependency digests for updated write set and mint a fresh distinct token if ready
+    try {
+      const liveScan = scanDirectoryFilesStrict(rec.targetHostPath);
+      const writeSet = new Set(
+        rec.plan.filePlans
+          .filter((f) => f.selected && f.action !== 'skip_unchanged')
+          .map((f) => f.relativePath),
+      );
+      const depDigests = computeWorkspaceDependencyDigestsFromScan(liveScan, writeSet);
+      rec.verifiedDependencyDigests = depDigests;
+      rec.plan.dependencyDigests = { ...depDigests };
+      if (rec.frozenCandidateBundle) {
+        rec.frozenCandidateBundle.verifiedDependencyDigests = { ...depDigests };
+      }
+      if (rec.plan.agentMergeSlot?.verifiedDependencyDigests) {
+        rec.plan.agentMergeSlot.verifiedDependencyDigests = { ...depDigests };
+      }
+    } catch {
+      // keep prior dependency digests if target scan unavailable
+    }
+
+    if (
+      (rec.plan.status === 'planned' && !rec.plan.requiresAgentSlot) ||
+      (rec.plan.status === 'agent_submitted_ready' &&
+        rec.plan.agentMergeSlot?.status === 'verified_ready' &&
+        Boolean(rec.frozenCandidateBundle))
+    ) {
+      const freshToken = this.mintApprovalToken();
+      rec.plan.approvalToken = freshToken;
+      if (rec.plan.agentMergeSlot) {
+        rec.plan.agentMergeSlot.approvalToken = freshToken;
+      }
+      if (rec.frozenCandidateBundle) {
+        rec.frozenCandidateBundle.approvalToken = freshToken;
+      }
+    }
+
     rec.plan.updatedAt = this.now();
     this.persistRegistry();
     return clonePlanForHost(rec.plan);
@@ -3999,6 +4651,13 @@ export class MultiNodeMergeOrchestrator {
       };
     }
 
+    // Stage 7.3 P0-1: Invalidate old approvalToken & bump planRevision on every conflict choice mutation
+    const resolvedLayer3Item = item.layer === 'agent_semantic_slot';
+    this.invalidatePlanApproval(rec, {
+      clearFrozenCandidate: resolvedLayer3Item,
+      downgradeSlotStatus: resolvedLayer3Item,
+    });
+
     const allPaths = Array.from(
       new Set([
         ...Object.keys(rec.baselineTargetDigests),
@@ -4009,6 +4668,23 @@ export class MultiNodeMergeOrchestrator {
       path.join(rec.plan.privateStagingDir ?? path.join(this.stagingDir, mergeId), 'staged'),
     );
     this.recomputeFilePlans(rec, allPaths, stagedRoot);
+
+    if (
+      (rec.plan.status === 'planned' && !rec.plan.requiresAgentSlot) ||
+      (rec.plan.status === 'agent_submitted_ready' &&
+        rec.plan.agentMergeSlot?.status === 'verified_ready' &&
+        Boolean(rec.frozenCandidateBundle))
+    ) {
+      const freshToken = this.mintApprovalToken();
+      rec.plan.approvalToken = freshToken;
+      if (rec.plan.agentMergeSlot) {
+        rec.plan.agentMergeSlot.approvalToken = freshToken;
+      }
+      if (rec.frozenCandidateBundle) {
+        rec.frozenCandidateBundle.approvalToken = freshToken;
+      }
+    }
+
     this.persistRegistry();
     return clonePlanForHost(rec.plan);
   }
@@ -4042,8 +4718,11 @@ export class MultiNodeMergeOrchestrator {
     }
 
     this.releaseAgentMergeSlotResources(rec, 'cancelled');
+    delete rec.plan.approvalToken;
+    delete rec.frozenCandidateBundle;
     rec.plan.status = 'cancelled';
     if (rec.plan.agentMergeSlot) {
+      delete rec.plan.agentMergeSlot.approvalToken;
       rec.plan.agentMergeSlot.status = 'cancelled';
       if (reason) {
         rec.plan.agentMergeSlot.verificationSummary = sanitizeTrajectoryText(reason, 400);
@@ -4074,6 +4753,10 @@ export class MultiNodeMergeOrchestrator {
     }
     rec.plan.mergeMode = 'agent_semantic';
     rec.explicitFileChoices = {};
+    this.invalidatePlanApproval(rec, {
+      clearFrozenCandidate: true,
+      downgradeSlotStatus: true,
+    });
     const allPaths = Array.from(
       new Set([
         ...Object.keys(rec.baselineTargetDigests),
@@ -4106,14 +4789,42 @@ export class MultiNodeMergeOrchestrator {
     const { plan } = rec;
     const ts = this.now();
 
-    // If an open/submitted slot already exists and is still valid, return its public view
+    // If an open/submitted slot already exists, ONLY reuse it if its directories still exist on
+    // disk AND it is still registered in mountTable (Stage 7.3 P0-3). Also refresh live decisions (P0-2).
     if (
       plan.agentMergeSlot &&
       plan.agentMergeSlot.status !== 'cancelled' &&
       plan.agentMergeSlot.status !== 'committed' &&
       rec.slotHostPaths
     ) {
-      return cloneSlotPublicView(plan.agentMergeSlot);
+      const dirsValid =
+        isRealDirectoryNoSymlink(rec.slotHostPaths.slotRootDir) &&
+        isRealDirectoryNoSymlink(rec.slotHostPaths.inputsDir) &&
+        isRealDirectoryNoSymlink(rec.slotHostPaths.outputDir);
+      const mountValid =
+        !this.mountTable ||
+        !this.mountTable.getEntryBySlotId ||
+        Boolean(this.mountTable.getEntryBySlotId(plan.agentMergeSlot.slotId));
+      if (dirsValid && mountValid) {
+        const liveDecisions = this.gatherActiveDecisions(
+          plan.targetBranchId,
+          plan.taskId,
+          this.getInlineDecisionsForRecord(rec),
+        );
+        const refreshedConstraints = formatMandatoryConstraintsFromDecisions(liveDecisions, ts);
+        if (!stringArraysEqual(plan.agentMergeSlot.mandatoryConstraints, refreshedConstraints)) {
+          plan.agentMergeSlot.mandatoryConstraints = refreshedConstraints;
+          plan.agentMergeSlot.updatedAt = ts;
+          plan.updatedAt = ts;
+          this.persistRegistry();
+        }
+        return cloneSlotPublicView(plan.agentMergeSlot);
+      }
+      // Stale/unmounted slot from prior process -> invalidate old approval & recreate cleanly
+      this.invalidatePlanApproval(rec, {
+        clearFrozenCandidate: true,
+        downgradeSlotStatus: true,
+      });
     }
 
     const mergeStagingRoot = assertPersistentNonCachePath(
@@ -4149,26 +4860,14 @@ export class MultiNodeMergeOrchestrator {
     // 2. Initialize writable `output/` from target baseline (real non-symlink copy)
     copyDirectoryNonSymlinkSafe(rec.targetHostPath, outputDir, { dirMode: 0o700, fileMode: 0o600 });
 
-    // 3. Gather mandatory confirmed human decisions from HumanDecisionStore + plan decisions
+    // 3. Gather authoritative LIVE mandatory confirmed human decisions (Stage 7.3 P0-2: never resurrect retracted decisions)
     const activeDecisions = this.gatherActiveDecisions(
       plan.targetBranchId,
       plan.taskId,
-      rec.capturedDecisions,
+      this.getInlineDecisionsForRecord(rec),
     );
-    const mandatoryConstraints: string[] = [];
-    for (const raw of activeDecisions) {
-      if (raw.status === 'retracted' || raw.status === 'conflict') continue;
-      if (raw.provenance && raw.provenance !== 'human_verified') continue;
-      if (raw.status && !ACTIVE_CONFIRMED_DECISION_STATUSES.has(raw.status)) continue;
-      if (typeof raw.expiresAt === 'number' && raw.expiresAt <= ts) continue;
-      if (raw.supersededBy) continue;
-      const objSuffix = raw.objectId
-        ? ` [对象: ${raw.objectId}${raw.targetObject ? `.${raw.targetObject}` : ''}${raw.value ? `=${raw.value}` : ''}]`
-        : raw.value
-          ? ` [约定值: ${raw.value}]`
-          : '';
-      mandatoryConstraints.push(`[${raw.decisionId}] ${raw.summary}${objSuffix}`);
-    }
+    rec.capturedDecisions = activeDecisions;
+    const mandatoryConstraints = formatMandatoryConstraintsFromDecisions(activeDecisions, ts);
 
     const expectedRelativeFiles = plan.filePlans
       .filter((f) => f.selected && f.layer === 'agent_semantic_slot')
@@ -4349,12 +5048,23 @@ export class MultiNodeMergeOrchestrator {
     const safeAgent = sanitizeAgentSessionIdentity(input.agent);
     const cleanSummary = sanitizeTrajectoryText(input.summary, 600) || 'Harness 已提交合入结果';
 
+    // Stage 7.3 P0-1: New agent submission invalidates any prior frozen candidate & approvalToken
+    if (rec.frozenCandidateBundle || rec.plan.approvalToken || slot.approvalToken) {
+      this.invalidatePlanApproval(rec, {
+        clearFrozenCandidate: true,
+        downgradeSlotStatus: false,
+      });
+    } else {
+      this.bumpPlanRevision(rec.plan);
+    }
+
     if (safeAgent) {
       slot.submittedBy = safeAgent;
     }
     slot.submittedSummary = cleanSummary;
     slot.status = 'agent_submitted';
     slot.updatedAt = ts;
+    this.recomputePlanSummaryStatus(rec.plan);
     rec.plan.updatedAt = ts;
     this.persistRegistry();
 
@@ -4362,15 +5072,21 @@ export class MultiNodeMergeOrchestrator {
   }
 
   /**
-   * Host-side independent verification of `output/` produced by a Harness:
+   * Host-side independent verification of `output/` produced by a Harness (Stage 7.3 P0-1 / P0-2 / P1-1):
    * - Rejects any symlink or `.git` path inside `output/` (fail-closed).
    * - Independently scans `output/` and diffs every file against the live target baseline.
-   * - Checks active confirmed decisions from `HumanDecisionStore` and surfaces any conflicts
-   *   WITHOUT silently altering the output.
-   * - Populates `verificationSummary`, transitions slot to `verified_ready`, and transitions plan
-   *   to `agent_submitted_ready` (awaiting explicit human confirmation!).
+   * - Rejects zero-effective-change outputs (`noEffectiveChanges = true`, `readyForHumanConfirm = false`)
+   *   unless caller explicitly sets `opts.allowNoOp = true`.
+   * - Audits active confirmed decisions LIVE from `HumanDecisionStore` (never resurrecting retracted decisions).
+   * - On pass: copies verified Layer 3 files into an **unmounted** private immutable host directory
+   *   `<stagingDir>/<mergeId>/verified-candidates/<approvalToken>/` (`0o400` files / `0o500` dirs),
+   *   captures `frozenCandidateDigest`, `verifiedActiveDecisionIds`, and `verifiedDependencyDigests`,
+   *   mints a single-use `approvalToken`, increments `planRevision`, and transitions to `verified_ready`.
    */
-  verifyAgentMergeOutput(mergeId: string): VerifyAgentMergeOutputResult {
+  verifyAgentMergeOutput(
+    mergeId: string,
+    opts?: VerifyAgentMergeOutputOptions,
+  ): VerifyAgentMergeOutputResult {
     const rec = this.requireMutableRecord(mergeId);
     const slot = rec.plan.agentMergeSlot;
     if (!slot || !rec.slotHostPaths) {
@@ -4419,10 +5135,19 @@ export class MultiNodeMergeOrchestrator {
     deleted.sort();
     unchanged.sort();
 
-    // 2. Verify expected Layer 3 relative files
-    const expectedSet = new Set(slot.expectedRelativeFiles);
+    // 2. Verify expected Layer 3 relative files (include any currently selected Layer 3 filePlans)
+    const expectedFilesList = Array.from(
+      new Set([
+        ...slot.expectedRelativeFiles,
+        ...rec.plan.filePlans
+          .filter((fp) => fp.selected && fp.layer === 'agent_semantic_slot')
+          .map((fp) => fp.relativePath),
+      ]),
+    ).sort();
+    slot.expectedRelativeFiles = expectedFilesList;
+    const expectedSet = new Set(expectedFilesList);
     const expectedFileChecks: VerifyAgentMergeOutputResult['expectedFileChecks'] = [];
-    for (const rel of slot.expectedRelativeFiles) {
+    for (const rel of expectedFilesList) {
       const outInfo = outputFiles.get(rel);
       const targetInfo = liveTargetFiles.get(rel);
       expectedFileChecks.push({
@@ -4439,14 +5164,18 @@ export class MultiNodeMergeOrchestrator {
       .filter((rel) => !expectedSet.has(rel))
       .sort();
 
-    // 3. Independent audit against active confirmed human decisions
+    // 3. Independent audit against authoritative LIVE confirmed human decisions (Stage 7.3 P0-2)
     const activeDecisions = this.gatherActiveDecisions(
       rec.plan.targetBranchId,
       rec.plan.taskId,
-      rec.capturedDecisions,
+      this.getInlineDecisionsForRecord(rec),
     );
+    rec.capturedDecisions = activeDecisions;
+    slot.mandatoryConstraints = formatMandatoryConstraintsFromDecisions(activeDecisions, ts);
+    const verifiedActiveDecisionIds = extractActiveDecisionIds(activeDecisions, ts);
+
     const slotDecisionConflicts: FieldMergeDecisionConflict[] = [];
-    const filesToAudit = new Set<string>([...slot.expectedRelativeFiles, ...added, ...modified]);
+    const filesToAudit = new Set<string>([...expectedFilesList, ...added, ...modified]);
     for (const rel of filesToAudit) {
       const outInfo = outputFiles.get(rel);
       if (!outInfo) continue;
@@ -4470,23 +5199,158 @@ export class MultiNodeMergeOrchestrator {
     ]);
     rec.plan.decisionConflicts = mergedDecisionConflicts;
 
-    const missingExpected = expectedFileChecks.filter((c) => !c.existsInOutput);
-    const readyForHumanConfirm = missingExpected.length === 0;
+    const totalVerifiedDiffCount = added.length + modified.length + deleted.length;
+    const effectiveExpectedChanges = expectedFileChecks.filter((c) => c.changedFromTarget).length;
+    const noEffectiveChanges =
+      totalVerifiedDiffCount === 0 ||
+      (expectedFileChecks.length > 0 && effectiveExpectedChanges === 0);
+    slot.totalVerifiedDiffCount = totalVerifiedDiffCount;
+    slot.noEffectiveChanges = noEffectiveChanges;
 
-    // 4. Update Layer 3 file plan conflict flags and build concise human-readable verification summary
+    const missingExpected = expectedFileChecks.filter((c) => !c.existsInOutput);
+    const readyForHumanConfirm =
+      missingExpected.length === 0 && (!noEffectiveChanges || opts?.allowNoOp === true);
+
+    // Compute non-written workspace dependency digests (Stage 7.3 P1-1)
+    const writeSetPaths = new Set<string>([
+      ...expectedFilesList,
+      ...rec.plan.filePlans
+        .filter((f) => f.selected && f.action !== 'skip_unchanged')
+        .map((f) => f.relativePath),
+    ]);
+    const verifiedDependencyDigests = computeWorkspaceDependencyDigestsFromScan(
+      liveTargetFiles,
+      writeSetPaths,
+    );
+
+    // 4. Freeze unmounted immutable candidate bundle on pass, OR invalidate approval on fail (Stage 7.3 P0-1)
     if (readyForHumanConfirm) {
+      const approvalToken = this.mintApprovalToken();
+      const mergeStagingRoot = assertPersistentNonCachePath(
+        rec.plan.privateStagingDir ?? path.join(this.stagingDir, mergeId),
+        'verified-candidates staging root',
+      );
+      const verifiedCandidatesRoot = ensurePrivateUserDir(
+        path.join(mergeStagingRoot, 'verified-candidates'),
+      );
+      const candidateDir = ensurePrivateUserDir(path.join(verifiedCandidatesRoot, approvalToken));
+      const candidateFilesDir = ensurePrivateUserDir(path.join(candidateDir, 'files'));
+
+      const frozenFiles: Record<string, FrozenCandidateFileEntry> = {};
+      const manifestDigestInput: Record<string, { sha256: string; size: number }> = {};
+
+      for (const rel of expectedFilesList) {
+        const normalizedRel = normalizeSafeRelativePath(rel);
+        if (!normalizedRel) {
+          removeStagingSubtreeSafe(candidateDir);
+          throw new MultiNodeMergeError(
+            'SECURITY_VIOLATION',
+            `Unsafe expected Layer 3 relative path: "${rel}"`,
+          );
+        }
+        const outAbs = assertNoSymlinkPathInsideRoot(rec.slotHostPaths.outputDir, normalizedRel);
+        const st = fs.lstatSync(outAbs);
+        if (st.isSymbolicLink() || !st.isFile()) {
+          removeStagingSubtreeSafe(candidateDir);
+          throw new MultiNodeMergeError(
+            'SECURITY_VIOLATION',
+            `Refusing symlink or non-file in Layer 3 output: "${normalizedRel}"`,
+          );
+        }
+        const bytes = fs.readFileSync(outAbs);
+        const digest = sha256Buffer(bytes);
+        const frozenDst = ensureSafeParentDirsInsideRoot(candidateFilesDir, normalizedRel, 0o700);
+        writeFileAtomicSync(frozenDst, bytes, { mode: 0o600, privateDirCheck: false });
+        frozenFiles[normalizedRel] = {
+          relativePath: normalizedRel,
+          sha256: digest,
+          size: bytes.length,
+        };
+        manifestDigestInput[normalizedRel] = { sha256: digest, size: bytes.length };
+      }
+
+      const frozenCandidateDigest = computeCanonicalDigest(manifestDigestInput);
+      const candidateManifest = {
+        version: 1,
+        mergeId,
+        approvalToken,
+        verifiedAt: ts,
+        frozenCandidateDigest,
+        files: frozenFiles,
+        verifiedActiveDecisionIds,
+        verifiedDependencyDigests,
+      };
+      writeFileAtomicSync(
+        path.join(candidateDir, 'candidate-manifest.json'),
+        Buffer.from(`${JSON.stringify(candidateManifest, null, 2)}\n`, 'utf8'),
+        { mode: 0o600, privateDirCheck: false },
+      );
+
+      // OS-level read-only lock on unmounted frozen candidate bundle (dirs 0o500, files 0o400)
+      enforceReadOnlyTree(candidateDir);
+
+      // Remove any superseded previous frozen candidate directory
+      const previousCandidateDir = rec.frozenCandidateBundle?.candidateDir;
+      if (previousCandidateDir && previousCandidateDir !== candidateDir) {
+        removeStagingSubtreeSafe(previousCandidateDir);
+      }
+
+      rec.frozenCandidateBundle = {
+        approvalToken,
+        candidateDir,
+        frozenCandidateDigest,
+        files: frozenFiles,
+        verifiedAt: ts,
+        verifiedActiveDecisionIds: [...verifiedActiveDecisionIds],
+        verifiedDependencyDigests: { ...verifiedDependencyDigests },
+      };
+      rec.verifiedDependencyDigests = { ...verifiedDependencyDigests };
+      rec.planActiveDecisionIds = [...verifiedActiveDecisionIds];
+
       for (const fp of rec.plan.filePlans) {
         if (fp.layer === 'agent_semantic_slot' && expectedSet.has(fp.relativePath)) {
           fp.conflictCount = 0;
-          fp.reason = `隔离合入槽输出已通过宿主机独立扫描与校验，等待人工确认后原子写入主线`;
+          fp.reason = `隔离合入槽输出已冻结为不可变候选并通过宿主机独立校验，等待人工确认后原子写入主线`;
         }
       }
+
       slot.status = 'verified_ready';
+      slot.approvalToken = approvalToken;
+      slot.frozenCandidateDigest = frozenCandidateDigest;
+      slot.verifiedAt = ts;
+      slot.verifiedActiveDecisionIds = [...verifiedActiveDecisionIds];
+      slot.verifiedDependencyDigests = { ...verifiedDependencyDigests };
+
+      rec.plan.approvalToken = approvalToken;
+      rec.plan.dependencyDigests = { ...verifiedDependencyDigests };
+      delete rec.plan.staleReasons;
+      this.bumpPlanRevision(rec.plan);
+    } else {
+      const failReasons: string[] = [];
+      if (missingExpected.length > 0) {
+        failReasons.push(
+          `缺失预期输出文件：${missingExpected.map((m) => m.relativePath).join(', ')}`,
+        );
+      }
+      if (noEffectiveChanges && opts?.allowNoOp !== true) {
+        failReasons.push(
+          '隔离融合槽 output/ 相对当前主线无任何有效文件改动，请先产出实质修改或取消本次合并',
+        );
+      }
+      this.invalidatePlanApproval(rec, {
+        clearFrozenCandidate: true,
+        downgradeSlotStatus: true,
+      });
+      rec.plan.staleReasons = failReasons.map((r) => sanitizeTrajectoryText(r, 280));
+      rec.plan.dependencyDigests = { ...verifiedDependencyDigests };
     }
 
     const summaryParts: string[] = [
       `宿主机独立核验完成：相对主线新增 ${added.length}、修改 ${modified.length}、删除 ${deleted.length}`,
     ];
+    if (noEffectiveChanges && opts?.allowNoOp !== true) {
+      summaryParts.push('当前 output/ 无任何有效改动（未进入可确认状态）');
+    }
     if (missingExpected.length > 0) {
       summaryParts.push(
         `缺失预期输出文件：${missingExpected.map((m) => m.relativePath).join(', ')}`,
@@ -4505,7 +5369,7 @@ export class MultiNodeMergeOrchestrator {
       summaryParts.push('活跃人类决定核对通过（0 冲突）');
     }
     if (readyForHumanConfirm) {
-      summaryParts.push('等待人工确认后原子合入主线');
+      summaryParts.push('已冻结不可变候选版本，等待人工确认后原子合入主线');
     }
 
     const verificationSummary = sanitizeTrajectoryText(summaryParts.join('；'), 600);
@@ -4624,6 +5488,31 @@ export class MultiNodeMergeOrchestrator {
       }
     }
 
+    // Stage 7.3 P0-1: Validate single-use approvalToken when provided or explicitly required
+    if (opts.requireApprovalToken === true || opts.approvalToken !== undefined) {
+      const expectedToken = rec.plan.approvalToken ?? rec.plan.agentMergeSlot?.approvalToken;
+      const providedToken = typeof opts.approvalToken === 'string' ? opts.approvalToken.trim() : '';
+      if (!expectedToken || !providedToken || providedToken !== expectedToken) {
+        if (!rec.plan.staleReasons || rec.plan.staleReasons.length === 0) {
+          this.appendStaleReason(
+            rec.plan,
+            '审批令牌已失效或与最新合并方案版本不匹配，请刷新预览或重新核验后再确认合入',
+          );
+          rec.plan.updatedAt = this.now();
+          this.persistRegistry();
+        }
+        return {
+          status: 'rejected_approval_stale',
+          mergeParentNodeIds,
+          appliedFiles: [],
+          readbackVerified: false,
+          decisionConflicts: rec.plan.decisionConflicts.map((c) => ({ ...c })),
+          plan: clonePlanForHost(rec.plan),
+          reason: '审批令牌已失效或与最新合并方案版本不匹配，请重新预览或核验后再确认合入',
+        };
+      }
+    }
+
     // Apply optional one-shot selections & conflict resolutions before validating readiness
     if (opts.selectedFiles && rec.plan.status !== 'committed') {
       const allowed = new Set(
@@ -4718,6 +5607,9 @@ export class MultiNodeMergeOrchestrator {
       (rec.plan.agentMergeSlot?.status !== 'verified_ready' ||
         rec.plan.status !== 'agent_submitted_ready')
     ) {
+      const noOpHint = rec.plan.agentMergeSlot?.noEffectiveChanges
+        ? '隔离融合槽 output/ 相对主线无有效改动，拒绝空合入'
+        : 'Layer 3 复杂文件尚未完成隔离槽产出与宿主机独立校验，拒绝写入主线';
       return {
         status: 'rejected_awaiting_agent_output',
         mergeParentNodeIds,
@@ -4725,7 +5617,94 @@ export class MultiNodeMergeOrchestrator {
         readbackVerified: false,
         decisionConflicts: rec.plan.decisionConflicts.map((c) => ({ ...c })),
         plan: clonePlanForHost(rec.plan),
-        reason: 'Layer 3 复杂文件尚未完成隔离槽产出与宿主机独立校验，拒绝写入主线',
+        reason: noOpHint,
+      };
+    }
+
+    // Stage 7.3 P0-1: Verify immutable unmounted frozen candidate bundle integrity before commit
+    if (selectedLayer3.length > 0 && rec.plan.status !== 'committed') {
+      const bundleCheck = verifyFrozenCandidateBundleOnDisk(
+        rec.frozenCandidateBundle,
+        selectedLayer3.map((f) => f.relativePath),
+      );
+      const slotDigestMismatch =
+        rec.plan.agentMergeSlot?.frozenCandidateDigest &&
+        rec.frozenCandidateBundle?.frozenCandidateDigest !==
+          rec.plan.agentMergeSlot.frozenCandidateDigest;
+      if (!bundleCheck.valid || slotDigestMismatch) {
+        const reason = `冻结的不可变候选产物校验失败（${
+          slotDigestMismatch ? '摘要不一致' : (bundleCheck.reason ?? '产物缺失或被篡改')
+        }），请重新核验隔离融合槽产出`;
+        this.invalidatePlanApproval(rec, {
+          reason,
+          clearFrozenCandidate: true,
+          downgradeSlotStatus: true,
+        });
+        this.recomputePlanSummaryStatus(rec.plan);
+        this.persistRegistry();
+        return {
+          status: 'rejected_approval_stale',
+          mergeParentNodeIds,
+          appliedFiles: [],
+          readbackVerified: false,
+          decisionConflicts: rec.plan.decisionConflicts.map((c) => ({ ...c })),
+          plan: clonePlanForHost(rec.plan),
+          reason,
+        };
+      }
+    }
+
+    // Stage 7.3 P0-2: Live active human decision drift check (retracted/expired/new decisions invalidate prior approval)
+    const checkActiveDecisionsLive = (): { drifted: boolean; reason?: string } => {
+      if (!this.humanDecisions) return { drifted: false };
+      const expectedDecisionIds =
+        selectedLayer3.length > 0
+          ? (rec.frozenCandidateBundle?.verifiedActiveDecisionIds ??
+            rec.plan.agentMergeSlot?.verifiedActiveDecisionIds ??
+            rec.planActiveDecisionIds)
+          : rec.planActiveDecisionIds;
+      if (expectedDecisionIds === undefined) return { drifted: false };
+      const nowTs = this.now();
+      const liveDecisions = this.gatherActiveDecisions(
+        rec.plan.targetBranchId,
+        rec.plan.taskId,
+        this.getInlineDecisionsForRecord(rec),
+      );
+      const liveIds = extractActiveDecisionIds(liveDecisions, nowTs);
+      if (stringArraysEqual(liveIds, expectedDecisionIds)) {
+        return { drifted: false };
+      }
+      const expectedSet = new Set(expectedDecisionIds);
+      const liveSet = new Set(liveIds);
+      const removed = expectedDecisionIds.filter((id) => !liveSet.has(id));
+      const addedIds = liveIds.filter((id) => !expectedSet.has(id));
+      const parts: string[] = [];
+      if (removed.length > 0) parts.push(`已撤回或失效：${removed.join(', ')}`);
+      if (addedIds.length > 0) parts.push(`新增生效：${addedIds.join(', ')}`);
+      return {
+        drifted: true,
+        reason: `活跃人类决定在预览/核验后发生变化（${parts.join('；')}），旧审批已作废，请重新核验后再确认合入`,
+      };
+    };
+
+    const initialDecisionCheck = checkActiveDecisionsLive();
+    if (initialDecisionCheck.drifted) {
+      const reason = initialDecisionCheck.reason!;
+      this.invalidatePlanApproval(rec, {
+        reason,
+        clearFrozenCandidate: selectedLayer3.length > 0,
+        downgradeSlotStatus: selectedLayer3.length > 0,
+      });
+      this.recomputePlanSummaryStatus(rec.plan);
+      this.persistRegistry();
+      return {
+        status: 'rejected_approval_stale',
+        mergeParentNodeIds,
+        appliedFiles: [],
+        readbackVerified: false,
+        decisionConflicts: rec.plan.decisionConflicts.map((c) => ({ ...c })),
+        plan: clonePlanForHost(rec.plan),
+        reason,
       };
     }
 
@@ -4832,26 +5811,122 @@ export class MultiNodeMergeOrchestrator {
         }
         sourceAbsPath = stagedPath;
       } else if (fp.layer === 'agent_semantic_slot') {
-        if (!rec.slotHostPaths) {
+        // Stage 7.3 P0-1: STRICTLY read Layer 3 artifacts from the unmounted immutable frozen
+        // candidate bundle — NEVER re-read writable `output/` and NEVER silently turn a missing
+        // file into a deletion!
+        const bundle = rec.frozenCandidateBundle;
+        const frozenEntry = bundle?.files[normalizedRel];
+        if (!bundle || !frozenEntry) {
+          const reason = `不可变冻结候选中缺失 Layer 3 文件 "${normalizedRel}"，拒绝静默删除，请重新核验`;
+          this.invalidatePlanApproval(rec, {
+            reason,
+            clearFrozenCandidate: true,
+            downgradeSlotStatus: true,
+          });
+          this.recomputePlanSummaryStatus(rec.plan);
+          this.persistRegistry();
           return {
-            status: 'rejected_awaiting_agent_output',
+            status: 'rejected_approval_stale',
             mergeParentNodeIds,
             appliedFiles: [],
             readbackVerified: false,
             decisionConflicts: rec.plan.decisionConflicts.map((c) => ({ ...c })),
             plan: clonePlanForHost(rec.plan),
-            reason: `Layer 3 隔离槽路径缺失：${normalizedRel}`,
+            reason,
           };
         }
-        sourceAbsPath = assertNoSymlinkPathInsideRoot(rec.slotHostPaths.outputDir, normalizedRel);
-        if (!fs.existsSync(sourceAbsPath)) {
-          preparedItems.push({
-            relativePath: normalizedRel,
-            layer: fp.layer,
-            action: 'delete',
+        const frozenFilesRoot = path.join(bundle.candidateDir, 'files');
+        let frozenAbsPath: string;
+        try {
+          frozenAbsPath = assertNoSymlinkPathInsideRoot(frozenFilesRoot, normalizedRel);
+        } catch {
+          const reason = `不可变冻结候选路径校验失败：${normalizedRel}`;
+          this.invalidatePlanApproval(rec, {
+            reason,
+            clearFrozenCandidate: true,
+            downgradeSlotStatus: true,
           });
-          continue;
+          this.recomputePlanSummaryStatus(rec.plan);
+          this.persistRegistry();
+          return {
+            status: 'rejected_approval_stale',
+            mergeParentNodeIds,
+            appliedFiles: [],
+            readbackVerified: false,
+            decisionConflicts: rec.plan.decisionConflicts.map((c) => ({ ...c })),
+            plan: clonePlanForHost(rec.plan),
+            reason,
+          };
         }
+        let frozenStat: fs.Stats;
+        try {
+          frozenStat = fs.lstatSync(frozenAbsPath);
+        } catch {
+          const reason = `不可变冻结候选文件已缺失：${normalizedRel}，拒绝静默删除，请重新核验`;
+          this.invalidatePlanApproval(rec, {
+            reason,
+            clearFrozenCandidate: true,
+            downgradeSlotStatus: true,
+          });
+          this.recomputePlanSummaryStatus(rec.plan);
+          this.persistRegistry();
+          return {
+            status: 'rejected_approval_stale',
+            mergeParentNodeIds,
+            appliedFiles: [],
+            readbackVerified: false,
+            decisionConflicts: rec.plan.decisionConflicts.map((c) => ({ ...c })),
+            plan: clonePlanForHost(rec.plan),
+            reason,
+          };
+        }
+        if (frozenStat.isSymbolicLink() || !frozenStat.isFile()) {
+          return {
+            status: 'rejected_security_violation',
+            mergeParentNodeIds,
+            appliedFiles: [],
+            readbackVerified: false,
+            decisionConflicts: rec.plan.decisionConflicts.map((c) => ({ ...c })),
+            plan: clonePlanForHost(rec.plan),
+            reason: `冻结候选文件存在符号链接或非普通文件：${normalizedRel}`,
+          };
+        }
+        const frozenBytes = fs.readFileSync(frozenAbsPath);
+        const frozenDigest = sha256Buffer(frozenBytes);
+        if (frozenDigest !== frozenEntry.sha256 || frozenBytes.length !== frozenEntry.size) {
+          const reason = `不可变冻结候选文件 SHA-256 校验失败（可能已被篡改）：${normalizedRel}`;
+          this.invalidatePlanApproval(rec, {
+            reason,
+            clearFrozenCandidate: true,
+            downgradeSlotStatus: true,
+          });
+          this.recomputePlanSummaryStatus(rec.plan);
+          this.persistRegistry();
+          return {
+            status: 'rejected_approval_stale',
+            mergeParentNodeIds,
+            appliedFiles: [],
+            readbackVerified: false,
+            decisionConflicts: rec.plan.decisionConflicts.map((c) => ({ ...c })),
+            plan: clonePlanForHost(rec.plan),
+            reason,
+          };
+        }
+        const frozenDst = ensureSafeParentDirsInsideRoot(bundleFilesDir, normalizedRel, 0o700);
+        writeFileAtomicSync(frozenDst, frozenBytes, { mode: 0o600, privateDirCheck: false });
+        preparedItems.push({
+          relativePath: normalizedRel,
+          layer: fp.layer,
+          action: 'write',
+          stagedAbsPath: frozenDst,
+          bytes: frozenBytes,
+          expectedSha256: frozenDigest,
+          size: frozenBytes.length,
+          ...(getStructuredFileKind(normalizedRel) === 'xlsx' && fp.xlsxCellPlans
+            ? { sourceXlsxFilePlan: fp }
+            : {}),
+        });
+        continue;
       }
 
       if (!sourceAbsPath) continue;
@@ -4972,6 +6047,43 @@ export class MultiNodeMergeOrchestrator {
       };
     }
 
+    // Stage 7.3 P1-1: Check non-written workspace context/dependency files (e.g. `theme.json`)
+    const affectedRelSet = new Set(affectedRelPaths);
+    const expectedDependencyDigests =
+      selectedLayer3.length > 0
+        ? (rec.frozenCandidateBundle?.verifiedDependencyDigests ??
+          rec.plan.agentMergeSlot?.verifiedDependencyDigests ??
+          rec.verifiedDependencyDigests ??
+          rec.plan.dependencyDigests)
+        : (rec.verifiedDependencyDigests ?? rec.plan.dependencyDigests);
+
+    if (opts.ignoreDependencyDrift !== true) {
+      const driftedDeps = detectDependencyDigestDrifts(
+        rec.targetHostPath,
+        expectedDependencyDigests,
+        affectedRelSet,
+      );
+      if (driftedDeps.length > 0) {
+        const reason = `关联工作区上下文文件在预览/核验后发生变动（${driftedDeps.join('、')}），旧审批已作废，请重新预览或核验后再确认合入`;
+        this.invalidatePlanApproval(rec, {
+          reason,
+          clearFrozenCandidate: selectedLayer3.length > 0,
+          downgradeSlotStatus: selectedLayer3.length > 0,
+        });
+        this.recomputePlanSummaryStatus(rec.plan);
+        this.persistRegistry();
+        return {
+          status: 'rejected_dependency_drifted',
+          mergeParentNodeIds,
+          appliedFiles: [],
+          readbackVerified: false,
+          decisionConflicts: rec.plan.decisionConflicts.map((c) => ({ ...c })),
+          plan: clonePlanForHost(rec.plan),
+          reason,
+        };
+      }
+    }
+
     const decisionId = `dec_mmerge_${txId.slice(-12)}`;
     const aliasesSummary = rec.plan.selectedNodes.map((n) => n.alias).join('+');
     const mergeLabel =
@@ -5053,13 +6165,13 @@ export class MultiNodeMergeOrchestrator {
       candidatePath: finalBundleDir,
       decisionRef: decisionId,
       viewsToBackfill: ['process_tree', 'human_decisions'],
-      evidence: `mergeId=${mergeId} approvedAt=${approvedAt} parents=${mergeParentNodeIds.join(',')} files=${preparedItems.length}`,
+      evidence: `bundleKind=multi_node_merge_dir bundleManifestVersion=1 mergeId=${mergeId} approvedAt=${approvedAt} parents=${mergeParentNodeIds.join(',')} files=${preparedItems.length}`,
     });
 
     opts.crashHook?.('after_intent_saved');
     opts.beforePrePublishRecheck?.();
 
-    // 9. Pre-Publish Recheck immediately before atomic write: grant + live target digest + non-symlink check
+    // 9. Pre-Publish Recheck immediately before atomic write: grant + live target digest + dependency digest + live decisions
     const finalGrant = verifyGrant();
     if (!finalGrant.valid) {
       operationLog.markCancelled(
@@ -5093,6 +6205,61 @@ export class MultiNodeMergeOrchestrator {
         decisionConflicts: rec.plan.decisionConflicts.map((c) => ({ ...c })),
         plan: clonePlanForHost(rec.plan),
         reason: '发布前复核发现目标工作目录发生并发变更，已作废本次批准并取消写入',
+      };
+    }
+
+    if (opts.ignoreDependencyDrift !== true) {
+      const driftedAtPublish = detectDependencyDigestDrifts(
+        rec.targetHostPath,
+        expectedDependencyDigests,
+        affectedRelSet,
+      );
+      if (driftedAtPublish.length > 0) {
+        const reason = `发布前复核发现关联工作区上下文文件已变动（${driftedAtPublish.join('、')}），已作废本次审批并取消写入`;
+        operationLog.markCancelled(
+          txId,
+          `Workspace dependency files drifted right before publish: ${driftedAtPublish.join(', ')}`,
+        );
+        this.invalidatePlanApproval(rec, {
+          reason,
+          clearFrozenCandidate: selectedLayer3.length > 0,
+          downgradeSlotStatus: selectedLayer3.length > 0,
+        });
+        this.recomputePlanSummaryStatus(rec.plan);
+        this.persistRegistry();
+        return {
+          status: 'rejected_dependency_drifted',
+          txId,
+          mergeParentNodeIds,
+          appliedFiles: [],
+          readbackVerified: false,
+          decisionConflicts: rec.plan.decisionConflicts.map((c) => ({ ...c })),
+          plan: clonePlanForHost(rec.plan),
+          reason,
+        };
+      }
+    }
+
+    const decisionCheckAtPublish = checkActiveDecisionsLive();
+    if (decisionCheckAtPublish.drifted) {
+      const reason = decisionCheckAtPublish.reason!;
+      operationLog.markCancelled(txId, `Active human decisions drifted right before publish`);
+      this.invalidatePlanApproval(rec, {
+        reason,
+        clearFrozenCandidate: selectedLayer3.length > 0,
+        downgradeSlotStatus: selectedLayer3.length > 0,
+      });
+      this.recomputePlanSummaryStatus(rec.plan);
+      this.persistRegistry();
+      return {
+        status: 'rejected_approval_stale',
+        txId,
+        mergeParentNodeIds,
+        appliedFiles: [],
+        readbackVerified: false,
+        decisionConflicts: rec.plan.decisionConflicts.map((c) => ({ ...c })),
+        plan: clonePlanForHost(rec.plan),
+        reason,
       };
     }
 
@@ -5195,7 +6362,7 @@ export class MultiNodeMergeOrchestrator {
 
     operationLog.markPublished(
       txId,
-      `readbackVerified=true digest=${readbackAfterPublish.digest} files=${preparedItems.length}`,
+      `bundleKind=multi_node_merge_dir bundleManifestVersion=1 mergeId=${mergeId} readbackVerified=true digest=${readbackAfterPublish.digest} files=${preparedItems.length}`,
     );
 
     opts.crashHook?.('after_publish_before_tree');
@@ -5211,24 +6378,54 @@ export class MultiNodeMergeOrchestrator {
         commitTs,
       );
       const mergeAgent = opts.agent ?? rec.plan.agentMergeSlot?.submittedBy;
-      if (this.processTree.recordMergeNode) {
+      const targetBranchObj = this.processTree.getBranch(rec.plan.targetBranchId);
+      const resolvedBranchId =
+        targetBranchObj && targetBranchObj.status !== 'archived'
+          ? targetBranchObj.branchId
+          : this.processTree.getPositions().liveBranchId;
+      const allParentsExist =
+        mergeParentNodeIds.length > 0 &&
+        mergeParentNodeIds.every((pid) =>
+          Boolean(this.processTree!.getNode(pid, { includeThumbnail: false })),
+        );
+      const commitNote = opts.reason
+        ? `${opts.reason} [txId=${txId} mergeId=${mergeId}]`
+        : `txId=${txId} mergeId=${mergeId}`;
+
+      if (allParentsExist && this.processTree.recordMergeNode) {
         const mergedNode = this.processTree.recordMergeNode({
-          targetBranchId: rec.plan.targetBranchId,
+          targetBranchId: resolvedBranchId,
           mergeParentNodeIds,
           ...(checkpoint ? { checkpoint } : {}),
           mergeSummary,
           label: mergeLabel,
-          ...(opts.reason ? { note: opts.reason } : {}),
+          note: commitNote,
           ...(rec.plan.agentMergeSlot?.slotId ? { slotId: rec.plan.agentMergeSlot.slotId } : {}),
           humanVerified: true,
           ...(mergeAgent ? { agent: mergeAgent } : {}),
           timestamp: commitTs,
         });
         committedNodeId = mergedNode.nodeId;
+      } else if (this.processTree.recordHostActionNode) {
+        const mergedNode = this.processTree.recordHostActionNode({
+          branchId: resolvedBranchId,
+          nodeRole: 'merge_commit',
+          trigger: 'merge',
+          label: mergeLabel,
+          mergeSummary,
+          note: commitNote,
+          ...(rec.plan.agentMergeSlot?.slotId ? { slotId: rec.plan.agentMergeSlot.slotId } : {}),
+          ...(checkpoint ? { checkpoint } : {}),
+          humanVerified: true,
+          ...(mergeAgent ? { agent: mergeAgent } : {}),
+          changedFileCount: preparedItems.length,
+          timestamp: commitTs,
+        });
+        committedNodeId = mergedNode.nodeId;
       } else if (this.processTree.recordSealedCheckpoint && checkpoint) {
         const mergedNode = this.processTree.recordSealedCheckpoint(checkpoint, {
-          branchId: rec.plan.targetBranchId,
-          note: mergeSummary,
+          branchId: resolvedBranchId,
+          note: commitNote,
           ...(mergeAgent ? { agent: mergeAgent } : {}),
         });
         committedNodeId = mergedNode.nodeId;
@@ -5275,15 +6472,20 @@ export class MultiNodeMergeOrchestrator {
     if (!opts.deferViewBackfill) {
       operationLog.markReconciled(
         txId,
-        `mergeId=${mergeId} committedNodeId=${committedNodeId ?? 'none'}`,
+        `bundleKind=multi_node_merge_dir bundleManifestVersion=1 mergeId=${mergeId} committedNodeId=${committedNodeId ?? 'none'}`,
       );
     }
 
     this.releaseAgentMergeSlotResources(rec, 'committed');
+    // Consume single-use approvalToken & clear staleReasons upon successful commit (Stage 7.3 P0-1)
+    delete rec.plan.approvalToken;
+    delete rec.plan.staleReasons;
+    delete rec.frozenCandidateBundle;
     rec.plan.status = 'committed';
     if (committedNodeId) rec.plan.committedNodeId = committedNodeId;
     rec.plan.committedTxId = txId;
     if (rec.plan.agentMergeSlot) {
+      delete rec.plan.agentMergeSlot.approvalToken;
       rec.plan.agentMergeSlot.status = 'committed';
       rec.plan.agentMergeSlot.updatedAt = this.now();
     }
@@ -5413,6 +6615,15 @@ export class MultiNodeMergeOrchestrator {
         delete rec.slotHostPaths;
       }
     }
+    if (rec.frozenCandidateBundle?.candidateDir) {
+      removeStagingSubtreeSafe(rec.frozenCandidateBundle.candidateDir);
+    }
+    if (finalStatus === 'committed' || finalStatus === 'cancelled') {
+      const mergeStagingRoot =
+        rec.plan.privateStagingDir ?? path.join(this.stagingDir, rec.plan.mergeId);
+      removeStagingSubtreeSafe(path.join(mergeStagingRoot, 'verified-candidates'));
+      delete rec.frozenCandidateBundle;
+    }
   }
 
   private requireMutableRecord(mergeId: string): StoredMergeRecord {
@@ -5431,7 +6642,7 @@ export class MultiNodeMergeOrchestrator {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Startup Crash-Recovery Verifier Helper for DurableOperationLog
+// 5. Unified Startup Crash-Recovery Helpers for DurableOperationLog (Stage 7.3 P0-3)
 // ---------------------------------------------------------------------------
 
 export interface CreateMultiNodeMergeStartupVerifierOptions {
@@ -5442,163 +6653,338 @@ export interface CreateMultiNodeMergeStartupVerifierOptions {
   resolveGrant?: (grantId: string) => SharedFolderGrant | null | undefined;
 }
 
+export interface ReconcileMultiNodeMergeRecoveryOptions
+  extends CreateMultiNodeMergeStartupVerifierOptions {
+  operationLog: Pick<DurableOperationLog, 'reconcileOnStartup'>;
+}
+
+const MULTI_NODE_BUNDLE_MANIFEST_FILENAMES = ['bundle-manifest.json', 'manifest.json'] as const;
+
+/**
+ * Classifies whether a `DurableOperationLog` intent belongs to a Stage 7 multi-node directory
+ * merge bundle (`candidate_publish` with `sourceRef: 'multi-node-merge:...'`, explicit
+ * `bundleKind=multi_node_merge_dir` evidence tag, or directory `candidatePath` containing
+ * `bundle-manifest.json` / `manifest.json`).
+ */
+export function isMultiNodeMergeIntent(intent: OperationIntentRecord): boolean {
+  if (!intent || intent.kind !== 'candidate_publish') return false;
+  if (typeof intent.sourceRef === 'string' && intent.sourceRef.startsWith('multi-node-merge:')) {
+    return true;
+  }
+  if (
+    typeof intent.evidence === 'string' &&
+    intent.evidence.includes('bundleKind=multi_node_merge_dir')
+  ) {
+    return true;
+  }
+  if (intent.candidatePath) {
+    try {
+      const st = fs.lstatSync(intent.candidatePath);
+      if (!st.isSymbolicLink() && st.isDirectory()) {
+        for (const fileName of MULTI_NODE_BUNDLE_MANIFEST_FILENAMES) {
+          const mp = path.join(intent.candidatePath, fileName);
+          try {
+            const mst = fs.lstatSync(mp);
+            if (!mst.isSymbolicLink() && mst.isFile()) return true;
+          } catch {
+            // try next candidate filename
+          }
+        }
+      }
+    } catch {
+      // ignore missing/unreadable path
+    }
+  }
+  return false;
+}
+
+function readMultiNodeMergeBundleManifest(
+  intent: OperationIntentRecord,
+): InternalBundleManifest | null {
+  if (!intent.candidatePath) return null;
+  for (const fileName of MULTI_NODE_BUNDLE_MANIFEST_FILENAMES) {
+    const manifestPath = path.join(intent.candidatePath, fileName);
+    try {
+      const st = fs.lstatSync(manifestPath);
+      if (st.isSymbolicLink() || !st.isFile()) continue;
+      const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as Partial<InternalBundleManifest>;
+      if (!parsed || !Array.isArray(parsed.entries)) continue;
+      const targetHostPath =
+        typeof parsed.targetHostPath === 'string' && parsed.targetHostPath.trim().length > 0
+          ? parsed.targetHostPath
+          : intent.targetRef;
+      if (!targetHostPath) continue;
+      return {
+        version: 1,
+        mergeId: parsed.mergeId || intent.txId,
+        txId: parsed.txId || intent.txId,
+        targetGrantId: parsed.targetGrantId || 'grant_default',
+        targetMountName: parsed.targetMountName || parsed.targetGrantId || 'workspace',
+        targetBranchId: parsed.targetBranchId || 'br_main',
+        targetHostPath,
+        mergeParentNodeIds: Array.isArray(parsed.mergeParentNodeIds)
+          ? parsed.mergeParentNodeIds.filter((s): s is string => typeof s === 'string' && s.length > 0)
+          : [],
+        label: parsed.label || '多节点合并',
+        mergeSummary: parsed.mergeSummary || '多节点合并（启动对账恢复）',
+        decisionId: parsed.decisionId || intent.decisionRef || `dec_mmerge_${intent.txId.slice(-12)}`,
+        ...(parsed.slotId ? { slotId: parsed.slotId } : {}),
+        entries: parsed.entries,
+        baselineTargetDigests: parsed.baselineTargetDigests ?? {},
+      };
+    } catch {
+      // try next filename
+    }
+  }
+  return null;
+}
+
+function findExistingBackfilledTreeNode(
+  processTree: MultiNodeProcessTreePort & { listNodes?: () => ProcessTreeNode[] },
+  intent: OperationIntentRecord,
+  manifest: InternalBundleManifest,
+): ProcessTreeNode | undefined {
+  const nodes = processTree.listNodes?.();
+  if (!nodes || nodes.length === 0) return undefined;
+  const expectedCpId = `cp_mmerge_${manifest.mergeId}`;
+  const txTag = `txId=${intent.txId}`;
+  const mergeTag = `mergeId=${manifest.mergeId}`;
+  return nodes.find(
+    (n) =>
+      n.checkpointId === expectedCpId ||
+      (typeof n.note === 'string' && (n.note.includes(txTag) || n.note.includes(mergeTag))),
+  );
+}
+
+/**
+ * Verifies a single unsettled multi-node merge intent against the live target directory
+ * (supports `bundle-manifest.json` + `manifest.json`, idempotent `alreadyBackfilledViews`
+ * detection by both `checkpointId` and `txId=`/`mergeId=` tags).
+ */
+export function verifyMultiNodeMergeIntent(
+  intent: OperationIntentRecord,
+  opts: CreateMultiNodeMergeStartupVerifierOptions,
+): OperationVerificationCheck {
+  const manifest = readMultiNodeMergeBundleManifest(intent);
+  if (!manifest) {
+    return {
+      effect: 'indeterminate',
+      reason: `Multi-node merge bundle manifest missing at "${intent.candidatePath ?? 'none'}"`,
+      preservedCandidatePath: intent.candidatePath,
+    };
+  }
+
+  const relPaths = manifest.entries.map((e) => e.relativePath);
+  const live = computeAffectedFilesLiveDigest(manifest.targetHostPath, relPaths);
+
+  const alreadyBackfilled: OperationViewBackfillTarget[] = [];
+  if (opts.processTree) {
+    if (findExistingBackfilledTreeNode(opts.processTree, intent, manifest)) {
+      alreadyBackfilled.push('process_tree');
+    }
+  }
+  if (opts.humanDecisions?.getDecision) {
+    const decisionKey = intent.decisionRef ?? manifest.decisionId;
+    if (decisionKey && opts.humanDecisions.getDecision(decisionKey)) {
+      alreadyBackfilled.push('human_decisions');
+    }
+  }
+
+  if (intent.oldValueDigest && live.digest === intent.oldValueDigest) {
+    return {
+      effect: 'not_executed',
+      observedTargetDigest: live.digest,
+      reason: 'Live target files match pre-merge baseline digest; merge publish did not execute',
+    };
+  }
+  if (intent.candidateValueDigest && live.digest === intent.candidateValueDigest) {
+    return {
+      effect: 'executed',
+      observedTargetDigest: live.digest,
+      alreadyBackfilledViews: alreadyBackfilled,
+      reason: 'Live target files match merged candidate digest; merge publish completed',
+    };
+  }
+
+  return {
+    effect: 'concurrent_edit',
+    observedTargetDigest: live.digest,
+    preservedCandidatePath: intent.candidatePath,
+    reason:
+      'Live target files match neither pre-merge baseline nor merged candidate (concurrent edit); locking target without rollback',
+  };
+}
+
+/**
+ * Idempotently backfills `process_tree` and `human_decisions` views for a proven-executed
+ * multi-node merge intent during startup reconciliation:
+ * - Retires any lingering Layer 3 `slotId` from `mountTable`.
+ * - Resolves `targetBranchId` with fallback to `liveBranchId` if missing/archived.
+ * - Uses `recordMergeNode` when all `mergeParentNodeIds` exist in `processTree`; falls back to
+ *   `recordHostActionNode` (`nodeRole: 'merge_commit', trigger: 'merge'`) when reconciling into
+ *   a standalone/synthetic `ProcessTreeStore` that does not contain those parent nodes (preventing
+ *   `NODE_NOT_FOUND` -> false `indeterminate_locked`!).
+ */
+export async function backfillMultiNodeMergeView(
+  intent: OperationIntentRecord,
+  view: OperationViewBackfillTarget,
+  opts: CreateMultiNodeMergeStartupVerifierOptions,
+): Promise<{ backfilled: boolean; evidence?: string }> {
+  const manifest = readMultiNodeMergeBundleManifest(intent);
+  if (!manifest) {
+    return { backfilled: false, evidence: 'bundle manifest missing' };
+  }
+
+  if (manifest.slotId && opts.mountTable) {
+    opts.mountTable.unregisterSlot(manifest.slotId);
+  }
+
+  const resolveBranchId = (): string => {
+    if (!opts.processTree) return manifest.targetBranchId;
+    const branch = opts.processTree.getBranch(manifest.targetBranchId);
+    if (branch && branch.status !== 'archived') {
+      return branch.branchId;
+    }
+    return opts.processTree.getPositions().liveBranchId;
+  };
+
+  if (view === 'process_tree' && opts.processTree) {
+    const existing = findExistingBackfilledTreeNode(opts.processTree, intent, manifest);
+    if (existing) {
+      return { backfilled: true, evidence: `already_exists:${existing.nodeId}` };
+    }
+
+    const expectedCpId = `cp_mmerge_${manifest.mergeId}`;
+    let checkpoint: VmTimelineCheckpoint | undefined;
+    if (opts.timeMachine) {
+      const grant: SharedFolderGrant = opts.resolveGrant?.(manifest.targetGrantId) ?? {
+        id: manifest.targetGrantId,
+        hostPath: manifest.targetHostPath,
+        mountName: manifest.targetMountName,
+        mode: 'rw',
+        enabled: true,
+        addedAt: intent.createdAt,
+      };
+      const snap = await opts.timeMachine.createSnapshot(grant, manifest.label);
+      checkpoint = {
+        checkpointId: expectedCpId,
+        seq: 1,
+        timestamp: Date.now(),
+        label: manifest.label,
+        trigger: 'manual',
+        sharedFolderSnapshots: [
+          {
+            grantId: grant.id,
+            mountName: grant.mountName,
+            guestPath: buildGuestMountPath(grant.mountName),
+            snapshotId: snap.snapshotId,
+            fileCount: snap.fileCount,
+            method: snap.method,
+          },
+        ],
+        changedFileCount: manifest.entries.length,
+      };
+    }
+
+    const resolvedBranchId = resolveBranchId();
+    const reconcileNote = `startup_reconcile txId=${intent.txId} mergeId=${manifest.mergeId}`;
+    const allParentsExist =
+      manifest.mergeParentNodeIds.length > 0 &&
+      manifest.mergeParentNodeIds.every((pid) =>
+        Boolean(opts.processTree!.getNode(pid, { includeThumbnail: false })),
+      );
+
+    if (allParentsExist && opts.processTree.recordMergeNode) {
+      const node = opts.processTree.recordMergeNode({
+        targetBranchId: resolvedBranchId,
+        mergeParentNodeIds: manifest.mergeParentNodeIds,
+        ...(checkpoint ? { checkpoint } : {}),
+        mergeSummary: manifest.mergeSummary,
+        label: manifest.label,
+        note: reconcileNote,
+        ...(manifest.slotId ? { slotId: manifest.slotId } : {}),
+        humanVerified: true,
+      });
+      return { backfilled: true, evidence: `backfilled_node:${node.nodeId}` };
+    }
+
+    if (opts.processTree.recordHostActionNode) {
+      const node = opts.processTree.recordHostActionNode({
+        branchId: resolvedBranchId,
+        nodeRole: 'merge_commit',
+        trigger: 'merge',
+        label: manifest.label,
+        mergeSummary: manifest.mergeSummary,
+        note: reconcileNote,
+        ...(manifest.slotId ? { slotId: manifest.slotId } : {}),
+        ...(checkpoint ? { checkpoint } : {}),
+        humanVerified: true,
+        changedFileCount: manifest.entries.length,
+      });
+      return { backfilled: true, evidence: `backfilled_host_merge_node:${node.nodeId}` };
+    }
+
+    if (opts.processTree.recordSealedCheckpoint && checkpoint) {
+      const node = opts.processTree.recordSealedCheckpoint(checkpoint, {
+        branchId: resolvedBranchId,
+        note: reconcileNote,
+      });
+      return { backfilled: true, evidence: `backfilled_checkpoint_node:${node.nodeId}` };
+    }
+  }
+
+  if (view === 'human_decisions' && opts.humanDecisions?.recordDecision) {
+    const decisionId = manifest.decisionId || intent.decisionRef || `dec_mmerge_${intent.txId.slice(-12)}`;
+    const existing = opts.humanDecisions.getDecision?.(decisionId);
+    if (existing) {
+      return { backfilled: true, evidence: `already_exists:${existing.decisionId}` };
+    }
+    const saved = opts.humanDecisions.recordDecision({
+      decisionId,
+      source: 'human_cherrypick',
+      provenance: 'human_verified',
+      status: 'confirmed',
+      scope: 'this_branch',
+      branchId: resolveBranchId(),
+      objectId: `merge:${manifest.mergeId}`,
+      summary: manifest.mergeSummary,
+      reason: `启动恢复自动幂等补齐多节点合并记录（txId=${intent.txId}）`,
+      evidence: `startup_reconcile txId=${intent.txId} mergeId=${manifest.mergeId}`,
+    });
+    return { backfilled: true, evidence: `backfilled_decision:${saved.decisionId}` };
+  }
+
+  return { backfilled: true };
+}
+
 /**
  * Builds an idempotent `OperationStartupVerifier` compatible with
- * `DurableOperationLog.reconcileOnStartup(...)` for Stage 7 multi-node merge intents
- * (`kind: 'candidate_publish'` with `sourceRef` starting with `'multi-node-merge:'`).
+ * `DurableOperationLog.reconcileOnStartup(...)` for Stage 7 multi-node merge intents.
  */
 export function createMultiNodeMergeStartupVerifier(
   opts: CreateMultiNodeMergeStartupVerifierOptions,
 ): OperationStartupVerifier {
-  const readManifest = (intent: OperationIntentRecord): InternalBundleManifest | null => {
-    if (!intent.candidatePath) return null;
-    const manifestPath = path.join(intent.candidatePath, 'bundle-manifest.json');
-    try {
-      const st = fs.lstatSync(manifestPath);
-      if (st.isSymbolicLink() || !st.isFile()) return null;
-      return JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as InternalBundleManifest;
-    } catch {
-      return null;
-    }
-  };
-
   return {
     verifyIntent(intent: OperationIntentRecord): OperationVerificationCheck {
-      const manifest = readManifest(intent);
-      if (!manifest) {
-        return {
-          effect: 'indeterminate',
-          reason: `Multi-node merge bundle manifest missing at "${intent.candidatePath ?? 'none'}"`,
-          preservedCandidatePath: intent.candidatePath,
-        };
-      }
-
-      const relPaths = manifest.entries.map((e) => e.relativePath);
-      const live = computeAffectedFilesLiveDigest(manifest.targetHostPath, relPaths);
-
-      const alreadyBackfilled: OperationViewBackfillTarget[] = [];
-      if (opts.processTree?.listNodes) {
-        const expectedCpId = `cp_mmerge_${manifest.mergeId}`;
-        if (opts.processTree.listNodes().some((n) => n.checkpointId === expectedCpId)) {
-          alreadyBackfilled.push('process_tree');
-        }
-      }
-      if (opts.humanDecisions?.getDecision && intent.decisionRef) {
-        if (opts.humanDecisions.getDecision(intent.decisionRef)) {
-          alreadyBackfilled.push('human_decisions');
-        }
-      }
-
-      if (intent.oldValueDigest && live.digest === intent.oldValueDigest) {
-        return {
-          effect: 'not_executed',
-          observedTargetDigest: live.digest,
-          reason: 'Live target files match pre-merge baseline digest; merge publish did not execute',
-        };
-      }
-      if (intent.candidateValueDigest && live.digest === intent.candidateValueDigest) {
-        return {
-          effect: 'executed',
-          observedTargetDigest: live.digest,
-          alreadyBackfilledViews: alreadyBackfilled,
-          reason: 'Live target files match merged candidate digest; merge publish completed',
-        };
-      }
-
-      return {
-        effect: 'concurrent_edit',
-        observedTargetDigest: live.digest,
-        preservedCandidatePath: intent.candidatePath,
-        reason:
-          'Live target files match neither pre-merge baseline nor merged candidate (concurrent edit); locking target without rollback',
-      };
+      return verifyMultiNodeMergeIntent(intent, opts);
     },
 
     async backfillView(
       intent: OperationIntentRecord,
       view: OperationViewBackfillTarget,
     ): Promise<{ backfilled: boolean; evidence?: string }> {
-      const manifest = readManifest(intent);
-      if (!manifest) {
-        return { backfilled: false, evidence: 'bundle manifest missing' };
-      }
-
-      if (manifest.slotId && opts.mountTable) {
-        opts.mountTable.unregisterSlot(manifest.slotId);
-      }
-
-      if (view === 'process_tree' && opts.processTree) {
-        const expectedCpId = `cp_mmerge_${manifest.mergeId}`;
-        const existing = opts.processTree.listNodes?.().find((n) => n.checkpointId === expectedCpId);
-        if (existing) {
-          return { backfilled: true, evidence: `already_exists:${existing.nodeId}` };
-        }
-
-        let checkpoint: VmTimelineCheckpoint | undefined;
-        if (opts.timeMachine) {
-          const grant: SharedFolderGrant = opts.resolveGrant?.(manifest.targetGrantId) ?? {
-            id: manifest.targetGrantId,
-            hostPath: manifest.targetHostPath,
-            mountName: manifest.targetMountName,
-            mode: 'rw',
-            enabled: true,
-            addedAt: intent.createdAt,
-          };
-          const snap = await opts.timeMachine.createSnapshot(grant, manifest.label);
-          checkpoint = {
-            checkpointId: expectedCpId,
-            seq: 1,
-            timestamp: Date.now(),
-            label: manifest.label,
-            trigger: 'manual',
-            sharedFolderSnapshots: [
-              {
-                grantId: grant.id,
-                mountName: grant.mountName,
-                guestPath: buildGuestMountPath(grant.mountName),
-                snapshotId: snap.snapshotId,
-                fileCount: snap.fileCount,
-                method: snap.method,
-              },
-            ],
-            changedFileCount: manifest.entries.length,
-          };
-        }
-
-        if (opts.processTree.recordMergeNode) {
-          const node = opts.processTree.recordMergeNode({
-            targetBranchId: manifest.targetBranchId,
-            mergeParentNodeIds: manifest.mergeParentNodeIds,
-            ...(checkpoint ? { checkpoint } : {}),
-            mergeSummary: manifest.mergeSummary,
-            label: manifest.label,
-            humanVerified: true,
-          });
-          return { backfilled: true, evidence: `backfilled_node:${node.nodeId}` };
-        }
-      }
-
-      if (view === 'human_decisions' && opts.humanDecisions?.recordDecision) {
-        const existing = opts.humanDecisions.getDecision?.(manifest.decisionId);
-        if (existing) {
-          return { backfilled: true, evidence: `already_exists:${existing.decisionId}` };
-        }
-        const saved = opts.humanDecisions.recordDecision({
-          decisionId: manifest.decisionId,
-          source: 'human_cherrypick',
-          provenance: 'human_verified',
-          status: 'confirmed',
-          scope: 'this_branch',
-          branchId: manifest.targetBranchId,
-          objectId: `merge:${manifest.mergeId}`,
-          summary: manifest.mergeSummary,
-          reason: `启动恢复自动幂等补齐多节点合并记录（txId=${intent.txId}）`,
-          evidence: `startup_reconcile txId=${intent.txId} mergeId=${manifest.mergeId}`,
-        });
-        return { backfilled: true, evidence: `backfilled_decision:${saved.decisionId}` };
-      }
-
-      return { backfilled: true };
+      return backfillMultiNodeMergeView(intent, view, opts);
     },
   };
+}
+
+/**
+ * Convenience entry point to run full startup crash reconciliation for multi-node merge intents
+ * against a `DurableOperationLog` using the unified Stage 7.3 bundle verifier & backfill handler.
+ */
+export async function reconcileMultiNodeMergeRecovery(
+  opts: ReconcileMultiNodeMergeRecoveryOptions,
+): Promise<OperationReconcileReport> {
+  const verifier = createMultiNodeMergeStartupVerifier(opts);
+  return opts.operationLog.reconcileOnStartup(verifier);
 }

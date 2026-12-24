@@ -256,6 +256,12 @@ interface PersistedSlotManifest {
   entries: Record<string, SlotManifestEntry>;
 }
 
+export interface ExplorationSnapshotAlias {
+  slotId: string;
+  checkpointId: string;
+  tmSnapshotId: string;
+}
+
 interface PersistedExplorationSlotsFile {
   version: 1;
   nextBranchSeq: number;
@@ -264,6 +270,7 @@ interface PersistedExplorationSlotsFile {
   retiredSlotIds: string[];
   taskBranchCounts: Record<string, number>;
   revokedGrantGenerations: Record<string, number>;
+  snapshotAliases?: ExplorationSnapshotAlias[];
   slots: ExplorationSlotRecord[];
 }
 
@@ -781,8 +788,11 @@ export class ExplorationSlotManager {
   private readonly retiredSlotIds = new Set<string>();
   private readonly taskBranchCounts = new Map<string, number>();
   private readonly revokedGrantGenerations = new Map<string, number>();
+  private readonly snapshotAliases: ExplorationSnapshotAlias[] = [];
   private inFlightTotal = 0;
   private readonly inFlightByTask = new Map<string, number>();
+  private readonly inFlightHarnesses = new Map<string, AgentSessionIdentity>();
+  private inFlightSeq = 0;
 
   constructor(opts: ExplorationSlotManagerOptions = {}) {
     this.slotsDir = assertNonCachePersistentDir(opts.slotsDir ?? DEFAULT_EXPLORATION_SLOTS_DIR);
@@ -920,126 +930,148 @@ export class ExplorationSlotManager {
           `Multi-harness parallel exploration is disabled while "${otherHarness.assignedHarness?.harness}" holds active slot "${otherHarness.slotId}"`,
         );
       }
-    }
-
-    // 1. Checkpoint 1 — Pre-prepare authorization verification
-    if (!resolveGrant) {
-      throw new ExplorationSlotError(
-        'GRANT_NOT_FOUND',
-        'Cannot verify source FolderGrant: no resolveGrant provider configured',
-      );
-    }
-    const initialGrant = resolveGrant(params.sourceGrantId);
-    if (!initialGrant) {
-      throw new ExplorationSlotError(
-        'GRANT_NOT_FOUND',
-        `Source FolderGrant not found: "${params.sourceGrantId}"`,
-      );
-    }
-    if (!initialGrant.enabled) {
-      throw new ExplorationSlotError(
-        'GRANT_DISABLED',
-        `Source FolderGrant "${params.sourceGrantId}" is disabled`,
-      );
-    }
-    const allowRoCopy = initiatedBy === 'host_user' && params.allowFromReadOnlyGrant === true;
-    if (initialGrant.mode !== 'rw' && !allowRoCopy) {
-      throw new ExplorationSlotError(
-        'GRANT_READ_ONLY',
-        `Source FolderGrant "${params.sourceGrantId}" is read-only; writable exploration slot denied`,
-      );
-    }
-    if (params.verifyLiveContext) {
-      const ok = await params.verifyLiveContext('before_prepare');
-      if (!ok) {
-        throw new ExplorationSlotError(
-          'GRANT_REVOKED_DURING_CLONE',
-          'Live context check failed before preparing exploration slot',
-        );
+      for (const inFlightHarness of this.inFlightHarnesses.values()) {
+        if (
+          inFlightHarness.harness !== sanitizedHarness.harness ||
+          inFlightHarness.agentId !== sanitizedHarness.agentId
+        ) {
+          throw new ExplorationSlotError(
+            'MULTI_HARNESS_PARALLEL_DISABLED',
+            `Multi-harness parallel exploration is disabled while "${inFlightHarness.harness}" is preparing an exploration slot`,
+          );
+        }
       }
     }
 
-    const capturedGrantGen = getGrantGen();
-    const capturedGrantMode = initialGrant.mode;
-    const capturedSourceDir = this.verifyNonSymlinkDir(initialGrant.hostPath);
-
-    // Reserve concurrency & task-branch budget before any async work
+    // Stage 7.3 P0-4: Reserve concurrency, task-branch, and harness budget synchronously
+    // IMMEDIATELY after limit checks and strictly BEFORE any `await` (including `verifyLiveContext`),
+    // guaranteeing concurrent async callers can NEVER overshoot `maxConcurrentSlots` or `maxBranchesPerTask`.
+    const reservationKey = `inflight_${++this.inFlightSeq}`;
     this.inFlightTotal += 1;
     if (taskId) {
       this.inFlightByTask.set(taskId, (this.inFlightByTask.get(taskId) ?? 0) + 1);
     }
+    if (sanitizedHarness) {
+      this.inFlightHarnesses.set(reservationKey, sanitizedHarness);
+    }
 
-    const slotId = this.allocateUniqueSlotId();
-    const slotLeaseId = `slease_${crypto.randomBytes(8).toString('hex')}`;
-    const branchId = params.branchId ?? this.allocateBranchId();
-    const mountName = this.mountTable.allocateSlotMountName('explore_slot');
-    const cleanBranchLabel =
-      sanitizeTrajectoryText(params.branchLabel, 120) || `探索分支 ${branchId}`;
-    const cleanPremise = sanitizeTrajectoryText(params.premise, 400) || '未声明前提';
-    const cleanSourceMountName =
-      sanitizeTrajectoryText(initialGrant.mountName, 80) || params.sourceGrantId;
-
-    ensurePrivateUserDir(this.slotsDir);
-    const stagingEnvelope = path.join(this.slotsDir, `.staging-${slotId}`);
-    const stagingWorkDir = path.join(stagingEnvelope, 'work');
-    const finalEnvelope = path.join(this.slotsDir, slotId);
-    const finalWorkDir = path.join(finalEnvelope, 'work');
-
+    let slotId: string | null = null;
+    let mountName: string | null = null;
+    let stagingEnvelope: string | null = null;
+    let finalEnvelope: string | null = null;
     let mountedInTable = false;
     let movedToFinal = false;
 
-    const assertStillAuthorized = async (stage: SlotVerifyStage): Promise<void> => {
-      const latestGen = getGrantGen();
-      const revokedGen = this.revokedGrantGenerations.get(params.sourceGrantId);
-      if (latestGen !== capturedGrantGen) {
+    try {
+      // 1. Checkpoint 1 — Pre-prepare authorization verification
+      if (!resolveGrant) {
         throw new ExplorationSlotError(
-          'GRANT_REVOKED_DURING_CLONE',
-          `grantGeneration changed during exploration slot creation (${capturedGrantGen} -> ${latestGen}); aborting and cleaning up`,
-          { stage, capturedGrantGen, latestGen, sourceGrantId: params.sourceGrantId },
+          'GRANT_NOT_FOUND',
+          'Cannot verify source FolderGrant: no resolveGrant provider configured',
         );
       }
-      if (revokedGen !== undefined && revokedGen >= capturedGrantGen) {
+      const initialGrant = resolveGrant(params.sourceGrantId);
+      if (!initialGrant) {
         throw new ExplorationSlotError(
-          'GRANT_REVOKED_DURING_CLONE',
-          `Source grant "${params.sourceGrantId}" was revoked during clone (revokedGen=${revokedGen})`,
-          { stage, capturedGrantGen, revokedGen, sourceGrantId: params.sourceGrantId },
+          'GRANT_NOT_FOUND',
+          `Source FolderGrant not found: "${params.sourceGrantId}"`,
         );
       }
-      const freshGrant = resolveGrant(params.sourceGrantId);
-      if (!freshGrant || !freshGrant.enabled) {
+      if (!initialGrant.enabled) {
         throw new ExplorationSlotError(
-          'GRANT_REVOKED_DURING_CLONE',
-          `Source FolderGrant "${params.sourceGrantId}" was removed or disabled during clone`,
-          { stage, sourceGrantId: params.sourceGrantId },
+          'GRANT_DISABLED',
+          `Source FolderGrant "${params.sourceGrantId}" is disabled`,
         );
       }
-      if (freshGrant.mode !== capturedGrantMode) {
+      const allowRoCopy = initiatedBy === 'host_user' && params.allowFromReadOnlyGrant === true;
+      if (initialGrant.mode !== 'rw' && !allowRoCopy) {
         throw new ExplorationSlotError(
-          'GRANT_REVOKED_DURING_CLONE',
-          `Source FolderGrant "${params.sourceGrantId}" mode changed (${capturedGrantMode} -> ${freshGrant.mode}) during clone`,
-          { stage, capturedGrantMode, currentMode: freshGrant.mode },
+          'GRANT_READ_ONLY',
+          `Source FolderGrant "${params.sourceGrantId}" is read-only; writable exploration slot denied`,
         );
       }
-      if (initiatedBy !== 'host_user' && !this.policy.enabled) {
-        throw new ExplorationSlotError(
-          'GRANT_REVOKED_DURING_CLONE',
-          'Exploration policy was disabled during clone',
-          { stage },
-        );
-      }
+
+      const capturedGrantGen = getGrantGen();
+      const capturedGrantMode = initialGrant.mode;
+      const capturedSourceDir = this.verifyNonSymlinkDir(initialGrant.hostPath);
+
       if (params.verifyLiveContext) {
-        const ok = await params.verifyLiveContext(stage);
+        const ok = await params.verifyLiveContext('before_prepare');
         if (!ok) {
           throw new ExplorationSlotError(
             'GRANT_REVOKED_DURING_CLONE',
-            `Live context verification failed at stage "${stage}"`,
-            { stage },
+            'Live context check failed before preparing exploration slot',
           );
         }
       }
-    };
 
-    try {
+      slotId = this.allocateUniqueSlotId();
+      const slotLeaseId = `slease_${crypto.randomBytes(8).toString('hex')}`;
+      const branchId = params.branchId ?? this.allocateBranchId();
+      mountName = this.mountTable.allocateSlotMountName('explore_slot');
+      const cleanBranchLabel =
+        sanitizeTrajectoryText(params.branchLabel, 120) || `探索分支 ${branchId}`;
+      const cleanPremise = sanitizeTrajectoryText(params.premise, 400) || '未声明前提';
+      const cleanSourceMountName =
+        sanitizeTrajectoryText(initialGrant.mountName, 80) || params.sourceGrantId;
+
+      ensurePrivateUserDir(this.slotsDir);
+      stagingEnvelope = path.join(this.slotsDir, `.staging-${slotId}`);
+      const stagingWorkDir = path.join(stagingEnvelope, 'work');
+      finalEnvelope = path.join(this.slotsDir, slotId);
+      const finalWorkDir = path.join(finalEnvelope, 'work');
+
+      const assertStillAuthorized = async (stage: SlotVerifyStage): Promise<void> => {
+        const latestGen = getGrantGen();
+        const revokedGen = this.revokedGrantGenerations.get(params.sourceGrantId);
+        if (latestGen !== capturedGrantGen) {
+          throw new ExplorationSlotError(
+            'GRANT_REVOKED_DURING_CLONE',
+            `grantGeneration changed during exploration slot creation (${capturedGrantGen} -> ${latestGen}); aborting and cleaning up`,
+            { stage, capturedGrantGen, latestGen, sourceGrantId: params.sourceGrantId },
+          );
+        }
+        if (revokedGen !== undefined && revokedGen >= capturedGrantGen) {
+          throw new ExplorationSlotError(
+            'GRANT_REVOKED_DURING_CLONE',
+            `Source grant "${params.sourceGrantId}" was revoked during clone (revokedGen=${revokedGen})`,
+            { stage, capturedGrantGen, revokedGen, sourceGrantId: params.sourceGrantId },
+          );
+        }
+        const freshGrant = resolveGrant(params.sourceGrantId);
+        if (!freshGrant || !freshGrant.enabled) {
+          throw new ExplorationSlotError(
+            'GRANT_REVOKED_DURING_CLONE',
+            `Source FolderGrant "${params.sourceGrantId}" was removed or disabled during clone`,
+            { stage, sourceGrantId: params.sourceGrantId },
+          );
+        }
+        if (freshGrant.mode !== capturedGrantMode) {
+          throw new ExplorationSlotError(
+            'GRANT_REVOKED_DURING_CLONE',
+            `Source FolderGrant "${params.sourceGrantId}" mode changed (${capturedGrantMode} -> ${freshGrant.mode}) during clone`,
+            { stage, capturedGrantMode, currentMode: freshGrant.mode },
+          );
+        }
+        if (initiatedBy !== 'host_user' && !this.policy.enabled) {
+          throw new ExplorationSlotError(
+            'GRANT_REVOKED_DURING_CLONE',
+            'Exploration policy was disabled during clone',
+            { stage },
+          );
+        }
+        if (params.verifyLiveContext) {
+          const ok = await params.verifyLiveContext(stage);
+          if (!ok) {
+            throw new ExplorationSlotError(
+              'GRANT_REVOKED_DURING_CLONE',
+              `Live context verification failed at stage "${stage}"`,
+              { stage },
+            );
+          }
+        }
+      };
+
       // 2. Async/Sync CoW clone into unmounted private staging directory
       ensurePrivateUserDir(stagingEnvelope);
       await this.cloneIntoWorkDir(
@@ -1148,28 +1180,33 @@ export class ExplorationSlotManager {
       record.guestPath = liveGuestPath;
       return toPublicSlotView(record);
     } catch (err) {
-      // Fail-closed cleanup: unmount, permanently retire mountName, delete temp/slot dirs!
-      if (mountedInTable) {
+      // Fail-closed cleanup: unmount, permanently retire any allocated mountName/slotId, delete temp/slot dirs!
+      if (mountedInTable && slotId) {
         this.mountTable.unregisterSlot(slotId);
       }
-      this.retiredMountNames.add(mountName.toLowerCase());
-      this.retiredSlotIds.add(slotId);
-      this.mountTable.restoreRetiredMountNames([mountName]);
-
-      if (this.slots.has(slotId)) {
-        const failed = this.slots.get(slotId)!;
-        failed.status = 'revoked';
-        failed.releaseReason = 'aborted_before_delivery';
-        failed.updatedAt = this.now();
-        try {
-          this.persist();
-        } catch {}
+      if (mountName) {
+        this.retiredMountNames.add(mountName.toLowerCase());
+        this.mountTable.restoreRetiredMountNames([mountName]);
+      }
+      if (slotId) {
+        this.retiredSlotIds.add(slotId);
+        if (this.slots.has(slotId)) {
+          const failed = this.slots.get(slotId)!;
+          failed.status = 'revoked';
+          failed.releaseReason = 'aborted_before_delivery';
+          failed.updatedAt = this.now();
+          try {
+            this.persist();
+          } catch {}
+        }
       }
 
-      try {
-        await fs.promises.rm(stagingEnvelope, { recursive: true, force: true });
-      } catch {}
-      if (movedToFinal) {
+      if (stagingEnvelope) {
+        try {
+          await fs.promises.rm(stagingEnvelope, { recursive: true, force: true });
+        } catch {}
+      }
+      if (movedToFinal && finalEnvelope) {
         try {
           await fs.promises.rm(finalEnvelope, { recursive: true, force: true });
         } catch {}
@@ -1177,6 +1214,7 @@ export class ExplorationSlotManager {
       throw err;
     } finally {
       this.inFlightTotal = Math.max(0, this.inFlightTotal - 1);
+      this.inFlightHarnesses.delete(reservationKey);
       if (taskId) {
         const nextCount = (this.inFlightByTask.get(taskId) ?? 1) - 1;
         if (nextCount <= 0) {
@@ -1233,8 +1271,64 @@ export class ExplorationSlotManager {
     return rec ? rec.hostSlotDir : null;
   }
 
-  /** Host-internal accessor for an immutable sealed checkpoint directory belonging to `slotId`. */
-  getSealedCheckpointDir(slotId: string, checkpointId: string): string | null {
+  /**
+   * Stage 7.3 P0-5: Persists a bidirectional mapping between a slot's sealed checkpoint ID
+   * (`chk_*`) and the corresponding `ApfsFolderTimeMachine` snapshot ID (`snap_*`) so diffing
+   * and multi-node merge can always recover the sealed directory even after rolling TimeMachine
+   * snapshot pruning or restarts.
+   */
+  registerTimeMachineSnapshotAlias(
+    slotId: string,
+    checkpointId: string,
+    tmSnapshotId: string,
+  ): void {
+    if (!SAFE_ID_RE.test(slotId) || !SAFE_ID_RE.test(checkpointId) || !SAFE_ID_RE.test(tmSnapshotId)) {
+      throw new ExplorationSlotError(
+        'INVALID_ARGUMENT',
+        'registerTimeMachineSnapshotAlias requires valid safe ASCII slotId, checkpointId, and tmSnapshotId',
+      );
+    }
+    if (!this.slots.has(slotId)) {
+      throw new ExplorationSlotError('SLOT_NOT_FOUND', `Exploration slot not found: "${slotId}"`);
+    }
+    const existingIdx = this.snapshotAliases.findIndex(
+      (a) =>
+        a.slotId === slotId &&
+        a.checkpointId === checkpointId &&
+        a.tmSnapshotId === tmSnapshotId,
+    );
+    if (existingIdx !== -1) {
+      return;
+    }
+    this.snapshotAliases.push({ slotId, checkpointId, tmSnapshotId });
+    this.persist();
+  }
+
+  /**
+   * Resolves a registered `(slotId, checkpointId, tmSnapshotId)` alias bidirectionally by
+   * matching either `checkpointId` or `tmSnapshotId` (optionally scoped to `slotId`).
+   */
+  resolveTimeMachineSnapshotAlias(
+    snapshotOrCheckpointId: string,
+    slotId?: string,
+  ): ExplorationSnapshotAlias | null {
+    if (!SAFE_ID_RE.test(snapshotOrCheckpointId)) return null;
+    if (slotId && SAFE_ID_RE.test(slotId)) {
+      const scoped = this.snapshotAliases.find(
+        (a) =>
+          a.slotId === slotId &&
+          (a.tmSnapshotId === snapshotOrCheckpointId || a.checkpointId === snapshotOrCheckpointId),
+      );
+      if (scoped) return { ...scoped };
+    }
+    const anyMatch = this.snapshotAliases.find(
+      (a) =>
+        a.tmSnapshotId === snapshotOrCheckpointId || a.checkpointId === snapshotOrCheckpointId,
+    );
+    return anyMatch ? { ...anyMatch } : null;
+  }
+
+  private getDirectCheckpointDataDir(slotId: string, checkpointId: string): string | null {
     if (!SAFE_ID_RE.test(slotId) || !SAFE_ID_RE.test(checkpointId)) return null;
     if (!this.slots.has(slotId)) return null;
     const dataDir = path.join(this.slotsDir, slotId, 'checkpoints', checkpointId, 'data');
@@ -1247,10 +1341,28 @@ export class ExplorationSlotManager {
     return null;
   }
 
+  /** Host-internal accessor for an immutable sealed checkpoint directory belonging to `slotId`. */
+  getSealedCheckpointDir(slotId: string, checkpointId: string): string | null {
+    const direct = this.getDirectCheckpointDataDir(slotId, checkpointId);
+    if (direct) return direct;
+    // Bidirectional alias resolution within `slotId` (`tmSnapshotId <-> checkpointId`)
+    for (const alias of this.snapshotAliases) {
+      if (alias.slotId !== slotId) continue;
+      if (alias.tmSnapshotId === checkpointId) {
+        const hit = this.getDirectCheckpointDataDir(slotId, alias.checkpointId);
+        if (hit) return hit;
+      } else if (alias.checkpointId === checkpointId) {
+        const hit = this.getDirectCheckpointDataDir(slotId, alias.tmSnapshotId);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  }
+
   /**
-   * Host-internal fallback resolver for sealed exploration checkpoints (`chk_*`) stored inside
-   * `ExplorationSlotManager` (including legacy/pre-CAS sealed nodes referenced by Process Tree diff
-   * and MultiNodeMergeOrchestrator). Strictly validates safe IDs and rejects symlinks.
+   * Host-internal fallback resolver for sealed exploration checkpoints (`chk_*`) and aliased
+   * `ApfsFolderTimeMachine` snapshot IDs (`snap_*`) stored inside `ExplorationSlotManager`
+   * (bidirectional lookup). Strictly validates safe IDs and rejects symlinks.
    */
   findSealedCheckpointDir(snapshotOrCheckpointId: string, slotId?: string): string | null {
     if (!SAFE_ID_RE.test(snapshotOrCheckpointId)) return null;
@@ -1259,10 +1371,45 @@ export class ExplorationSlotManager {
       if (direct) return direct;
     }
     for (const candidateSlotId of this.slots.keys()) {
-      const found = this.getSealedCheckpointDir(candidateSlotId, snapshotOrCheckpointId);
-      if (found) return found;
+      const direct = this.getDirectCheckpointDataDir(candidateSlotId, snapshotOrCheckpointId);
+      if (direct) return direct;
+    }
+    // Bidirectional alias lookup across all registered `(slotId, checkpointId <-> tmSnapshotId)` entries
+    for (const alias of this.snapshotAliases) {
+      if (alias.tmSnapshotId === snapshotOrCheckpointId) {
+        const hit = this.getDirectCheckpointDataDir(alias.slotId, alias.checkpointId);
+        if (hit) return hit;
+      } else if (alias.checkpointId === snapshotOrCheckpointId) {
+        const hit = this.getDirectCheckpointDataDir(alias.slotId, alias.tmSnapshotId);
+        if (hit) return hit;
+      }
     }
     return null;
+  }
+
+  /**
+   * Stage 7.3 P0-5: Verifies against actual files on disk whether `slotId`'s working directory
+   * has uncommitted changes relative to its isolated `baseline-manifest.json` (or last seal when
+   * `opts.since === 'last_seal'`). Used by host cleanup before pruning an "empty" branch.
+   *
+   * Fail-closed: if `workDir` or the baseline manifest is missing, unreadable, symlinked, or
+   * mismatched, returns `true` so callers NEVER auto-prune a slot whose cleanliness cannot be proven.
+   */
+  async hasUncommittedChanges(
+    slotId: string,
+    opts?: { since?: 'baseline' | 'last_seal' },
+  ): Promise<boolean> {
+    const rec = this.slots.get(slotId);
+    if (!rec) {
+      throw new ExplorationSlotError('SLOT_NOT_FOUND', `Exploration slot not found: "${slotId}"`);
+    }
+    try {
+      const summary = await this.inspectSlotChanges(slotId, opts);
+      return summary.changedFileCount > 0;
+    } catch {
+      // Fail-closed: unknown/unverifiable directory state MUST NOT be treated as empty
+      return true;
+    }
   }
 
   /** Verifies that a slot lease is currently active, unrevoked, unexpired, and mounted. */
@@ -1358,6 +1505,11 @@ export class ExplorationSlotManager {
   /**
    * Seals an immutable checkpoint of `slotId`'s current directory contents under
    * `<slotsDir>/<slotId>/checkpoints/<checkpointId>/` without touching any other slot or live grant.
+   *
+   * Stage 7.3 P0-5: Allows safe host-side sealing of `'expired'` slots whose private work
+   * directory still exists and whose source grant has NOT been revoked/disabled — preserving
+   * uncommitted edits while keeping the expired slot strictly unmounted from Guest VirtioFS
+   * (NEVER re-expanding Guest access or re-activating an expired lease).
    */
   async sealSlotCheckpoint(
     slotId: string,
@@ -1369,7 +1521,7 @@ export class ExplorationSlotManager {
     if (!rec) {
       throw new ExplorationSlotError('SLOT_NOT_FOUND', `Exploration slot not found: "${slotId}"`);
     }
-    if (rec.status !== 'active' && rec.status !== 'sealed') {
+    if (rec.status !== 'active' && rec.status !== 'sealed' && rec.status !== 'expired') {
       throw new ExplorationSlotError(
         'SLOT_NOT_ACTIVE',
         `Cannot seal checkpoint on exploration slot "${slotId}" with status "${rec.status}"`,
@@ -1796,6 +1948,26 @@ export class ExplorationSlotManager {
         }
       }
     }
+    if (Array.isArray(persisted.snapshotAliases)) {
+      for (const item of persisted.snapshotAliases) {
+        if (
+          item &&
+          typeof item === 'object' &&
+          typeof item.slotId === 'string' &&
+          typeof item.checkpointId === 'string' &&
+          typeof item.tmSnapshotId === 'string' &&
+          SAFE_ID_RE.test(item.slotId) &&
+          SAFE_ID_RE.test(item.checkpointId) &&
+          SAFE_ID_RE.test(item.tmSnapshotId)
+        ) {
+          this.snapshotAliases.push({
+            slotId: item.slotId,
+            checkpointId: item.checkpointId,
+            tmSnapshotId: item.tmSnapshotId,
+          });
+        }
+      }
+    }
 
     const nowTs = this.now();
     let mutatedOnRecovery = false;
@@ -1886,6 +2058,9 @@ export class ExplorationSlotManager {
       retiredSlotIds: [...this.retiredSlotIds].sort(),
       taskBranchCounts: Object.fromEntries(this.taskBranchCounts.entries()),
       revokedGrantGenerations: Object.fromEntries(this.revokedGrantGenerations.entries()),
+      ...(this.snapshotAliases.length > 0
+        ? { snapshotAliases: this.snapshotAliases.map((a) => ({ ...a })) }
+        : {}),
       slots: [...this.slots.values()].map(cloneSlotRecord),
     };
     writeAtomicJson0600(this.registryPath, data, MAX_REGISTRY_BYTES);

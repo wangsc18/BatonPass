@@ -38,6 +38,7 @@ import type {
 } from '@batonpass/protocol';
 import {
   auditCleanWorkbook,
+  backfillMultiNodeMergeView,
   BatonRelayStore,
   computeFileSha256,
   createLoopbackErpDispatchAdapter,
@@ -57,18 +58,24 @@ import {
   getExitManifest,
   HostCopySessionManager,
   HumanDecisionStore,
+  isMultiNodeMergeIntent,
   LoopbackDemoErpServer,
   LoopbackTestSmtpServer,
   materializeTrialWorkspace,
   ProcessTreeStore,
+  reconcileMultiNodeMergeRecovery,
   resetTrialWorkspace,
   TRIAL_TEMPLATE_V1,
   TRIAL_TEMPLATE_V2,
+  verifyMultiNodeMergeIntent,
   writeTemplateWorkbook,
+  type ApfsFolderTimeMachine,
   type CommitFieldCherryPickInput,
   type CommitHandbackOptions,
+  type CreateMultiNodeMergeStartupVerifierOptions,
   type DeliveryAttachmentInput,
   type DeliveryMutationResult,
+  type DesiredMountTable,
   type ErpDispatchAdapter,
   type ErpFaultMode,
   type ErpVerificationClient,
@@ -219,6 +226,10 @@ export interface CollabLandingServiceOptions {
   humanDecisionStore?: HumanDecisionStore;
   processTree?: ProcessTreeStore;
   relayStore?: BatonRelayStore;
+  /** Optional `ApfsFolderTimeMachine` for sealing recovered multi-node merge snapshots on startup (Stage 7.3 P0-3). */
+  timeMachine?: ApfsFolderTimeMachine;
+  /** Optional unified `DesiredMountTable` so startup recovery unregisters & retires lingering Layer 3 merge slots. */
+  mountTable?: DesiredMountTable;
   /** Optional extra authorized root directories (useful for headless E2E tests). */
   extraAuthorizedDirs?: string[];
   /** Injectable host app opener (e.g. `shell.openPath` in Electron main). */
@@ -324,6 +335,8 @@ export class CollabLandingService {
   readonly relayStore: BatonRelayStore;
 
   private readonly folderStore?: Pick<FolderGrantStore, 'list' | 'get'>;
+  private readonly timeMachine?: ApfsFolderTimeMachine;
+  private readonly mountTable?: DesiredMountTable;
   private readonly extraAuthorizedDirs: string[];
   private readonly openPathFn?: (filePath: string) => Promise<string | void> | string | void;
   private readonly pickFileFn?: (opts?: {
@@ -372,6 +385,8 @@ export class CollabLandingService {
     this.stateDir = ensurePrivateUserDir(opts.stateDir ?? DEFAULT_COLLAB_LANDING_STATE_DIR);
     this.now = opts.now ?? (() => Date.now());
     this.folderStore = opts.folderStore;
+    this.timeMachine = opts.timeMachine;
+    this.mountTable = opts.mountTable;
     this.extraAuthorizedDirs = (opts.extraAuthorizedDirs ?? []).map((d) => path.resolve(d));
     this.openPathFn = opts.openPathFn;
     this.pickFileFn = opts.pickFileFn;
@@ -512,17 +527,68 @@ export class CollabLandingService {
     return await this.reconcilePromise;
   }
 
+  private buildMultiNodeMergeRecoveryOptions(): CreateMultiNodeMergeStartupVerifierOptions {
+    return {
+      processTree: this.processTree,
+      ...(this.timeMachine ? { timeMachine: this.timeMachine } : {}),
+      humanDecisions: this.humanDecisionStore,
+      ...(this.mountTable ? { mountTable: this.mountTable } : {}),
+      ...(this.folderStore ? { resolveGrant: (id: string) => this.folderStore!.get(id) } : {}),
+    };
+  }
+
+  private isMultiNodeBundleIntent(intent: OperationIntentRecord): boolean {
+    if (isMultiNodeMergeIntent(intent)) return true;
+    // Fail-closed recognition for directory-targeted `candidate_publish` bundles even if manifest was damaged/missing
+    if (intent.kind === 'candidate_publish' && intent.candidatePath) {
+      try {
+        const candStat = fs.lstatSync(intent.candidatePath);
+        if (!candStat.isSymbolicLink() && candStat.isDirectory()) {
+          return true;
+        }
+      } catch {
+        // Check targetRef below
+      }
+      try {
+        const targetStat = fs.lstatSync(intent.targetRef);
+        if (!targetStat.isSymbolicLink() && targetStat.isDirectory()) {
+          return true;
+        }
+      } catch {
+        // Fall through to single-file verifier
+      }
+    }
+    return false;
+  }
+
   private async runStartupReconcile(): Promise<OperationReconcileReport> {
     // Ensure any interrupted delivery item stuck in `intent_saved` is promoted to `unknown` (NEVER resent)
     try {
       this.deliveryManager.reconcileInterruptedDispatches();
     } catch {}
 
-    const report = await this.operationLog.reconcileOnStartup({
-      verifyIntent: async (intent) => await this.verifyUnsettledIntent(intent),
-      backfillView: async (intent, view) => await this.backfillReconciledView(intent, view),
-    });
+    const multiMergeOpts = this.buildMultiNodeMergeRecoveryOptions();
+    const unsettled = this.operationLog.listIntents({ unsettledOnly: true });
+
+    let report: OperationReconcileReport;
+    if (unsettled.length > 0 && unsettled.every((intent) => this.isMultiNodeBundleIntent(intent))) {
+      // Unified Stage 7.3 P0-3 path: delegate multi-node directory bundle recovery directly to core.
+      report = await reconcileMultiNodeMergeRecovery({
+        operationLog: this.operationLog,
+        ...multiMergeOpts,
+      });
+    } else {
+      report = await this.operationLog.reconcileOnStartup({
+        verifyIntent: async (intent) => await this.verifyUnsettledIntent(intent, multiMergeOpts),
+        backfillView: async (intent, view) =>
+          await this.backfillReconciledView(intent, view, multiMergeOpts),
+      });
+    }
+
     this.reconcileReport = report;
+    if (report.entries.some((entry) => entry.backfilledViews?.includes('process_tree'))) {
+      this.onProcessTreeChanged?.();
+    }
     this.emitStateChanged();
     return report;
   }
@@ -536,6 +602,7 @@ export class CollabLandingService {
 
   private async verifyUnsettledIntent(
     intent: OperationIntentRecord,
+    multiMergeOpts: CreateMultiNodeMergeStartupVerifierOptions,
   ): Promise<OperationVerificationCheck> {
     if (intent.kind === 'delivery_dispatch') {
       if (this.verifyDeliveryOnStartupFn) {
@@ -587,7 +654,12 @@ export class CollabLandingService {
       };
     }
 
-    // File-mutating operations (`host_edit_handback` | `field_cherrypick` | `candidate_publish`):
+    // Stage 7.3 P0-3: Multi-node merge directory bundle recovery uses the unified core verifier.
+    if (this.isMultiNodeBundleIntent(intent)) {
+      return verifyMultiNodeMergeIntent(intent, multiMergeOpts);
+    }
+
+    // Single-file mutating operations (`host_edit_handback` | `field_cherrypick` | single-file `candidate_publish`):
     // Inspect live target SHA-256 against `oldValueDigest` and `candidateValueDigest`.
     let observedTargetDigest: string | null = null;
     try {
@@ -626,7 +698,11 @@ export class CollabLandingService {
   private async backfillReconciledView(
     intent: OperationIntentRecord,
     view: OperationViewBackfillTarget,
+    multiMergeOpts: CreateMultiNodeMergeStartupVerifierOptions,
   ): Promise<{ backfilled: boolean; evidence?: string }> {
+    if (this.isMultiNodeBundleIntent(intent)) {
+      return await backfillMultiNodeMergeView(intent, view, multiMergeOpts);
+    }
     if (view === 'human_decisions') {
       if (this.hasDecisionBackfilledForTx(intent.txId)) {
         return { backfilled: true, evidence: `already_present:txId=${intent.txId}` };
