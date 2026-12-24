@@ -1921,4 +1921,226 @@ describe('Stage 7 App-Layer Integration & UI Invariants', () => {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('enables Glass keyboard focus when Process Tree is open AND resolves sealed exploration slot chk_* checkpoints in diff & multi-node merge (zero snapshot_missing)', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-slot-merge-focus-'));
+    try {
+      const shareDir = path.join(tmpRoot, 'shared');
+      fs.mkdirSync(shareDir, { recursive: true });
+      fs.writeFileSync(path.join(shareDir, 'plan.md'), '# 沙龙方案\n\n## 环节\n基础流程\n', 'utf8');
+      fs.writeFileSync(
+        path.join(shareDir, 'theme.json'),
+        JSON.stringify({ style: 'default', accent: '#333333' }, null, 2),
+        'utf8',
+      );
+
+      const grant: SharedFolderGrant = {
+        id: 'grant_live_1',
+        hostPath: shareDir,
+        mountName: 'shared_files',
+        mode: 'rw',
+        enabled: true,
+        addedAt: Date.now(),
+      };
+      const timeMachine = new ApfsFolderTimeMachine({
+        snapshotsDir: path.join(tmpRoot, 'snapshots'),
+        homeDir: tmpRoot,
+        cloneBinaryPath: '/nonexistent/force-node-copy',
+      });
+      const baseSnap = await timeMachine.createSnapshot(grant, '基线');
+
+      const mountTable = new DesiredMountTable({
+        protectedRoots: [path.join(tmpRoot, 'slots'), path.join(tmpRoot, 'merge-staging')],
+      });
+      const slotMgr = new ExplorationSlotManager({
+        slotsDir: path.join(tmpRoot, 'slots'),
+        mountTable,
+        timeMachine,
+        resolveGrant: (id) => (id === grant.id ? grant : null),
+        initialPolicy: { enabled: true, maxConcurrentSlots: 4, maxBranchesPerTask: 8 },
+      });
+      const tree = new ProcessTreeStore({
+        storePath: path.join(tmpRoot, 'tree.json'),
+        draftsDir: path.join(tmpRoot, 'drafts'),
+        thumbsDir: path.join(tmpRoot, 'thumbs'),
+      });
+      const baseNode = tree.recordSealedCheckpoint({
+        checkpointId: 'cp_base_merge',
+        seq: 1,
+        timestamp: Date.now(),
+        label: '基线',
+        trigger: 'baseline',
+        changedFileCount: 2,
+        sharedFolderSnapshots: [
+          {
+            grantId: grant.id,
+            mountName: grant.mountName,
+            guestPath: `/Volumes/My Shared Files/${grant.mountName}`,
+            snapshotId: baseSnap.snapshotId,
+            fileCount: baseSnap.fileCount,
+            method: baseSnap.method,
+          },
+        ],
+      });
+
+      // Create & seal two slots storing ONLY `chk_*` in ExplorationSlotManager (simulating pre-existing live sealed nodes!)
+      const slotA = await slotMgr.createExplorationSlot({
+        sourceGrantId: grant.id,
+        baseNodeId: baseNode.nodeId,
+        branchLabel: '方案 A',
+        premise: '极客硬核风',
+        initiatedBy: 'agent',
+      });
+      const recA = tree.recordExploreSlotBranch({
+        baseNodeId: baseNode.nodeId,
+        branchId: slotA.branchId,
+        label: slotA.branchLabel,
+        premise: slotA.premise,
+        slotId: slotA.slotId,
+      });
+      const slotADir = slotMgr.getSlotHostDir(slotA.slotId)!;
+      fs.writeFileSync(
+        path.join(slotADir, 'theme.json'),
+        JSON.stringify({ style: 'geek-neon', accent: '#00ff88' }, null, 2),
+        'utf8',
+      );
+      fs.writeFileSync(path.join(slotADir, 'demo-checklist.md'), '# Live Coding Checklist\n', 'utf8');
+      const sealedA = await slotMgr.sealSlotCheckpoint(slotA.slotId, '方案 A（封存）');
+      const nodeA = tree.recordHostActionNode({
+        branchId: recA.branch.branchId,
+        nodeRole: 'explore_slot',
+        trigger: 'explore_slot',
+        label: sealedA.label,
+        slotId: slotA.slotId,
+        changedFileCount: 2,
+        seq: 2,
+        sharedFolderSnapshots: [
+          {
+            grantId: grant.id,
+            mountName: sealedA.mountName,
+            guestPath: sealedA.guestPath,
+            snapshotId: sealedA.snapshotId, // chk_* ONLY in ExplorationSlotManager!
+            fileCount: sealedA.fileCount,
+            method: sealedA.method,
+          },
+        ],
+      });
+
+      const slotB = await slotMgr.createExplorationSlot({
+        sourceGrantId: grant.id,
+        baseNodeId: baseNode.nodeId,
+        branchLabel: '方案 B',
+        premise: '轻奢圆桌风',
+        initiatedBy: 'agent',
+      });
+      const recB = tree.recordExploreSlotBranch({
+        baseNodeId: baseNode.nodeId,
+        branchId: slotB.branchId,
+        label: slotB.branchLabel,
+        premise: slotB.premise,
+        slotId: slotB.slotId,
+      });
+      const slotBDir = slotMgr.getSlotHostDir(slotB.slotId)!;
+      fs.writeFileSync(
+        path.join(slotBDir, 'plan.md'),
+        '# 沙龙方案\n\n## 环节\n高互动圆桌讨论\n',
+        'utf8',
+      );
+      fs.writeFileSync(path.join(slotBDir, 'guest-welcome.md'), '# Guest Welcome\n', 'utf8');
+      const sealedB = await slotMgr.sealSlotCheckpoint(slotB.slotId, '方案 B（封存）');
+      const nodeB = tree.recordHostActionNode({
+        branchId: recB.branch.branchId,
+        nodeRole: 'explore_slot',
+        trigger: 'explore_slot',
+        label: sealedB.label,
+        slotId: slotB.slotId,
+        changedFileCount: 2,
+        seq: 2,
+        sharedFolderSnapshots: [
+          {
+            grantId: grant.id,
+            mountName: sealedB.mountName,
+            guestPath: sealedB.guestPath,
+            snapshotId: sealedB.snapshotId, // chk_* ONLY in ExplorationSlotManager!
+            fileCount: sealedB.fileCount,
+            method: sealedB.method,
+          },
+        ],
+      });
+
+      const resolveExtra = (_gId: string, snapId: string, slotId?: string) =>
+        slotMgr.findSealedCheckpointDir(snapId, slotId);
+
+      // 1. Live diff against chk_* slot checkpoint succeeds with zero snapshot_missing
+      const liveDiffA = await tree.compareNodeWithLiveAsync({
+        nodeId: nodeA.nodeId,
+        timeMachine,
+        resolveGrant: (id) => (id === grant.id ? grant : null),
+        resolveExtraSnapshotDir: resolveExtra,
+      });
+      assert.equal(liveDiffA.folders[0]?.unavailableReason, undefined);
+      assert.ok(liveDiffA.totalChanged >= 2, `Expected >=2 diffs vs live, got ${liveDiffA.totalChanged}`);
+
+      // 2. Cross-node diff (A vs B) across two chk_* slot checkpoints succeeds with zero snapshot_missing
+      const diffAB = await tree.compareNodesAsync({
+        fromNodeId: nodeA.nodeId,
+        toNodeId: nodeB.nodeId,
+        timeMachine,
+        resolveExtraSnapshotDir: resolveExtra,
+      });
+      assert.equal(diffAB.folders[0]?.unavailableReason, undefined);
+      assert.ok(diffAB.totalChanged >= 4, `Expected >=4 cross-slot diffs, got ${diffAB.totalChanged}`);
+
+      // 3. MultiNodeMergeOrchestrator plans a real merge from chk_* sealed slot nodes without SNAPSHOT_UNAVAILABLE
+      const opLog = new DurableOperationLog({
+        storePath: path.join(tmpRoot, 'ops.json'),
+      });
+      const mergeOrch = new MultiNodeMergeOrchestrator({
+        stagingDir: path.join(tmpRoot, 'merge-staging'),
+        processTree: tree,
+        timeMachine,
+        mountTable,
+        operationLog: opLog,
+        resolveGrant: (id) => (id === grant.id ? grant : null),
+        resolveExtraSnapshotDir: (_gId, snapId, node) =>
+          slotMgr.findSealedCheckpointDir(snapId, node?.slotId),
+      });
+      const plan = await mergeOrch.planMultiNodeMerge({
+        selectedNodeIds: [nodeA.nodeId, nodeB.nodeId],
+        instruction: '保留 A 的 theme.json 和 demo-checklist.md，采用 B 的 plan.md 和 guest-welcome.md',
+      });
+      assert.ok(plan.filePlans.length >= 4, `Expected >=4 filePlans, got ${plan.filePlans.length}`);
+      assert.ok(plan.filePlans.some((f) => f.relativePath === 'demo-checklist.md'));
+      assert.ok(plan.filePlans.some((f) => f.relativePath === 'guest-welcome.md'));
+
+      // 4. Glass keyboard focusability invariants for Process Tree inputs (no window.blur!)
+      const seatMgrSrc = fs.readFileSync(
+        path.join(repoRoot, 'apps', 'batonpass', 'src', 'main', 'seat-manager.ts'),
+        'utf8',
+      );
+      assert.ok(
+        seatMgrSrc.includes('isMacosProcessTreeInteractive') &&
+          seatMgrSrc.includes('syncMacosProcessTreeFocus') &&
+          seatMgrSrc.includes("action === 'focus_process_tree_input'"),
+        'seat-manager.ts must toggle Glass focusability when inline Process Tree opens/closes and focus on input click',
+      );
+      const glassPreloadSrc = fs.readFileSync(
+        path.join(repoRoot, 'apps', 'batonpass', 'src', 'main', 'preload', 'glass-preload.cts'),
+        'utf8',
+      );
+      assert.ok(glassPreloadSrc.includes('focusProcessTreeInput'));
+      const glassJsSrc = fs.readFileSync(
+        path.join(repoRoot, 'apps', 'batonpass', 'src', 'ui', 'glass.js'),
+        'utf8',
+      );
+      assert.ok(glassJsSrc.includes('focusProcessTreeInput'));
+      const glassCssSrc = fs.readFileSync(
+        path.join(repoRoot, 'apps', 'batonpass', 'src', 'ui', 'glass.css'),
+        'utf8',
+      );
+      assert.ok(glassCssSrc.includes('#macos-tree-stage input'));
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

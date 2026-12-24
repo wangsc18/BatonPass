@@ -63,6 +63,9 @@ contextBridge.exposeInMainWorld('__batonpassGlass', {
       ...(anchor ? { anchor } : {}),
     });
   },
+  focusProcessTreeInput() {
+    ipcRenderer.send('batonpass:glass:action', { action: 'focus_process_tree_input' });
+  },
   // Stage 5B-UX: Host-only inline Process Tree IPC (shares strict batonpass:timeline:invoke gate; 0 MCP exposure)
   vmTreeForkAndSwitch(
     nodeId: string,

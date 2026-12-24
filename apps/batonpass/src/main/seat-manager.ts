@@ -609,6 +609,12 @@ export class SeatManager implements BatonPassBackend {
         this.onOpenVmMoreMenu?.(host.window, anchor);
         return;
       }
+      if (action === 'focus_process_tree_input') {
+        if (this.isMacosProcessTreeInteractive()) {
+          this.syncMacosProcessTreeFocus(host, { focusNow: true });
+        }
+        return;
+      }
       if (action === 'toggle_pin') {
         this.setGlassAlwaysOnTop(!this.pinnedOnTop);
         return;
@@ -816,15 +822,62 @@ export class SeatManager implements BatonPassBackend {
     this.unpinnedDockRaiseTimer.unref?.();
   }
 
+  private isMacosProcessTreeInteractive(): boolean {
+    return (
+      this.activeSurface === 'macos' &&
+      this.displayMode === 'full' &&
+      Boolean(this.vmDisplay?.processTreeOpen)
+    );
+  }
+
+  /**
+   * Synchronizes Electron Glass window focusability when the inline Process Tree view opens/closes
+   * on the macOS surface. Glass normally stays `focusable: false` in Agent/VM desktop modes so it
+   * never steals OS focus, but MUST become focusable while the inline Process Tree is open so
+   * `<input>` fields (multi-node merge instructions, branch directives, quick node edit) accept
+   * keyboard & IME input on macOS.
+   */
+  private syncMacosProcessTreeFocus(
+    host: GlassWindowHost,
+    opts?: { focusNow?: boolean },
+  ): void {
+    if (host.closed || host.window.isDestroyed()) return;
+    if (this.isMacosProcessTreeInteractive()) {
+      host.window.setFocusable(true);
+      if (opts?.focusNow) {
+        if (typeof host.window.focus === 'function') {
+          host.window.focus();
+        }
+        if (typeof host.window.webContents?.focus === 'function') {
+          host.window.webContents.focus();
+        }
+      }
+      return;
+    }
+    const activeSeatId = host.coordinator.getActiveSeatId();
+    const activeWebState =
+      this.activeSurface === 'web' && activeSeatId
+        ? this.arbiter.getSnapshot(activeSeatId)?.state
+        : null;
+    if (activeWebState !== 'Human' && activeWebState !== 'TakingOver') {
+      host.window.setFocusable(false);
+    }
+  }
+
   /** Receives display-only macOS VM summary for the first-class 🖥 macOS tab (zero MCP/VM control exposure, #154). */
   updateVmDisplaySnapshot(snapshot: GlassVmDisplaySnapshot): void {
+    const wasInteractive = this.isMacosProcessTreeInteractive();
     this.vmDisplay = snapshot;
     this.vmFolderChangedCount =
       typeof snapshot.folderChangedCount === 'number' && Number.isFinite(snapshot.folderChangedCount)
         ? Math.max(0, Math.floor(snapshot.folderChangedCount))
         : 0;
+    const nowInteractive = this.isMacosProcessTreeInteractive();
     const host = this.primaryHost;
     if (host && !host.closed && !host.window.isDestroyed()) {
+      if (wasInteractive !== nowInteractive) {
+        this.syncMacosProcessTreeFocus(host, { focusNow: !wasInteractive && nowInteractive });
+      }
       this.pushGlassStateForHost(host);
     }
     this.emitDockViewportChange();
@@ -842,6 +895,7 @@ export class SeatManager implements BatonPassBackend {
       this.revealGlassWindowSync(host);
       this.displayMode = 'full';
     }
+    this.syncMacosProcessTreeFocus(host);
     this.syncTabVisibility(host);
     this.pushGlassStateForHost(host);
     this.emitDockViewportChange();
@@ -1481,7 +1535,7 @@ export class SeatManager implements BatonPassBackend {
         // Keep main Glass window alive on the 🖥 macOS surface when a virtual macOS is running (#154)
         this.activeSurface = 'macos';
         if (!host.window.isDestroyed()) {
-          host.window.setFocusable(false);
+          this.syncMacosProcessTreeFocus(host);
         }
         this.syncTabVisibility(host);
         this.pushGlassStateForHost(host);

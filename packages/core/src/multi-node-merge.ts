@@ -426,6 +426,12 @@ export interface MultiNodeMergeOrchestratorOptions {
   humanDecisions?: MultiNodeHumanDecisionPort;
   /** Resolve a `SharedFolderGrant` by `grantId`. */
   resolveGrant?: (grantId: string) => SharedFolderGrant | null | undefined;
+  /** Optional fallback resolver for sealed exploration-slot checkpoints stored outside ApfsFolderTimeMachine. */
+  resolveExtraSnapshotDir?: (
+    grantId: string,
+    snapshotId: string,
+    node?: ProcessTreeNode,
+  ) => string | null | undefined;
   /** Default grant validity checker (may be overridden per commit). */
   verifyGrantValid?: (
     grantId: string,
@@ -2399,6 +2405,11 @@ export class MultiNodeMergeOrchestrator {
   private readonly operationLog?: HostOperationLogPort;
   private readonly humanDecisions?: MultiNodeHumanDecisionPort;
   private readonly resolveGrant?: (grantId: string) => SharedFolderGrant | null | undefined;
+  private readonly resolveExtraSnapshotDir?: (
+    grantId: string,
+    snapshotId: string,
+    node?: ProcessTreeNode,
+  ) => string | null | undefined;
   private readonly defaultVerifyGrantValid?: (
     grantId: string,
     expectedGrantGeneration?: number,
@@ -2425,6 +2436,7 @@ export class MultiNodeMergeOrchestrator {
     this.operationLog = opts.operationLog;
     this.humanDecisions = opts.humanDecisions;
     this.resolveGrant = opts.resolveGrant;
+    this.resolveExtraSnapshotDir = opts.resolveExtraSnapshotDir;
     this.defaultVerifyGrantValid = opts.verifyGrantValid;
     this.spreadsheetAdapter = opts.spreadsheetAdapter ?? DEFAULT_FIELD_MERGE_SPREADSHEET_ADAPTER;
     this.structuredDiffHelpers = opts.structuredDiffHelpers ?? DEFAULT_STRUCTURED_DIFF_PORT;
@@ -2568,6 +2580,11 @@ export class MultiNodeMergeOrchestrator {
         'SNAPSHOT_UNAVAILABLE',
         `Node "${nodeId}" does not contain a sealed snapshot for grant "${grantId}"`,
       );
+    }
+    const extraDir = this.resolveExtraSnapshotDir?.(grantId, snapRef.snapshotId, sealed);
+    if (extraDir) {
+      copyDirectoryNonSymlinkSafe(extraDir, dstDir, { dirMode: 0o700, fileMode: 0o600 });
+      return;
     }
     await this.timeMachine.materializeSnapshotToDraftDir(grantId, snapRef.snapshotId, dstDir);
   }

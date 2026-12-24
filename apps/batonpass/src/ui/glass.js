@@ -2394,12 +2394,29 @@
     });
   }
 
+  if (macosTreeStage && typeof macosTreeStage.addEventListener === 'function') {
+    macosTreeStage.addEventListener(
+      'mousedown',
+      (e) => {
+        const rawTarget = e?.target;
+        const editable =
+          rawTarget && typeof rawTarget.closest === 'function'
+            ? rawTarget.closest('input, textarea, select')
+            : null;
+        if (editable && currentSurface === 'macos' && latestVm && latestVm.processTreeOpen) {
+          window.__batonpassGlass?.focusProcessTreeInput?.();
+        }
+      },
+      true,
+    );
+  }
+
   if (typeof document.addEventListener === 'function') {
     document.addEventListener('click', () => {
       closeTreePopovers();
     });
     document.addEventListener('keydown', (e) => {
-      if (!e || currentSurface !== 'macos' || !latestVm || !latestVm.processTreeOpen) return;
+      if (!e || e.isComposing || currentSurface !== 'macos' || !latestVm || !latestVm.processTreeOpen) return;
       if (e.key === 'Escape') {
         if (treeNodeConfirmState) {
           treeNodeConfirmState = null;
@@ -3394,6 +3411,13 @@
   btnTreeMergeClear?.addEventListener('click', () => {
     treeMergeSelectedIds = [];
     if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+  });
+  treeMergeInstructionEl?.addEventListener('keydown', (e) => {
+    if (!e || e.isComposing) return;
+    if (e.key === 'Enter' && treeMergeSelectedIds.length >= 2 && !treeActionBusy) {
+      if (typeof e.preventDefault === 'function') e.preventDefault();
+      btnTreeMergePreview?.click?.();
+    }
   });
   btnTreeMergePreview?.addEventListener('click', async () => {
     if (treeActionBusy || treeMergeSelectedIds.length < 2) return;

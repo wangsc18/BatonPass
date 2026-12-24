@@ -590,6 +590,8 @@ export class VmManager {
       operationLog: this.collabLandingService.operationLog,
       humanDecisions: this.humanDecisionStore,
       resolveGrant: (id) => this.folderStore.get(id),
+      resolveExtraSnapshotDir: (_grantId, snapshotId, node) =>
+        this.explorationSlots.findSealedCheckpointDir(snapshotId, node?.slotId),
       verifyGrantValid: (grantId, expectedGrantGeneration) => {
         if (
           expectedGrantGeneration !== undefined &&
@@ -4559,11 +4561,15 @@ export class VmManager {
                 nodeId: fromNodeId,
                 timeMachine: this.timeMachine,
                 resolveGrant: (id) => this.folderStore.get(id),
+                resolveExtraSnapshotDir: (_grantId, snapshotId, slotId) =>
+                  this.explorationSlots.findSealedCheckpointDir(snapshotId, slotId),
               })
             : await this.processTree.compareNodesAsync({
                 fromNodeId,
                 toNodeId: rawTarget,
                 timeMachine: this.timeMachine,
+                resolveExtraSnapshotDir: (_grantId, snapshotId, slotId) =>
+                  this.explorationSlots.findSealedCheckpointDir(snapshotId, slotId),
               });
         return { ok: true, diff };
       }
@@ -5380,6 +5386,27 @@ export class VmManager {
           : undefined;
         const totalChanged =
           sealed.diff.added.length + sealed.diff.modified.length + sealed.diff.deleted.length;
+        const sourceGrant = this.folderStore.get(sealed.sourceGrantId);
+        const sealedDataDir = this.explorationSlots.getSealedCheckpointDir(
+          input.slotId,
+          sealed.checkpointId,
+        );
+        let recordedSnapshotId = sealed.snapshotId;
+        let recordedFileCount = sealed.fileCount;
+        let recordedMethod = sealed.method;
+        if (sourceGrant && sealedDataDir) {
+          try {
+            const tmSnap = await this.timeMachine.createSnapshot(
+              { ...sourceGrant, hostPath: sealedDataDir },
+              sealed.label,
+            );
+            recordedSnapshotId = tmSnap.snapshotId;
+            recordedFileCount = tmSnap.fileCount;
+            recordedMethod = tmSnap.method;
+          } catch {
+            // Fall back to ExplorationSlotManager checkpoint dir via resolveExtraSnapshotDir
+          }
+        }
         const recorded = this.processTree.recordHostActionNode({
           ...(matchingBranch ? { branchId: matchingBranch.branchId } : {}),
           nodeRole: 'explore_slot',
@@ -5393,11 +5420,13 @@ export class VmManager {
           sharedFolderSnapshots: [
             {
               grantId: sealed.sourceGrantId,
-              mountName: sealed.mountName,
-              guestPath: sealed.guestPath,
-              snapshotId: sealed.snapshotId,
-              fileCount: sealed.fileCount,
-              method: sealed.method,
+              mountName: sourceGrant?.mountName ?? sealed.mountName,
+              guestPath: sourceGrant
+                ? `${VM_GUEST_SHARED_ROOT}/${sourceGrant.mountName}`
+                : sealed.guestPath,
+              snapshotId: recordedSnapshotId,
+              fileCount: recordedFileCount,
+              method: recordedMethod,
             },
           ],
         });
@@ -5491,6 +5520,8 @@ export class VmManager {
         fromNodeId: nodeIds[0]!,
         toNodeId: nodeIds[1]!,
         timeMachine: this.timeMachine,
+        resolveExtraSnapshotDir: (_grantId, snapshotId, slotId) =>
+          this.explorationSlots.findSealedCheckpointDir(snapshotId, slotId),
       });
       return {
         mode: 'node_compare',
@@ -5509,6 +5540,8 @@ export class VmManager {
       nodeId: fromId,
       timeMachine: this.timeMachine,
       resolveGrant: (id) => this.folderStore.get(id),
+      resolveExtraSnapshotDir: (_grantId, snapshotId, slotId) =>
+        this.explorationSlots.findSealedCheckpointDir(snapshotId, slotId),
     });
     return {
       mode: 'live_compare',

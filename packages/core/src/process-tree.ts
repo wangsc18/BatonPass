@@ -244,12 +244,24 @@ export interface CompareNodeWithLiveParams {
   nodeId: string;
   timeMachine: ApfsFolderTimeMachine;
   resolveGrant: (grantId: string) => SharedFolderGrant | null | undefined;
+  /** Optional fallback resolver for sealed exploration-slot checkpoints stored outside ApfsFolderTimeMachine. */
+  resolveExtraSnapshotDir?: (
+    grantId: string,
+    snapshotId: string,
+    slotId?: string,
+  ) => string | null | undefined;
 }
 
 export interface CompareNodesParams {
   fromNodeId: string;
   toNodeId: string;
   timeMachine: ApfsFolderTimeMachine;
+  /** Optional fallback resolver for sealed exploration-slot checkpoints stored outside ApfsFolderTimeMachine. */
+  resolveExtraSnapshotDir?: (
+    grantId: string,
+    snapshotId: string,
+    slotId?: string,
+  ) => string | null | undefined;
 }
 
 export interface SanitizedStateOptions {
@@ -3609,7 +3621,11 @@ export class ProcessTreeStore {
       }
       const snaps = params.timeMachine.listSnapshots(snapRef.grantId);
       const snapMeta = snaps.find((s) => s.snapshotId === snapRef.snapshotId);
-      if (!snapMeta) {
+      const snapDir =
+        snapMeta?.snapshotPath ??
+        params.resolveExtraSnapshotDir?.(snapRef.grantId, snapRef.snapshotId, baseNode.slotId) ??
+        null;
+      if (!snapDir) {
         folders.push({
           grantId: snapRef.grantId,
           mountName: snapRef.mountName,
@@ -3623,7 +3639,7 @@ export class ProcessTreeStore {
         continue;
       }
 
-      const diff = await params.timeMachine.previewDiffAsync(grant.hostPath, snapMeta.snapshotPath);
+      const diff = await params.timeMachine.previewDiffAsync(grant.hostPath, snapDir);
       totalAdded += diff.added.length;
       totalModified += diff.modified.length;
       totalDeleted += diff.deleted.length;
@@ -3714,6 +3730,34 @@ export class ProcessTreeStore {
           skippedGit: diff.skippedGit,
         });
       } catch {
+        // Fallback when either endpoint is a sealed exploration-slot checkpoint outside TimeMachine
+        const snaps = params.timeMachine.listSnapshots(grantId);
+        const fromDir =
+          snaps.find((s) => s.snapshotId === fromRef.snapshotId)?.snapshotPath ??
+          params.resolveExtraSnapshotDir?.(grantId, fromRef.snapshotId, fromBase.slotId) ??
+          null;
+        const toDir =
+          snaps.find((s) => s.snapshotId === toRef.snapshotId)?.snapshotPath ??
+          params.resolveExtraSnapshotDir?.(grantId, toRef.snapshotId, toBase.slotId) ??
+          null;
+        if (fromDir && toDir) {
+          try {
+            const diff = await params.timeMachine.previewDiffAsync(toDir, fromDir);
+            totalAdded += diff.added.length;
+            totalModified += diff.modified.length;
+            totalDeleted += diff.deleted.length;
+            folders.push({
+              grantId,
+              mountName: metaRef.mountName,
+              guestPath: metaRef.guestPath,
+              added: [...diff.added],
+              modified: [...diff.modified],
+              deleted: [...diff.deleted],
+              skippedGit: diff.skippedGit,
+            });
+            continue;
+          } catch {}
+        }
         folders.push({
           grantId,
           mountName: metaRef.mountName,

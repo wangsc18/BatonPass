@@ -1247,6 +1247,24 @@ export class ExplorationSlotManager {
     return null;
   }
 
+  /**
+   * Host-internal fallback resolver for sealed exploration checkpoints (`chk_*`) stored inside
+   * `ExplorationSlotManager` (including legacy/pre-CAS sealed nodes referenced by Process Tree diff
+   * and MultiNodeMergeOrchestrator). Strictly validates safe IDs and rejects symlinks.
+   */
+  findSealedCheckpointDir(snapshotOrCheckpointId: string, slotId?: string): string | null {
+    if (!SAFE_ID_RE.test(snapshotOrCheckpointId)) return null;
+    if (slotId && SAFE_ID_RE.test(slotId)) {
+      const direct = this.getSealedCheckpointDir(slotId, snapshotOrCheckpointId);
+      if (direct) return direct;
+    }
+    for (const candidateSlotId of this.slots.keys()) {
+      const found = this.getSealedCheckpointDir(candidateSlotId, snapshotOrCheckpointId);
+      if (found) return found;
+    }
+    return null;
+  }
+
   /** Verifies that a slot lease is currently active, unrevoked, unexpired, and mounted. */
   validateSlotLease(
     slotId: string,
