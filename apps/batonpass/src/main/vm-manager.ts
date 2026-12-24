@@ -279,7 +279,7 @@ export class VmManager {
   private readonly explorationSlots: ExplorationSlotManager;
   private readonly multiNodeMerge: MultiNodeMergeOrchestrator;
   private folderGrantGeneration = 1;
-  private mountSyncInFlight = false;
+  private mountSyncTail: Promise<void> = Promise.resolve();
   private activeMultiMergePlan: Omit<MultiNodeMergePlan, 'privateStagingDir'> | null = null;
   private activeMergeStagingSlot: AgentMergeStagingSlotPublicView | null = null;
   private cachedWorkspaceFiles: WorkspaceFileShortEntry[] = [];
@@ -2303,34 +2303,117 @@ export class VmManager {
   /**
    * Hot-syncs the unified generation-monotonic `DesiredMountTable` (`BatonPass Inbox` + enabled
    * `user_share` grants + active `explore_slot`s + active `merge_slot`s) to the running VM with
-   * strict out-of-order rejection (`applyRemoteAck`).
+   * strict serialization and out-of-order rejection (`applyRemoteAck`). Never returns early while
+   * a concurrent mount sync is still in flight.
    */
-  async syncFoldersToRunningVm(opts?: { skipGrantResync?: boolean }): Promise<void> {
-    if (!opts?.skipGrantResync) {
-      this.syncMountTableFromGrants();
-    }
-    if (!this.vmProc || (this.state !== 'running' && this.state !== 'paused')) {
-      return;
-    }
-    if (this.mountSyncInFlight) {
-      return;
-    }
-    this.mountSyncInFlight = true;
-    try {
-      for (let pass = 0; pass < 4; pass += 1) {
+  async syncFoldersToRunningVm(opts?: {
+    skipGrantResync?: boolean;
+    forcePush?: boolean;
+  }): Promise<void> {
+    const run = async (): Promise<void> => {
+      if (!opts?.skipGrantResync) {
+        this.syncMountTableFromGrants();
+      }
+      if (!this.vmProc || (this.state !== 'running' && this.state !== 'paused')) {
+        return;
+      }
+      let forceRemaining = opts?.forcePush === true;
+      for (let pass = 0; pass < 6; pass += 1) {
         const targetGen = this.mountTable.getMountGeneration();
-        if (!this.mountTable.shouldApplyGeneration(targetGen) && this.mountTable.isSynced()) {
+        if (
+          !forceRemaining &&
+          !this.mountTable.shouldApplyGeneration(targetGen) &&
+          this.mountTable.isSynced()
+        ) {
           break;
         }
+        const isForcedPass = forceRemaining;
+        forceRemaining = false;
         const folders = this.mountTable.toVmHostShares();
-        await this.sendVmRpc('vm.set_folders', { folders });
+        await this.sendVmRpc('vm.set_folders', {
+          folders,
+          ...(isForcedPass ? { force: true } : {}),
+        });
         this.mountTable.applyRemoteAck(targetGen);
         if (this.mountTable.isSynced()) {
           break;
         }
       }
-    } finally {
-      this.mountSyncInFlight = false;
+    };
+    const next = this.mountSyncTail.catch(() => {}).then(run);
+    this.mountSyncTail = next.catch(() => {});
+    await next;
+  }
+
+  /**
+   * Refreshes Guest macOS VirtioFS `/Volumes/My Shared Files` dcache and verifies that a newly
+   * mounted opaque slot directory is visible inside the Guest before returning its `guestPath`.
+   * Best-effort when VM is offline, guest agent is disconnected, or automount root is absent.
+   */
+  private async waitForGuestMountVisible(mountName: string, maxAttempts = 6): Promise<boolean> {
+    if (!/^(bp-slot|bp-merge)-[a-z0-9]{4,24}$/.test(mountName)) {
+      return false;
+    }
+    if (!this.vmProc || this.state !== 'running') {
+      return true;
+    }
+    if (!this.agentController.getGuestState().connected) {
+      return true;
+    }
+    const probeCmd =
+      `if [ ! -d "${VM_GUEST_SHARED_ROOT}" ]; then echo BP_ROOT_MISSING; ` +
+      `elif ls -A "${VM_GUEST_SHARED_ROOT}" >/dev/null 2>&1 && test -d "${VM_GUEST_SHARED_ROOT}/${mountName}"; ` +
+      `then echo BP_MOUNT_OK; else echo BP_MOUNT_MISS; fi`;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      try {
+        const res = (await this.sendVmRpc(
+          'vm.guest_rpc',
+          { method: 'guest.exec', params: { command: probeCmd, timeoutMs: 1_500 }, timeoutMs: 2_500 },
+          3_000,
+        )) as { stdout?: string } | null;
+        const out = typeof res?.stdout === 'string' ? res.stdout : '';
+        if (out.includes('BP_MOUNT_OK') || out.includes('BP_ROOT_MISSING')) {
+          return true;
+        }
+      } catch {
+        // Guest RPC transiently unavailable: do not tear down a valid host mount.
+        return true;
+      }
+      if (attempt === 1) {
+        await this.syncFoldersToRunningVm({ skipGrantResync: true, forcePush: true }).catch(() => {});
+      }
+      if (attempt + 1 < maxAttempts) {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+    }
+    return false;
+  }
+
+  /**
+   * After releasing one slot while sibling exploration slots remain active, nudge Guest VirtioFS
+   * dcache with a fast `ls -A` so sibling slots stay immediately accessible without `ENOENT`.
+   */
+  private async warmRemainingGuestSlots(): Promise<void> {
+    if (!this.vmProc || this.state !== 'running' || !this.agentController.getGuestState().connected) {
+      return;
+    }
+    const activeSlots = this.explorationSlots.listSlots({ status: 'active' });
+    if (activeSlots.length === 0) return;
+    const validNames = activeSlots
+      .map((s) => s.mountName)
+      .filter((name) => /^(bp-slot|bp-merge)-[a-z0-9]{4,24}$/.test(name));
+    if (validNames.length === 0) return;
+    const statChecks = validNames.map((n) => `test -d "${VM_GUEST_SHARED_ROOT}/${n}"`).join('; ');
+    const cmd = `ls -A "${VM_GUEST_SHARED_ROOT}" >/dev/null 2>&1; ${statChecks}; true`;
+    try {
+      await this.sendVmRpc(
+        'vm.guest_rpc',
+        { method: 'guest.exec', params: { command: cmd, timeoutMs: 1_500 }, timeoutMs: 2_500 },
+        3_000,
+      );
+    } catch {
+      // Best-effort dcache refresh only
     }
   }
 
@@ -5201,6 +5284,7 @@ export class VmManager {
     try {
       branchResult = this.processTree.recordExploreSlotBranch({
         baseNodeId,
+        branchId: slot.branchId,
         label: branchLabel,
         premise: input.premise,
         slotId: slot.slotId,
@@ -5230,6 +5314,15 @@ export class VmManager {
 
     try {
       await this.syncFoldersToRunningVm({ skipGrantResync: true });
+      const guestVisible = await this.waitForGuestMountVisible(slot.mountName);
+      if (!guestVisible) {
+        throw Object.assign(
+          new Error(
+            `Exploration slot "${slot.mountName}" mounted on host but was not visible inside Guest VirtioFS at "${slot.guestPath}"`,
+          ),
+          { code: 'SLOT_MOUNT_NOT_VISIBLE' },
+        );
+      }
     } catch (mountErr) {
       // Atomic rollback: never leave an active slot or phantom ProcessTree branch if VM mount fails!
       try {
@@ -5260,7 +5353,7 @@ export class VmManager {
     sealCheckpoint?: boolean;
     sealLabel?: string;
     agent?: AgentSessionIdentity;
-  }): Promise<{ slot: ExplorationSlotPublicView; sealedNodeId?: string }> {
+  }): Promise<{ slot: ExplorationSlotPublicView; sealedNodeId?: string; prunedBranchId?: string }> {
     const existing = this.explorationSlots.getSlot(input.slotId);
     if (!existing) {
       throw Object.assign(new Error(`Exploration slot "${input.slotId}" not found`), {
@@ -5274,19 +5367,27 @@ export class VmManager {
           input.slotId,
           input.sealLabel ?? `探索封存 · ${existing.branchLabel}`,
         );
-        const matchingBranch = this.processTree
-          .toSanitizedState({
-            steps: [],
-            workspaceGeneration: 1,
-            controlOwner: this.agentController.getFloorSnapshot().state,
-          })
-          .branches.find((b) => b.slotId === input.slotId);
+        const treeStateForSeal = this.processTree.toSanitizedState({
+          steps: [],
+          workspaceGeneration: 1,
+          controlOwner: this.agentController.getFloorSnapshot().state,
+        });
+        const matchingBranch = treeStateForSeal.branches.find(
+          (b) => b.slotId === input.slotId || b.branchId === existing.branchId,
+        );
+        const headNode = matchingBranch?.headNodeId
+          ? treeStateForSeal.nodes.find((n) => n.nodeId === matchingBranch.headNodeId)
+          : undefined;
+        const totalChanged =
+          sealed.diff.added.length + sealed.diff.modified.length + sealed.diff.deleted.length;
         const recorded = this.processTree.recordHostActionNode({
           ...(matchingBranch ? { branchId: matchingBranch.branchId } : {}),
           nodeRole: 'explore_slot',
           trigger: 'explore_slot',
           label: sealed.label,
           slotId: input.slotId,
+          changedFileCount: totalChanged,
+          seq: Math.max(1, (headNode?.seq ?? 0) + 1),
           mergeSummary: `槽位 ${existing.mountName} 封存（+${sealed.diff.added.length} / ~${sealed.diff.modified.length} / -${sealed.diff.deleted.length}）`,
           ...(input.agent ? { agent: input.agent } : {}),
           sharedFolderSnapshots: [
@@ -5309,12 +5410,57 @@ export class VmManager {
       input.slotId,
       input.reason ?? 'released',
     );
+
+    // Auto-prune pure empty aborted exploration branches (`sealCheckpoint: false`, no sealed progress,
+    // zero file changes) so cancelled/retried slots don't leave ghost duplicate branches on the canvas.
+    let prunedBranchId: string | undefined;
+    if (input.sealCheckpoint === false && !sealedNodeId && !existing.lastSealedNodeId) {
+      const treeStateAfter = this.processTree.toSanitizedState({
+        steps: [],
+        workspaceGeneration: 1,
+        controlOwner: this.agentController.getFloorSnapshot().state,
+      });
+      const matchingBranch = treeStateAfter.branches.find(
+        (b) =>
+          (b.slotId === input.slotId || b.branchId === existing.branchId) &&
+          b.branchId !== treeStateAfter.positions.liveBranchId,
+      );
+      if (matchingBranch) {
+        const branchNodes = treeStateAfter.nodes.filter(
+          (n) => n.branchId === matchingBranch.branchId,
+        );
+        const isPureEmptyExploreBranch =
+          branchNodes.length <= 1 &&
+          branchNodes.every(
+            (n) =>
+              n.nodeRole === 'explore_slot' &&
+              n.slotId === input.slotId &&
+              (n.changedFileCount ?? 0) === 0,
+          );
+        if (isPureEmptyExploreBranch) {
+          try {
+            this.processTree.pruneBranch(matchingBranch.branchId);
+            prunedBranchId = matchingBranch.branchId;
+          } catch {
+            // Keep release resilient if branch is protected or already pruned
+          }
+        }
+      }
+    }
+
     await this.syncFoldersToRunningVm({ skipGrantResync: true });
-    this.setVmHandoffNotice(`📦 已封存并释放探索槽「${released.slot.mountName}」`, 5_000);
+    await this.warmRemainingGuestSlots();
+    this.setVmHandoffNotice(
+      prunedBranchId
+        ? `🧹 已取消并清理空探索槽「${released.slot.mountName}」`
+        : `📦 已封存并释放探索槽「${released.slot.mountName}」`,
+      5_000,
+    );
     this.emitStateUpdate();
     return {
       slot: released.slot,
       ...(sealedNodeId ? { sealedNodeId } : {}),
+      ...(prunedBranchId ? { prunedBranchId } : {}),
     };
   }
 

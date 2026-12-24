@@ -190,10 +190,10 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
     return config
   }
 
-  static func buildDirectoryShare(
+  static func buildDirectoryMap(
     from folders: [ValidatedFolderShare],
     toolsDir: String? = nil
-  ) -> VZMultipleDirectoryShare {
+  ) -> [String: VZSharedDirectory] {
     var map: [String: VZSharedDirectory] = [:]
     for f in folders {
       if f.mountName.lowercased() == "batonpass tools" {
@@ -211,7 +211,14 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
         readOnly: true
       )
     }
-    return VZMultipleDirectoryShare(directories: map)
+    return map
+  }
+
+  static func buildDirectoryShare(
+    from folders: [ValidatedFolderShare],
+    toolsDir: String? = nil
+  ) -> VZMultipleDirectoryShare {
+    return VZMultipleDirectoryShare(directories: buildDirectoryMap(from: folders, toolsDir: toolsDir))
   }
 
   func startMainLoop() {
@@ -674,8 +681,38 @@ final class VmRunner: NSObject, VZVirtualMachineDelegate {
           return .failure(code: -32002, message: "VirtioFS automount device not attached")
         }
         // Live hot-swap directory share on running guest — ZERO reboot required!
-        // Read-only "BatonPass Tools" share is always preserved across hot-swaps.
-        fsDev.share = Self.buildDirectoryShare(from: validated, toolsDir: self.toolsDir)
+        // `VZMultipleDirectoryShare.directories` is get-only in Virtualization.framework, so:
+        // 1. Skip reassigning `fsDev.share` when the folder set is unchanged (unless `params.force == true`).
+        // 2. When changed, reuse existing `VZSharedDirectory` instances for untouched mounts so
+        //    sibling mounts (e.g. parallel exploration slots) keep stable host references.
+        let forceReset = ControlServer.parseJsonBool(params["force"]) ?? false
+        let sameAsActive =
+          self.activeFolders.count == validated.count &&
+          zip(self.activeFolders, validated).allSatisfy { lhs, rhs in
+            lhs.mountName == rhs.mountName &&
+              lhs.hostPath == rhs.hostPath &&
+              lhs.readOnly == rhs.readOnly
+          }
+        if forceReset || !sameAsActive {
+          let nextDirectories = Self.buildDirectoryMap(from: validated, toolsDir: self.toolsDir)
+          if let existingShare = fsDev.share as? VZMultipleDirectoryShare {
+            var merged: [String: VZSharedDirectory] = [:]
+            let current = existingShare.directories
+            for (name, nextDir) in nextDirectories {
+              if let prev = current[name],
+                 prev.url.standardizedFileURL == nextDir.url.standardizedFileURL,
+                 prev.isReadOnly == nextDir.isReadOnly
+              {
+                merged[name] = prev
+              } else {
+                merged[name] = nextDir
+              }
+            }
+            fsDev.share = VZMultipleDirectoryShare(directories: merged)
+          } else {
+            fsDev.share = VZMultipleDirectoryShare(directories: nextDirectories)
+          }
+        }
         self.activeFolders = validated
         self.activeFolderCount = validated.count
         self.panel?.updateHud(

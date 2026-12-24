@@ -1776,4 +1776,149 @@ describe('Stage 7 App-Layer Integration & UI Invariants', () => {
       'createExplorationSlotFlow must atomically roll back both slot and ProcessTree branch when vm.set_folders mount fails',
     );
   });
+
+  it('serializes concurrent mount syncs, aligns slot/tree branchIds, preserves VZSharedDirectory siblings in-place, and auto-prunes empty aborted exploration branches', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-slot-sync-prune-'));
+    try {
+      const shareDir = path.join(tmpRoot, 'shared');
+      fs.mkdirSync(shareDir, { recursive: true });
+      fs.writeFileSync(path.join(shareDir, 'plan.md'), '# Baseline\n', 'utf8');
+
+      const grant: SharedFolderGrant = {
+        id: 'grant_sync_1',
+        hostPath: shareDir,
+        mountName: 'shared',
+        mode: 'rw',
+        enabled: true,
+        addedAt: Date.now(),
+      };
+      const mountTable = new DesiredMountTable({
+        protectedRoots: [path.join(tmpRoot, 'slots')],
+      });
+      const slotMgr = new ExplorationSlotManager({
+        slotsDir: path.join(tmpRoot, 'slots'),
+        mountTable,
+        resolveGrant: (id) => (id === grant.id ? grant : null),
+        initialPolicy: { enabled: true, maxConcurrentSlots: 4, maxBranchesPerTask: 8 },
+      });
+      const tree = new ProcessTreeStore({
+        storePath: path.join(tmpRoot, 'tree.json'),
+        draftsDir: path.join(tmpRoot, 'drafts'),
+        thumbsDir: path.join(tmpRoot, 'thumbs'),
+      });
+      const baseNode = tree.recordSealedCheckpoint({
+        checkpointId: 'cp_base_1',
+        seq: 1,
+        timestamp: Date.now(),
+        label: '基线',
+        trigger: 'baseline',
+        changedFileCount: 1,
+        sharedFolderSnapshots: [
+          {
+            grantId: grant.id,
+            mountName: grant.mountName,
+            guestPath: `/Volumes/My Shared Files/${grant.mountName}`,
+            snapshotId: 'snap_base_1',
+            fileCount: 1,
+            method: 'apfs_clonefile',
+          },
+        ],
+      });
+
+      // 1. Canonical 1:1 branchId alignment between ExplorationSlotManager and ProcessTreeStore
+      const slotA = await slotMgr.createExplorationSlot({
+        sourceGrantId: grant.id,
+        baseNodeId: baseNode.nodeId,
+        branchLabel: '方案 A',
+        premise: '极客风',
+        initiatedBy: 'agent',
+      });
+      const recA = tree.recordExploreSlotBranch({
+        baseNodeId: baseNode.nodeId,
+        branchId: slotA.branchId,
+        label: slotA.branchLabel,
+        premise: slotA.premise,
+        slotId: slotA.slotId,
+      });
+      assert.equal(recA.branch.branchId, slotA.branchId, 'Tree branchId must match slot.branchId 1:1');
+      assert.equal(recA.rootNode.branchId, slotA.branchId);
+
+      // 2. Record a sealed checkpoint node with accurate changedFileCount & seq on sibling slot B
+      const slotB = await slotMgr.createExplorationSlot({
+        sourceGrantId: grant.id,
+        baseNodeId: baseNode.nodeId,
+        branchLabel: '方案 B',
+        premise: '轻奢风',
+        initiatedBy: 'agent',
+      });
+      const recB = tree.recordExploreSlotBranch({
+        baseNodeId: baseNode.nodeId,
+        branchId: slotB.branchId,
+        label: slotB.branchLabel,
+        premise: slotB.premise,
+        slotId: slotB.slotId,
+      });
+      const sealedB = tree.recordHostActionNode({
+        branchId: recB.branch.branchId,
+        nodeRole: 'explore_slot',
+        trigger: 'explore_slot',
+        label: '方案 B（封存）',
+        slotId: slotB.slotId,
+        changedFileCount: 3,
+        seq: 2,
+        sharedFolderSnapshots: baseNode.sharedFolderSnapshots,
+      });
+      assert.equal(sealedB.changedFileCount, 3);
+      assert.equal(sealedB.seq, 2);
+
+      // 3. Pruning empty aborted slot A branch leaves sibling sealed branch B intact
+      tree.pruneBranch(recA.branch.branchId);
+      const afterState = tree.toSanitizedState({
+        steps: [],
+        workspaceGeneration: 1,
+        controlOwner: 'Agent',
+      });
+      assert.equal(
+        afterState.branches.some((b) => b.branchId === recA.branch.branchId),
+        false,
+        'Aborted empty slot A branch must be pruned',
+      );
+      assert.equal(
+        afterState.branches.some((b) => b.branchId === recB.branch.branchId),
+        true,
+        'Sibling sealed slot B branch must remain intact',
+      );
+
+      // 4. Static invariants on vm-manager.ts & VmRunner.swift
+      const vmManagerSrc = fs.readFileSync(
+        path.join(repoRoot, 'apps', 'batonpass', 'src', 'main', 'vm-manager.ts'),
+        'utf8',
+      );
+      assert.ok(
+        !vmManagerSrc.includes('if (this.mountSyncInFlight)'),
+        'syncFoldersToRunningVm must serialize via promise tail instead of early-returning while mount sync is in flight',
+      );
+      assert.ok(
+        vmManagerSrc.includes('private mountSyncTail: Promise<void>') &&
+          vmManagerSrc.includes('waitForGuestMountVisible') &&
+          vmManagerSrc.includes('warmRemainingGuestSlots') &&
+          vmManagerSrc.includes('branchId: slot.branchId') &&
+          vmManagerSrc.includes('isPureEmptyExploreBranch'),
+        'vm-manager.ts must serialize mount syncs, verify guest visibility, align branchId, and auto-prune empty aborted branches',
+      );
+
+      const vmRunnerSrc = fs.readFileSync(
+        path.join(repoRoot, 'packages', 'macos-vm', 'Sources', 'batonpass-vmhost', 'VmRunner.swift'),
+        'utf8',
+      );
+      assert.ok(
+        vmRunnerSrc.includes('if forceReset || !sameAsActive') &&
+          vmRunnerSrc.includes('if let existingShare = fsDev.share as? VZMultipleDirectoryShare') &&
+          vmRunnerSrc.includes('VZMultipleDirectoryShare(directories: merged)'),
+        'VmRunner.swift vm.set_folders must skip no-op resets and reuse untouched VZSharedDirectory instances across hot-swaps',
+      );
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

@@ -127,6 +127,8 @@ export interface RecordSealedCheckpointOptions {
 export interface RecordExploreSlotBranchParams {
   /** Base node ID from which the exploration branch sprouts. */
   baseNodeId: string;
+  /** Optional canonical branchId (e.g. from ExplorationSlotManager) so slot & tree stay 1:1 aligned. */
+  branchId?: string;
   /** Human-readable branch label (auto-generated if omitted). */
   label?: string;
   /** Declared exploration premise / hypothesis (M0-4 / Stage 7). */
@@ -178,6 +180,7 @@ export interface RecordMergeNodeParams {
   /** True when explicitly confirmed/verified by a human (`default true`). */
   humanVerified?: boolean;
   agent?: AgentSessionIdentity;
+  changedFileCount?: number;
   seq?: number;
   timestamp?: number;
 }
@@ -200,6 +203,7 @@ export interface RecordHostActionNodeParams {
   kind?: ProcessTreeNodeKind;
   humanVerified?: boolean;
   agent?: AgentSessionIdentity;
+  changedFileCount?: number;
   seq?: number;
   timestamp?: number;
   thumbnailBase64?: string;
@@ -2943,7 +2947,16 @@ export class ProcessTreeStore {
       );
     }
 
-    const { seq: branchSeq, branchId, slug } = this.allocateUniqueBranchIdentity();
+    const alloc = this.allocateUniqueBranchIdentity();
+    const branchSeq = alloc.seq;
+    const requestedBranchId =
+      typeof params.branchId === 'string' &&
+      /^[a-zA-Z0-9_-]{2,80}$/.test(params.branchId.trim()) &&
+      !this.branches.has(params.branchId.trim())
+        ? params.branchId.trim()
+        : null;
+    const branchId = requestedBranchId ?? alloc.branchId;
+    const slug = alloc.slug;
     const ts = params.timestamp ?? this.now();
     const cleanLabel =
       (params.label ? sanitizeTrajectoryText(params.label, 120) : '') ||
@@ -3095,7 +3108,7 @@ export class ProcessTreeStore {
       trigger: 'merge',
       ...(cp?.checkpointId ? { checkpointId: cp.checkpointId } : {}),
       sharedFolderSnapshots: sanitizedSnaps,
-      changedFileCount: Math.max(0, Math.floor(cp?.changedFileCount || 0)),
+      changedFileCount: Math.max(0, Math.floor(params.changedFileCount ?? cp?.changedFileCount ?? 0)),
       ...(cp?.privacyRedacted ? { privacyRedacted: true } : {}),
       ...(safeAgent ? { agent: safeAgent } : {}),
     };
@@ -3193,7 +3206,7 @@ export class ProcessTreeStore {
       trigger: params.trigger ?? defaultTriggerForNodeRole(safeRole),
       ...(cp?.checkpointId ? { checkpointId: cp.checkpointId } : {}),
       sharedFolderSnapshots: sanitizedSnaps,
-      changedFileCount: Math.max(0, Math.floor(cp?.changedFileCount || 0)),
+      changedFileCount: Math.max(0, Math.floor(params.changedFileCount ?? cp?.changedFileCount ?? 0)),
       ...(privacyRedacted ? { privacyRedacted: true } : {}),
       ...(safeAgent ? { agent: safeAgent } : {}),
     };
