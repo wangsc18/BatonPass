@@ -32,6 +32,7 @@
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type {
   AgentMergeStagingSlotPublicView,
@@ -114,7 +115,19 @@ import {
   sanitizeTrajectoryText,
 } from './trajectory-store.js';
 
-export const DEFAULT_MERGE_STAGING_DIR = path.join(DEFAULT_USER_STATE_DIR, 'merge-staging');
+/**
+ * Persistent `0o700` host directory for multi-node merge staging and Layer 3 Agent merge slots.
+ * Placed under `~/Library/Application Support/BatonPassSlots/merge-staging` (NOT `Library/Caches`
+ * and strictly outside `~/.batonpass` and `~/Library/Application Support/BatonPass` so Swift
+ * `HostFolderPolicy` permits mounting isolated Layer 3 merge slots without touching sensitive state).
+ */
+export const DEFAULT_MERGE_STAGING_DIR = path.join(
+  os.homedir(),
+  'Library',
+  'Application Support',
+  'BatonPassSlots',
+  'merge-staging',
+);
 export const MAX_MERGE_REGISTRY_BYTES = 8 * 1024 * 1024; // 8 MiB
 
 const SAFE_MERGE_ID_RE = /^[a-zA-Z0-9_-]{3,80}$/;

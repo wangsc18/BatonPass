@@ -46,15 +46,24 @@ import {
   isProtectedGitSegment,
   writeAllFdSync,
 } from './fast-fs-client.js';
-import { DEFAULT_USER_STATE_DIR, ensurePrivateUserDir } from './live-state.js';
+import { ensurePrivateUserDir } from './live-state.js';
 import { DesiredMountTable } from './mount-table.js';
 import {
   sanitizeAgentSessionIdentity,
   sanitizeTrajectoryText,
 } from './trajectory-store.js';
 
+/**
+ * Persistent `0o700` host directory for mountable APFS CoW exploration slots.
+ * Placed under `~/Library/Application Support/BatonPassSlots/exploration-slots` (NOT `Library/Caches`
+ * and strictly outside `~/.batonpass` and `~/Library/Application Support/BatonPass` so Swift
+ * `HostFolderPolicy` allows mounting leaf slot `work/` dirs while keeping tokens, logs, and VM disks isolated).
+ */
 export const DEFAULT_EXPLORATION_SLOTS_DIR = path.join(
-  DEFAULT_USER_STATE_DIR,
+  os.homedir(),
+  'Library',
+  'Application Support',
+  'BatonPassSlots',
   'exploration-slots',
 );
 

@@ -548,6 +548,9 @@ export class VmManager {
     this.mountTable = new DesiredMountTable({
       initialGrantGeneration: this.folderGrantGeneration,
     });
+    this.mountTable.addProtectedRoot(
+      path.join(os.homedir(), 'Library', 'Application Support', 'BatonPassSlots'),
+    );
     this.explorationSlots = new ExplorationSlotManager({
       mountTable: this.mountTable,
       timeMachine: this.timeMachine,
@@ -5225,7 +5228,20 @@ export class VmManager {
       throw err;
     }
 
-    await this.syncFoldersToRunningVm({ skipGrantResync: true });
+    try {
+      await this.syncFoldersToRunningVm({ skipGrantResync: true });
+    } catch (mountErr) {
+      // Atomic rollback: never leave an active slot or phantom ProcessTree branch if VM mount fails!
+      try {
+        this.explorationSlots.releaseSlot(slot.slotId, 'vm_mount_failed');
+      } catch {}
+      try {
+        this.processTree.pruneBranch(branchResult.branch.branchId);
+      } catch {}
+      await this.syncFoldersToRunningVm({ skipGrantResync: true }).catch(() => {});
+      this.emitStateUpdate();
+      throw mountErr;
+    }
     this.setVmHandoffNotice(
       `🧪 已开出并行探索槽「${slot.mountName}」（${branchLabel} · 原件未改）`,
       6_000,
@@ -5505,7 +5521,16 @@ export class VmManager {
       rawPlan.filePlans.some((f) => f.layer === 'agent_semantic_slot' && f.selected);
     if (needsLayer3) {
       slot = this.multiNodeMerge.openAgentMergeSlot(rawPlan.mergeId);
-      await this.syncFoldersToRunningVm({ skipGrantResync: true });
+      try {
+        await this.syncFoldersToRunningVm({ skipGrantResync: true });
+      } catch (mountErr) {
+        try {
+          this.multiNodeMerge.cancelMerge(rawPlan.mergeId, 'vm_mount_failed');
+        } catch {}
+        await this.syncFoldersToRunningVm({ skipGrantResync: true }).catch(() => {});
+        this.emitStateUpdate();
+        throw mountErr;
+      }
     }
     const latestPlan = this.multiNodeMerge.getPlan(rawPlan.mergeId) ?? rawPlan;
     const cleanPlan = sanitizeMultiNodeMergePlanForPublic(latestPlan);
@@ -5629,7 +5654,17 @@ export class VmManager {
           '';
         if (!mergeId) return { ok: false, error: 'Missing mergeId' };
         const slot = this.multiNodeMerge.openAgentMergeSlot(mergeId);
-        await this.syncFoldersToRunningVm({ skipGrantResync: true });
+        try {
+          await this.syncFoldersToRunningVm({ skipGrantResync: true });
+        } catch (mountErr) {
+          try {
+            this.multiNodeMerge.cancelMerge(mergeId, 'vm_mount_failed');
+          } catch {}
+          await this.syncFoldersToRunningVm({ skipGrantResync: true }).catch(() => {});
+          this.refreshActiveMultiMergeState(mergeId);
+          this.emitStateUpdate();
+          throw mountErr;
+        }
         this.refreshActiveMultiMergeState(mergeId);
         this.setVmHandoffNotice(
           `🧪 已挂载 Layer 3 语义合并隔离槽「${slot.mountName}」（inputs/ 只读，结果写 output/）`,

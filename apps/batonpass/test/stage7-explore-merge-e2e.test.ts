@@ -31,6 +31,8 @@ import {
   BatonAskManager,
   BatonRelayStore,
   buildZipBuffer,
+  DEFAULT_EXPLORATION_SLOTS_DIR,
+  DEFAULT_MERGE_STAGING_DIR,
   DEFAULT_VISIT_TEMPLATE_V1,
   DesiredMountTable,
   DurableOperationLog,
@@ -1741,5 +1743,37 @@ describe('Stage 7 App-Layer Integration & UI Invariants', () => {
         `Built dist/ui/${f} is out of sync with src/ui/${f}`,
       );
     }
+  });
+
+  it('keeps mountable exploration/merge slot roots compatible with Swift HostFolderPolicy (outside ~/.batonpass, ~/Library/Application Support/BatonPass, and Caches) and rolls back failed mounts atomically', () => {
+    const home = path.resolve(os.homedir()).toLowerCase();
+    const forbiddenRoots = [
+      path.join(home, '.batonpass'),
+      path.join(home, 'library', 'application support', 'batonpass'),
+      path.join(home, 'library', 'caches'),
+    ];
+    for (const dir of [DEFAULT_EXPLORATION_SLOTS_DIR, DEFAULT_MERGE_STAGING_DIR]) {
+      const norm = path.resolve(dir).toLowerCase();
+      for (const bad of forbiddenRoots) {
+        assert.ok(
+          norm !== bad && !norm.startsWith(`${bad}/`),
+          `Mountable slot dir "${dir}" must NOT be inside Swift HostFolderPolicy blocked root "${bad}"`,
+        );
+      }
+      assert.ok(
+        norm.includes('/library/application support/batonpassslots/'),
+        `Expected persistent BatonPassSlots dir, got "${dir}"`,
+      );
+    }
+
+    const vmManagerSrc = fs.readFileSync(
+      path.join(repoRoot, 'apps', 'batonpass', 'src', 'main', 'vm-manager.ts'),
+      'utf8',
+    );
+    assert.ok(
+      vmManagerSrc.includes("this.explorationSlots.releaseSlot(slot.slotId, 'vm_mount_failed')") &&
+        vmManagerSrc.includes('this.processTree.pruneBranch(branchResult.branch.branchId)'),
+      'createExplorationSlotFlow must atomically roll back both slot and ProcessTree branch when vm.set_folders mount fails',
+    );
   });
 });
