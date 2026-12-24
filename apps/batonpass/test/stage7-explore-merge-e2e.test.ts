@@ -2143,4 +2143,240 @@ describe('Stage 7 App-Layer Integration & UI Invariants', () => {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('Stage 7.2: promotes text/json merges to Layer 3 Agent Semantic Fusion, builds MERGE_BRIEF + verifiedFileDiffs, injects activeMergeSlot into bp.context (blinded on Human), and commits coherently', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-stage72-semantic-merge-'));
+    try {
+      const shareDir = path.join(tmpRoot, 'shared');
+      fs.mkdirSync(shareDir, { recursive: true });
+      fs.writeFileSync(path.join(shareDir, 'plan.md'), '# 沙龙方案\n\n## 议程\n待定\n', 'utf8');
+      fs.writeFileSync(
+        path.join(shareDir, 'theme.json'),
+        JSON.stringify({ style: 'base', budgetTier: 'medium', venueLayout: 'theater' }, null, 2),
+        'utf8',
+      );
+
+      const grant: SharedFolderGrant = {
+        id: 'grant_sem_1',
+        hostPath: shareDir,
+        mountName: 'shared_files',
+        mode: 'rw',
+        enabled: true,
+        addedAt: Date.now(),
+      };
+      const timeMachine = new ApfsFolderTimeMachine({
+        snapshotsDir: path.join(tmpRoot, 'snapshots'),
+        homeDir: tmpRoot,
+        cloneBinaryPath: '/nonexistent/force-node-copy',
+      });
+      const baseSnap = await timeMachine.createSnapshot(grant, '基线');
+
+      const mountTable = new DesiredMountTable({
+        protectedRoots: [path.join(tmpRoot, 'slots'), path.join(tmpRoot, 'merge-staging')],
+      });
+      const slotMgr = new ExplorationSlotManager({
+        slotsDir: path.join(tmpRoot, 'slots'),
+        mountTable,
+        timeMachine,
+        resolveGrant: (id) => (id === grant.id ? grant : null),
+        initialPolicy: { enabled: true, maxConcurrentSlots: 4, maxBranchesPerTask: 8 },
+      });
+      const tree = new ProcessTreeStore({
+        storePath: path.join(tmpRoot, 'tree.json'),
+        draftsDir: path.join(tmpRoot, 'drafts'),
+        thumbsDir: path.join(tmpRoot, 'thumbs'),
+      });
+      const baseNode = tree.recordSealedCheckpoint({
+        checkpointId: 'cp_sem_base',
+        seq: 1,
+        timestamp: Date.now(),
+        label: '基线',
+        trigger: 'baseline',
+        changedFileCount: 2,
+        sharedFolderSnapshots: [
+          {
+            grantId: grant.id,
+            mountName: grant.mountName,
+            guestPath: `/Volumes/My Shared Files/${grant.mountName}`,
+            snapshotId: baseSnap.snapshotId,
+            fileCount: baseSnap.fileCount,
+            method: baseSnap.method,
+          },
+        ],
+      });
+
+      // Slot A (Geek Live Coding, low budget)
+      const slotA = await slotMgr.createExplorationSlot({
+        sourceGrantId: grant.id,
+        baseNodeId: baseNode.nodeId,
+        branchLabel: '方案 A',
+        premise: '极客 Live Coding',
+        initiatedBy: 'agent',
+      });
+      const recA = tree.recordExploreSlotBranch({
+        baseNodeId: baseNode.nodeId,
+        branchId: slotA.branchId,
+        label: slotA.branchLabel,
+        premise: slotA.premise,
+        slotId: slotA.slotId,
+      });
+      const dirA = slotMgr.getSlotHostDir(slotA.slotId)!;
+      fs.writeFileSync(path.join(dirA, 'plan.md'), '# 沙龙方案\n\n## 议程\n硬核 Live Coding\n', 'utf8');
+      fs.writeFileSync(
+        path.join(dirA, 'theme.json'),
+        JSON.stringify({ style: 'geek', budgetTier: 'low', venueLayout: 'theater' }, null, 2),
+        'utf8',
+      );
+      const sealedA = await slotMgr.sealSlotCheckpoint(slotA.slotId, '方案 A（封存）');
+      const nodeA = tree.recordHostActionNode({
+        branchId: recA.branch.branchId,
+        nodeRole: 'explore_slot',
+        trigger: 'explore_slot',
+        label: sealedA.label,
+        slotId: slotA.slotId,
+        changedFileCount: 2,
+        seq: 2,
+        sharedFolderSnapshots: [
+          {
+            grantId: grant.id,
+            mountName: grant.mountName,
+            guestPath: `/Volumes/My Shared Files/${grant.mountName}`,
+            snapshotId: sealedA.snapshotId,
+            fileCount: sealedA.fileCount,
+            method: sealedA.method,
+          },
+        ],
+      });
+
+      // Slot B (Luxury Roundtable, high budget)
+      const slotB = await slotMgr.createExplorationSlot({
+        sourceGrantId: grant.id,
+        baseNodeId: baseNode.nodeId,
+        branchLabel: '方案 B',
+        premise: '轻奢圆桌互动',
+        initiatedBy: 'agent',
+      });
+      const recB = tree.recordExploreSlotBranch({
+        baseNodeId: baseNode.nodeId,
+        branchId: slotB.branchId,
+        label: slotB.branchLabel,
+        premise: slotB.premise,
+        slotId: slotB.slotId,
+      });
+      const dirB = slotMgr.getSlotHostDir(slotB.slotId)!;
+      fs.writeFileSync(path.join(dirB, 'plan.md'), '# 沙龙方案\n\n## 议程\n高互动圆桌\n', 'utf8');
+      fs.writeFileSync(
+        path.join(dirB, 'theme.json'),
+        JSON.stringify({ style: 'lounge', budgetTier: 'high', venueLayout: 'roundtable' }, null, 2),
+        'utf8',
+      );
+      const sealedB = await slotMgr.sealSlotCheckpoint(slotB.slotId, '方案 B（封存）');
+      const nodeB = tree.recordHostActionNode({
+        branchId: recB.branch.branchId,
+        nodeRole: 'explore_slot',
+        trigger: 'explore_slot',
+        label: sealedB.label,
+        slotId: slotB.slotId,
+        changedFileCount: 2,
+        seq: 2,
+        sharedFolderSnapshots: [
+          {
+            grantId: grant.id,
+            mountName: grant.mountName,
+            guestPath: `/Volumes/My Shared Files/${grant.mountName}`,
+            snapshotId: sealedB.snapshotId,
+            fileCount: sealedB.fileCount,
+            method: sealedB.method,
+          },
+        ],
+      });
+
+      const opLog = new DurableOperationLog({ storePath: path.join(tmpRoot, 'ops.json') });
+      const mergeOrch = new MultiNodeMergeOrchestrator({
+        stagingDir: path.join(tmpRoot, 'merge-staging'),
+        processTree: tree,
+        timeMachine,
+        mountTable,
+        operationLog: opLog,
+        resolveGrant: (id) => (id === grant.id ? grant : null),
+        resolveExtraSnapshotDir: (_gId, snapId, node) =>
+          slotMgr.findSealedCheckpointDir(snapId, node?.slotId),
+      });
+
+      // 1. Start in default auto mode (Layer 1/2 on .md/.json), then promote to Layer 3 Agent Semantic Fusion!
+      const autoPlan = await mergeOrch.planMultiNodeMerge({
+        selectedNodeIds: [nodeA.nodeId, nodeB.nodeId],
+        instruction: '融合 A 的 Live Coding 和 B 的圆桌互动，预算调为 medium-high 保持跨文件一致',
+      });
+      assert.equal(autoPlan.requiresAgentSlot, false, 'Default auto mode keeps .md/.json in Layer 1/2');
+
+      const promoted = mergeOrch.promoteToAgentSemanticSlot(autoPlan.mergeId);
+      assert.equal(promoted.plan.mergeMode, 'agent_semantic');
+      assert.equal(promoted.plan.requiresAgentSlot, true);
+      assert.equal(promoted.plan.layerCounts.agentSemanticSlot, 2);
+      assert.equal(promoted.slot.status, 'open');
+      assert.ok(promoted.slot.mergeBriefGuestPath?.endsWith('/inputs/MERGE_BRIEF.md'));
+      assert.ok(promoted.slot.handoffPrompt?.includes(autoPlan.mergeId));
+      assert.ok(promoted.slot.handoffPrompt?.includes('bp_tree_propose_merge'));
+
+      // 2. Verify MERGE_BRIEF.md on disk contains Guest paths, consistency checklist & submit hint
+      const hostPaths = mergeOrch.getAgentMergeSlotHostPaths(autoPlan.mergeId)!;
+      const briefText = fs.readFileSync(hostPaths.briefFilePath, 'utf8');
+      assert.ok(briefText.includes(promoted.slot.writableOutputGuestPath));
+      assert.ok(briefText.includes('Cross-File Semantic Consistency Requirements'));
+      assert.ok(briefText.includes('bp_tree_propose_merge'));
+
+      // 3. Simulate DSH writing coherent cross-file fused output & submitting
+      fs.writeFileSync(
+        path.join(hostPaths.outputDir, 'plan.md'),
+        '# 沙龙方案\n\n## 议程\n硬核 Live Coding + 高互动圆桌（中高端茶歇）\n',
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(hostPaths.outputDir, 'theme.json'),
+        JSON.stringify(
+          { style: 'geek-roundtable', budgetTier: 'medium-high', venueLayout: 'roundtable' },
+          null,
+          2,
+        ),
+        'utf8',
+      );
+      mergeOrch.submitAgentMergeOutput(autoPlan.mergeId, {
+        agent: { harness: 'dsh', label: 'DSH Desktop' },
+        summary: '已深度融合 A 的 Live Coding 与 B 的圆桌互动，并将 budgetTier 与 venueLayout 对齐',
+      });
+      const verified = mergeOrch.verifyAgentMergeOutput(autoPlan.mergeId);
+      assert.equal(verified.readyForHumanConfirm, true);
+      assert.equal(verified.slot.status, 'verified_ready');
+      assert.ok(
+        Array.isArray(verified.slot.verifiedFileDiffs) && verified.slot.verifiedFileDiffs.length === 2,
+        'verifyAgentMergeOutput must populate sanitized per-file verifiedFileDiffs for UI preview',
+      );
+      assert.ok(
+        verified.slot.verifiedFileDiffs.some(
+          (d) => d.relativePath === 'plan.md' && (d.previewLines?.length ?? 0) > 0,
+        ),
+      );
+
+      // 4. Commit with humanConfirmed: true and verify live files + multi-parent DAG node
+      const committed = await mergeOrch.commitMultiNodeMerge(autoPlan.mergeId, {
+        humanConfirmed: true,
+        label: 'A+B 深度语义融合版',
+      });
+      assert.equal(committed.status, 'committed');
+      assert.ok(fs.readFileSync(path.join(shareDir, 'plan.md'), 'utf8').includes('Live Coding + 高互动圆桌'));
+      assert.equal(JSON.parse(fs.readFileSync(path.join(shareDir, 'theme.json'), 'utf8')).budgetTier, 'medium-high');
+
+      // 5. Verify UI & bp.context integration invariants
+      const glassHtml = fs.readFileSync(path.join(repoRoot, 'apps', 'batonpass', 'src', 'ui', 'glass.html'), 'utf8');
+      const routerSrc = fs.readFileSync(
+        path.join(repoRoot, 'apps', 'batonpass', 'src', 'main', 'vm-guest-call-router.ts'),
+        'utf8',
+      );
+      assert.ok(glassHtml.includes('id="btn-tree-merge-agent"'));
+      assert.ok(routerSrc.includes('activeMergeSlot'));
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

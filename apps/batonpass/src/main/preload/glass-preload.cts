@@ -279,12 +279,28 @@ contextBridge.exposeInMainWorld('__batonpassGlass', {
   vmTreePlanMultiMerge(opts: {
     selectedNodeIds: string[];
     instruction: string;
+    mergeMode?: 'auto' | 'agent_semantic';
     targetBranchId?: string;
     targetGrantId?: string;
   }) {
     return ipcRenderer.invoke('batonpass:timeline:invoke', {
       action: 'tree_plan_multi_merge',
       ...(opts ?? {}),
+    });
+  },
+  vmTreePromoteMergeToAgent(mergeId: string, instruction?: string) {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', {
+      action: 'tree_promote_merge_to_agent',
+      mergeId,
+      ...(typeof instruction === 'string' && instruction.trim()
+        ? { instruction: instruction.trim().slice(0, 800) }
+        : {}),
+    });
+  },
+  vmTreeSendMergeBriefToGuest(mergeId: string) {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', {
+      action: 'tree_send_merge_brief_to_guest',
+      mergeId,
     });
   },
   vmTreeCommitMultiMerge(opts: {
@@ -309,6 +325,13 @@ contextBridge.exposeInMainWorld('__batonpassGlass', {
     return ipcRenderer.invoke('batonpass:timeline:invoke', {
       action: 'tree_verify_agent_merge_slot',
       mergeId,
+    });
+  },
+  vmTreeCancelMultiMerge(mergeId: string, reason?: string) {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', {
+      action: 'tree_cancel_multi_merge',
+      mergeId,
+      ...(typeof reason === 'string' && reason.trim() ? { reason: reason.trim().slice(0, 200) } : {}),
     });
   },
   vmTreeOpenDeliveryDrawer() {

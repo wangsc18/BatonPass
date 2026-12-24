@@ -78,6 +78,7 @@
   const btnTreeMergeClear = document.getElementById('btn-tree-merge-clear');
   const treeMergeInstructionEl = document.getElementById('tree-merge-instruction');
   const btnTreeMergePreview = document.getElementById('btn-tree-merge-preview');
+  const btnTreeMergeAgent = document.getElementById('btn-tree-merge-agent');
   const treeSelectedNoPhotoBannerEl = document.getElementById('tree-selected-nophoto-banner');
   const btnTreeQuickEnableThumbs = document.getElementById('btn-tree-quick-enable-thumbs');
   const treeSelectedThumbBoxEl = document.getElementById('tree-selected-thumb-box');
@@ -820,12 +821,26 @@
         : `🤖 自主探索：已关 (${activeSlotCount}/${maxSlots}) · 点击开启`;
       btnTreeMenuToggleExplore.disabled = treeActionBusy;
     }
+    const hasActiveL3Slot = Boolean(
+      treeActiveMergePlan &&
+        treeActiveMergePlan.agentMergeSlot &&
+        treeActiveMergePlan.status !== 'committed' &&
+        treeActiveMergePlan.status !== 'cancelled',
+    );
     if (btnTreeMergeMode) {
-      btnTreeMergeMode.classList.toggle('active', treeMergeSelectMode);
-      btnTreeMergeMode.setAttribute('aria-pressed', treeMergeSelectMode ? 'true' : 'false');
-      btnTreeMergeMode.textContent = treeMergeSelectMode
-        ? `🔀 退出合并选择 (${treeMergeSelectedIds.length})`
-        : '🔀 选节点合并';
+      btnTreeMergeMode.classList.toggle('active', treeMergeSelectMode || hasActiveL3Slot);
+      btnTreeMergeMode.setAttribute(
+        'aria-pressed',
+        treeMergeSelectMode || hasActiveL3Slot ? 'true' : 'false',
+      );
+      btnTreeMergeMode.textContent =
+        hasActiveL3Slot && !treeMergePreviewOpen
+          ? treeActiveMergePlan.agentMergeSlot.status === 'verified_ready'
+            ? '🔀 融合产出已核验（查看）'
+            : '🔀 融合槽等待中（查看）'
+          : treeMergeSelectMode
+            ? `🔀 退出合并选择 (${treeMergeSelectedIds.length})`
+            : '🔀 选节点合并';
       btnTreeMergeMode.disabled = treeActionBusy;
     }
     if (btnTreeHostEdit) btnTreeHostEdit.disabled = treeActionBusy || hasRecovery;
@@ -838,8 +853,24 @@
     if (vm && 'activeHostCopySession' in vm) {
       treeActiveHostCopy = vm.activeHostCopySession || null;
     }
-    if (vm && vm.activeMultiMergePlan && !treeActiveMergePlan) {
-      syncActiveMergePlan(vm.activeMultiMergePlan);
+    if (vm && vm.activeMultiMergePlan) {
+      const incoming = vm.activeMultiMergePlan;
+      if (
+        !treeActiveMergePlan ||
+        (treeActiveMergePlan.mergeId === incoming.mergeId &&
+          (incoming.updatedAt || 0) > (treeActiveMergePlan.updatedAt || 0))
+      ) {
+        const prevSlotStatus = treeActiveMergePlan?.agentMergeSlot?.status;
+        syncActiveMergePlan(incoming);
+        if (
+          incoming.status === 'agent_submitted_ready' &&
+          incoming.agentMergeSlot?.status === 'verified_ready' &&
+          prevSlotStatus !== 'verified_ready'
+        ) {
+          treeMergePreviewOpen = true;
+          setInlineTreeToast('✅ 虚拟机内 Agent 已提交融合产出并通过宿主机核验，可审阅 Diff 并确认合入');
+        }
+      }
     }
     renderStage7DrawersAndBars(vm, nodes, branchById, expPolicy, expSlots, hasRecovery);
     if (btnTreeToggleRec) {
@@ -2739,6 +2770,9 @@
         if (btnTreeMergePreview) {
           btnTreeMergePreview.disabled = treeActionBusy || hasRecovery || treeMergeSelectedIds.length < 2;
         }
+        if (btnTreeMergeAgent) {
+          btnTreeMergeAgent.disabled = treeActionBusy || hasRecovery || treeMergeSelectedIds.length < 2;
+        }
       }
     }
 
@@ -3025,26 +3059,70 @@
       }
     }
 
-    // Layer 3 Agent Semantic Slot box
+    // Layer 3 Agent Semantic Slot box (ALWAYS available as explicit deep-fusion upgrade even on .md/.json!)
     let waitingLayer3 = false;
     if (treeMergeLayer3BoxEl) {
-      const needsL3 = Boolean(plan.requiresAgentSlot);
-      treeMergeLayer3BoxEl.classList.toggle('hidden', !needsL3);
+      const slot = plan.agentMergeSlot || null;
+      const needsL3 = Boolean(plan.requiresAgentSlot) || plan.mergeMode === 'agent_semantic' || Boolean(slot);
+      const canOfferUpgrade = !needsL3 && plan.status !== 'committed' && plan.status !== 'cancelled';
+      treeMergeLayer3BoxEl.classList.toggle('hidden', !needsL3 && !canOfferUpgrade);
       treeMergeLayer3BoxEl.textContent = '';
-      if (needsL3) {
-        const slot = plan.agentMergeSlot || null;
+
+      if (canOfferUpgrade) {
         const head = document.createElement('strong');
-        head.textContent = '🤖 Layer 3 · 复杂 / 非结构化文件语义合入槽（Harness 写入隔离 output/，宿主机核验后再由你确认落主线）';
+        head.textContent = '🤖 需要跨文件内容深度融合？（当前为 Layer 1/2 机械拼装，不理解业务矛盾）';
+        const desc = document.createElement('div');
+        desc.textContent =
+          '若希望将各分支的文案、议程、配置与预算真正融合成自洽版本，可一键开启 Layer 3 隔离融合槽，交由虚拟机内 Agent（如 DSH）语义融合，再由宿主机核验并经你确认落主线。';
+        const upgradeBtn = document.createElement('button');
+        upgradeBtn.type = 'button';
+        upgradeBtn.className = 'tree-tiny-btn violet';
+        upgradeBtn.textContent = '🤖 升级为 Agent 深度语义融合（Layer 3）';
+        upgradeBtn.disabled = treeActionBusy || hasRecovery;
+        upgradeBtn.addEventListener('click', async () => {
+          if (treeActionBusy || hasRecovery) return;
+          treeActionBusy = true;
+          renderMultiMergePreviewOverlay(hasRecovery);
+          try {
+            const instruction = (treeMergeInstructionEl?.value || plan.instruction || '').trim();
+            const res = await window.__batonpassGlass?.vmTreePromoteMergeToAgent?.(
+              plan.mergeId,
+              instruction,
+            );
+            if (res && res.ok) {
+              if (res.plan) syncActiveMergePlan(res.plan);
+              else if (res.slot) plan.agentMergeSlot = res.slot;
+              setInlineTreeToast(
+                res.clipboardSync?.guestSynced
+                  ? '🤖 已开隔离融合槽并同步指令到虚拟机剪贴板 — 返回桌面到 DSH 按 ⌘V 发送即可'
+                  : '🤖 已开隔离融合槽（只读 inputs/ + 可写 output/），已写入 bp.context 等待 Agent 融合',
+              );
+            } else {
+              setInlineTreeToast(res?.error || '升级为 Agent 深度融合失败');
+            }
+          } catch (err) {
+            setInlineTreeToast(String(err));
+          } finally {
+            treeActionBusy = false;
+            renderMultiMergePreviewOverlay(hasRecovery);
+          }
+        });
+        treeMergeLayer3BoxEl.append(head, desc, upgradeBtn);
+      } else if (needsL3) {
+        const head = document.createElement('strong');
+        head.textContent =
+          '🤖 Layer 3 · Agent 深度语义融合隔离槽（inputs/ 只读，Agent 写 output/，宿主机独立核验后由你确认落主线）';
         treeMergeLayer3BoxEl.appendChild(head);
 
         if (!slot) {
           waitingLayer3 = true;
           const desc = document.createElement('div');
-          desc.textContent = '检测到多节点同时改动了复杂文档/演示文稿/跨块文件。请先开隔离合入槽（只读 inputs/ + 独立可写 output/）交由 Harness 语义融合。';
+          desc.textContent =
+            '请开启隔离融合槽（只读 inputs/{base,A,B}/ + 任务单 MERGE_BRIEF.md + 独立可写 output/）交由虚拟机内 Harness 语义融合。';
           const openBtn = document.createElement('button');
           openBtn.type = 'button';
           openBtn.className = 'tree-tiny-btn violet';
-          openBtn.textContent = '🤖 开隔离合入槽交由 Harness 语义合并';
+          openBtn.textContent = '🤖 开隔离融合槽交由 Harness 语义合并';
           openBtn.disabled = treeActionBusy;
           openBtn.addEventListener('click', async () => {
             if (treeActionBusy) return;
@@ -3055,9 +3133,13 @@
               if (res && res.ok) {
                 if (res.plan) syncActiveMergePlan(res.plan);
                 else if (res.slot) plan.agentMergeSlot = res.slot;
-                setInlineTreeToast('🤖 已创建隔离合入槽（只读 inputs/ + 可写 output/），等待 Harness 提交产出');
+                setInlineTreeToast(
+                  res.clipboardSync?.guestSynced
+                    ? '🤖 已开融合槽并同步指令到虚拟机剪贴板 — 回 DSH 按 ⌘V 发送即可'
+                    : '🤖 已创建隔离融合槽（只读 inputs/ + 可写 output/），等待 Harness 提交产出',
+                );
               } else {
-                setInlineTreeToast(res?.error || '打开隔离合入槽失败');
+                setInlineTreeToast(res?.error || '打开隔离融合槽失败');
               }
             } catch (err) {
               setInlineTreeToast(String(err));
@@ -3069,19 +3151,70 @@
           treeMergeLayer3BoxEl.append(desc, openBtn);
         } else {
           waitingLayer3 = slot.status !== 'verified_ready' && slot.status !== 'committed';
+          const statusLabel =
+            slot.status === 'verified_ready'
+              ? '✅ 宿主机核验通过 · 可合入主线'
+              : slot.status === 'agent_submitted'
+                ? '📥 Agent 已提交 · 待宿主机核验'
+                : slot.status === 'committed'
+                  ? '✅ 已合入主线'
+                  : '⏳ 等待虚拟机内 Agent 语义融合（已注入 bp.context）';
           const meta = document.createElement('div');
-          meta.textContent = `槽位 ${slot.mountName} · 状态：${slot.status} · 可写出口：${slot.writableOutputGuestPath}`;
+          meta.textContent = `槽位 ${slot.mountName} · ${statusLabel}`;
           treeMergeLayer3BoxEl.appendChild(meta);
+
+          const briefPathEl = document.createElement('div');
+          briefPathEl.className = 'tree-merge-l3-path';
+          const briefGuestPath = slot.mergeBriefGuestPath || `${slot.guestRootPath}/inputs/MERGE_BRIEF.md`;
+          briefPathEl.textContent = `任务单（只读）：${briefGuestPath}  |  可写输出：${slot.writableOutputGuestPath}`;
+          treeMergeLayer3BoxEl.appendChild(briefPathEl);
+
+          if (slot.submittedSummary) {
+            const subEl = document.createElement('div');
+            const who = slot.submittedBy?.label || slot.submittedBy?.harness || 'Agent';
+            subEl.textContent = `📝 ${who} 融合摘要：${slot.submittedSummary}`;
+            treeMergeLayer3BoxEl.appendChild(subEl);
+          }
           if (slot.verificationSummary) {
             const ver = document.createElement('div');
-            ver.textContent = `宿主机核验结果：${slot.verificationSummary}`;
+            ver.textContent = `🛡 宿主机核验：${slot.verificationSummary}`;
             treeMergeLayer3BoxEl.appendChild(ver);
           }
+
+          const actionsRow = document.createElement('div');
+          actionsRow.className = 'tree-merge-l3-actions';
+
+          if (slot.status !== 'committed' && slot.status !== 'cancelled') {
+            const copyBtn = document.createElement('button');
+            copyBtn.type = 'button';
+            copyBtn.className = 'tree-tiny-btn violet';
+            copyBtn.textContent = '📋 复制融合指令到虚拟机剪贴板';
+            copyBtn.disabled = treeActionBusy;
+            copyBtn.addEventListener('click', async () => {
+              if (treeActionBusy) return;
+              try {
+                const res = await window.__batonpassGlass?.vmTreeSendMergeBriefToGuest?.(plan.mergeId);
+                if (res && res.ok) {
+                  setInlineTreeToast(
+                    res.guestSynced
+                      ? '📋 已同步到宿主机与虚拟机剪贴板 — 返回桌面到 DSH 按 ⌘V 发送即可'
+                      : '📋 已复制到宿主机剪贴板（虚拟机未连接时可手动粘贴）',
+                  );
+                } else {
+                  setInlineTreeToast(res?.error || '复制融合指令失败');
+                }
+              } catch (err) {
+                setInlineTreeToast(String(err));
+              }
+            });
+            actionsRow.appendChild(copyBtn);
+          }
+
           if (waitingLayer3) {
             const verBtn = document.createElement('button');
             verBtn.type = 'button';
             verBtn.className = 'tree-tiny-btn sky';
-            verBtn.textContent = '🔍 核验 Harness 合入槽产出';
+            verBtn.textContent = '🔍 核验 Agent 融合产出';
             verBtn.disabled = treeActionBusy;
             verBtn.addEventListener('click', async () => {
               if (treeActionBusy) return;
@@ -3092,7 +3225,7 @@
                 if (res && res.ok) {
                   if (res.plan) syncActiveMergePlan(res.plan);
                   else if (res.slot) plan.agentMergeSlot = res.slot;
-                  setInlineTreeToast('✅ 宿主机已完成合入槽产出核验，可确认合入主线');
+                  setInlineTreeToast('✅ 宿主机已完成融合产出核验，可审阅下方 Diff 并确认合入主线');
                 } else {
                   setInlineTreeToast(res?.error || '核验合入槽产出失败');
                 }
@@ -3103,7 +3236,40 @@
                 renderMultiMergePreviewOverlay(hasRecovery);
               }
             });
-            treeMergeLayer3BoxEl.appendChild(verBtn);
+            actionsRow.appendChild(verBtn);
+          }
+
+          if (actionsRow.childNodes.length > 0) {
+            treeMergeLayer3BoxEl.appendChild(actionsRow);
+          }
+
+          if (Array.isArray(slot.verifiedFileDiffs) && slot.verifiedFileDiffs.length > 0) {
+            const diffsWrap = document.createElement('div');
+            diffsWrap.className = 'tree-merge-verified-diffs';
+            for (const d of slot.verifiedFileDiffs.slice(0, 16)) {
+              const item = document.createElement('div');
+              item.className = 'tree-merge-diff-item';
+              const dHead = document.createElement('div');
+              dHead.className = 'tree-merge-diff-head';
+              const badge = document.createElement('span');
+              badge.className = `tree-merge-diff-badge ${d.status === 'added' ? 'added' : d.status === 'deleted' ? 'deleted' : 'modified'}`;
+              badge.textContent =
+                d.status === 'added' ? '新增' : d.status === 'deleted' ? '删除' : '修改';
+              const fPath = document.createElement('strong');
+              fPath.textContent = d.relativePath;
+              const sum = document.createElement('span');
+              sum.textContent = `· ${d.summary}`;
+              dHead.append(badge, fPath, sum);
+              item.appendChild(dHead);
+              if (Array.isArray(d.previewLines) && d.previewLines.length > 0) {
+                const snip = document.createElement('div');
+                snip.className = 'tree-merge-diff-snippet';
+                snip.textContent = d.previewLines.join('\n');
+                item.appendChild(snip);
+              }
+              diffsWrap.appendChild(item);
+            }
+            treeMergeLayer3BoxEl.appendChild(diffsWrap);
           }
         }
       }
@@ -3399,6 +3565,17 @@
   // Stage 7 Multi-Node Merge Mode & Preview events
   btnTreeMergeMode?.addEventListener('click', () => {
     closeTreePopovers();
+    if (
+      treeActiveMergePlan &&
+      treeActiveMergePlan.agentMergeSlot &&
+      treeActiveMergePlan.status !== 'committed' &&
+      treeActiveMergePlan.status !== 'cancelled' &&
+      !treeMergePreviewOpen
+    ) {
+      treeMergePreviewOpen = true;
+      if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+      return;
+    }
     treeMergeSelectMode = !treeMergeSelectMode;
     if (!treeMergeSelectMode) {
       treeMergeSelectedIds = [];
@@ -3428,13 +3605,43 @@
       const res = await window.__batonpassGlass?.vmTreePlanMultiMerge?.({
         selectedNodeIds: [...treeMergeSelectedIds],
         instruction,
+        mergeMode: 'auto',
       });
       if (res && res.ok && res.plan) {
         syncActiveMergePlan(res.plan);
         treeMergePreviewOpen = true;
-        setInlineTreeToast('🔍 已生成三层多节点合并预览方案，请勾选确认后合入主线');
+        setInlineTreeToast('⚡ 已生成快速拼装预览（若需跨文件语义融合，可点击弹窗内「升级为 Agent 深度融合」）');
       } else {
         setInlineTreeToast(res?.error || '生成多节点合并方案失败');
+      }
+    } catch (err) {
+      setInlineTreeToast(String(err));
+    } finally {
+      treeActionBusy = false;
+      if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+    }
+  });
+  btnTreeMergeAgent?.addEventListener('click', async () => {
+    if (treeActionBusy || treeMergeSelectedIds.length < 2) return;
+    const instruction = (treeMergeInstructionEl?.value || '').trim();
+    treeActionBusy = true;
+    if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+    try {
+      const res = await window.__batonpassGlass?.vmTreePlanMultiMerge?.({
+        selectedNodeIds: [...treeMergeSelectedIds],
+        instruction,
+        mergeMode: 'agent_semantic',
+      });
+      if (res && res.ok && res.plan) {
+        syncActiveMergePlan(res.plan);
+        treeMergePreviewOpen = true;
+        setInlineTreeToast(
+          res.clipboardSync?.guestSynced
+            ? '🤖 已开隔离融合槽并同步融合指令到虚拟机剪贴板 — 返回桌面到 DSH 按 ⌘V 发送即可'
+            : '🤖 已开隔离融合槽（只读 inputs/ + 可写 output/），已写入 bp.context 等待虚拟机内 Agent 融合',
+        );
+      } else {
+        setInlineTreeToast(res?.error || '开启 Agent 深度语义融合失败');
       }
     } catch (err) {
       setInlineTreeToast(String(err));
@@ -3447,9 +3654,15 @@
     treeMergePreviewOpen = false;
     if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
   });
-  btnTreeMergeCancelPlan?.addEventListener('click', () => {
+  btnTreeMergeCancelPlan?.addEventListener('click', async () => {
+    const cancelId = treeActiveMergePlan && treeActiveMergePlan.mergeId ? treeActiveMergePlan.mergeId : null;
     treeMergePreviewOpen = false;
     treeActiveMergePlan = null;
+    if (cancelId && typeof window.__batonpassGlass?.vmTreeCancelMultiMerge === 'function') {
+      try {
+        await window.__batonpassGlass.vmTreeCancelMultiMerge(cancelId, 'cancelled_by_user');
+      } catch {}
+    }
     if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
   });
   btnTreeMergeCommit?.addEventListener('click', async () => {

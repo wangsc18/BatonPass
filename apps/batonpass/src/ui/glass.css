@@ -2609,6 +2609,90 @@ body[data-state="Reconciling"] .guide-text {
   color: #ede9fe;
 }
 
+.tree-primary-btn.violet {
+  background: linear-gradient(135deg, rgba(124, 58, 237, 0.92), rgba(168, 85, 247, 0.88));
+  border-color: rgba(196, 181, 253, 0.65);
+  color: #faf5ff;
+}
+
+.tree-primary-btn.violet:hover:not(:disabled) {
+  background: linear-gradient(135deg, rgba(139, 92, 246, 0.98), rgba(192, 132, 252, 0.94));
+}
+
+.tree-merge-l3-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tree-merge-l3-path {
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 10.5px;
+  color: #ddd6fe;
+  word-break: break-all;
+}
+
+.tree-merge-verified-diffs {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.tree-merge-diff-item {
+  border-radius: 7px;
+  border: 1px solid rgba(167, 139, 250, 0.3);
+  background: rgba(15, 23, 42, 0.72);
+  padding: 7px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tree-merge-diff-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: #f8fafc;
+}
+
+.tree-merge-diff-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.tree-merge-diff-badge.added {
+  background: rgba(34, 197, 94, 0.25);
+  color: #bbf7d0;
+}
+
+.tree-merge-diff-badge.modified {
+  background: rgba(56, 189, 248, 0.25);
+  color: #bae6fd;
+}
+
+.tree-merge-diff-badge.deleted {
+  background: rgba(248, 113, 113, 0.25);
+  color: #fecaca;
+}
+
+.tree-merge-diff-snippet {
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: #cbd5e1;
+  white-space: pre-wrap;
+  word-break: break-word;
+  padding-left: 6px;
+  border-left: 2px solid rgba(167, 139, 250, 0.45);
+}
+
 .tree-merge-overlay-foot {
   display: flex;
   align-items: center;

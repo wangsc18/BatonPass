@@ -180,6 +180,16 @@ export interface MultiNodeFilePlanItem {
   conflictCount: number;
 }
 
+export type MultiNodeMergeMode = 'auto' | 'agent_semantic';
+
+export interface VerifiedMergeSlotFileDiff {
+  relativePath: string;
+  status: 'added' | 'modified' | 'deleted' | 'unchanged';
+  summary: string;
+  /** Up to 6 sanitized concise preview lines for human review (strictly ZERO hostPath). */
+  previewLines?: string[];
+}
+
 export type MultiNodeMergeStatus =
   | 'planned'
   | 'conflict_hold'
@@ -195,14 +205,20 @@ export interface AgentMergeStagingSlotPublicView {
   guestRootPath: string;
   /** Alias (`base`, `A`, `B`, ...) -> read-only guest path inside the merge staging slot. */
   readOnlyInputPaths: Record<string, string>;
+  /** Read-only Guest path to `inputs/MERGE_BRIEF.md` with human goal & consistency checklist. */
+  mergeBriefGuestPath?: string;
   writableOutputGuestPath: string;
   instruction: string;
   mandatoryConstraints: string[];
   expectedRelativeFiles: string[];
+  /** Concise ready-to-paste prompt for any Harness inside the VM (strictly ZERO hostPath). */
+  handoffPrompt?: string;
   status: 'open' | 'agent_submitted' | 'verified_ready' | 'committed' | 'cancelled';
   submittedBy?: AgentSessionIdentity;
   submittedSummary?: string;
   verificationSummary?: string;
+  /** Host-independently verified per-file diffs & sanitized previews from `output/`. */
+  verifiedFileDiffs?: VerifiedMergeSlotFileDiff[];
   createdAt: number;
   updatedAt: number;
 }
@@ -211,6 +227,8 @@ export interface MultiNodeMergePlan {
   version: 1;
   mergeId: string;
   taskId?: string;
+  /** `'auto'` runs Layer 1/2/3 hybrid; `'agent_semantic'` routes all changed files to Layer 3 Harness deep fusion. */
+  mergeMode?: MultiNodeMergeMode;
   targetGrantId: string;
   targetMountName: string;
   targetBranchId: string;

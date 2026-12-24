@@ -1066,6 +1066,20 @@ export interface BpContextExplorationSummary {
   activeSlots: BpContextExplorationSlotItem[];
 }
 
+/** Active Layer 3 semantic merge staging slot injected into `bp.context` (omitted when blinded). */
+export interface BpContextActiveMergeSlot {
+  mergeId: string;
+  status: 'open' | 'agent_submitted' | 'verified_ready';
+  instruction: string;
+  mountName: string;
+  guestRootPath: string;
+  mergeBriefGuestPath: string;
+  writableOutputGuestPath: string;
+  readOnlyInputPaths: Record<string, string>;
+  expectedRelativeFiles: string[];
+  submitHint: string;
+}
+
 /** Complete sanitized context payload returned by `bp.context` (+ ready-to-read `markdown` summary). */
 export interface BpContextPayload {
   generatedAt: number;
@@ -1091,6 +1105,8 @@ export interface BpContextPayload {
   };
   /** Host exploration toggle & active parallel CoW slots (omitted while Human holds floor). */
   exploration?: BpContextExplorationSummary;
+  /** Active Layer 3 semantic merge slot awaiting Harness deep fusion (omitted while blinded). */
+  activeMergeSlot?: BpContextActiveMergeSlot | null;
   activeAsk?: {
     askId: string;
     kind: BatonAskKind;

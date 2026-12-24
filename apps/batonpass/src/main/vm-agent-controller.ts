@@ -4,6 +4,7 @@ import type {
   AgentSessionIdentity,
   ApprovalTransaction,
   BatonRelaySummary,
+  BpContextActiveMergeSlot,
   BpContextExplorationSlotItem,
   BpContextExplorationSummary,
   BpContextPayload,
@@ -4220,6 +4221,7 @@ export class VmAgentController {
   handleGuestContext(extras: {
     processTree?: BpContextPayload['processTree'];
     exploration?: BpContextExplorationSummary;
+    activeMergeSlot?: BpContextActiveMergeSlot | null;
     activeAsk?: BpContextPayload['activeAsk'];
     relays: BatonRelaySummary;
     verifiedDecisions?: HumanDecisionRecord[];
@@ -4405,6 +4407,37 @@ export class VmAgentController {
         );
       }
     }
+    let safeActiveMergeSlot: BpContextActiveMergeSlot | undefined;
+    if (extras.activeMergeSlot && canObserve) {
+      const ms = extras.activeMergeSlot;
+      const safeInputs: Record<string, string> = {};
+      for (const [k, v] of Object.entries(ms.readOnlyInputPaths ?? {})) {
+        if (typeof v === 'string' && v.trim()) {
+          safeInputs[sanitizeOverlayText(k, 24)] = sanitizeOverlayText(v, 220);
+        }
+      }
+      safeActiveMergeSlot = {
+        mergeId: sanitizeOverlayText(ms.mergeId, 80),
+        status: ms.status,
+        instruction: sanitizeOverlayText(ms.instruction, 400),
+        mountName: sanitizeOverlayText(ms.mountName, 80),
+        guestRootPath: sanitizeOverlayText(ms.guestRootPath, 220),
+        mergeBriefGuestPath: sanitizeOverlayText(ms.mergeBriefGuestPath, 240),
+        writableOutputGuestPath: sanitizeOverlayText(ms.writableOutputGuestPath, 220),
+        readOnlyInputPaths: safeInputs,
+        expectedRelativeFiles: (Array.isArray(ms.expectedRelativeFiles) ? ms.expectedRelativeFiles : [])
+          .slice(0, 32)
+          .map((f) => sanitizeOverlayText(f, 160)),
+        submitHint: sanitizeOverlayText(ms.submitHint, 260),
+      };
+      mdLines.push(
+        `- **🔀 Active Layer-3 Semantic Merge Slot (\`${safeActiveMergeSlot.mergeId}\`, status=\`${safeActiveMergeSlot.status}\`)**:`,
+      );
+      mdLines.push(`  - **Human Fusion Goal**: ${safeActiveMergeSlot.instruction}`);
+      mdLines.push(`  - **Read-Only Brief**: \`${safeActiveMergeSlot.mergeBriefGuestPath}\``);
+      mdLines.push(`  - **Writable Output**: \`${safeActiveMergeSlot.writableOutputGuestPath}\``);
+      mdLines.push(`  - **Submit When Ready**: \`${safeActiveMergeSlot.submitHint}\``);
+    }
     if (extras.activeAsk) {
       mdLines.push(`- **💬 Active Ask (\`${extras.activeAsk.askId}\`)**: ${extras.activeAsk.question}`);
     }
@@ -4518,6 +4551,7 @@ export class VmAgentController {
       recentSteps,
       ...(safeTree ? { processTree: safeTree } : {}),
       ...(safeExploration ? { exploration: safeExploration } : {}),
+      ...(safeActiveMergeSlot ? { activeMergeSlot: safeActiveMergeSlot } : {}),
       activeAsk: extras.activeAsk ?? null,
       relays: extras.relays,
       verifiedDecisions,

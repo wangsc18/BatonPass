@@ -27,6 +27,7 @@ import type {
   BatonContextAnchor,
   BatonHandoffStatus,
   BatonRelayTarget,
+  BpContextActiveMergeSlot,
   BpContextExplorationSummary,
   BpContextPayload,
   ExplorationPolicyConfig,
@@ -630,6 +631,7 @@ export class VmGuestCallRouter {
         // Stage 7.1: Inject sanitized exploration policy & active slot status ONLY when unblinded
         // (Codex P0-2 pre-check & post-check: strictly omitted during Human / TakingOver / Paused)
         let exploration: BpContextExplorationSummary | undefined;
+        let activeMergeSlot: BpContextActiveMergeSlot | undefined;
         const floorBefore = this.deps.agentController.getFloorSnapshot();
         const vmStateBefore = this.deps.getVmState();
         const canExposeExploration = (
@@ -643,7 +645,13 @@ export class VmGuestCallRouter {
           vs !== 'paused';
         if (this.deps.explorationHandlers && canExposeExploration(floorBefore, vmStateBefore)) {
           try {
-            const listed = await this.deps.explorationHandlers.listSlots({ includeReleased: false });
+            const [listed, mergeStatus] = await Promise.all([
+              this.deps.explorationHandlers.listSlots({ includeReleased: false }),
+              this.deps.explorationHandlers.getMergeStatus({}).catch(() => ({
+                plan: null,
+                activePlans: [],
+              })),
+            ]);
             const floorAfter = this.deps.agentController.getFloorSnapshot();
             const vmStateAfter = this.deps.getVmState();
             if (canExposeExploration(floorAfter, vmStateAfter)) {
@@ -667,6 +675,35 @@ export class VmGuestCallRouter {
                     : {}),
                 })),
               });
+              const candidatePlan =
+                mergeStatus.plan?.agentMergeSlot &&
+                (mergeStatus.plan.agentMergeSlot.status === 'open' ||
+                  mergeStatus.plan.agentMergeSlot.status === 'agent_submitted' ||
+                  mergeStatus.plan.agentMergeSlot.status === 'verified_ready')
+                  ? mergeStatus.plan
+                  : (mergeStatus.activePlans ?? []).find(
+                      (p) =>
+                        p.agentMergeSlot &&
+                        (p.agentMergeSlot.status === 'open' ||
+                          p.agentMergeSlot.status === 'agent_submitted' ||
+                          p.agentMergeSlot.status === 'verified_ready'),
+                    );
+              if (candidatePlan?.agentMergeSlot) {
+                const ms = candidatePlan.agentMergeSlot;
+                activeMergeSlot = stripHostSecretsForGuest({
+                  mergeId: ms.mergeId,
+                  status: ms.status as 'open' | 'agent_submitted' | 'verified_ready',
+                  instruction: ms.instruction || candidatePlan.instruction,
+                  mountName: ms.mountName,
+                  guestRootPath: ms.guestRootPath,
+                  mergeBriefGuestPath:
+                    ms.mergeBriefGuestPath ?? `${ms.guestRootPath}/inputs/MERGE_BRIEF.md`,
+                  writableOutputGuestPath: ms.writableOutputGuestPath,
+                  readOnlyInputPaths: { ...ms.readOnlyInputPaths },
+                  expectedRelativeFiles: [...ms.expectedRelativeFiles],
+                  submitHint: `bp_tree_propose_merge({ mergeId: "${ms.mergeId}", submit: true, summary: "<融合摘要>" })`,
+                });
+              }
             }
           } catch {
             // Optional exploration summary must never break bp.context
@@ -675,6 +712,7 @@ export class VmGuestCallRouter {
         return this.deps.agentController.handleGuestContext({
           processTree: treeForCtx,
           ...(exploration ? { exploration } : {}),
+          ...(activeMergeSlot ? { activeMergeSlot } : {}),
           activeAsk: pendingAsk
             ? {
                 askId: pendingAsk.askId,

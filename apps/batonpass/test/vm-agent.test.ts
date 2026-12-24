@@ -5044,7 +5044,49 @@ test('Stage 7.1 (#385): bp.context injects Parallel Exploration status (ENABLED/
         },
         compareNodes: async () => ({}),
         proposeMerge: async () => ({ status: 'draft', requiresHumanConfirmation: true }),
-        getMergeStatus: async () => ({ plan: null, activePlans: [] }),
+        getMergeStatus: async () => ({
+          plan: {
+            version: 1,
+            mergeId: 'mmerge_ctx_1',
+            mergeMode: 'agent_semantic',
+            targetGrantId: 'grant_1',
+            targetMountName: 'shared_files',
+            targetBranchId: 'br_main',
+            targetHeadNodeId: 'node_base',
+            baseNodeId: 'node_base',
+            selectedNodes: [],
+            instruction: '深度融合 A 与 B 并对齐预算配置',
+            parsedRules: [],
+            filePlans: [],
+            decisionConflicts: [],
+            layerCounts: { fileAssembly: 0, structuredDeterministic: 0, agentSemanticSlot: 2, conflicts: 2 },
+            requiresAgentSlot: true,
+            status: 'awaiting_agent_output',
+            privateStagingDir: '/Users/secret/private-merge-dir',
+            agentMergeSlot: {
+              mergeId: 'mmerge_ctx_1',
+              slotId: 'mslot_ctx_1',
+              mountName: 'bp-merge-ctx1',
+              guestRootPath: '/Volumes/My Shared Files/bp-merge-ctx1',
+              readOnlyInputPaths: {
+                base: '/Volumes/My Shared Files/bp-merge-ctx1/inputs/base',
+                A: '/Volumes/My Shared Files/bp-merge-ctx1/inputs/A',
+                B: '/Volumes/My Shared Files/bp-merge-ctx1/inputs/B',
+              },
+              mergeBriefGuestPath: '/Volumes/My Shared Files/bp-merge-ctx1/inputs/MERGE_BRIEF.md',
+              writableOutputGuestPath: '/Volumes/My Shared Files/bp-merge-ctx1/output',
+              instruction: '深度融合 A 与 B 并对齐预算配置',
+              mandatoryConstraints: [],
+              expectedRelativeFiles: ['plan.md', 'theme.json'],
+              status: 'open',
+              createdAt: 1000,
+              updatedAt: 1000,
+            },
+            createdAt: 1000,
+            updatedAt: 1000,
+          } as never,
+          activePlans: [],
+        }),
         releaseSlot: async () => {
           throw new Error('unused');
         },
@@ -5094,6 +5136,17 @@ test('Stage 7.1 (#385): bp.context injects Parallel Exploration status (ENABLED/
     assert.ok(onPayload.markdown.includes('/Volumes/My Shared Files/bp-slot-a1'));
     assert.ok(onPayload.markdown.includes('按南门访客入口排路'));
     assert.ok(!onPayload.markdown.includes('已释放方案'));
+    const onMergeSlot = (onPayload as { activeMergeSlot?: Record<string, unknown> }).activeMergeSlot;
+    assert.ok(onMergeSlot, 'Unblinded bp.context must inject activeMergeSlot when Layer 3 slot is open');
+    assert.equal(onMergeSlot.mergeId, 'mmerge_ctx_1');
+    assert.equal(
+      onMergeSlot.mergeBriefGuestPath,
+      '/Volumes/My Shared Files/bp-merge-ctx1/inputs/MERGE_BRIEF.md',
+    );
+    assert.ok(!JSON.stringify(onMergeSlot).includes('privateStagingDir'));
+    assert.ok(!JSON.stringify(onMergeSlot).includes('/Users/secret'));
+    assert.ok(onPayload.markdown.includes('Active Layer-3 Semantic Merge Slot'));
+    assert.ok(onPayload.markdown.includes('mmerge_ctx_1'));
 
     // 2. OFF state injects OFF markdown guiding human toggle
     policyEnabled = false;
@@ -5125,14 +5178,21 @@ test('Stage 7.1 (#385): bp.context injects Parallel Exploration status (ENABLED/
       params: {},
     });
     assert.equal(humanRes.ok, true);
-    const humanPayload = humanRes.result as { exploration?: unknown; markdown: string };
+    const humanPayload = humanRes.result as {
+      exploration?: unknown;
+      activeMergeSlot?: unknown;
+      markdown: string;
+    };
     assert.equal(humanPayload.exploration, undefined);
+    assert.equal(humanPayload.activeMergeSlot, undefined);
     assert.equal(listSlotsCalls, callsBeforeHuman, 'listSlots MUST NOT run during Human blinding');
     assert.ok(!humanPayload.markdown.includes('Parallel Exploration'));
     assert.ok(!humanPayload.markdown.includes('bp-slot-a1'));
+    assert.ok(!humanPayload.markdown.includes('mmerge_ctx_1'));
+    assert.ok(!humanPayload.markdown.includes('bp-merge-ctx1'));
     await h.controller.completeHumanHandoff();
 
-    // 4. Paused VM MUST completely blind exploration & skip listSlots call
+    // 4. Paused VM MUST completely blind exploration & activeMergeSlot and skip listSlots call
     const callsBeforePaused = listSlotsCalls;
     vmState = 'paused';
     h.controller.onVmPaused('paused_for_test');
@@ -5143,11 +5203,18 @@ test('Stage 7.1 (#385): bp.context injects Parallel Exploration status (ENABLED/
       params: {},
     });
     assert.equal(pausedRes.ok, true);
-    const pausedPayload = pausedRes.result as { exploration?: unknown; markdown: string };
+    const pausedPayload = pausedRes.result as {
+      exploration?: unknown;
+      activeMergeSlot?: unknown;
+      markdown: string;
+    };
     assert.equal(pausedPayload.exploration, undefined);
+    assert.equal(pausedPayload.activeMergeSlot, undefined);
     assert.equal(listSlotsCalls, callsBeforePaused, 'listSlots MUST NOT run while Paused');
     assert.ok(!pausedPayload.markdown.includes('Parallel Exploration'));
     assert.ok(!pausedPayload.markdown.includes('bp-slot-a1'));
+    assert.ok(!pausedPayload.markdown.includes('mmerge_ctx_1'));
+    assert.ok(!pausedPayload.markdown.includes('bp-merge-ctx1'));
   } finally {
     router?.cancelAll('test_cleanup');
     askManager.dispose();

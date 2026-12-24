@@ -4902,6 +4902,8 @@ export class VmManager {
       case 'tree_resolve_merge_conflict':
       case 'tree_commit_multi_merge':
       case 'tree_open_agent_merge_slot':
+      case 'tree_promote_merge_to_agent':
+      case 'tree_send_merge_brief_to_guest':
       case 'tree_verify_agent_merge_slot':
       case 'tree_cancel_multi_merge': {
         return await this.handleTimelineMultiMergeAction(action, req);
@@ -5702,6 +5704,13 @@ export class VmManager {
       slot = this.multiNodeMerge.openAgentMergeSlot(rawPlan.mergeId);
       try {
         await this.syncFoldersToRunningVm({ skipGrantResync: true });
+        const visible = await this.waitForGuestMountVisible(slot.mountName);
+        if (!visible) {
+          throw Object.assign(
+            new Error(`Merge slot "${slot.mountName}" was not visible inside Guest VirtioFS`),
+            { code: 'SLOT_MOUNT_NOT_VISIBLE' },
+          );
+        }
       } catch (mountErr) {
         try {
           this.multiNodeMerge.cancelMerge(rawPlan.mergeId, 'vm_mount_failed');
@@ -5729,6 +5738,46 @@ export class VmManager {
     };
   }
 
+  private buildFallbackMergeHandoffPrompt(slot: AgentMergeStagingSlotPublicView): string {
+    if (slot.handoffPrompt && slot.handoffPrompt.trim()) {
+      return slot.handoffPrompt;
+    }
+    const briefPath = slot.mergeBriefGuestPath ?? `${slot.guestRootPath}/inputs/MERGE_BRIEF.md`;
+    return [
+      `请在 BatonPass 隔离语义融合槽（mergeId: ${slot.mergeId}）中完成多节点深度融合，不要直接修改主线共享目录：`,
+      `1. 先阅读融合任务单：${briefPath}`,
+      `2. 对比只读 inputs/ 版本，按融合目标「${slot.instruction || '融合选定节点改动'}」写出跨文件一致的融合版本到：${slot.writableOutputGuestPath}`,
+      `3. 自检跨文件一致性后调用 bp_tree_propose_merge({ mergeId: "${slot.mergeId}", submit: true, summary: "<融合摘要>" }) 提交。`,
+    ].join('\n');
+  }
+
+  private async copyMergeBriefToClipboards(
+    slot: AgentMergeStagingSlotPublicView,
+  ): Promise<{ hostSynced: boolean; guestSynced: boolean; prompt: string }> {
+    const prompt = this.buildFallbackMergeHandoffPrompt(slot);
+    let hostSynced = false;
+    let guestSynced = false;
+    try {
+      clipboard.writeText(prompt);
+      hostSynced = true;
+    } catch {}
+    if (
+      this.vmProc &&
+      (this.state === 'running' || this.state === 'paused') &&
+      this.agentController.getGuestState().connected
+    ) {
+      try {
+        await this.sendVmRpc(
+          'vm.guest_rpc',
+          { method: 'guest.set_clipboard', params: { text: prompt }, timeoutMs: 5_000 },
+          8_000,
+        );
+        guestSynced = true;
+      } catch {}
+    }
+    return { hostSynced, guestSynced, prompt };
+  }
+
   private async handleTimelineMultiMergeAction(
     action: string,
     req: Record<string, unknown> | null,
@@ -5745,9 +5794,11 @@ export class VmManager {
         }
         const instruction =
           typeof req?.instruction === 'string' ? req.instruction.trim().slice(0, 800) : '';
+        const mergeMode = req?.mergeMode === 'agent_semantic' ? 'agent_semantic' : 'auto';
         const plan = await this.multiNodeMerge.planMultiNodeMerge({
           selectedNodeIds,
           instruction: instruction || '合并选定节点改动',
+          mergeMode,
           ...(typeof req?.targetBranchId === 'string' && req.targetBranchId.trim()
             ? { targetBranchId: req.targetBranchId.trim() }
             : {}),
@@ -5758,12 +5809,48 @@ export class VmManager {
             ? { baseNodeId: req.baseNodeId.trim() }
             : {}),
         });
-        const cleanPlan = sanitizeMultiNodeMergePlanForPublic(plan);
+        let openedSlot: AgentMergeStagingSlotPublicView | undefined;
+        let clipboardSync: { hostSynced: boolean; guestSynced: boolean } | undefined;
+        if (mergeMode === 'agent_semantic') {
+          openedSlot = this.multiNodeMerge.openAgentMergeSlot(plan.mergeId);
+          try {
+            await this.syncFoldersToRunningVm({ skipGrantResync: true });
+            const visible = await this.waitForGuestMountVisible(openedSlot.mountName);
+            if (!visible) {
+              throw Object.assign(
+                new Error(
+                  `Layer 3 语义融合槽 "${openedSlot.mountName}" 挂载后未在虚拟机内出现`,
+                ),
+                { code: 'SLOT_MOUNT_NOT_VISIBLE' },
+              );
+            }
+          } catch (mountErr) {
+            try {
+              this.multiNodeMerge.cancelMerge(plan.mergeId, 'vm_mount_failed');
+            } catch {}
+            await this.syncFoldersToRunningVm({ skipGrantResync: true }).catch(() => {});
+            this.refreshActiveMultiMergeState(plan.mergeId);
+            this.emitStateUpdate();
+            throw mountErr;
+          }
+          const synced = await this.copyMergeBriefToClipboards(openedSlot);
+          clipboardSync = { hostSynced: synced.hostSynced, guestSynced: synced.guestSynced };
+          this.setVmHandoffNotice(
+            synced.guestSynced
+              ? `🤖 已挂载深度融合槽「${openedSlot.mountName}」并同步指令到虚拟机剪贴板（回到 DSH 按 ⌘V 发送即可）`
+              : `🤖 已挂载深度融合槽「${openedSlot.mountName}」（inputs/ 只读，结果写 output/）`,
+            8_000,
+          );
+        }
+        const latestPlan = this.multiNodeMerge.getPlan(plan.mergeId) ?? plan;
+        const cleanPlan = sanitizeMultiNodeMergePlanForPublic(latestPlan);
         this.refreshActiveMultiMergeState(plan.mergeId);
         this.emitStateUpdate();
         return {
           ok: true,
           plan: cleanPlan,
+          ...(openedSlot ? { slot: openedSlot } : {}),
+          ...(clipboardSync ? { clipboardSync } : {}),
           payload: this.buildTimelineWindowPayload(),
         };
       }
@@ -5835,6 +5922,13 @@ export class VmManager {
         const slot = this.multiNodeMerge.openAgentMergeSlot(mergeId);
         try {
           await this.syncFoldersToRunningVm({ skipGrantResync: true });
+          const visible = await this.waitForGuestMountVisible(slot.mountName);
+          if (!visible) {
+            throw Object.assign(
+              new Error(`Layer 3 语义融合槽 "${slot.mountName}" 挂载后未在虚拟机内出现`),
+              { code: 'SLOT_MOUNT_NOT_VISIBLE' },
+            );
+          }
         } catch (mountErr) {
           try {
             this.multiNodeMerge.cancelMerge(mergeId, 'vm_mount_failed');
@@ -5844,17 +5938,95 @@ export class VmManager {
           this.emitStateUpdate();
           throw mountErr;
         }
+        const synced = await this.copyMergeBriefToClipboards(slot);
         this.refreshActiveMultiMergeState(mergeId);
         this.setVmHandoffNotice(
-          `🧪 已挂载 Layer 3 语义合并隔离槽「${slot.mountName}」（inputs/ 只读，结果写 output/）`,
+          synced.guestSynced
+            ? `🤖 已挂载深度融合槽「${slot.mountName}」并同步指令到虚拟机剪贴板（回 DSH 按 ⌘V 发送）`
+            : `🧪 已挂载 Layer 3 语义合并隔离槽「${slot.mountName}」（inputs/ 只读，结果写 output/）`,
           7_000,
         );
         this.emitStateUpdate();
         return {
           ok: true,
           slot,
+          clipboardSync: { hostSynced: synced.hostSynced, guestSynced: synced.guestSynced },
           plan: this.activeMultiMergePlan,
           payload: this.buildTimelineWindowPayload(),
+        };
+      }
+
+      case 'tree_promote_merge_to_agent': {
+        const mergeId =
+          (typeof req?.mergeId === 'string' && req.mergeId.trim()) ||
+          this.activeMultiMergePlan?.mergeId ||
+          '';
+        if (!mergeId) return { ok: false, error: 'Missing mergeId' };
+        const instruction =
+          typeof req?.instruction === 'string' && req.instruction.trim()
+            ? req.instruction.trim().slice(0, 800)
+            : undefined;
+        const promoted = this.multiNodeMerge.promoteToAgentSemanticSlot(mergeId, {
+          ...(instruction ? { instruction } : {}),
+        });
+        try {
+          await this.syncFoldersToRunningVm({ skipGrantResync: true });
+          const visible = await this.waitForGuestMountVisible(promoted.slot.mountName);
+          if (!visible) {
+            throw Object.assign(
+              new Error(`Layer 3 语义融合槽 "${promoted.slot.mountName}" 挂载后未在虚拟机内出现`),
+              { code: 'SLOT_MOUNT_NOT_VISIBLE' },
+            );
+          }
+        } catch (mountErr) {
+          try {
+            this.multiNodeMerge.cancelMerge(mergeId, 'vm_mount_failed');
+          } catch {}
+          await this.syncFoldersToRunningVm({ skipGrantResync: true }).catch(() => {});
+          this.refreshActiveMultiMergeState(mergeId);
+          this.emitStateUpdate();
+          throw mountErr;
+        }
+        const synced = await this.copyMergeBriefToClipboards(promoted.slot);
+        this.refreshActiveMultiMergeState(mergeId);
+        this.setVmHandoffNotice(
+          synced.guestSynced
+            ? `🤖 已升级为 Agent 深度语义融合并同步指令到虚拟机剪贴板（回 DSH 按 ⌘V 发送）`
+            : `🤖 已升级为 Agent 深度语义融合（槽位「${promoted.slot.mountName}」已就绪）`,
+          8_000,
+        );
+        this.emitStateUpdate();
+        return {
+          ok: true,
+          slot: promoted.slot,
+          clipboardSync: { hostSynced: synced.hostSynced, guestSynced: synced.guestSynced },
+          plan: this.activeMultiMergePlan,
+          payload: this.buildTimelineWindowPayload(),
+        };
+      }
+
+      case 'tree_send_merge_brief_to_guest': {
+        const mergeId =
+          (typeof req?.mergeId === 'string' && req.mergeId.trim()) ||
+          this.activeMultiMergePlan?.mergeId ||
+          '';
+        if (!mergeId) return { ok: false, error: 'Missing mergeId' };
+        const found = this.multiNodeMerge.getPlan(mergeId);
+        const slot = found?.agentMergeSlot;
+        if (!slot) {
+          return { ok: false, error: '当前合并方案尚未开启 Layer 3 语义融合槽' };
+        }
+        const synced = await this.copyMergeBriefToClipboards(slot);
+        this.setVmHandoffNotice(
+          synced.guestSynced
+            ? '📋 已同步融合指令到宿主机与虚拟机剪贴板，回到 DSH 按 ⌘V 发送即可'
+            : '📋 已复制融合指令到宿主机剪贴板（虚拟机未连接时可手动粘贴）',
+          6_000,
+        );
+        this.emitStateUpdate();
+        return {
+          ok: true,
+          ...synced,
         };
       }
 

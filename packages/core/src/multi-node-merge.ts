@@ -48,6 +48,7 @@ import type {
   MultiNodeFileAction,
   MultiNodeFilePlanItem,
   MultiNodeMergeLayer,
+  MultiNodeMergeMode,
   MultiNodeMergePlan,
   MultiNodeMergeStatus,
   MultiNodeSelectedRef,
@@ -63,6 +64,7 @@ import type {
   SpreadsheetRow,
   StructuredSectionMergeItem,
   TemplateColumnMapping,
+  VerifiedMergeSlotFileDiff,
   VmTimelineCheckpoint,
 } from '@batonpass/protocol';
 import type { ApfsFolderTimeMachine } from './apfs-clone.js';
@@ -464,6 +466,13 @@ export interface PlanMultiNodeMergeInput {
   baseNodeId?: string | null;
   /** Verbatim human natural-language merge instruction. */
   instruction: string;
+  /**
+   * Merge strategy mode:
+   * - `'auto'` (default): 3-layer hybrid (Layer 1 file assembly / Layer 2 structured / Layer 3 complex).
+   * - `'agent_semantic'`: explicit deep semantic fusion — routes all changed files to Layer 3 isolated
+   *   merge slot so a Harness inside the VM can reconcile cross-file meaning & consistency.
+   */
+  mergeMode?: MultiNodeMergeMode;
   /** Optional `.xlsx` template column mapping (auto-detects V1/V2 if omitted). */
   spreadsheetMapping?: TemplateColumnMapping;
   /**
@@ -2280,7 +2289,116 @@ function cloneSlotPublicView(
     mandatoryConstraints: [...slot.mandatoryConstraints],
     expectedRelativeFiles: [...slot.expectedRelativeFiles],
     ...(slot.submittedBy ? { submittedBy: { ...slot.submittedBy } } : {}),
+    ...(slot.verifiedFileDiffs
+      ? {
+          verifiedFileDiffs: slot.verifiedFileDiffs.map((d) => ({
+            ...d,
+            ...(d.previewLines ? { previewLines: [...d.previewLines] } : {}),
+          })),
+        }
+      : {}),
   };
+}
+
+const PREVIEWABLE_TEXT_EXTS = new Set([
+  '.md',
+  '.txt',
+  '.json',
+  '.yaml',
+  '.yml',
+  '.csv',
+  '.tsv',
+  '.ts',
+  '.tsx',
+  '.js',
+  '.jsx',
+  '.mjs',
+  '.cjs',
+  '.html',
+  '.css',
+  '.xml',
+]);
+
+function buildSanitizedFileDiffPreview(
+  relativePath: string,
+  status: 'added' | 'modified' | 'deleted' | 'unchanged',
+  outputAbsPath: string | null,
+  targetAbsPath: string | null,
+): VerifiedMergeSlotFileDiff {
+  if (status === 'deleted') {
+    return {
+      relativePath,
+      status,
+      summary: '相对主线已删除',
+    };
+  }
+  if (!outputAbsPath) {
+    return {
+      relativePath,
+      status,
+      summary: status === 'added' ? '相对主线新增' : '相对主线已修改',
+    };
+  }
+  let outSize = 0;
+  try {
+    outSize = fs.lstatSync(outputAbsPath).size;
+  } catch {
+    outSize = 0;
+  }
+  const ext = path.extname(relativePath).toLowerCase();
+  if (!PREVIEWABLE_TEXT_EXTS.has(ext) || outSize > 256 * 1024) {
+    return {
+      relativePath,
+      status,
+      summary: `${status === 'added' ? '新增' : '修改'}文件（${outSize} bytes）`,
+    };
+  }
+  try {
+    const outText = fs.readFileSync(outputAbsPath, 'utf8');
+    const outLines = outText.split(/\r?\n/);
+    if (status === 'added' || !targetAbsPath) {
+      const previewLines = outLines
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0)
+        .slice(0, 5)
+        .map((l) => sanitizeTrajectoryText(`+ ${l}`, 140));
+      return {
+        relativePath,
+        status,
+        summary: `新增文本文件（${outLines.length} 行）`,
+        ...(previewLines.length > 0 ? { previewLines } : {}),
+      };
+    }
+    const targetLines = fs.readFileSync(targetAbsPath, 'utf8').split(/\r?\n/);
+    const targetSet = new Set(targetLines.map((l) => l.trim()).filter((l) => l.length > 0));
+    const addedOrChangedLines: string[] = [];
+    for (const raw of outLines) {
+      const trimmed = raw.trim();
+      if (!trimmed || targetSet.has(trimmed)) continue;
+      addedOrChangedLines.push(sanitizeTrajectoryText(`+ ${trimmed}`, 140));
+      if (addedOrChangedLines.length >= 5) break;
+    }
+    if (addedOrChangedLines.length === 0) {
+      for (const raw of outLines) {
+        const trimmed = raw.trim();
+        if (!trimmed) continue;
+        addedOrChangedLines.push(sanitizeTrajectoryText(`~ ${trimmed}`, 140));
+        if (addedOrChangedLines.length >= 4) break;
+      }
+    }
+    return {
+      relativePath,
+      status,
+      summary: `已语义更新（${targetLines.length} 行 → ${outLines.length} 行）`,
+      ...(addedOrChangedLines.length > 0 ? { previewLines: addedOrChangedLines } : {}),
+    };
+  } catch {
+    return {
+      relativePath,
+      status,
+      summary: `${status === 'added' ? '新增' : '修改'}文件（${outSize} bytes）`,
+    };
+  }
 }
 
 export function sanitizeMultiNodeMergePlanForPublic(
@@ -2290,6 +2408,7 @@ export function sanitizeMultiNodeMergePlanForPublic(
     version: 1,
     mergeId: plan.mergeId,
     ...(plan.taskId ? { taskId: plan.taskId } : {}),
+    ...(plan.mergeMode ? { mergeMode: plan.mergeMode } : {}),
     targetGrantId: plan.targetGrantId,
     targetMountName: plan.targetMountName,
     targetBranchId: plan.targetBranchId,
@@ -2810,6 +2929,7 @@ export class MultiNodeMergeOrchestrator {
       version: 1,
       mergeId,
       ...(input.taskId ? { taskId: sanitizeTrajectoryText(input.taskId, 96) } : {}),
+      mergeMode: input.mergeMode === 'agent_semantic' ? 'agent_semantic' : 'auto',
       targetGrantId,
       targetMountName,
       targetBranchId,
@@ -2940,6 +3060,28 @@ export class MultiNodeMergeOrchestrator {
       const selected = previousSelectedByPath.has(relativePath)
         ? previousSelectedByPath.get(relativePath)!
         : true;
+
+      // Explicit Layer 3 Deep Semantic Fusion mode: route all changed files to isolated Harness merge slot
+      if (plan.mergeMode === 'agent_semantic' && !explicitFileChoice) {
+        const aliasesLabel = changedByNodeIds
+          .map((id) => aliasByNodeId.get(id) ?? id)
+          .join(' / ');
+        const slotAlreadyVerified =
+          plan.agentMergeSlot?.status === 'verified_ready' &&
+          plan.agentMergeSlot.expectedRelativeFiles.includes(relativePath);
+        filePlans.push({
+          relativePath,
+          layer: 'agent_semantic_slot',
+          action: 'agent_semantic_merge',
+          changedByNodeIds,
+          reason: slotAlreadyVerified
+            ? `隔离融合槽产出已通过宿主机独立核验，等待人工确认后原子写入主线`
+            : `已启用 Agent 深度语义融合（涉及节点 ${aliasesLabel}）：将结合人类指令与跨文件一致性在隔离槽产出`,
+          selected,
+          conflictCount: slotAlreadyVerified ? 0 : 1,
+        });
+        continue;
+      }
 
       // 0. Explicit interactive file-level human override (`resolveConflictChoice`)
       if (explicitFileChoice) {
@@ -3918,7 +4060,40 @@ export class MultiNodeMergeOrchestrator {
   // -------------------------------------------------------------------------
 
   /**
-   * Opens an isolated merge staging slot under `~/.batonpass/merge-staging/<mergeId>/slot/`
+   * Upgrades an existing Layer 1/2 merge plan to explicit Layer 3 Agent Semantic Fusion mode
+   * (`mergeMode = 'agent_semantic'`) and immediately opens its isolated merge staging slot.
+   */
+  promoteToAgentSemanticSlot(
+    mergeId: string,
+    opts?: { instruction?: string },
+  ): { plan: MultiNodeMergePlan; slot: AgentMergeStagingSlotPublicView } {
+    const rec = this.requireMutableRecord(mergeId);
+    const ts = this.now();
+    if (typeof opts?.instruction === 'string' && opts.instruction.trim().length > 0) {
+      rec.plan.instruction = sanitizeTrajectoryText(opts.instruction.trim(), 2000);
+    }
+    rec.plan.mergeMode = 'agent_semantic';
+    rec.explicitFileChoices = {};
+    const allPaths = Array.from(
+      new Set([
+        ...Object.keys(rec.baselineTargetDigests),
+        ...rec.plan.filePlans.map((f) => f.relativePath),
+      ]),
+    ).sort();
+    const stagedRoot = ensurePrivateUserDir(
+      path.join(rec.plan.privateStagingDir ?? path.join(this.stagingDir, mergeId), 'staged'),
+    );
+    this.recomputeFilePlans(rec, allPaths, stagedRoot);
+    rec.plan.updatedAt = ts;
+    const slot = this.openAgentMergeSlot(mergeId);
+    return {
+      plan: clonePlanForHost(rec.plan),
+      slot,
+    };
+  }
+
+  /**
+   * Opens an isolated merge staging slot under `BatonPassSlots/merge-staging/<mergeId>/slot/`
    * (NEVER `Library/Caches`):
    * - Populates `inputs/{base, A, B, ...}/` + `inputs/MERGE_BRIEF.md` with OS-enforced read-only
    *   permissions (`0o400` files, `0o500` directories).
@@ -3999,55 +4174,7 @@ export class MultiNodeMergeOrchestrator {
       .filter((f) => f.selected && f.layer === 'agent_semantic_slot')
       .map((f) => f.relativePath);
 
-    // 4. Write read-only `inputs/MERGE_BRIEF.md` containing verbatim human instruction, diffs & constraints
-    const briefLines: string[] = [
-      `# Multi-Node Semantic Merge Brief (${mergeId})`,
-      '',
-      '## Human Directive (Verbatim)',
-      plan.instruction || '(No additional natural-language directive supplied)',
-      '',
-      '## Selected Nodes',
-      ...plan.selectedNodes.map(
-        (n) =>
-          `- **${n.alias}** (${n.nodeId}): branch="${n.branchLabel}", node="${n.nodeLabel}"${
-            n.premise ? `, premise="${n.premise}"` : ''
-          }${n.harnessLabel ? `, harness=${n.harnessLabel}` : ''}`,
-      ),
-      '',
-      '## Expected Relative Files To Produce Under `output/`',
-      ...(expectedRelativeFiles.length > 0
-        ? expectedRelativeFiles.map((f) => `- \`${f}\``)
-        : ['- (No Layer-3 files currently required)']),
-      '',
-      '## Node Diff Summary vs Base',
-      ...plan.filePlans.map(
-        (f) =>
-          `- \`${f.relativePath}\` [${f.layer} / ${f.action}] changedBy=[${f.changedByNodeIds
-            .map((id) => plan.selectedNodes.find((n) => n.nodeId === id)?.alias ?? id)
-            .join(', ')}]: ${f.reason}`,
-      ),
-      '',
-      '## Mandatory Human Decisions (Must Preserve)',
-      ...(mandatoryConstraints.length > 0
-        ? mandatoryConstraints.map((c) => `- ${c}`)
-        : ['- (No active verified human decisions)']),
-      '',
-      '## Isolation Rules',
-      '- `inputs/` is strictly READ-ONLY.',
-      '- Write merged artifacts ONLY inside `output/`.',
-      '- Do NOT modify live workspace mounts directly; the Host will independently audit `output/` before human confirmation.',
-      '',
-    ];
-    const briefFilePath = path.join(inputsDir, 'MERGE_BRIEF.md');
-    writeFileAtomicSync(briefFilePath, Buffer.from(briefLines.join('\n'), 'utf8'), {
-      mode: 0o600,
-      privateDirCheck: false,
-    });
-
-    // 5. Enforce OS-level read-only permissions on `inputs/` (files 0o400, dirs 0o500)
-    enforceReadOnlyTree(inputsDir);
-
-    // 6. Register into DesiredMountTable (`kind: 'merge_slot'`)
+    // 4. Register into DesiredMountTable (`kind: 'merge_slot'`) first so MERGE_BRIEF.md carries exact Guest paths
     let mountName: string;
     let guestRootPath: string;
     let slotGrantGen: number | undefined;
@@ -4075,6 +4202,79 @@ export class MultiNodeMergeOrchestrator {
     for (const alias of orderedAliases) {
       readOnlyInputPaths[alias] = `${guestRootPath}/inputs/${alias}`;
     }
+    const mergeBriefGuestPath = `${guestRootPath}/inputs/MERGE_BRIEF.md`;
+    const writableOutputGuestPath = `${guestRootPath}/output`;
+    const submitMcpHint = `bp_tree_propose_merge({ mergeId: "${mergeId}", submit: true, summary: "<你的跨文件融合摘要与一致性自检结论>" })`;
+    const submitCliHint = `bp merge-propose --merge-id ${mergeId} --submit --summary "<融合摘要>"`;
+
+    // 5. Write read-only `inputs/MERGE_BRIEF.md` containing verbatim human instruction, Guest paths, consistency rules & submit command
+    const briefLines: string[] = [
+      `# Multi-Node Semantic Merge Brief (${mergeId})`,
+      '',
+      '## Human Fusion Goal (Verbatim)',
+      plan.instruction || '(No additional natural-language directive supplied)',
+      '',
+      '## Guest Mount Paths',
+      `- **Brief (Read-Only)**: \`${mergeBriefGuestPath}\``,
+      ...orderedAliases.map((alias) => `- **Input ${alias} (Read-Only)**: \`${readOnlyInputPaths[alias]}\``),
+      `- **Writable Output Directory**: \`${writableOutputGuestPath}\``,
+      '',
+      '## Selected Nodes',
+      ...plan.selectedNodes.map(
+        (n) =>
+          `- **${n.alias}** (${n.nodeId}): branch="${n.branchLabel}", node="${n.nodeLabel}"${
+            n.premise ? `, premise="${n.premise}"` : ''
+          }${n.harnessLabel ? `, harness=${n.harnessLabel}` : ''}`,
+      ),
+      '',
+      '## Expected Relative Files To Produce Under `output/`',
+      ...(expectedRelativeFiles.length > 0
+        ? expectedRelativeFiles.map((f) => `- \`${f}\``)
+        : ['- (Inspect inputs/ and write coherent fused files under output/)']),
+      '',
+      '## Cross-File Semantic Consistency Requirements',
+      '- Do NOT merely stitch whole files together when their contents contradict each other.',
+      '- Reconcile all cross-file references (e.g. agenda/schedule, JSON config fields such as budget/layout/refreshments, checklists, and companion docs) so every file under `output/` tells one coherent story matching the Human Fusion Goal.',
+      '- Keep files not needing changes untouched unless alignment is required.',
+      '',
+      '## Node Diff Summary vs Base',
+      ...plan.filePlans.map(
+        (f) =>
+          `- \`${f.relativePath}\` [${f.layer} / ${f.action}] changedBy=[${f.changedByNodeIds
+            .map((id) => plan.selectedNodes.find((n) => n.nodeId === id)?.alias ?? id)
+            .join(', ')}]: ${f.reason}`,
+      ),
+      '',
+      '## Mandatory Human Decisions (Must Preserve)',
+      ...(mandatoryConstraints.length > 0
+        ? mandatoryConstraints.map((c) => `- ${c}`)
+        : ['- (No active verified human decisions)']),
+      '',
+      '## How To Submit When Ready',
+      `- MCP tool: \`${submitMcpHint}\``,
+      `- CLI alternative: \`${submitCliHint}\``,
+      '',
+      '## Isolation Rules',
+      '- `inputs/` is strictly READ-ONLY.',
+      '- Write merged artifacts ONLY inside `output/`.',
+      '- Do NOT modify live workspace mounts directly; the Host will independently verify `output/` and ask the human for final confirmation.',
+      '',
+    ];
+    const briefFilePath = path.join(inputsDir, 'MERGE_BRIEF.md');
+    writeFileAtomicSync(briefFilePath, Buffer.from(briefLines.join('\n'), 'utf8'), {
+      mode: 0o600,
+      privateDirCheck: false,
+    });
+
+    // 6. Enforce OS-level read-only permissions on `inputs/` (files 0o400, dirs 0o500)
+    enforceReadOnlyTree(inputsDir);
+
+    const handoffPrompt = [
+      `请在 BatonPass 隔离语义融合槽（mergeId: ${mergeId}）中完成多节点深度融合，不要直接修改主线共享目录：`,
+      `1. 先阅读融合任务单：${mergeBriefGuestPath}`,
+      `2. 对比只读版本（${orderedAliases.map((a) => `${a}: ${readOnlyInputPaths[a]}`).join('；')}），按我的融合目标「${plan.instruction || '融合选定节点改动'}」生成内容高度一致、跨文件无矛盾的最终版本并写入：${writableOutputGuestPath}`,
+      `3. 写完并自检跨文件一致性后，调用 ${submitMcpHint} 提交，等待我在宿主机过程树里预览确认合入。`,
+    ].join('\n');
 
     const slotView: AgentMergeStagingSlotPublicView = {
       mergeId,
@@ -4082,10 +4282,12 @@ export class MultiNodeMergeOrchestrator {
       mountName,
       guestRootPath,
       readOnlyInputPaths,
-      writableOutputGuestPath: `${guestRootPath}/output`,
+      mergeBriefGuestPath,
+      writableOutputGuestPath,
       instruction: plan.instruction,
       mandatoryConstraints,
       expectedRelativeFiles,
+      handoffPrompt,
       status: 'open',
       createdAt: ts,
       updatedAt: ts,
@@ -4307,6 +4509,26 @@ export class MultiNodeMergeOrchestrator {
     }
 
     const verificationSummary = sanitizeTrajectoryText(summaryParts.join('；'), 600);
+    const verifiedFileDiffs: VerifiedMergeSlotFileDiff[] = [];
+    for (const rel of added) {
+      verifiedFileDiffs.push(
+        buildSanitizedFileDiffPreview(rel, 'added', outputFiles.get(rel)?.absPath ?? null, null),
+      );
+    }
+    for (const rel of modified) {
+      verifiedFileDiffs.push(
+        buildSanitizedFileDiffPreview(
+          rel,
+          'modified',
+          outputFiles.get(rel)?.absPath ?? null,
+          liveTargetFiles.get(rel)?.absPath ?? null,
+        ),
+      );
+    }
+    for (const rel of deleted) {
+      verifiedFileDiffs.push(buildSanitizedFileDiffPreview(rel, 'deleted', null, null));
+    }
+    slot.verifiedFileDiffs = verifiedFileDiffs;
     slot.verificationSummary = verificationSummary;
     slot.updatedAt = ts;
 
@@ -4622,6 +4844,14 @@ export class MultiNodeMergeOrchestrator {
           };
         }
         sourceAbsPath = assertNoSymlinkPathInsideRoot(rec.slotHostPaths.outputDir, normalizedRel);
+        if (!fs.existsSync(sourceAbsPath)) {
+          preparedItems.push({
+            relativePath: normalizedRel,
+            layer: fp.layer,
+            action: 'delete',
+          });
+          continue;
+        }
       }
 
       if (!sourceAbsPath) continue;
