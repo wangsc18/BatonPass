@@ -35,5 +35,8 @@ export * from './test-erp-server.js';
 export type { SmtpSendResult as DeliverySmtpSendResult } from './delivery-staging.js';
 export * from './delivery-staging.js';
 export * from './trial-fixtures.js';
+export * from './tree-steward.js';
+export * from './decision-impact.js';
+export * from './steward-channel-a.js';
 export * from './mcp-server.js';
 export { parseBridgeArgs, startMcpStdioBridge } from './mcp-stdio-bridge.js';

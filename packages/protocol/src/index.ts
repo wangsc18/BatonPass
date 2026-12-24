@@ -6,3 +6,4 @@ export * from './vm.js';
 export * from './vm-agent.js';
 export * from './landing.js';
 export * from './exploration-merge.js';
+export * from './steward.js';

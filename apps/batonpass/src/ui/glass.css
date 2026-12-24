@@ -2883,3 +2883,404 @@ body[data-state="Reconciling"] .guide-text {
   align-self: flex-start;
   margin-top: 2px;
 }
+
+/* ========================================================================== */
+/* Stage 8A: Tree Steward Drawer, Codex §4 Impact Map & Channel A Manifest    */
+/* ========================================================================== */
+
+.tree-tiny-btn.steward-pill.enabled {
+  border-color: rgba(52, 211, 153, 0.7);
+  background: rgba(16, 185, 129, 0.28);
+  color: #d1fae5;
+}
+
+.tree-tiny-btn.steward-pill.ask {
+  border-color: rgba(56, 189, 248, 0.65);
+  background: rgba(14, 165, 233, 0.24);
+  color: #e0f2fe;
+}
+
+.tree-steward-drawer {
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.tree-steward-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 8px;
+}
+
+.tree-steward-card {
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  background: rgba(15, 23, 42, 0.84);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 11px;
+  color: #e2e8f0;
+}
+
+.tree-steward-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.tree-steward-mode-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.tree-steward-mode-row .tree-tiny-btn.active {
+  border-color: rgba(56, 189, 248, 0.9);
+  background: rgba(14, 165, 233, 0.34);
+  color: #ffffff;
+}
+
+.tree-steward-scopes-list,
+.tree-steward-audit-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 120px;
+  overflow-y: auto;
+}
+
+.tree-steward-scope-row,
+.tree-steward-audit-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  background: rgba(30, 41, 59, 0.68);
+  font-size: 10.5px;
+  color: #cbd5e1;
+}
+
+.tree-steward-llm-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.tree-steward-llm-row .tree-inline-input {
+  flex: 1 1 140px;
+  min-width: 120px;
+}
+
+.tree-steward-llm-row .steward-model-input {
+  flex: 0 1 130px;
+  min-width: 100px;
+}
+
+.tree-steward-consent-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 10.5px;
+  color: #fde68a;
+  line-height: 1.35;
+  cursor: pointer;
+}
+
+.tree-steward-audit-outcome {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 700;
+  margin-right: 4px;
+  background: rgba(148, 163, 184, 0.22);
+  color: #e2e8f0;
+}
+
+.tree-steward-audit-outcome.approved,
+.tree-steward-audit-outcome.completed {
+  background: rgba(34, 197, 94, 0.25);
+  color: #bbf7d0;
+}
+
+.tree-steward-audit-outcome.denied,
+.tree-steward-audit-outcome.error {
+  background: rgba(248, 113, 113, 0.26);
+  color: #fecaca;
+}
+
+.tree-steward-audit-outcome.degraded,
+.tree-steward-audit-outcome.cancelled {
+  background: rgba(251, 191, 36, 0.25);
+  color: #fde68a;
+}
+
+/* Codex §4 Decision Impact Map & Mid-Flight Revision Panel */
+.tree-merge-impact-box {
+  border-radius: 9px;
+  border: 1px solid rgba(56, 189, 248, 0.42);
+  background: rgba(15, 23, 42, 0.86);
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 11.5px;
+  color: #e2e8f0;
+}
+
+.tree-merge-impact-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tree-merge-impact-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tree-merge-impact-title {
+  color: #bae6fd;
+  font-size: 12px;
+}
+
+.tree-merge-impact-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.tree-impact-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  background: rgba(30, 41, 59, 0.85);
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  color: #e2e8f0;
+}
+
+.tree-impact-pill.aligned {
+  border-color: rgba(52, 211, 153, 0.55);
+  background: rgba(6, 78, 59, 0.36);
+  color: #a7f3d0;
+}
+
+.tree-impact-pill.needs_review {
+  border-color: rgba(251, 191, 36, 0.6);
+  background: rgba(120, 53, 15, 0.36);
+  color: #fde68a;
+}
+
+.tree-impact-pill.contradiction {
+  border-color: rgba(248, 113, 113, 0.68);
+  background: rgba(127, 29, 29, 0.42);
+  color: #fecaca;
+}
+
+.tree-impact-pill.preserved_unaffected {
+  border-color: rgba(56, 189, 248, 0.52);
+  background: rgba(12, 74, 110, 0.34);
+  color: #bae6fd;
+}
+
+.tree-impact-pill.unknown {
+  border-color: rgba(148, 163, 184, 0.48);
+  background: rgba(51, 65, 85, 0.45);
+  color: #cbd5e1;
+}
+
+.tree-merge-revision-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.tree-merge-revision-row .tree-inline-input {
+  flex: 1 1 240px;
+}
+
+.tree-merge-impact-coverage {
+  font-size: 10.5px;
+  color: #94a3b8;
+  line-height: 1.4;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: rgba(30, 41, 59, 0.58);
+}
+
+.tree-merge-revision-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  background: rgba(120, 53, 15, 0.24);
+}
+
+.tree-merge-revision-note {
+  font-size: 11px;
+  color: #fef3c7;
+}
+
+.tree-merge-impact-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.tree-impact-item {
+  border-radius: 7px;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  background: rgba(30, 41, 59, 0.62);
+  padding: 7px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tree-impact-item.contradiction {
+  border-color: rgba(248, 113, 113, 0.58);
+  background: rgba(127, 29, 29, 0.22);
+}
+
+.tree-impact-item.needs_review {
+  border-color: rgba(251, 191, 36, 0.52);
+  background: rgba(120, 53, 15, 0.2);
+}
+
+.tree-impact-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.tree-impact-item-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11px;
+}
+
+.tree-impact-basis-pill {
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 9.5px;
+  font-weight: 600;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.34);
+  color: #cbd5e1;
+}
+
+.tree-impact-basis-pill.model_suggestion {
+  border-color: rgba(167, 139, 250, 0.55);
+  color: #ddd6fe;
+}
+
+.tree-impact-excerpt {
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 10.5px;
+  color: #cbd5e1;
+  padding-left: 7px;
+  border-left: 2px solid rgba(56, 189, 248, 0.48);
+  word-break: break-word;
+}
+
+.tree-impact-resolution {
+  font-size: 10.5px;
+  color: #a7f3d0;
+}
+
+.tree-impact-inline-edit {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 3px;
+}
+
+.tree-impact-inline-edit .tree-inline-input {
+  flex: 1 1 180px;
+}
+
+/* Channel A Outbound Manifest & Direct Fusion Panel */
+.tree-merge-ch-a-panel {
+  margin-top: 4px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(56, 189, 248, 0.42);
+  background: rgba(15, 23, 42, 0.8);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 11px;
+  color: #e2e8f0;
+}
+
+.tree-ch-a-run-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(56, 189, 248, 0.55);
+  background: rgba(12, 74, 110, 0.36);
+  color: #e0f2fe;
+}
+
+.tree-ch-a-files-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 150px;
+  overflow-y: auto;
+}
+
+.tree-ch-a-file-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 7px;
+  border-radius: 5px;
+  background: rgba(30, 41, 59, 0.66);
+  font-size: 10.5px;
+}
+
+.tree-ch-a-file-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tree-ch-a-exclude-tag {
+  font-size: 10px;
+  color: #fca5a5;
+  white-space: nowrap;
+}

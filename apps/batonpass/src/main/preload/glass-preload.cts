@@ -382,6 +382,87 @@ contextBridge.exposeInMainWorld('__batonpassGlass', {
       action: 'cleanup_boot_baselines',
     });
   },
+  // Stage 8A (#406): Tree Steward (Layer S0 Policy / Task Scope, Codex §4 Impact Map & Mid-Flight Revision, Layer S1 Channel A)
+  vmStewardUpdatePolicy(patch: Record<string, unknown>) {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', {
+      action: 'steward_update_policy',
+      patch: patch && typeof patch === 'object' && !Array.isArray(patch) ? patch : {},
+    });
+  },
+  vmStewardSetApiKey(apiKey: string) {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', {
+      action: 'steward_set_api_key',
+      apiKey: typeof apiKey === 'string' ? apiKey : '',
+    });
+  },
+  vmStewardDeleteApiKey() {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', {
+      action: 'steward_delete_api_key',
+    });
+  },
+  vmStewardAuthorizeTaskScope(opts: {
+    taskId?: string;
+    grantId?: string;
+    baseNodeId?: string;
+    allowedHarnesses?: string[];
+    maxSlots?: number;
+    maxBranches?: number;
+    allowExternalLlm?: boolean;
+    ttlMs?: number;
+  }) {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', {
+      action: 'steward_authorize_task_scope',
+      ...(opts ?? {}),
+    });
+  },
+  vmStewardRevokeTaskScope(scopeId: string, reason?: string) {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', {
+      action: 'steward_revoke_task_scope',
+      scopeId,
+      ...(typeof reason === 'string' && reason.trim() ? { reason: reason.trim().slice(0, 200) } : {}),
+    });
+  },
+  vmStewardAnalyzeImpact(mergeId: string) {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', {
+      action: 'steward_analyze_impact',
+      mergeId,
+    });
+  },
+  vmStewardApplyRevision(opts: {
+    mergeId: string;
+    constraintText: string;
+    targetImpactId?: string;
+    targetRelativePath?: string;
+    targetReplacementText?: string;
+  }) {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', {
+      action: 'steward_apply_revision',
+      ...(opts ?? {}),
+    });
+  },
+  vmStewardBuildOutboundManifest(mergeId: string, userExcludedPaths?: string[]) {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', {
+      action: 'steward_build_outbound_manifest',
+      mergeId,
+      ...(Array.isArray(userExcludedPaths) ? { userExcludedPaths } : {}),
+    });
+  },
+  vmStewardRunChannelAFusion(opts: {
+    mergeId: string;
+    userExcludedPaths?: string[];
+    externalConsentConfirmed?: boolean;
+  }) {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', {
+      action: 'steward_run_channel_a',
+      ...(opts ?? {}),
+    });
+  },
+  vmStewardCancelRun(runId?: string) {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', {
+      action: 'steward_cancel_run',
+      ...(typeof runId === 'string' && runId.trim() ? { runId: runId.trim() } : {}),
+    });
+  },
   togglePin() {
     ipcRenderer.send('batonpass:glass:action', { action: 'toggle_pin' });
   },

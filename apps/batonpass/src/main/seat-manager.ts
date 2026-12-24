@@ -26,6 +26,7 @@ import type {
   SeatOpenResult,
   SeatPolicyConfig,
   SeatSummary,
+  StewardPublicSnapshot,
   TakeoverTrigger,
   VmActParams,
   VmActResult,
@@ -172,6 +173,8 @@ export interface GlassVmDisplaySnapshot {
   memoryBytes?: number;
   progress?: { phase: 'downloading' | 'installing'; fraction: number; message: string } | null;
   errorMessage?: string | null;
+  /** Stage 8A (#406): Sanitized Tree Steward public snapshot (policy, task scopes, impact map, active run, audit). */
+  steward?: StewardPublicSnapshot | null;
 }
 
 export type GlassVmUiActionKind =

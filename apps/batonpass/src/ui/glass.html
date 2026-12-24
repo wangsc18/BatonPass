@@ -107,6 +107,7 @@
               <span class="tree-summary-pill" id="tree-summary-pill">0 节点 · 1 分支</span>
               <span class="tree-summary-pill relay-pill hidden" id="tree-relay-pill"></span>
               <button class="tree-tiny-btn explore-pill" id="btn-tree-explore-toggle" type="button" aria-pressed="false" title="开关并管理多 Harness 并行探索槽预算">🤖 自主探索 (0/4)</button>
+              <button class="tree-tiny-btn steward-pill" id="btn-tree-steward" type="button" aria-pressed="false" title="打开过程树管家（S0 探索托管策略、通道 A 模型配置与审计日志）">🤖 管家：逐次确认</button>
             </div>
             <div class="tree-subbar-actions">
               <button class="tree-tiny-btn violet" id="btn-tree-merge-mode" type="button" aria-pressed="false" title="选择 2 个及以上节点，用一句话自然语言指令三层合并">🔀 选节点合并</button>
@@ -145,6 +146,85 @@
               </div>
             </div>
             <div class="tree-slot-list" id="tree-explore-slot-list"></div>
+          </div>
+
+          <!-- Stage 8A: Tree Steward Policy, Task Scope, Channel A LLM & Audit Drawer -->
+          <div class="tree-inline-drawer tree-steward-drawer hidden" id="tree-steward-drawer" aria-label="过程树管家配置与审计">
+            <div class="tree-drawer-head">
+              <span class="tree-drawer-title">🤖 过程树管家（Layer S0 托管策略 · Layer S1 通道 A · 审计轨迹）</span>
+              <span class="tree-drawer-note">仅隔离托管探索与融合草稿，绝不静默覆写主线或擅自外发。</span>
+              <button class="tree-tiny-btn" id="btn-tree-steward-close" type="button">✕</button>
+            </div>
+            <div class="tree-steward-grid">
+              <div class="tree-steward-card">
+                <div class="tree-steward-card-head">
+                  <strong>① 探索托管三态与任务范围授权</strong>
+                  <button class="tree-tiny-btn sky" id="btn-tree-steward-auth-scope" type="button" title="按当前工作目录与节点授权本次任务的隔离探索范围">🛡 授权当前任务范围</button>
+                </div>
+                <div class="tree-steward-mode-row" role="group" aria-label="探索托管三态切换">
+                  <button class="tree-tiny-btn" id="btn-steward-mode-auto" type="button" aria-pressed="false">⚡ 自动托管</button>
+                  <button class="tree-tiny-btn" id="btn-steward-mode-ask" type="button" aria-pressed="true">🛡 逐次确认</button>
+                  <button class="tree-tiny-btn" id="btn-steward-mode-off" type="button" aria-pressed="false">⏸ 已关</button>
+                </div>
+                <div class="tree-steward-scopes-list" id="tree-steward-scopes-list"></div>
+              </div>
+
+              <div class="tree-steward-card">
+                <div class="tree-steward-card-head">
+                  <strong>② 通道 A 内置轻量模型配置</strong>
+                  <span class="tree-summary-pill" id="steward-llm-key-status">未配置 Key</span>
+                </div>
+                <div class="tree-steward-llm-row">
+                  <select class="tree-inline-select" id="steward-llm-kind" aria-label="模型协议类型">
+                    <option value="openai_compatible">OpenAI 兼容</option>
+                    <option value="gemini">Gemini</option>
+                  </select>
+                  <input
+                    class="tree-inline-input"
+                    id="steward-llm-baseurl"
+                    type="text"
+                    maxlength="240"
+                    spellcheck="false"
+                    autocomplete="off"
+                    placeholder="https://api.openai.com/v1 或 http://127.0.0.1:11434/v1"
+                  >
+                  <input
+                    class="tree-inline-input steward-model-input"
+                    id="steward-llm-model"
+                    type="text"
+                    maxlength="120"
+                    spellcheck="false"
+                    autocomplete="off"
+                    placeholder="模型名，如 gpt-4o-mini"
+                  >
+                  <button class="tree-tiny-btn emerald" id="btn-steward-save-llm" type="button">保存模型</button>
+                </div>
+                <label class="tree-steward-consent-row">
+                  <input id="steward-llm-consent" type="checkbox">
+                  <span>明确同意：仅在每次核对勾选外发清单后，向所配非回环端点发送选中文本片段</span>
+                </label>
+                <div class="tree-steward-llm-row">
+                  <input
+                    class="tree-inline-input"
+                    id="steward-llm-apikey"
+                    type="password"
+                    maxlength="256"
+                    spellcheck="false"
+                    autocomplete="off"
+                    placeholder="输入 API Key（宿主机系统级加密存储，不落明文）"
+                  >
+                  <button class="tree-tiny-btn sky" id="btn-steward-save-key" type="button">🔐 保存 Key</button>
+                  <button class="tree-tiny-btn danger" id="btn-steward-delete-key" type="button">清除 Key</button>
+                </div>
+              </div>
+
+              <div class="tree-steward-card tree-steward-audit-card">
+                <div class="tree-steward-card-head">
+                  <strong>③ 最近 10 条 Steward 审批与运行审计</strong>
+                </div>
+                <div class="tree-steward-audit-list" id="tree-steward-audit-list"></div>
+              </div>
+            </div>
           </div>
 
           <!-- Stage 7 M1: One-Click Host Edit File Picker Drawer (Zero manual path typing) -->
@@ -215,6 +295,37 @@
                 <div class="tree-merge-status-alerts hidden" id="tree-merge-status-alerts" role="alert"></div>
                 <div class="tree-merge-rules-box hidden" id="tree-merge-rules-box"></div>
                 <div class="tree-merge-conflicts-alert hidden" id="tree-merge-decision-conflicts" role="alert"></div>
+                <!-- Stage 8A: Codex §4 Decision Impact Map & Mid-Flight Human Revision Panel -->
+                <div class="tree-merge-impact-box" id="tree-merge-impact-box" role="region" aria-label="决定波及图与中途纠偏">
+                  <div class="tree-merge-impact-head">
+                    <div class="tree-merge-impact-title-row">
+                      <strong class="tree-merge-impact-title">🧭 决定波及图与中途纠偏</strong>
+                      <div class="tree-merge-impact-badges" id="tree-merge-impact-badges"></div>
+                    </div>
+                    <button class="tree-tiny-btn sky" id="btn-tree-impact-refresh" type="button">🔄 扫描波及项</button>
+                  </div>
+                  <div class="tree-merge-revision-row">
+                    <input
+                      class="tree-inline-input"
+                      id="tree-merge-revision-input"
+                      type="text"
+                      maxlength="240"
+                      spellcheck="false"
+                      autocomplete="off"
+                      placeholder="中途改主意？输入新约束，例如：场地改为固定排椅，预算不涨"
+                    >
+                    <button class="tree-tiny-btn amber" id="btn-tree-impact-revise" type="button">⚡ 分析波及项</button>
+                  </div>
+                  <div class="tree-merge-impact-coverage hidden" id="tree-merge-impact-coverage"></div>
+                  <div class="tree-merge-revision-actions hidden" id="tree-merge-revision-actions">
+                    <span class="tree-merge-revision-note" id="tree-merge-revision-note"></span>
+                    <div class="tree-merge-l3-actions">
+                      <button class="tree-tiny-btn violet" id="btn-tree-revision-copy-dsh" type="button">📋 复制增量修订单给 DSH</button>
+                      <button class="tree-tiny-btn sky" id="btn-tree-revision-run-ch-a" type="button">🚀 触发通道 A 续跑对齐</button>
+                    </div>
+                  </div>
+                  <div class="tree-merge-impact-list" id="tree-merge-impact-list"></div>
+                </div>
                 <div class="tree-merge-files-list" id="tree-merge-files-list"></div>
                 <div class="tree-merge-layer3-box hidden" id="tree-merge-layer3-box"></div>
               </div>
