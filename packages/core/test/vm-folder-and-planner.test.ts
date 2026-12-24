@@ -7,8 +7,10 @@ import type { VmHostProfile } from '@batonpass/protocol';
 import {
   ApfsFolderTimeMachine,
   FolderGrantStore,
+  RESERVED_SYSTEM_MOUNT_NAMES,
   computeVmAutoPlan,
   ensurePrivateUserDir,
+  isReservedSystemMountName,
   sanitizeMountName,
   validateHostFolderForGrant,
 } from '../src/index.js';
@@ -154,6 +156,131 @@ describe('folder-sandbox (sensitive redlines, symlink escape blocking, 0600 stor
 
     assert.equal(reloaded.remove(gB.id), true);
     assert.equal(reloaded.list().length, 1);
+  });
+
+  it('M0-5: blocks reserved system mount names (BatonPass Inbox / BatonPass Tools) in add/addGrant/updateGrant/setEnabled and excludes legacy collisions from toActiveVmShares', () => {
+    assert.deepEqual([...RESERVED_SYSTEM_MOUNT_NAMES], ['BatonPass Inbox', 'BatonPass Tools']);
+
+    // Case-insensitive & post-sanitization detection
+    for (const reserved of [
+      'BatonPass Inbox',
+      'batonpass inbox',
+      '  BATONPASS   INBOX  ',
+      '..BatonPass Inbox',
+      'BatonPass Tools',
+      'batonpass tools',
+      '  BatonPass   Tools ',
+    ]) {
+      assert.equal(isReservedSystemMountName(reserved), true, `Expected "${reserved}" to be reserved`);
+    }
+    for (const safe of ['alpha', 'My BatonPass Inbox Notes', 'BatonPass Inbox 2', 'Tools', '']) {
+      assert.equal(isReservedSystemMountName(safe), false, `Expected "${safe}" to be allowed`);
+    }
+
+    const stateDir = ensurePrivateUserDir(path.join(rootDir, 'm05-state'));
+    const storePath = path.join(stateDir, 'vm-folders.json');
+    const inboxDir = path.join(fakeHome, 'Work', 'BatonPass Inbox');
+    const toolsDir = path.join(fakeHome, 'Work', 'BatonPass Tools');
+    const normalDir = path.join(fakeHome, 'Work', 'normal-work');
+    fs.mkdirSync(inboxDir, { recursive: true });
+    fs.mkdirSync(toolsDir, { recursive: true });
+    fs.mkdirSync(normalDir, { recursive: true });
+
+    const store = new FolderGrantStore({ storePath, homeDir: fakeHome });
+
+    // 1. Adding a folder literally named "BatonPass Inbox" or "BatonPass Tools" MUST be rejected with rename guidance
+    assert.throws(
+      () => store.addGrant(inboxDir, 'ro'),
+      (err: unknown) =>
+        err instanceof Error &&
+        (err as { code?: string }).code === 'RESERVED_MOUNT_NAME' &&
+        /保留名称|改名/.test(err.message),
+    );
+    assert.throws(
+      () => store.add(toolsDir, 'rw'),
+      (err: unknown) =>
+        err instanceof Error && (err as { code?: string }).code === 'RESERVED_MOUNT_NAME',
+    );
+    // Explicit colliding mountName on a normal folder MUST also be rejected
+    assert.throws(
+      () => store.addGrant(normalDir, 'rw', { mountName: 'batonpass   inbox' }),
+      (err: unknown) =>
+        err instanceof Error && (err as { code?: string }).code === 'RESERVED_MOUNT_NAME',
+    );
+    assert.equal(store.list().length, 0);
+
+    // 2. Providing a safe explicit mountName allows sharing without colliding with system Inbox
+    const renamedInbox = store.addGrant(inboxDir, 'ro', { mountName: 'UserInboxBackup' });
+    assert.equal(renamedInbox.mountName, 'UserInboxBackup');
+
+    const gNormal = store.addGrant(normalDir, 'rw');
+    assert.equal(gNormal.mountName, 'normal-work');
+
+    // 3. updateGrant MUST reject renaming to a reserved system name while preserving existing mountName
+    assert.throws(
+      () => store.updateGrant(gNormal.id, { mountName: 'BatonPass Inbox' }),
+      (err: unknown) =>
+        err instanceof Error && (err as { code?: string }).code === 'RESERVED_MOUNT_NAME',
+    );
+    assert.throws(
+      () => store.updateGrant(gNormal.id, { mountName: '  batonpass tools ' }),
+      (err: unknown) =>
+        err instanceof Error && (err as { code?: string }).code === 'RESERVED_MOUNT_NAME',
+    );
+    assert.equal(store.get(gNormal.id)?.mountName, 'normal-work');
+
+    // Safe updateGrant rename succeeds & persists
+    const updatedNormal = store.updateGrant(gNormal.id, { mountName: 'Project Alpha', mode: 'ro' });
+    assert.equal(updatedNormal.mountName, 'Project Alpha');
+    assert.equal(updatedNormal.mode, 'ro');
+
+    // 4. Legacy pre-M0-5 vm-folders.json containing a user grant named "BatonPass Inbox" is excluded from toActiveVmShares & blocked from setEnabled(true)
+    const legacyStorePath = path.join(stateDir, 'legacy-vm-folders.json');
+    fs.writeFileSync(
+      legacyStorePath,
+      JSON.stringify(
+        {
+          version: 1,
+          grants: [
+            {
+              id: 'fld_legacy_collision',
+              hostPath: inboxDir,
+              mountName: 'BatonPass Inbox',
+              mode: 'ro',
+              enabled: true,
+              addedAt: Date.now(),
+              lastSnapshotId: null,
+              lastSnapshotAt: null,
+            },
+            {
+              id: 'fld_legacy_safe',
+              hostPath: normalDir,
+              mountName: 'normal-work',
+              mode: 'rw',
+              enabled: true,
+              addedAt: Date.now(),
+              lastSnapshotId: null,
+              lastSnapshotAt: null,
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+      { mode: 0o600 },
+    );
+    const legacyStore = new FolderGrantStore({ storePath: legacyStorePath, homeDir: fakeHome });
+    const activeShares = legacyStore.toActiveVmShares();
+    assert.deepEqual(
+      activeShares.map((s) => s.mountName),
+      ['normal-work'],
+      'Legacy colliding "BatonPass Inbox" grant MUST NOT enter active VM shares',
+    );
+    assert.throws(
+      () => legacyStore.setEnabled('fld_legacy_collision', true),
+      (err: unknown) =>
+        err instanceof Error && (err as { code?: string }).code === 'RESERVED_MOUNT_NAME',
+    );
   });
 });
 

@@ -91,6 +91,10 @@ export interface CreateBatonInput {
   humanDecisions?: readonly string[];
   /** First-class provenance-verified human decisions (strictly separated from `agentNotes`). */
   verifiedDecisions?: readonly HumanDecisionRecord[];
+  /** System-observed edits (strictly separated from `verifiedDecisions`, M0-3). */
+  observedDecisions?: readonly HumanDecisionRecord[];
+  /** Conflicted, expired, or superseded decisions requiring attention (M0-3). */
+  attentionDecisions?: readonly HumanDecisionRecord[];
   /** Agent-reported contextual notes (strictly separated from verified human decisions). */
   agentNotes?: readonly string[];
   constraints?: readonly string[];
@@ -240,6 +244,12 @@ function cloneBaton(b: BatonHandoffPackage): BatonHandoffPackage {
     humanDecisions: [...b.humanDecisions],
     ...(b.verifiedDecisions && b.verifiedDecisions.length > 0
       ? { verifiedDecisions: b.verifiedDecisions.map((d) => ({ ...d })) }
+      : {}),
+    ...(b.observedDecisions && b.observedDecisions.length > 0
+      ? { observedDecisions: b.observedDecisions.map((d) => ({ ...d })) }
+      : {}),
+    ...(b.attentionDecisions && b.attentionDecisions.length > 0
+      ? { attentionDecisions: b.attentionDecisions.map((d) => ({ ...d })) }
       : {}),
     ...(b.agentNotes && b.agentNotes.length > 0 ? { agentNotes: [...b.agentNotes] } : {}),
     constraints: [...b.constraints],
@@ -422,6 +432,8 @@ export class BatonRelayStore {
       }
 
       const verifiedDecisions = sanitizeVerifiedDecisionList(raw.verifiedDecisions);
+      const observedDecisions = sanitizeVerifiedDecisionList(raw.observedDecisions);
+      const attentionDecisions = sanitizeVerifiedDecisionList(raw.attentionDecisions);
       const agentNotes = sanitizeStringList(raw.agentNotes);
       const clean: BatonHandoffPackage = {
         version: 1,
@@ -439,6 +451,8 @@ export class BatonRelayStore {
         artifacts: safeArtifacts,
         humanDecisions: sanitizeStringList(raw.humanDecisions),
         ...(verifiedDecisions.length > 0 ? { verifiedDecisions } : {}),
+        ...(observedDecisions.length > 0 ? { observedDecisions } : {}),
+        ...(attentionDecisions.length > 0 ? { attentionDecisions } : {}),
         ...(agentNotes.length > 0 ? { agentNotes } : {}),
         constraints: sanitizeStringList(raw.constraints),
         openQuestions: sanitizeStringList(raw.openQuestions),
@@ -584,6 +598,8 @@ export class BatonRelayStore {
     const branchId = sanitizeTrajectoryText(input.branchId, 96) || undefined;
     const anchorNodeId = sanitizeTrajectoryText(input.anchorNodeId, 96) || undefined;
     const verifiedDecisions = sanitizeVerifiedDecisionList(input.verifiedDecisions);
+    const observedDecisions = sanitizeVerifiedDecisionList(input.observedDecisions);
+    const attentionDecisions = sanitizeVerifiedDecisionList(input.attentionDecisions);
     const agentNotes = sanitizeStringList(input.agentNotes);
 
     const pkg: BatonHandoffPackage = {
@@ -599,6 +615,8 @@ export class BatonRelayStore {
       artifacts,
       humanDecisions: sanitizeStringList(input.humanDecisions),
       ...(verifiedDecisions.length > 0 ? { verifiedDecisions } : {}),
+      ...(observedDecisions.length > 0 ? { observedDecisions } : {}),
+      ...(attentionDecisions.length > 0 ? { attentionDecisions } : {}),
       ...(agentNotes.length > 0 ? { agentNotes } : {}),
       constraints: sanitizeStringList(input.constraints),
       openQuestions: sanitizeStringList(input.openQuestions),

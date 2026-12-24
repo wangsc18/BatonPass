@@ -30,6 +30,7 @@ import type {
   ProcessTreeFolderDiffItem,
   ProcessTreeNode,
   ProcessTreeNodeKind,
+  ProcessTreeNodeRole,
   ProcessTreeNodeTrigger,
   ProcessTreeState,
   ProcessTreeThreePositions,
@@ -61,8 +62,20 @@ const MAX_SIDECAR_THUMB_FILES = 200;
 const MAX_SIDECAR_THUMB_TOTAL_BYTES = 32 * 1024 * 1024; // 32 MiB bounded sidecar thumbnail cache
 const MAX_SINGLE_SIDECAR_THUMB_BYTES = 256 * 1024; // 256 KiB decoded JPEG safety cap per file
 const MAX_THUMB_MEMORY_CACHE = 64;
+const MAX_MERGE_PARENTS = 16;
 const SAFE_SEGMENT_RE = /^[a-zA-Z0-9._ -]{1,80}$/;
 const SAFE_NODE_ID_RE = /^[a-zA-Z0-9_-]{1,96}$/;
+const VALID_NODE_ROLES = new Set<ProcessTreeNodeRole>([
+  'normal',
+  'explore_slot',
+  'host_edit_handback',
+  'merge_commit',
+  'delivery_anchor',
+]);
+const VALID_EXPLORE_MODES = new Set<'single_file_candidate' | 'directory_slot'>([
+  'single_file_candidate',
+  'directory_slot',
+]);
 
 interface PersistedProcessTreeFile {
   version: 1;
@@ -105,11 +118,99 @@ export interface RecordSealedCheckpointOptions {
   branchId?: string;
   note?: string;
   agent?: AgentSessionIdentity;
+  nodeRole?: ProcessTreeNodeRole;
+  slotId?: string;
+  mergeSummary?: string;
+  humanVerified?: boolean;
+}
+
+export interface RecordExploreSlotBranchParams {
+  /** Base node ID from which the exploration branch sprouts. */
+  baseNodeId: string;
+  /** Human-readable branch label (auto-generated if omitted). */
+  label?: string;
+  /** Declared exploration premise / hypothesis (M0-4 / Stage 7). */
+  premise?: string;
+  /** Optional exploration slot ID (`slot_...` / `bp-slot-...`). */
+  slotId?: string;
+  /** Optional sanitized Harness identity assigned to explore this branch. */
+  assignedHarness?: AgentSessionIdentity;
+  /** Exploration mode (`default 'directory_slot'`). */
+  exploreMode?: 'single_file_candidate' | 'directory_slot';
+  /** Branch status (`default 'draft'`). */
+  status?: ProcessTreeBranchStatus;
+  /** Optional explicit snapshots for the root node (defaults to `baseNode.sharedFolderSnapshots`). */
+  sharedFolderSnapshots?: readonly VmCheckpointFolderSnapshotRef[];
+  /** Optional explicit label for the root node. */
+  rootNodeLabel?: string;
+  note?: string;
+  seq?: number;
+  timestamp?: number;
+  /** Whether to update Position 3 candidate anchor (`default false` for multi-slot parallelism). */
+  setAsCandidate?: boolean;
+}
+
+export interface RecordExploreSlotBranchResult {
+  branch: ProcessTreeBranch;
+  rootNode: ProcessTreeNode;
+  positions: ProcessTreeThreePositions;
+}
+
+export interface RecordMergeNodeParams {
+  /** Target branch receiving the merge commit node (defaults to `positions.liveBranchId`). */
+  targetBranchId?: string;
+  /**
+   * Parent node IDs merged into this DAG commit (2+ selected nodes or additional parents).
+   * Original branches remain intact and unmerged heads stay untouched.
+   */
+  mergeParentNodeIds: readonly string[];
+  /** Verified timeline checkpoint captured after committing merged workspace files. */
+  checkpoint?: VmTimelineCheckpoint;
+  /** Optional explicit snapshots if no full `checkpoint` object is supplied. */
+  sharedFolderSnapshots?: readonly VmCheckpointFolderSnapshotRef[];
+  /** Concise human-readable summary of what was merged and preserved. */
+  mergeSummary?: string;
+  /** Display label for the merge node card (defaults to `checkpoint?.label` or `'多节点合并'`). */
+  label?: string;
+  note?: string;
+  /** Optional Layer-3 merge staging slot ID. */
+  slotId?: string;
+  /** True when explicitly confirmed/verified by a human (`default true`). */
+  humanVerified?: boolean;
+  agent?: AgentSessionIdentity;
+  seq?: number;
+  timestamp?: number;
+}
+
+export interface RecordHostActionNodeParams {
+  /** Target branch ID (defaults to `positions.liveBranchId`). */
+  branchId?: string;
+  /** Semantic role for unified Process Tree rendering (M1 handback, M2/Stage 7 slot, merge, M3 delivery). */
+  nodeRole: ProcessTreeNodeRole;
+  /** Explicit trigger classification (auto-derived from `nodeRole` if omitted). */
+  trigger?: ProcessTreeNodeTrigger;
+  label: string;
+  note?: string;
+  /** Concise summary of the host handback, merge, or delivery anchor. */
+  mergeSummary?: string;
+  slotId?: string;
+  mergeParentNodeIds?: readonly string[];
+  checkpoint?: VmTimelineCheckpoint;
+  sharedFolderSnapshots?: readonly VmCheckpointFolderSnapshotRef[];
+  kind?: ProcessTreeNodeKind;
+  humanVerified?: boolean;
+  agent?: AgentSessionIdentity;
+  seq?: number;
+  timestamp?: number;
+  thumbnailBase64?: string;
+  privacyRedacted?: boolean;
 }
 
 export interface ForkBranchFromNodeParams {
   nodeId: string;
   label?: string;
+  /** Optional declared premise / hypothesis for the forked branch (M0-4). */
+  premise?: string;
   timeMachine: ApfsFolderTimeMachine;
   resolveGrant?: (grantId: string) => SharedFolderGrant | null | undefined;
   /**
@@ -193,13 +294,88 @@ function sanitizeSnapshotRef(ref: VmCheckpointFolderSnapshotRef): VmCheckpointFo
   };
 }
 
+function sanitizeMergeParentNodeIds(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const clean = sanitizeTrajectoryText(item, 96);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= MAX_MERGE_PARENTS) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function sanitizeNodeRole(raw: unknown): ProcessTreeNodeRole | undefined {
+  return typeof raw === 'string' && VALID_NODE_ROLES.has(raw as ProcessTreeNodeRole)
+    ? (raw as ProcessTreeNodeRole)
+    : undefined;
+}
+
+function sanitizeExploreMode(raw: unknown): 'single_file_candidate' | 'directory_slot' | undefined {
+  return typeof raw === 'string' &&
+    VALID_EXPLORE_MODES.has(raw as 'single_file_candidate' | 'directory_slot')
+    ? (raw as 'single_file_candidate' | 'directory_slot')
+    : undefined;
+}
+
+function defaultTriggerForNodeRole(role: ProcessTreeNodeRole): ProcessTreeNodeTrigger {
+  switch (role) {
+    case 'host_edit_handback':
+      return 'host_copy_handback';
+    case 'explore_slot':
+      return 'explore_slot';
+    case 'merge_commit':
+      return 'merge';
+    case 'delivery_anchor':
+      return 'delivery';
+    case 'normal':
+    default:
+      return 'manual';
+  }
+}
+
 function cloneNode(node: ProcessTreeNode, stripInlineThumbnail = false): ProcessTreeNode {
   const safeAgent = sanitizeAgentSessionIdentity(node.agent);
+  const safeMergeParents = sanitizeMergeParentNodeIds(node.mergeParentNodeIds);
+  const safeRole = sanitizeNodeRole(node.nodeRole);
+  const safeSlotId = node.slotId ? sanitizeTrajectoryText(node.slotId, 96) || undefined : undefined;
+  const safeMergeSummary = node.mergeSummary
+    ? sanitizeTrajectoryText(node.mergeSummary, 400) || undefined
+    : undefined;
   const copy: ProcessTreeNode = {
     ...node,
     sharedFolderSnapshots: node.sharedFolderSnapshots.map(sanitizeSnapshotRef),
     ...(safeAgent ? { agent: safeAgent } : {}),
   };
+  if (safeMergeParents) {
+    copy.mergeParentNodeIds = safeMergeParents;
+  } else {
+    delete copy.mergeParentNodeIds;
+  }
+  if (safeRole) {
+    copy.nodeRole = safeRole;
+  } else {
+    delete copy.nodeRole;
+  }
+  if (safeSlotId) {
+    copy.slotId = safeSlotId;
+  } else {
+    delete copy.slotId;
+  }
+  if (safeMergeSummary) {
+    copy.mergeSummary = safeMergeSummary;
+  } else {
+    delete copy.mergeSummary;
+  }
+  if (node.humanVerified === true) {
+    copy.humanVerified = true;
+  } else {
+    delete copy.humanVerified;
+  }
   if (stripInlineThumbnail) {
     delete copy.thumbnailBase64;
   }
@@ -207,6 +383,15 @@ function cloneNode(node: ProcessTreeNode, stripInlineThumbnail = false): Process
 }
 
 function cloneBranch(branch: ProcessTreeBranch, includeInternalDraftPath: boolean): ProcessTreeBranch {
+  const cleanPremise = branch.premise ? sanitizeTrajectoryText(branch.premise, 400) : undefined;
+  const cleanRejectedReason = branch.rejectedReason
+    ? sanitizeTrajectoryText(branch.rejectedReason, 400)
+    : undefined;
+  const cleanSlotId = branch.slotId
+    ? sanitizeTrajectoryText(branch.slotId, 96) || undefined
+    : undefined;
+  const safeAssignedHarness = sanitizeAgentSessionIdentity(branch.assignedHarness);
+  const safeExploreMode = sanitizeExploreMode(branch.exploreMode);
   const out: ProcessTreeBranch = {
     branchId: branch.branchId,
     label: sanitizeTrajectoryText(branch.label, 120) || branch.branchId,
@@ -215,6 +400,11 @@ function cloneBranch(branch: ProcessTreeBranch, includeInternalDraftPath: boolea
     headNodeId: branch.headNodeId,
     workspacePathSlug: branch.workspacePathSlug,
     status: branch.status,
+    ...(cleanPremise ? { premise: cleanPremise } : {}),
+    ...(cleanRejectedReason ? { rejectedReason: cleanRejectedReason } : {}),
+    ...(cleanSlotId ? { slotId: cleanSlotId } : {}),
+    ...(safeAssignedHarness ? { assignedHarness: safeAssignedHarness } : {}),
+    ...(safeExploreMode ? { exploreMode: safeExploreMode } : {}),
     createdAt: branch.createdAt,
   };
   if (includeInternalDraftPath && branch.draftRootPath) {
@@ -280,12 +470,23 @@ function sanitizeNodeForExport(
   const cleanThumb =
     !includeThumbnail || node.privacyRedacted ? undefined : sanitizeThumbnailBase64(rawThumb);
   const safeAgent = sanitizeAgentSessionIdentity(node.agent);
+  const safeMergeParents = sanitizeMergeParentNodeIds(node.mergeParentNodeIds);
+  const safeRole = sanitizeNodeRole(node.nodeRole);
+  const safeSlotId = node.slotId ? sanitizeTrajectoryText(node.slotId, 96) || undefined : undefined;
+  const safeMergeSummary = node.mergeSummary
+    ? sanitizeTrajectoryText(node.mergeSummary, 400) || undefined
+    : undefined;
   return {
     nodeId: node.nodeId,
     branchId: node.branchId,
     parentNodeId: node.parentNodeId,
+    ...(safeMergeParents ? { mergeParentNodeIds: safeMergeParents } : {}),
     fileBaseNodeId: node.fileBaseNodeId,
     kind: node.kind,
+    ...(safeRole ? { nodeRole: safeRole } : {}),
+    ...(safeSlotId ? { slotId: safeSlotId } : {}),
+    ...(safeMergeSummary ? { mergeSummary: safeMergeSummary } : {}),
+    ...(node.humanVerified ? { humanVerified: true } : {}),
     seq: node.seq,
     timestamp: node.timestamp,
     label: cleanLabel,
@@ -549,7 +750,8 @@ function serializeStoreWithinByteLimit(
       (n) =>
         n.branchId !== arch.branchId &&
         ((n.parentNodeId && archNodeIds.has(n.parentNodeId)) ||
-          (n.fileBaseNodeId && archNodeIds.has(n.fileBaseNodeId))),
+          (n.fileBaseNodeId && archNodeIds.has(n.fileBaseNodeId)) ||
+          Boolean(n.mergeParentNodeIds?.some((mp) => archNodeIds.has(mp)))),
     );
     if (hasExternalNodeRef) continue;
     const hasPositionRef =
@@ -945,6 +1147,26 @@ function buildNodePresentation(
       rawSummary = `🌿 从历史已封存基线开出新分支：${cleanLabel}`;
       coreEvents.push(rawSummary);
       break;
+    case 'merge':
+      rawSummary = node.mergeSummary
+        ? `🔀 多节点归并：${node.mergeSummary}`
+        : `🔀 多节点归并：${cleanLabel}`;
+      coreEvents.push(rawSummary);
+      break;
+    case 'explore_slot':
+      rawSummary = `🧪 并行探索槽进展：${cleanLabel}`;
+      coreEvents.push(rawSummary);
+      break;
+    case 'host_copy_handback':
+      rawSummary = node.mergeSummary
+        ? `✏️ 宿主副本交还：${node.mergeSummary}`
+        : `✏️ 宿主副本交还：${cleanLabel}`;
+      coreEvents.push(rawSummary);
+      break;
+    case 'delivery':
+      rawSummary = `📮 交付核验锚点：${cleanLabel}`;
+      coreEvents.push(rawSummary);
+      break;
     case 'manual':
     default:
       rawSummary = `📌 手动保存检查点：${cleanLabel}`;
@@ -1206,9 +1428,10 @@ export class ProcessTreeStore {
       if (typeof slug === 'string' && slug.length > 0) this.allocatedSlugs.add(slug);
     }
     for (const branch of loaded.branches) {
-      this.branches.set(branch.branchId, { ...branch });
-      this.allocatedBranchIds.add(branch.branchId);
-      if (branch.workspacePathSlug) this.allocatedSlugs.add(branch.workspacePathSlug);
+      const normalized = cloneBranch(branch, true);
+      this.branches.set(normalized.branchId, normalized);
+      this.allocatedBranchIds.add(normalized.branchId);
+      if (normalized.workspacePathSlug) this.allocatedSlugs.add(normalized.workspacePathSlug);
     }
 
     let migratedLegacyThumbs = false;
@@ -1705,12 +1928,22 @@ export class ProcessTreeStore {
         ? nodeId
         : this.findNearestSealedAncestorId(parentNodeId);
 
+    const safeRole = sanitizeNodeRole(opts?.nodeRole);
+    const safeSlotId = opts?.slotId ? sanitizeTrajectoryText(opts.slotId, 96) || undefined : undefined;
+    const safeMergeSummary = opts?.mergeSummary
+      ? sanitizeTrajectoryText(opts.mergeSummary, 400) || undefined
+      : undefined;
+
     const node: ProcessTreeNode = {
       nodeId,
       branchId: branch.branchId,
       parentNodeId,
       fileBaseNodeId,
       kind: resolvedKind,
+      ...(safeRole ? { nodeRole: safeRole } : {}),
+      ...(safeSlotId ? { slotId: safeSlotId } : {}),
+      ...(safeMergeSummary ? { mergeSummary: safeMergeSummary } : {}),
+      ...(opts?.humanVerified ? { humanVerified: true } : {}),
       seq: Math.max(0, Math.floor(Number(checkpoint.seq) || 0)),
       timestamp: ts,
       label: cleanLabel,
@@ -2004,8 +2237,513 @@ export class ProcessTreeStore {
     return clonePositions(this.positions);
   }
 
+  /**
+   * Updates branch metadata (`premise`, `rejectedReason`, `slotId`, `assignedHarness`, `exploreMode`)
+   * atomically (`0o600` persist-first rollback) with full path/secret sanitization (M0-4 / Stage 7).
+   * Pass `null` or `""` to clear an existing field.
+   */
+  updateBranchMetadata(
+    branchId: string,
+    update: {
+      premise?: string | null;
+      rejectedReason?: string | null;
+      slotId?: string | null;
+      assignedHarness?: AgentSessionIdentity | null;
+      exploreMode?: 'single_file_candidate' | 'directory_slot' | null;
+    },
+  ): ProcessTreeBranch {
+    const branch = this.branches.get(branchId);
+    if (!branch) {
+      throw new ProcessTreeError('BRANCH_NOT_FOUND', `Process tree branch not found: "${branchId}"`);
+    }
+
+    const rollbackSnap = this.captureMemorySnapshot();
+    try {
+      if (update.premise !== undefined) {
+        if (update.premise === null) {
+          delete branch.premise;
+        } else {
+          const clean = sanitizeTrajectoryText(update.premise, 400);
+          if (clean) {
+            branch.premise = clean;
+          } else {
+            delete branch.premise;
+          }
+        }
+      }
+      if (update.rejectedReason !== undefined) {
+        if (update.rejectedReason === null) {
+          delete branch.rejectedReason;
+        } else {
+          const clean = sanitizeTrajectoryText(update.rejectedReason, 400);
+          if (clean) {
+            branch.rejectedReason = clean;
+          } else {
+            delete branch.rejectedReason;
+          }
+        }
+      }
+      if (update.slotId !== undefined) {
+        if (update.slotId === null) {
+          delete branch.slotId;
+        } else {
+          const clean = sanitizeTrajectoryText(update.slotId, 96);
+          if (clean) {
+            branch.slotId = clean;
+          } else {
+            delete branch.slotId;
+          }
+        }
+      }
+      if (update.assignedHarness !== undefined) {
+        if (update.assignedHarness === null) {
+          delete branch.assignedHarness;
+        } else {
+          const safe = sanitizeAgentSessionIdentity(update.assignedHarness);
+          if (safe) {
+            branch.assignedHarness = safe;
+          } else {
+            delete branch.assignedHarness;
+          }
+        }
+      }
+      if (update.exploreMode !== undefined) {
+        if (update.exploreMode === null) {
+          delete branch.exploreMode;
+        } else {
+          const safe = sanitizeExploreMode(update.exploreMode);
+          if (safe) {
+            branch.exploreMode = safe;
+          } else {
+            delete branch.exploreMode;
+          }
+        }
+      }
+      this.persist();
+    } catch (err) {
+      this.restoreMemorySnapshot(rollbackSnap);
+      throw err;
+    }
+    return cloneBranch(branch, false);
+  }
+
+  /**
+   * Stage 7 DAG Lowest Common Ancestor (LCA) finder supporting `N >= 2` nodes (and `N === 1`):
+   * traverses BOTH `parentNodeId` and `mergeParentNodeIds` upward across the DAG, intersects all
+   * ancestor sets, eliminates non-minimal ancestors (ancestors of another common ancestor), and
+   * returns the closest `'sealed'` ancestor (or any ancestor when `opts.sealedOnly === false`).
+   * Returns `null` if any requested nodeId is missing or no common sealed ancestor exists.
+   */
+  findLowestCommonAncestor(
+    nodeIds: readonly string[],
+    opts?: { sealedOnly?: boolean },
+  ): ProcessTreeNode | null {
+    const sealedOnly = opts?.sealedOnly !== false;
+    const uniqueIds: string[] = [];
+    const seenInput = new Set<string>();
+    for (const rawId of nodeIds) {
+      if (typeof rawId !== 'string' || !rawId.trim()) continue;
+      if (!seenInput.has(rawId)) {
+        seenInput.add(rawId);
+        uniqueIds.push(rawId);
+      }
+    }
+    if (uniqueIds.length === 0) return null;
+    for (const id of uniqueIds) {
+      if (!this.nodes.has(id)) return null;
+    }
+
+    const collectAncestorDistances = (startId: string): Map<string, number> => {
+      const dist = new Map<string, number>();
+      const queue: Array<{ id: string; d: number }> = [{ id: startId, d: 0 }];
+      dist.set(startId, 0);
+      while (queue.length > 0) {
+        const { id, d } = queue.shift()!;
+        const node = this.nodes.get(id);
+        if (!node) continue;
+        const parents: string[] = [];
+        if (node.parentNodeId) parents.push(node.parentNodeId);
+        if (node.mergeParentNodeIds) {
+          for (const mp of node.mergeParentNodeIds) {
+            if (mp) parents.push(mp);
+          }
+        }
+        for (const p of parents) {
+          if (!this.nodes.has(p) || dist.has(p)) continue;
+          dist.set(p, d + 1);
+          queue.push({ id: p, d: d + 1 });
+        }
+      }
+      return dist;
+    };
+
+    const distMaps = uniqueIds.map(collectAncestorDistances);
+    const firstMap = distMaps[0]!;
+    const commonIds: string[] = [];
+    for (const candidateId of firstMap.keys()) {
+      if (!distMaps.every((m) => m.has(candidateId))) continue;
+      const node = this.nodes.get(candidateId)!;
+      if (sealedOnly && (node.kind !== 'sealed' || node.sharedFolderSnapshots.length === 0)) {
+        continue;
+      }
+      commonIds.push(candidateId);
+    }
+    if (commonIds.length === 0) return null;
+
+    // Eliminate any candidate that is a strict DAG ancestor of another candidate
+    const commonSet = new Set(commonIds);
+    const dominated = new Set<string>();
+    for (const cid of commonIds) {
+      const anc = collectAncestorDistances(cid);
+      for (const other of anc.keys()) {
+        if (other !== cid && commonSet.has(other)) {
+          dominated.add(other);
+        }
+      }
+    }
+    const lowestCandidates = commonIds.filter((id) => !dominated.has(id));
+    const pool = lowestCandidates.length > 0 ? lowestCandidates : commonIds;
+
+    const orderIndex = new Map<string, number>();
+    for (let i = 0; i < this.nodeOrder.length; i += 1) {
+      orderIndex.set(this.nodeOrder[i]!, i);
+    }
+
+    pool.sort((aId, bId) => {
+      const aMax = Math.max(...distMaps.map((m) => m.get(aId)!));
+      const bMax = Math.max(...distMaps.map((m) => m.get(bId)!));
+      if (aMax !== bMax) return aMax - bMax;
+      const aSum = distMaps.reduce((acc, m) => acc + m.get(aId)!, 0);
+      const bSum = distMaps.reduce((acc, m) => acc + m.get(bId)!, 0);
+      if (aSum !== bSum) return aSum - bSum;
+      const aNode = this.nodes.get(aId)!;
+      const bNode = this.nodes.get(bId)!;
+      if (aNode.timestamp !== bNode.timestamp) return bNode.timestamp - aNode.timestamp;
+      if (aNode.seq !== bNode.seq) return bNode.seq - aNode.seq;
+      return (orderIndex.get(bId) ?? 0) - (orderIndex.get(aId) ?? 0);
+    });
+
+    const winner = this.nodes.get(pool[0]!)!;
+    return this.materializeNodeCopy(winner, true);
+  }
+
+  /**
+   * Stage 7: Sprouts a new exploration slot / single-file candidate branch directly on the Process
+   * Tree from `baseNodeId`, carrying `premise`, `slotId`, `assignedHarness`, and `exploreMode`.
+   * Strictly NEVER mutates Position 2 (`liveBranchId` / `liveHeadNodeId`), allowing 2+ Harnesses
+   * to explore distinct branches in parallel without colliding.
+   */
+  recordExploreSlotBranch(params: RecordExploreSlotBranchParams): RecordExploreSlotBranchResult {
+    const sourceNode = this.nodes.get(params.baseNodeId);
+    if (!sourceNode) {
+      throw new ProcessTreeError(
+        'NODE_NOT_FOUND',
+        `Cannot create exploration branch: base node "${params.baseNodeId}" not found`,
+      );
+    }
+
+    const exploreMode: 'single_file_candidate' | 'directory_slot' =
+      sanitizeExploreMode(params.exploreMode) ?? 'directory_slot';
+    const overrideSnaps = params.sharedFolderSnapshots
+      ? params.sharedFolderSnapshots.map(sanitizeSnapshotRef)
+      : null;
+    const effectiveSnaps =
+      overrideSnaps && overrideSnaps.length > 0
+        ? overrideSnaps
+        : sourceNode.kind === 'sealed' && sourceNode.sharedFolderSnapshots.length > 0
+          ? sourceNode.sharedFolderSnapshots.map(sanitizeSnapshotRef)
+          : [];
+
+    if (effectiveSnaps.length === 0 && exploreMode === 'directory_slot') {
+      throw new ProcessTreeError(
+        'NODE_NOT_SEALED',
+        `探索槽基线节点 "${sourceNode.nodeId}" 未封存完整快照，无法开出目录探索分支`,
+        { fileBaseNodeId: sourceNode.fileBaseNodeId },
+      );
+    }
+
+    const { seq: branchSeq, branchId, slug } = this.allocateUniqueBranchIdentity();
+    const ts = params.timestamp ?? this.now();
+    const cleanLabel =
+      (params.label ? sanitizeTrajectoryText(params.label, 120) : '') ||
+      formatDefaultBranchLabel(branchSeq);
+    const cleanPremise = params.premise ? sanitizeTrajectoryText(params.premise, 400) : undefined;
+    const cleanSlotId = params.slotId ? sanitizeTrajectoryText(params.slotId, 96) || undefined : undefined;
+    const safeHarness = sanitizeAgentSessionIdentity(params.assignedHarness);
+    const cleanNote = params.note ? sanitizeTrajectoryText(params.note, 400) : undefined;
+
+    const rootNodeId = `node_${ts}_${crypto.randomBytes(4).toString('hex')}`;
+    const resolvedKind: ProcessTreeNodeKind = effectiveSnaps.length > 0 ? 'sealed' : 'marker';
+    const fileBaseNodeId =
+      resolvedKind === 'sealed'
+        ? rootNodeId
+        : this.findNearestSealedAncestorId(sourceNode.nodeId);
+
+    const newBranch: ProcessTreeBranch = {
+      branchId,
+      label: cleanLabel,
+      parentBranchId: sourceNode.branchId,
+      forkedFromNodeId: sourceNode.nodeId,
+      headNodeId: rootNodeId,
+      workspacePathSlug: slug,
+      status: params.status ?? 'draft',
+      ...(cleanPremise ? { premise: cleanPremise } : {}),
+      ...(cleanSlotId ? { slotId: cleanSlotId } : {}),
+      ...(safeHarness ? { assignedHarness: safeHarness } : {}),
+      exploreMode,
+      createdAt: ts,
+    };
+
+    const rootLabel =
+      (params.rootNodeLabel ? sanitizeTrajectoryText(params.rootNodeLabel, 160) : '') ||
+      sanitizeTrajectoryText(
+        cleanPremise ? `${cleanLabel} · ${cleanPremise}` : `${cleanLabel} · 探索起点`,
+        160,
+      );
+    const rootNode: ProcessTreeNode = {
+      nodeId: rootNodeId,
+      branchId,
+      parentNodeId: sourceNode.nodeId,
+      fileBaseNodeId,
+      kind: resolvedKind,
+      nodeRole: 'explore_slot',
+      ...(cleanSlotId ? { slotId: cleanSlotId } : {}),
+      seq: Math.max(0, Math.floor(Number(params.seq ?? sourceNode.seq) || 0)),
+      timestamp: ts,
+      label: rootLabel,
+      ...(cleanNote ? { note: cleanNote } : {}),
+      trigger: 'explore_slot',
+      ...(sourceNode.checkpointId ? { checkpointId: sourceNode.checkpointId } : {}),
+      sharedFolderSnapshots: effectiveSnaps,
+      changedFileCount: 0,
+      ...(sourceNode.privacyRedacted ? { privacyRedacted: true } : {}),
+      ...(safeHarness ? { agent: safeHarness } : {}),
+    };
+
+    const rollbackSnap = this.captureMemorySnapshot();
+    try {
+      this.branches.set(branchId, newBranch);
+      this.nodes.set(rootNodeId, rootNode);
+      this.nodeOrder.push(rootNodeId);
+      if (params.setAsCandidate === true) {
+        this.positions.candidateBranchId = branchId;
+        this.positions.candidateNodeId = rootNodeId;
+        this.positions.candidateStatus = 'draft_ready';
+      }
+      this.persist();
+    } catch (err) {
+      this.restoreMemorySnapshot(rollbackSnap);
+      throw err;
+    }
+
+    return {
+      branch: cloneBranch(newBranch, false),
+      rootNode: this.materializeNodeCopy(rootNode, true),
+      positions: clonePositions(this.positions),
+    };
+  }
+
+  /**
+   * Stage 7: Records a true multi-parent DAG merge commit node on `targetBranchId` with
+   * `mergeParentNodeIds` pointing to all merged source nodes. All original source branches remain
+   * 100% intact and untouched (zero history deletion).
+   */
+  recordMergeNode(params: RecordMergeNodeParams): ProcessTreeNode {
+    const branch = this.resolveTargetBranch(params.targetBranchId);
+    const safeParents = sanitizeMergeParentNodeIds(params.mergeParentNodeIds);
+    if (!safeParents || safeParents.length === 0) {
+      throw new ProcessTreeError(
+        'INVALID_OPERATION',
+        'recordMergeNode requires at least one valid parent nodeId in mergeParentNodeIds',
+      );
+    }
+    for (const pid of safeParents) {
+      if (!this.nodes.has(pid)) {
+        throw new ProcessTreeError(
+          'NODE_NOT_FOUND',
+          `Merge parent node "${pid}" not found in process tree`,
+        );
+      }
+    }
+
+    const cp = params.checkpoint;
+    const sanitizedSnaps = (
+      cp?.sharedFolderSnapshots ??
+      params.sharedFolderSnapshots ??
+      []
+    ).map(sanitizeSnapshotRef);
+    const resolvedKind: ProcessTreeNodeKind = sanitizedSnaps.length > 0 ? 'sealed' : 'partial';
+    const ts = params.timestamp ?? cp?.timestamp ?? this.now();
+    const nodeId = `node_${ts}_${crypto.randomBytes(4).toString('hex')}`;
+    const parentNodeId = branch.headNodeId;
+    const fileBaseNodeId =
+      resolvedKind === 'sealed'
+        ? nodeId
+        : this.findNearestSealedAncestorId(parentNodeId ?? safeParents[0]!);
+
+    const cleanLabel =
+      sanitizeTrajectoryText(params.label ?? cp?.label ?? '多节点合并', 160) || '多节点合并';
+    const cleanNote = params.note ? sanitizeTrajectoryText(params.note, 400) : undefined;
+    const cleanMergeSummary = params.mergeSummary
+      ? sanitizeTrajectoryText(params.mergeSummary, 400) || undefined
+      : undefined;
+    const cleanSlotId = params.slotId
+      ? sanitizeTrajectoryText(params.slotId, 96) || undefined
+      : undefined;
+    const safeAgent = sanitizeAgentSessionIdentity(params.agent);
+    const cleanThumb = cp?.privacyRedacted
+      ? undefined
+      : sanitizeThumbnailBase64(cp?.thumbnailBase64);
+    const humanVerified = params.humanVerified !== false;
+
+    const node: ProcessTreeNode = {
+      nodeId,
+      branchId: branch.branchId,
+      parentNodeId,
+      mergeParentNodeIds: safeParents,
+      fileBaseNodeId,
+      kind: resolvedKind,
+      nodeRole: 'merge_commit',
+      ...(cleanSlotId ? { slotId: cleanSlotId } : {}),
+      ...(cleanMergeSummary ? { mergeSummary: cleanMergeSummary } : {}),
+      ...(humanVerified ? { humanVerified: true } : {}),
+      seq: Math.max(0, Math.floor(Number(params.seq ?? cp?.seq ?? 0) || 0)),
+      timestamp: ts,
+      label: cleanLabel,
+      ...(cleanNote ? { note: cleanNote } : {}),
+      trigger: 'merge',
+      ...(cp?.checkpointId ? { checkpointId: cp.checkpointId } : {}),
+      sharedFolderSnapshots: sanitizedSnaps,
+      changedFileCount: Math.max(0, Math.floor(cp?.changedFileCount || 0)),
+      ...(cp?.privacyRedacted ? { privacyRedacted: true } : {}),
+      ...(safeAgent ? { agent: safeAgent } : {}),
+    };
+
+    const rollbackSnap = this.captureMemorySnapshot();
+    let wroteThumb = false;
+    try {
+      this.nodes.set(nodeId, node);
+      this.nodeOrder.push(nodeId);
+      branch.headNodeId = nodeId;
+      if (branch.branchId === this.positions.liveBranchId) {
+        this.positions.liveHeadNodeId = nodeId;
+      }
+      if (cleanThumb) {
+        wroteThumb = this.writeNodeThumbnail(node, cleanThumb, ts);
+      }
+      this.persist();
+    } catch (err) {
+      this.restoreMemorySnapshot(rollbackSnap);
+      if (wroteThumb) {
+        this.thumbCache.delete(nodeId);
+        this.thumbAccessSeq.delete(nodeId);
+        deleteSidecarThumbSafe(this.thumbsDir, nodeId);
+      }
+      throw err;
+    }
+    return this.materializeNodeCopy(node, true);
+  }
+
+  /**
+   * Stage 7 unified host-action node recorder so M1 host-copy handbacks, M2 single-file candidates,
+   * exploration slot milestones, merge commits, and M3 delivery anchors all live directly on the
+   * Process Tree canvas with atomic `0o600` CoW persistence.
+   */
+  recordHostActionNode(params: RecordHostActionNodeParams): ProcessTreeNode {
+    const branch = this.resolveTargetBranch(params.branchId);
+    const safeRole = sanitizeNodeRole(params.nodeRole) ?? 'normal';
+    const safeMergeParents = sanitizeMergeParentNodeIds(params.mergeParentNodeIds);
+    if (safeMergeParents) {
+      for (const pid of safeMergeParents) {
+        if (!this.nodes.has(pid)) {
+          throw new ProcessTreeError(
+            'NODE_NOT_FOUND',
+            `Referenced merge parent node "${pid}" not found in process tree`,
+          );
+        }
+      }
+    }
+
+    const cp = params.checkpoint;
+    const sanitizedSnaps = (
+      cp?.sharedFolderSnapshots ??
+      params.sharedFolderSnapshots ??
+      []
+    ).map(sanitizeSnapshotRef);
+    const resolvedKind: ProcessTreeNodeKind =
+      params.kind ?? (sanitizedSnaps.length > 0 ? 'sealed' : 'marker');
+    const ts = params.timestamp ?? cp?.timestamp ?? this.now();
+    const nodeId = `node_${ts}_${crypto.randomBytes(4).toString('hex')}`;
+    const parentNodeId = branch.headNodeId;
+    const fileBaseNodeId =
+      resolvedKind === 'sealed' && sanitizedSnaps.length > 0
+        ? nodeId
+        : this.findNearestSealedAncestorId(parentNodeId);
+
+    const cleanLabel = sanitizeTrajectoryText(params.label, 160) || '宿主操作节点';
+    const cleanNote = params.note ? sanitizeTrajectoryText(params.note, 400) : undefined;
+    const cleanMergeSummary = params.mergeSummary
+      ? sanitizeTrajectoryText(params.mergeSummary, 400) || undefined
+      : undefined;
+    const cleanSlotId = params.slotId
+      ? sanitizeTrajectoryText(params.slotId, 96) || undefined
+      : undefined;
+    const safeAgent = sanitizeAgentSessionIdentity(params.agent);
+    const privacyRedacted = params.privacyRedacted === true || cp?.privacyRedacted === true;
+    const cleanThumb = privacyRedacted
+      ? undefined
+      : sanitizeThumbnailBase64(params.thumbnailBase64 ?? cp?.thumbnailBase64);
+
+    const node: ProcessTreeNode = {
+      nodeId,
+      branchId: branch.branchId,
+      parentNodeId,
+      ...(safeMergeParents ? { mergeParentNodeIds: safeMergeParents } : {}),
+      fileBaseNodeId,
+      kind: resolvedKind,
+      nodeRole: safeRole,
+      ...(cleanSlotId ? { slotId: cleanSlotId } : {}),
+      ...(cleanMergeSummary ? { mergeSummary: cleanMergeSummary } : {}),
+      ...(params.humanVerified ? { humanVerified: true } : {}),
+      seq: Math.max(0, Math.floor(Number(params.seq ?? cp?.seq ?? 0) || 0)),
+      timestamp: ts,
+      label: cleanLabel,
+      ...(cleanNote ? { note: cleanNote } : {}),
+      trigger: params.trigger ?? defaultTriggerForNodeRole(safeRole),
+      ...(cp?.checkpointId ? { checkpointId: cp.checkpointId } : {}),
+      sharedFolderSnapshots: sanitizedSnaps,
+      changedFileCount: Math.max(0, Math.floor(cp?.changedFileCount || 0)),
+      ...(privacyRedacted ? { privacyRedacted: true } : {}),
+      ...(safeAgent ? { agent: safeAgent } : {}),
+    };
+
+    const rollbackSnap = this.captureMemorySnapshot();
+    let wroteThumb = false;
+    try {
+      this.nodes.set(nodeId, node);
+      this.nodeOrder.push(nodeId);
+      branch.headNodeId = nodeId;
+      if (branch.branchId === this.positions.liveBranchId) {
+        this.positions.liveHeadNodeId = nodeId;
+      }
+      if (cleanThumb) {
+        wroteThumb = this.writeNodeThumbnail(node, cleanThumb, ts);
+      }
+      this.persist();
+    } catch (err) {
+      this.restoreMemorySnapshot(rollbackSnap);
+      if (wroteThumb) {
+        this.thumbCache.delete(nodeId);
+        this.thumbAccessSeq.delete(nodeId);
+        deleteSidecarThumbSafe(this.thumbsDir, nodeId);
+      }
+      throw err;
+    }
+    return this.materializeNodeCopy(node, true);
+  }
+
   /** Archives a non-live draft/saved branch without reusing its branchId or slug. */
-  archiveBranch(branchId: string): ProcessTreeBranch {
+  archiveBranch(branchId: string, opts?: { rejectedReason?: string }): ProcessTreeBranch {
     if (branchId === this.positions.liveBranchId || branchId === MAIN_BRANCH_ID) {
       throw new ProcessTreeError(
         'INVALID_OPERATION',
@@ -2016,13 +2754,25 @@ export class ProcessTreeStore {
     if (!branch) {
       throw new ProcessTreeError('BRANCH_NOT_FOUND', `Process tree branch not found: "${branchId}"`);
     }
-    branch.status = 'archived';
-    if (this.positions.candidateBranchId === branchId) {
-      this.positions.candidateBranchId = null;
-      this.positions.candidateNodeId = null;
-      this.positions.candidateStatus = 'none';
+    const rollbackSnap = this.captureMemorySnapshot();
+    try {
+      branch.status = 'archived';
+      if (opts?.rejectedReason !== undefined) {
+        const cleanReason = sanitizeTrajectoryText(opts.rejectedReason, 400);
+        if (cleanReason) {
+          branch.rejectedReason = cleanReason;
+        }
+      }
+      if (this.positions.candidateBranchId === branchId) {
+        this.positions.candidateBranchId = null;
+        this.positions.candidateNodeId = null;
+        this.positions.candidateStatus = 'none';
+      }
+      this.persist();
+    } catch (err) {
+      this.restoreMemorySnapshot(rollbackSnap);
+      throw err;
     }
-    this.persist();
     return cloneBranch(branch, false);
   }
 
@@ -2065,6 +2815,11 @@ export class ProcessTreeStore {
     for (const node of this.nodes.values()) {
       if (node.starred) {
         addNodeAndBase(node.nodeId);
+        if (node.mergeParentNodeIds) {
+          for (const mp of node.mergeParentNodeIds) {
+            addNodeAndBase(mp);
+          }
+        }
       }
     }
 
@@ -2220,6 +2975,7 @@ export class ProcessTreeStore {
     }
 
     const rootNodeId = `node_${ts}_${crypto.randomBytes(4).toString('hex')}`;
+    const cleanPremise = params.premise ? sanitizeTrajectoryText(params.premise, 400) : undefined;
     const newBranch: ProcessTreeBranch = {
       branchId,
       label: cleanLabel,
@@ -2229,6 +2985,7 @@ export class ProcessTreeStore {
       workspacePathSlug: slug,
       ...(draftRoot ? { draftRootPath: draftRoot } : {}),
       status: 'draft' as ProcessTreeBranchStatus,
+      ...(cleanPremise ? { premise: cleanPremise } : {}),
       createdAt: ts,
     };
 

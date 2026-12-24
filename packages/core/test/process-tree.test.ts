@@ -1090,4 +1090,449 @@ describe('Stage 5B: Collaborative Three-Position ProcessTreeStore & buildSemanti
       assert.equal(reloadedCapped.listNodes().length, countBeforeCap);
     });
   });
+
+  it('M0-4: preserves branch premise & rejectedReason across all 5 round-trips (write, read, restart, legacy upgrade, IPC) with sanitization and CoW rollback', async () => {
+    await withTempTreeEnv(async ({ tmpRoot, homeDir, snapsDir, storePath, draftsDir }) => {
+      const repoDir = path.join(homeDir, 'Projects', 'm04-branch-meta');
+      fs.mkdirSync(repoDir, { recursive: true });
+      fs.writeFileSync(path.join(repoDir, 'route.txt'), 'main gate\n');
+
+      const tm = new ApfsFolderTimeMachine({
+        snapshotsDir: snapsDir,
+        cloneBinaryPath: '/nonexistent/force-node',
+        homeDir,
+      });
+      const grant = makeGrant('g-m04', repoDir, 'RouteDocs');
+      const store = new ProcessTreeStore({ storePath, draftsDir });
+
+      try {
+        const snap1 = await tm.createSnapshot(grant, 'base');
+        const sealed = store.recordSealedCheckpoint(
+          makeCheckpoint('cp_m04_1', 1, '初始路线', [
+            {
+              grantId: grant.id,
+              mountName: grant.mountName,
+              guestPath: '/Volumes/RouteDocs',
+              snapshotId: snap1.snapshotId,
+              fileCount: 1,
+              method: snap1.method,
+            },
+          ]),
+        );
+
+        // 1. Write: main branch updateBranchMetadata + forkBranchFromNode with premise + archiveBranch with rejectedReason
+        const updatedMain = store.updateBranchMetadata(MAIN_BRANCH_ID, {
+          premise: '按注册地址正门排路 /Users/alice/secret Bearer sk-ant-secret999999',
+        });
+        assert.ok(updatedMain.premise?.includes('按注册地址正门排路'));
+        assert.equal(updatedMain.premise?.includes('/Users/alice'), false);
+        assert.equal(updatedMain.premise?.includes('sk-ant-secret999999'), false);
+
+        const forkB = await store.forkBranchFromNode({
+          nodeId: sealed.nodeId,
+          label: '乙支（访客入口）',
+          premise: '改走楼后访客入口，步行 3 分钟',
+          timeMachine: tm,
+          materializeDraft: false,
+        });
+        assert.equal(forkB.branch.premise, '改走楼后访客入口，步行 3 分钟');
+
+        const archivedB = store.archiveBranch(forkB.branch.branchId, {
+          rejectedReason: '客户最终改约线上，仅保留主线参考',
+        });
+        assert.equal(archivedB.status, 'archived');
+        assert.equal(archivedB.premise, '改走楼后访客入口，步行 3 分钟');
+        assert.equal(archivedB.rejectedReason, '客户最终改约线上，仅保留主线参考');
+
+        // 2. Read via getBranch, listBranches, toSanitizedState
+        assert.equal(store.getBranch(MAIN_BRANCH_ID)?.premise, updatedMain.premise);
+        const stateBeforeReload = store.toSanitizedState();
+        const bExport = stateBeforeReload.branches.find((b) => b.branchId === forkB.branch.branchId)!;
+        assert.equal(bExport.premise, '改走楼后访客入口，步行 3 分钟');
+        assert.equal(bExport.rejectedReason, '客户最终改约线上，仅保留主线参考');
+        assert.equal('draftRootPath' in bExport, false);
+
+        // 3. Restart reload preserves premise & rejectedReason byte-for-byte
+        const restarted = new ProcessTreeStore({ storePath, draftsDir });
+        assert.equal(restarted.getBranch(MAIN_BRANCH_ID)?.premise, updatedMain.premise);
+        assert.equal(restarted.getBranch(forkB.branch.branchId)?.premise, '改走楼后访客入口，步行 3 分钟');
+        assert.equal(
+          restarted.getBranch(forkB.branch.branchId)?.rejectedReason,
+          '客户最终改约线上，仅保留主线参考',
+        );
+
+        // Clearing metadata via null & CoW rollback on symlink failure
+        const decoy = path.join(tmpRoot, 'decoy-tree.json');
+        fs.writeFileSync(decoy, '{}', { mode: 0o600 });
+        fs.unlinkSync(storePath);
+        fs.symlinkSync(decoy, storePath);
+        assert.throws(
+          () => restarted.updateBranchMetadata(MAIN_BRANCH_ID, { premise: '不得污染内存' }),
+          /symlink/i,
+        );
+        assert.equal(restarted.getBranch(MAIN_BRANCH_ID)?.premise, updatedMain.premise);
+        fs.unlinkSync(storePath);
+
+        const clearedMain = restarted.updateBranchMetadata(MAIN_BRANCH_ID, { premise: null });
+        assert.equal(clearedMain.premise, undefined);
+        assert.equal(new ProcessTreeStore({ storePath, draftsDir }).getBranch(MAIN_BRANCH_ID)?.premise, undefined);
+
+        // 4. Legacy v1 JSON read & upgrade round-trip (file lacking premise/rejectedReason)
+        const legacyPath = path.join(tmpRoot, 'legacy-m04', 'process-tree.json');
+        const legacyDrafts = path.join(tmpRoot, 'legacy-m04', 'drafts');
+        fs.mkdirSync(path.dirname(legacyPath), { recursive: true, mode: 0o700 });
+        fs.writeFileSync(
+          legacyPath,
+          JSON.stringify(
+            {
+              version: 1,
+              nextBranchSeq: 1,
+              allocatedBranchIds: [MAIN_BRANCH_ID],
+              allocatedSlugs: ['main'],
+              branches: [
+                {
+                  branchId: MAIN_BRANCH_ID,
+                  label: '主分支 (A)',
+                  parentBranchId: null,
+                  forkedFromNodeId: null,
+                  headNodeId: null,
+                  workspacePathSlug: 'main',
+                  status: 'active',
+                  createdAt: 1_760_000_000_000,
+                },
+              ],
+              nodes: [],
+              positions: {
+                viewNodeId: null,
+                viewBranchId: null,
+                liveBranchId: MAIN_BRANCH_ID,
+                liveHeadNodeId: null,
+                workspaceGeneration: 1,
+                controlOwner: 'Agent',
+                candidateBranchId: null,
+                candidateNodeId: null,
+                candidateStatus: 'none',
+              },
+            },
+            null,
+            2,
+          ),
+          { mode: 0o600 },
+        );
+        const upgraded = new ProcessTreeStore({ storePath: legacyPath, draftsDir: legacyDrafts });
+        assert.equal(upgraded.getBranch(MAIN_BRANCH_ID)?.premise, undefined);
+        upgraded.updateBranchMetadata(MAIN_BRANCH_ID, {
+          premise: '升级后记录的主分支前提',
+          rejectedReason: '验证字段落盘',
+        });
+        const reloadedUpgraded = new ProcessTreeStore({ storePath: legacyPath, draftsDir: legacyDrafts });
+        assert.equal(reloadedUpgraded.getBranch(MAIN_BRANCH_ID)?.premise, '升级后记录的主分支前提');
+        assert.equal(reloadedUpgraded.getBranch(MAIN_BRANCH_ID)?.rejectedReason, '验证字段落盘');
+
+        // 5. IPC round-trip (structuredClone & JSON)
+        const sanitized = reloadedUpgraded.toSanitizedState();
+        assert.deepEqual(structuredClone(sanitized), sanitized);
+        assert.deepEqual(JSON.parse(JSON.stringify(sanitized)), sanitized);
+        assert.equal(
+          JSON.parse(JSON.stringify(sanitized)).branches[0].premise,
+          '升级后记录的主分支前提',
+        );
+      } finally {
+        tm.dispose();
+      }
+    });
+  });
+
+  it('Stage 7: supports multi-parent DAG LCA (2/3+ nodes & post-merge), recordExploreSlotBranch, recordMergeNode, recordHostActionNode, and all 5 round-trips for Stage 7 fields', async () => {
+    await withTempTreeEnv(async ({ tmpRoot, homeDir, snapsDir, storePath, draftsDir }) => {
+      const repoDir = path.join(homeDir, 'Projects', 'stage7-dag');
+      fs.mkdirSync(repoDir, { recursive: true });
+      fs.writeFileSync(path.join(repoDir, 'route.md'), '# Base Route\n');
+
+      const tm = new ApfsFolderTimeMachine({
+        snapshotsDir: snapsDir,
+        cloneBinaryPath: '/nonexistent/force-node',
+        homeDir,
+      });
+      const grant = makeGrant('g-s7', repoDir, 'Stage7Docs');
+      let clock = 1_760_200_000_000;
+      const store = new ProcessTreeStore({ storePath, draftsDir, now: () => (clock += 1_000) });
+
+      const makeSnapRef = (snapshotId: string, fileCount: number, method: 'apfs_clonefile' | 'copy_fallback') => [
+        {
+          grantId: grant.id,
+          mountName: grant.mountName,
+          guestPath: '/Volumes/Stage7Docs',
+          snapshotId,
+          fileCount,
+          method,
+        },
+      ];
+
+      try {
+        // 1. Sealed root R on main -> sealed A1 on main
+        const snapR = await tm.createSnapshot(grant, 'R');
+        const nodeR = store.recordSealedCheckpoint(
+          makeCheckpoint('cp_s7_r', 1, '基线 R', makeSnapRef(snapR.snapshotId, snapR.fileCount, snapR.method)),
+        );
+
+        fs.writeFileSync(path.join(repoDir, 'route.md'), '# Main A1\n');
+        const snapA1 = await tm.createSnapshot(grant, 'A1');
+        const nodeA1 = store.recordSealedCheckpoint(
+          makeCheckpoint('cp_s7_a1', 2, '主线 A1', makeSnapRef(snapA1.snapshotId, snapA1.fileCount, snapA1.method)),
+        );
+
+        // 2. Parallel exploration branches B (dsh) & C (claude-code) sprouted from R without mutating live head A1!
+        const slotB = store.recordExploreSlotBranch({
+          baseNodeId: nodeR.nodeId,
+          label: '探索槽 B（楼后入口）',
+          premise: '走楼后访客入口节省 5 分钟',
+          slotId: 'bp-slot-b01',
+          assignedHarness: { agentId: 'dsh-1', harness: 'dsh', model: 'deepseek-4-flash', label: 'DSH' },
+          exploreMode: 'directory_slot',
+        });
+        assert.equal(slotB.branch.slotId, 'bp-slot-b01');
+        assert.equal(slotB.branch.assignedHarness?.harness, 'dsh');
+        assert.equal(slotB.branch.exploreMode, 'directory_slot');
+        assert.equal(slotB.rootNode.nodeRole, 'explore_slot');
+        assert.equal(slotB.rootNode.slotId, 'bp-slot-b01');
+        assert.equal(store.getPositions().liveBranchId, MAIN_BRANCH_ID);
+        assert.equal(store.getPositions().liveHeadNodeId, nodeA1.nodeId);
+
+        const slotC = store.recordExploreSlotBranch({
+          baseNodeId: nodeR.nodeId,
+          label: '探索槽 C（南门路线）',
+          premise: '测试南门直达电梯',
+          slotId: 'bp-slot-c02',
+          assignedHarness: { agentId: 'claude-1', harness: 'claude-code', label: 'Claude' },
+          exploreMode: 'directory_slot',
+        });
+
+        // Advance B -> B1 (sealed) and C -> C1 (sealed) -> C2 (marker)
+        fs.writeFileSync(path.join(repoDir, 'route.md'), '# Branch B1\n');
+        const snapB1 = await tm.createSnapshot(grant, 'B1');
+        const nodeB1 = store.recordSealedCheckpoint(
+          makeCheckpoint('cp_s7_b1', 4, 'B1 步行段 3 分钟', makeSnapRef(snapB1.snapshotId, snapB1.fileCount, snapB1.method)),
+          { branchId: slotB.branch.branchId, nodeRole: 'explore_slot', slotId: 'bp-slot-b01' },
+        );
+
+        fs.writeFileSync(path.join(repoDir, 'route.md'), '# Branch C1\n');
+        const snapC1 = await tm.createSnapshot(grant, 'C1');
+        const nodeC1 = store.recordSealedCheckpoint(
+          makeCheckpoint('cp_s7_c1', 5, 'C1 封面方案', makeSnapRef(snapC1.snapshotId, snapC1.fileCount, snapC1.method)),
+          { branchId: slotC.branch.branchId, nodeRole: 'explore_slot', slotId: 'bp-slot-c02' },
+        );
+        const nodeC2Marker = store.recordBookmark({
+          branchId: slotC.branch.branchId,
+          label: 'C2 临时书签',
+          seq: 6,
+        });
+
+        // directory_slot on unsealed marker fails closed; single_file_candidate succeeds!
+        assert.throws(
+          () =>
+            store.recordExploreSlotBranch({
+              baseNodeId: nodeC2Marker.nodeId,
+              exploreMode: 'directory_slot',
+            }),
+          (err: unknown) => err instanceof ProcessTreeError && err.code === 'NODE_NOT_SEALED',
+        );
+        const singleFileCand = store.recordExploreSlotBranch({
+          baseNodeId: nodeC2Marker.nodeId,
+          label: '单文件候选',
+          premise: '仅比较路线.xlsx',
+          exploreMode: 'single_file_candidate',
+        });
+        assert.equal(singleFileCand.branch.exploreMode, 'single_file_candidate');
+        assert.equal(singleFileCand.rootNode.fileBaseNodeId, nodeC1.nodeId);
+
+        // 3. LCA checks before merge (2-node, 3-node with marker, ancestor-descendant, invalid)
+        assert.equal(store.findLowestCommonAncestor([nodeA1.nodeId, nodeB1.nodeId])?.nodeId, nodeR.nodeId);
+        assert.equal(
+          store.findLowestCommonAncestor([nodeA1.nodeId, nodeB1.nodeId, nodeC2Marker.nodeId])?.nodeId,
+          nodeR.nodeId,
+        );
+        assert.equal(store.findLowestCommonAncestor([nodeR.nodeId, nodeA1.nodeId])?.nodeId, nodeR.nodeId);
+        assert.equal(store.findLowestCommonAncestor([nodeC1.nodeId, nodeC2Marker.nodeId])?.nodeId, nodeC1.nodeId);
+        assert.equal(store.findLowestCommonAncestor([]), null);
+        assert.equal(store.findLowestCommonAncestor([nodeA1.nodeId, 'node_missing']), null);
+
+        // 4. Record true 3-parent DAG merge commit on br_main merging [A1, B1, C1] (original branches B & C stay untouched!)
+        fs.writeFileSync(path.join(repoDir, 'route.md'), '# Merged A1+B1+C1\n');
+        const snapMerge = await tm.createSnapshot(grant, 'Merge1');
+        const mergeNode = store.recordMergeNode({
+          targetBranchId: MAIN_BRANCH_ID,
+          mergeParentNodeIds: [nodeA1.nodeId, nodeB1.nodeId, nodeC1.nodeId],
+          checkpoint: makeCheckpoint(
+            'cp_s7_merge1',
+            10,
+            '合并 A1 + B1 + C1',
+            makeSnapRef(snapMerge.snapshotId, snapMerge.fileCount, snapMerge.method),
+          ),
+          mergeSummary: '保留 A 到达时间 09:30，取 B 步行段 3 分钟，取 C 封面 /Users/alice/secret',
+          slotId: 'bp-merge-m01',
+          humanVerified: true,
+          agent: { agentId: 'claude-1', harness: 'claude-code' },
+        });
+        assert.deepEqual(mergeNode.mergeParentNodeIds, [nodeA1.nodeId, nodeB1.nodeId, nodeC1.nodeId]);
+        assert.equal(mergeNode.parentNodeId, nodeA1.nodeId);
+        assert.equal(mergeNode.nodeRole, 'merge_commit');
+        assert.equal(mergeNode.trigger, 'merge');
+        assert.equal(mergeNode.slotId, 'bp-merge-m01');
+        assert.equal(mergeNode.humanVerified, true);
+        assert.equal(mergeNode.mergeSummary?.includes('/Users/alice'), false);
+        assert.ok(mergeNode.mergeSummary?.includes('保留 A 到达时间 09:30'));
+        // Source branches B & C remain 100% intact!
+        assert.equal(store.getBranch(slotB.branch.branchId)?.headNodeId, nodeB1.nodeId);
+        assert.equal(store.getBranch(slotC.branch.branchId)?.headNodeId, nodeC2Marker.nodeId);
+
+        // Validation errors on recordMergeNode
+        assert.throws(
+          () => store.recordMergeNode({ mergeParentNodeIds: [] }),
+          (err: unknown) => err instanceof ProcessTreeError && err.code === 'INVALID_OPERATION',
+        );
+        assert.throws(
+          () => store.recordMergeNode({ mergeParentNodeIds: ['node_does_not_exist'] }),
+          (err: unknown) => err instanceof ProcessTreeError && err.code === 'NODE_NOT_FOUND',
+        );
+
+        // 5. TRUE DAG LCA after merge! Advance main M1 -> D1, and advance B1 -> B2 -> LCA(D1, B2) MUST be B1 (via mergeParentNodeIds), NOT R!
+        fs.writeFileSync(path.join(repoDir, 'route.md'), '# Main D1 after merge\n');
+        const snapD1 = await tm.createSnapshot(grant, 'D1');
+        const nodeD1 = store.recordSealedCheckpoint(
+          makeCheckpoint('cp_s7_d1', 12, '主线 D1', makeSnapRef(snapD1.snapshotId, snapD1.fileCount, snapD1.method)),
+        );
+        fs.writeFileSync(path.join(repoDir, 'route.md'), '# Branch B2\n');
+        const snapB2 = await tm.createSnapshot(grant, 'B2');
+        const nodeB2 = store.recordSealedCheckpoint(
+          makeCheckpoint('cp_s7_b2', 13, '分支 B2', makeSnapRef(snapB2.snapshotId, snapB2.fileCount, snapB2.method)),
+          { branchId: slotB.branch.branchId },
+        );
+        const dagLca = store.findLowestCommonAncestor([nodeD1.nodeId, nodeB2.nodeId]);
+        assert.equal(
+          dagLca?.nodeId,
+          nodeB1.nodeId,
+          'Post-merge DAG LCA(D1, B2) must traverse mergeParentNodeIds and return B1 instead of root R',
+        );
+
+        // 6. recordHostActionNode for M1 host handback & M3 delivery anchor
+        const handbackNode = store.recordHostActionNode({
+          nodeRole: 'host_edit_handback',
+          label: '第一站改 09:30 交还',
+          mergeSummary: '第一站到达时间 09:00 → 09:30（仅这次拜访）',
+          humanVerified: true,
+          seq: 14,
+        });
+        assert.equal(handbackNode.nodeRole, 'host_edit_handback');
+        assert.equal(handbackNode.trigger, 'host_copy_handback');
+        assert.equal(handbackNode.humanVerified, true);
+
+        const deliveryNode = store.recordHostActionNode({
+          nodeRole: 'delivery_anchor',
+          label: '已核验交付 2 家公司',
+          humanVerified: true,
+          seq: 15,
+        });
+        assert.equal(deliveryNode.nodeRole, 'delivery_anchor');
+        assert.equal(deliveryNode.trigger, 'delivery');
+
+        // 7. Restart reload & IPC round-trips preserve every single Stage 7 field verbatim!
+        const restarted = new ProcessTreeStore({ storePath, draftsDir });
+        const reloadedMerge = restarted.getNode(mergeNode.nodeId)!;
+        assert.deepEqual(reloadedMerge.mergeParentNodeIds, [nodeA1.nodeId, nodeB1.nodeId, nodeC1.nodeId]);
+        assert.equal(reloadedMerge.nodeRole, 'merge_commit');
+        assert.equal(reloadedMerge.slotId, 'bp-merge-m01');
+        assert.equal(reloadedMerge.humanVerified, true);
+        assert.equal(reloadedMerge.mergeSummary, mergeNode.mergeSummary);
+
+        const reloadedBranchB = restarted.getBranch(slotB.branch.branchId)!;
+        assert.equal(reloadedBranchB.slotId, 'bp-slot-b01');
+        assert.equal(reloadedBranchB.assignedHarness?.harness, 'dsh');
+        assert.equal(reloadedBranchB.exploreMode, 'directory_slot');
+
+        // updateBranchMetadata clears slotId after release
+        const releasedBranchB = restarted.updateBranchMetadata(slotB.branch.branchId, { slotId: null });
+        assert.equal(releasedBranchB.slotId, undefined);
+
+        // Exported sanitized state renders clean Chinese summaries & passes structuredClone + JSON IPC round-trips!
+        const exported = restarted.toSanitizedState();
+        assert.deepEqual(structuredClone(exported), exported);
+        assert.deepEqual(JSON.parse(JSON.stringify(exported)), exported);
+        const exportedMerge = exported.nodes.find((n) => n.nodeId === mergeNode.nodeId)!;
+        assert.match(exportedMerge.coreEventSummary ?? '', /多节点归并/);
+        const exportedHandback = exported.nodes.find((n) => n.nodeId === handbackNode.nodeId)!;
+        assert.match(exportedHandback.coreEventSummary ?? '', /宿主副本交还/);
+        const exportedDelivery = exported.nodes.find((n) => n.nodeId === deliveryNode.nodeId)!;
+        assert.match(exportedDelivery.coreEventSummary ?? '', /交付核验锚点/);
+
+        // 8. Legacy v1 JSON read & upgrade round-trip (pre-Stage 7 store lacking DAG fields loads cleanly and upgrades)
+        const legacyPath = path.join(tmpRoot, 'legacy-s7', 'process-tree.json');
+        const legacyDrafts = path.join(tmpRoot, 'legacy-s7', 'drafts');
+        fs.mkdirSync(path.dirname(legacyPath), { recursive: true, mode: 0o700 });
+        fs.writeFileSync(
+          legacyPath,
+          JSON.stringify(
+            {
+              version: 1,
+              nextBranchSeq: 1,
+              allocatedBranchIds: [MAIN_BRANCH_ID],
+              allocatedSlugs: ['main'],
+              branches: [
+                {
+                  branchId: MAIN_BRANCH_ID,
+                  label: '主分支 (A)',
+                  parentBranchId: null,
+                  forkedFromNodeId: null,
+                  headNodeId: 'node_legacy_root',
+                  workspacePathSlug: 'main',
+                  status: 'active',
+                  createdAt: 1_760_000_000_000,
+                },
+              ],
+              nodes: [
+                {
+                  nodeId: 'node_legacy_root',
+                  branchId: MAIN_BRANCH_ID,
+                  parentNodeId: null,
+                  fileBaseNodeId: 'node_legacy_root',
+                  kind: 'sealed',
+                  seq: 1,
+                  timestamp: 1_760_000_000_000,
+                  label: '旧基线',
+                  trigger: 'baseline',
+                  sharedFolderSnapshots: makeSnapRef(snapR.snapshotId, snapR.fileCount, snapR.method),
+                  changedFileCount: 1,
+                },
+              ],
+              positions: {
+                viewNodeId: null,
+                viewBranchId: null,
+                liveBranchId: MAIN_BRANCH_ID,
+                liveHeadNodeId: 'node_legacy_root',
+                workspaceGeneration: 1,
+                controlOwner: 'Agent',
+                candidateBranchId: null,
+                candidateNodeId: null,
+                candidateStatus: 'none',
+              },
+            },
+            null,
+            2,
+          ),
+          { mode: 0o600 },
+        );
+        const upgraded = new ProcessTreeStore({ storePath: legacyPath, draftsDir: legacyDrafts });
+        assert.equal(upgraded.getNode('node_legacy_root')?.mergeParentNodeIds, undefined);
+        const upMerge = upgraded.recordMergeNode({
+          mergeParentNodeIds: ['node_legacy_root'],
+          mergeSummary: '旧库升级后首条 DAG 合并',
+        });
+        const reloadedUpgraded = new ProcessTreeStore({ storePath: legacyPath, draftsDir: legacyDrafts });
+        assert.deepEqual(reloadedUpgraded.getNode(upMerge.nodeId)?.mergeParentNodeIds, ['node_legacy_root']);
+        assert.equal(reloadedUpgraded.getNode(upMerge.nodeId)?.nodeRole, 'merge_commit');
+      } finally {
+        tm.dispose();
+      }
+    });
+  });
 });

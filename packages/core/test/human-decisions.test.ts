@@ -195,4 +195,261 @@ describe('Stage 6B: HumanDecisionStore (0o600 persistence, CoW persist-first, li
       assert.ok(store.getDecision(a4.decisionId));
     });
   });
+
+  it('M0-3: preserves taskId/objectId/reason/expiresAt/supersededBy & observed status across all 5 round-trips (write, read, restart, legacy upgrade, IPC) and enforces strict grouped/task/branch isolation', async () => {
+    await withTempDecisionsEnv(({ tmpRoot, storePath }) => {
+      let clock = 1_760_100_000_000;
+      const store = new HumanDecisionStore({ storePath, now: () => (clock += 1_000) });
+
+      // 1. Write rich M0-3 records covering all buckets + cross-branch taskId + legacy-like no-taskId
+      const dVerifiedTask = store.recordDecision({
+        source: 'human_ask',
+        provenance: 'human_verified',
+        summary: '第一站延后到 09:30，仅这次拜访',
+        targetObject: 'arrivalTime',
+        objectId: 'V17:company_a',
+        value: '09:30',
+        taskId: 'task-visit-17',
+        branchId: 'br_main',
+        anchorNodeId: 'node_10',
+        workspaceRevision: 3,
+        scope: 'this_task',
+        status: 'confirmed',
+        reason: '客户前台要求避开早高峰 /Users/alice/secret',
+        expiresAt: clock + 3_600_000,
+      });
+
+      const dBranchOnlySameTask = store.recordDecision({
+        source: 'human_pin',
+        provenance: 'human_verified',
+        summary: '仅主分支保留正门备注',
+        objectId: 'V17:company_a',
+        taskId: 'task-visit-17',
+        branchId: 'br_main',
+        scope: 'this_branch',
+        reason: '乙支测试访客入口不沿用此备注',
+      });
+
+      const dOtherTaskSameBranch = store.recordDecision({
+        source: 'human_ask',
+        provenance: 'human_verified',
+        summary: '另一任务：改用红色图表',
+        taskId: 'task-other-99',
+        branchId: 'br_main',
+        scope: 'this_task',
+      });
+
+      // Legacy-style record WITHOUT taskId (even if scope === 'this_task'): MUST NOT leak across branches!
+      const dNoTaskId = store.recordDecision({
+        source: 'human_ask',
+        provenance: 'human_verified',
+        summary: '旧记录无 taskId，严格限于 br_main',
+        branchId: 'br_main',
+        scope: 'this_task',
+      });
+
+      // System-observed edit -> defaults to status 'observed'
+      const dObservedEdit = store.recordDecision({
+        source: 'human_edit',
+        provenance: 'system_observed',
+        summary: '观察到修改了备注单元格',
+        objectId: 'V17:company_a',
+        taskId: 'task-visit-17',
+        branchId: 'br_main',
+        scope: 'this_task',
+      });
+      assert.equal(dObservedEdit.status, 'observed');
+
+      // Conflict, expired, superseded, and agent_reported records -> all belong strictly in attentionRequired
+      const dConflict = store.recordDecision({
+        source: 'human_edit',
+        provenance: 'system_observed',
+        summary: '时间发生冲突待人工确认',
+        taskId: 'task-visit-17',
+        branchId: 'br_main',
+        scope: 'this_task',
+        status: 'conflict',
+      });
+
+      const dExpired = store.recordDecision({
+        source: 'human_ask',
+        provenance: 'human_verified',
+        summary: '已过期的临时报价锁定',
+        taskId: 'task-visit-17',
+        branchId: 'br_main',
+        scope: 'this_task',
+        status: 'confirmed',
+        expiresAt: clock - 500,
+      });
+
+      const dOldToSupersede = store.recordDecision({
+        source: 'human_ask',
+        provenance: 'human_verified',
+        summary: '旧方案：正门进入',
+        taskId: 'task-visit-17',
+        branchId: 'br_main',
+        scope: 'this_task',
+        status: 'confirmed',
+      });
+      const dSuperseded = store.markSuperseded(
+        dOldToSupersede.decisionId,
+        dVerifiedTask.decisionId,
+        '被新确认方案替代',
+      );
+      assert.equal(dSuperseded.supersededBy, dVerifiedTask.decisionId);
+
+      const dAgentReported = store.recordDecision({
+        source: 'human_pin',
+        provenance: 'agent_reported',
+        summary: 'Agent 自报备注（不可冒充已确认）',
+        taskId: 'task-visit-17',
+        branchId: 'br_main',
+        scope: 'this_task',
+        status: 'confirmed',
+      });
+
+      // 2. Read & sanitize checks
+      const readBack = store.getDecision(dVerifiedTask.decisionId)!;
+      assert.equal(readBack.taskId, 'task-visit-17');
+      assert.equal(readBack.objectId, 'V17:company_a');
+      assert.equal(readBack.reason?.includes('/Users/alice'), false);
+      assert.ok(readBack.reason?.includes('客户前台要求避开早高峰'));
+      assert.equal(readBack.expiresAt, dVerifiedTask.expiresAt);
+      assert.equal(store.listDecisions({ taskId: 'task-visit-17' }).length, 7);
+      assert.equal(store.listDecisions({ objectId: 'V17:company_a' }).length, 3);
+
+      // Grouped query on br_main for task-visit-17:
+      // - verifiedConfirmed: dVerifiedTask, dBranchOnlySameTask, dNoTaskId (on br_main!) — NEVER dOtherTaskSameBranch, dObservedEdit, dConflict, dExpired, dSuperseded, dAgentReported!
+      const groupedMain = store.getGroupedForContext({
+        branchId: 'br_main',
+        taskId: 'task-visit-17',
+        now: clock,
+      });
+      assert.deepEqual(
+        groupedMain.verifiedConfirmed.map((d) => d.decisionId).sort(),
+        [dVerifiedTask.decisionId, dBranchOnlySameTask.decisionId, dNoTaskId.decisionId].sort(),
+      );
+      assert.deepEqual(
+        groupedMain.observedOnly.map((d) => d.decisionId),
+        [dObservedEdit.decisionId],
+      );
+      assert.deepEqual(
+        groupedMain.attentionRequired.map((d) => d.decisionId).sort(),
+        [
+          dConflict.decisionId,
+          dExpired.decisionId,
+          dOldToSupersede.decisionId,
+          dAgentReported.decisionId,
+        ].sort(),
+      );
+      assert.equal(
+        groupedMain.verifiedConfirmed.some((d) => d.decisionId === dOtherTaskSameBranch.decisionId),
+        false,
+        'Different taskId on same branch MUST NOT leak into task-visit-17',
+      );
+
+      // Grouped query on sibling branch `br_0002_b` for SAME task `task-visit-17`:
+      // - Cross-branch `this_task` with matching `taskId` IS visible (`dVerifiedTask`, `dObservedEdit`, etc.)
+      // - `this_branch` (`dBranchOnlySameTask`) does NOT cross branches
+      // - Legacy record WITHOUT `taskId` (`dNoTaskId`) MUST NOT leak to `br_0002_b`!
+      const groupedBranchB = store.getGroupedForContext({
+        branchId: 'br_0002_b',
+        taskId: 'task-visit-17',
+        now: clock,
+      });
+      assert.deepEqual(
+        groupedBranchB.verifiedConfirmed.map((d) => d.decisionId),
+        [dVerifiedTask.decisionId],
+      );
+      assert.deepEqual(
+        groupedBranchB.observedOnly.map((d) => d.decisionId),
+        [dObservedEdit.decisionId],
+      );
+      assert.equal(
+        groupedBranchB.verifiedConfirmed.some((d) => d.decisionId === dNoTaskId.decisionId),
+        false,
+        'Legacy record without taskId MUST remain strictly bound to its original branchId',
+      );
+
+      // getActiveForBranch with verifiedOnly: true returns strictly verifiedConfirmed
+      const verifiedOnlyB = store.getActiveForBranch('br_0002_b', {
+        taskId: 'task-visit-17',
+        verifiedOnly: true,
+        now: clock,
+      });
+      assert.deepEqual(
+        verifiedOnlyB.map((d) => d.decisionId),
+        [dVerifiedTask.decisionId],
+      );
+
+      // 3. Restart reload preserves every single M0-3 field byte-for-byte
+      const restarted = new HumanDecisionStore({ storePath, now: () => clock });
+      const reloadedTask = restarted.getDecision(dVerifiedTask.decisionId)!;
+      assert.deepEqual(reloadedTask, readBack);
+      assert.equal(restarted.getDecision(dOldToSupersede.decisionId)?.supersededBy, dVerifiedTask.decisionId);
+      assert.equal(restarted.getDecision(dObservedEdit.decisionId)?.status, 'observed');
+
+      // 4. Legacy v1 JSON read & upgrade round-trip (file written before M0-3 without new fields)
+      const legacyPath = path.join(tmpRoot, 'legacy', 'human-decisions.json');
+      fs.mkdirSync(path.dirname(legacyPath), { recursive: true, mode: 0o700 });
+      const legacyPayload = {
+        version: 1,
+        decisions: [
+          {
+            decisionId: 'dec_legacy_v1',
+            source: 'human_ask',
+            provenance: 'human_verified',
+            summary: '旧版已确认决定',
+            branchId: 'br_main',
+            scope: 'this_task',
+            status: 'confirmed',
+            createdAt: 1_760_000_000_000,
+            updatedAt: 1_760_000_000_000,
+          },
+        ],
+      };
+      fs.writeFileSync(legacyPath, JSON.stringify(legacyPayload, null, 2), { mode: 0o600 });
+
+      const upgraded = new HumanDecisionStore({ storePath: legacyPath, now: () => clock });
+      const legacyRec = upgraded.getDecision('dec_legacy_v1')!;
+      assert.equal(legacyRec.taskId, undefined);
+      assert.equal(legacyRec.objectId, undefined);
+      assert.equal(legacyRec.reason, undefined);
+      // Legacy record stays bound to br_main even when querying another branch with a taskId
+      assert.equal(
+        upgraded.getGroupedForContext({ branchId: 'br_0002_b', taskId: 'task-visit-17' }).verifiedConfirmed.length,
+        0,
+      );
+      assert.equal(
+        upgraded.getGroupedForContext({ branchId: 'br_main', taskId: 'task-visit-17' }).verifiedConfirmed.length,
+        1,
+      );
+      // Adding a new M0-3 record upgrades store cleanly without losing legacy record
+      const addedAfterUpgrade = upgraded.recordDecision({
+        source: 'human_ask',
+        provenance: 'human_verified',
+        summary: '升级后新增决定',
+        taskId: 'task-visit-17',
+        objectId: 'V17:company_b',
+        reason: '升级后新增字段',
+        branchId: 'br_main',
+        expiresAt: clock + 60_000,
+      });
+      const reloadedUpgraded = new HumanDecisionStore({ storePath: legacyPath, now: () => clock });
+      assert.equal(reloadedUpgraded.getDecision('dec_legacy_v1')?.summary, '旧版已确认决定');
+      assert.equal(reloadedUpgraded.getDecision(addedAfterUpgrade.decisionId)?.objectId, 'V17:company_b');
+      assert.equal(reloadedUpgraded.getDecision(addedAfterUpgrade.decisionId)?.reason, '升级后新增字段');
+
+      // 5. IPC serialization round-trip (structuredClone & JSON) preserves every field verbatim
+      const groupedForIpc = restarted.getGroupedForContext({
+        branchId: 'br_main',
+        taskId: 'task-visit-17',
+        now: clock,
+      });
+      const viaStructuredClone = structuredClone(groupedForIpc);
+      const viaJson = JSON.parse(JSON.stringify(groupedForIpc));
+      assert.deepEqual(viaStructuredClone, groupedForIpc);
+      assert.deepEqual(viaJson, groupedForIpc);
+    });
+  });
 });

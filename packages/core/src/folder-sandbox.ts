@@ -14,6 +14,44 @@ import {
 
 export const DEFAULT_VM_FOLDERS_PATH = path.join(DEFAULT_USER_STATE_DIR, 'vm-folders.json');
 
+/**
+ * M0-5: System-reserved VirtioFS share mount names that user-shared directories MUST NEVER
+ * collide with, overwrite, or displace (`BatonPass Inbox` & `BatonPass Tools`).
+ */
+export const RESERVED_SYSTEM_MOUNT_NAMES = [
+  'BatonPass Inbox',
+  'BatonPass Tools',
+] as const;
+
+const RESERVED_SYSTEM_MOUNT_NAMES_LOWER = new Set<string>(
+  RESERVED_SYSTEM_MOUNT_NAMES.map((n) => n.toLowerCase()),
+);
+
+/**
+ * Returns `true` if `name` collides with a reserved BatonPass system mount name
+ * (`BatonPass Inbox` / `BatonPass Tools`), checked case-insensitively both before and after
+ * `sanitizeMountName(...)`.
+ */
+export function isReservedSystemMountName(name: string): boolean {
+  if (typeof name !== 'string') return false;
+  const trimmed = name.trim();
+  if (!trimmed) return false;
+  if (RESERVED_SYSTEM_MOUNT_NAMES_LOWER.has(trimmed.toLowerCase())) {
+    return true;
+  }
+  const sanitized = sanitizeMountName(trimmed);
+  return RESERVED_SYSTEM_MOUNT_NAMES_LOWER.has(sanitized.toLowerCase());
+}
+
+function createReservedMountNameError(offendingName: string): Error {
+  return Object.assign(
+    new Error(
+      `挂载名 "${offendingName}" 为系统保留名称（${RESERVED_SYSTEM_MOUNT_NAMES.join('、')}），请将目录改名或指定其他挂载名后再共享`,
+    ),
+    { code: 'RESERVED_MOUNT_NAME' },
+  );
+}
+
 const MAX_FOLDERS_FILE_BYTES = 256 * 1024;
 const IS_CASE_INSENSITIVE_FS = process.platform === 'darwin';
 
@@ -337,7 +375,11 @@ export class FolderGrantStore {
     return found ? { ...found } : null;
   }
 
-  add(rawHostPath: string, mode: FolderAccessMode = 'ro'): SharedFolderGrant {
+  add(
+    rawHostPath: string,
+    mode: FolderAccessMode = 'ro',
+    opts?: { mountName?: string },
+  ): SharedFolderGrant {
     if (mode !== 'ro' && mode !== 'rw') {
       throw new Error(`Invalid folder access mode "${String(mode)}"; expected "ro" or "rw"`);
     }
@@ -350,19 +392,61 @@ export class FolderGrantStore {
       throw new Error(check.reason);
     }
 
+    // M0-5: refuse user folders or explicit mountNames colliding with reserved system shares
+    const explicitMountName = opts?.mountName;
+    if (explicitMountName !== undefined) {
+      if (isReservedSystemMountName(explicitMountName)) {
+        throw createReservedMountNameError(explicitMountName);
+      }
+    } else {
+      const rawBasename = path.basename(check.canonicalPath);
+      if (
+        isReservedSystemMountName(rawBasename) ||
+        isReservedSystemMountName(check.suggestedMountName)
+      ) {
+        throw createReservedMountNameError(rawBasename);
+      }
+    }
+
     // If the exact canonical directory is already registered, update its mode & enable it cleanly
     const existing = this.grants.find((g) => isEqualPath(g.hostPath, check.canonicalPath));
     if (existing) {
+      if (explicitMountName !== undefined) {
+        const otherNames = this.grants
+          .filter((g) => g.id !== existing.id)
+          .map((g) => g.mountName);
+        const sanitized = sanitizeMountName(explicitMountName, [
+          ...otherNames,
+          ...RESERVED_SYSTEM_MOUNT_NAMES,
+        ]);
+        if (isReservedSystemMountName(sanitized)) {
+          throw createReservedMountNameError(explicitMountName);
+        }
+        existing.mountName = sanitized;
+      } else if (isReservedSystemMountName(existing.mountName)) {
+        throw createReservedMountNameError(existing.mountName);
+      }
       existing.mode = mode;
       existing.enabled = true;
       this.saveToDisk();
       return { ...existing };
     }
 
+    const chosenMountName =
+      explicitMountName !== undefined
+        ? sanitizeMountName(explicitMountName, [
+            ...existingNames,
+            ...RESERVED_SYSTEM_MOUNT_NAMES,
+          ])
+        : check.suggestedMountName;
+    if (isReservedSystemMountName(chosenMountName)) {
+      throw createReservedMountNameError(explicitMountName ?? path.basename(check.canonicalPath));
+    }
+
     const grant: SharedFolderGrant = {
       id: `fld_${crypto.randomBytes(6).toString('hex')}`,
       hostPath: check.canonicalPath,
-      mountName: check.suggestedMountName,
+      mountName: chosenMountName,
       mode,
       enabled: true,
       addedAt: Date.now(),
@@ -372,6 +456,68 @@ export class FolderGrantStore {
     this.grants.push(grant);
     this.saveToDisk();
     return { ...grant };
+  }
+
+  /** Alias for `add(...)` supporting explicit `mountName` validation (M0-5). */
+  addGrant(
+    rawHostPath: string,
+    mode: FolderAccessMode = 'ro',
+    opts?: { mountName?: string },
+  ): SharedFolderGrant {
+    return this.add(rawHostPath, mode, opts);
+  }
+
+  /**
+   * Updates an existing folder grant's `mode`, `enabled`, and/or `mountName` atomically (M0-5).
+   * Strictly rejects reserved system mount names (`BatonPass Inbox`, `BatonPass Tools`).
+   */
+  updateGrant(
+    id: string,
+    patch: { mode?: FolderAccessMode; enabled?: boolean; mountName?: string },
+  ): SharedFolderGrant {
+    const found = this.grants.find((g) => g.id === id);
+    if (!found) {
+      throw new Error(`Shared folder grant not found: "${id}"`);
+    }
+    if (patch.mode !== undefined && patch.mode !== 'ro' && patch.mode !== 'rw') {
+      throw new Error(`Invalid folder access mode "${String(patch.mode)}"; expected "ro" or "rw"`);
+    }
+
+    let nextMountName = found.mountName;
+    if (patch.mountName !== undefined) {
+      if (isReservedSystemMountName(patch.mountName)) {
+        throw createReservedMountNameError(patch.mountName);
+      }
+      const otherNames = this.grants
+        .filter((g) => g.id !== found.id)
+        .map((g) => g.mountName);
+      nextMountName = sanitizeMountName(patch.mountName, [
+        ...otherNames,
+        ...RESERVED_SYSTEM_MOUNT_NAMES,
+      ]);
+      if (isReservedSystemMountName(nextMountName)) {
+        throw createReservedMountNameError(patch.mountName);
+      }
+    }
+
+    const nextEnabled = patch.enabled !== undefined ? Boolean(patch.enabled) : found.enabled;
+    if (nextEnabled) {
+      if (isReservedSystemMountName(nextMountName)) {
+        throw createReservedMountNameError(nextMountName);
+      }
+      const check = validateHostFolderForGrant(found.hostPath, { homeDir: this.homeDir });
+      if (!check.ok) {
+        throw new Error(check.reason);
+      }
+    }
+
+    found.mountName = nextMountName;
+    if (patch.mode !== undefined) {
+      found.mode = patch.mode;
+    }
+    found.enabled = nextEnabled;
+    this.saveToDisk();
+    return { ...found };
   }
 
   setMode(id: string, mode: FolderAccessMode): SharedFolderGrant {
@@ -393,6 +539,9 @@ export class FolderGrantStore {
       throw new Error(`Shared folder grant not found: "${id}"`);
     }
     if (enabled) {
+      if (isReservedSystemMountName(found.mountName)) {
+        throw createReservedMountNameError(found.mountName);
+      }
       // Re-validate before re-enabling
       const check = validateHostFolderForGrant(found.hostPath, { homeDir: this.homeDir });
       if (!check.ok) {
@@ -434,10 +583,12 @@ export class FolderGrantStore {
    */
   toActiveVmShares(): ActiveVmFolderShare[] {
     const shares: ActiveVmFolderShare[] = [];
-    const usedNames = new Set<string>();
+    const usedNames = new Set<string>(RESERVED_SYSTEM_MOUNT_NAMES_LOWER);
 
     for (const g of this.grants) {
       if (!g.enabled) continue;
+      // M0-5: never let a legacy persisted grant displace reserved system shares
+      if (isReservedSystemMountName(g.mountName)) continue;
       // Reject post-grant symlink swap on the stored hostPath itself
       let lst: fs.Stats;
       try {
@@ -451,6 +602,7 @@ export class FolderGrantStore {
       if (!check.ok || !isEqualPath(check.canonicalPath, g.hostPath)) continue;
 
       const safeName = sanitizeMountName(g.mountName, usedNames);
+      if (isReservedSystemMountName(safeName)) continue;
       usedNames.add(safeName.toLowerCase());
       shares.push({
         mountName: safeName,

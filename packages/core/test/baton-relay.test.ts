@@ -375,6 +375,64 @@ describe('Stage 6A: BatonRelayStore (0o600 persistence, strict guestPath, single
       assert.equal(reloadedBaton.verifiedDecisions?.length, 1);
       assert.equal(reloadedBaton.verifiedDecisions?.[0]?.decisionId, 'dec_verified_1');
       assert.equal(reloadedBaton.agentNotes?.length, 1);
+
+      // M0-3: observedDecisions & attentionDecisions persist & reload cleanly separated from verifiedDecisions
+      const bGrouped = reloaded.createBaton({
+        taskGoal: 'M0-3 分组交接测试',
+        handoffSummary: '验证三组决定分离持久化',
+        fromAgent: AGENT_DSH,
+        branchId: 'br_main',
+        verifiedDecisions: [
+          {
+            decisionId: 'dec_v_1',
+            source: 'human_ask',
+            provenance: 'human_verified',
+            summary: '第一站 09:30',
+            taskId: 'task-visit-17',
+            objectId: 'V17:company_a',
+            branchId: 'br_main',
+            scope: 'this_task',
+            status: 'confirmed',
+            reason: '客户确认',
+            createdAt: clock,
+            updatedAt: clock,
+          },
+        ],
+        observedDecisions: [
+          {
+            decisionId: 'dec_obs_1',
+            source: 'human_edit',
+            provenance: 'system_observed',
+            summary: '观察到修改备注 /Users/alice/secret',
+            branchId: 'br_main',
+            scope: 'this_branch',
+            status: 'observed',
+            createdAt: clock,
+            updatedAt: clock,
+          },
+        ],
+        attentionDecisions: [
+          {
+            decisionId: 'dec_att_1',
+            source: 'human_edit',
+            provenance: 'system_observed',
+            summary: '时间字段冲突待核实',
+            branchId: 'br_main',
+            scope: 'this_branch',
+            status: 'conflict',
+            createdAt: clock,
+            updatedAt: clock,
+          },
+        ],
+      });
+      const reloadedGrouped = new BatonRelayStore({ storePath, now: () => clock }).getBaton(
+        bGrouped.batonId,
+      )!;
+      assert.equal(reloadedGrouped.verifiedDecisions?.[0]?.taskId, 'task-visit-17');
+      assert.equal(reloadedGrouped.verifiedDecisions?.[0]?.reason, '客户确认');
+      assert.equal(reloadedGrouped.observedDecisions?.[0]?.status, 'observed');
+      assert.equal(reloadedGrouped.observedDecisions?.[0]?.summary.includes('/Users/alice'), false);
+      assert.equal(reloadedGrouped.attentionDecisions?.[0]?.status, 'conflict');
     });
   });
 });

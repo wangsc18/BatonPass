@@ -29,8 +29,8 @@ const VALID_WEBP_B64 = Buffer.from('RIFF\x24\x00\x00\x00WEBPVP8 ', 'binary').toS
 const FAKE_SVG_B64 = Buffer.from('<svg onload="alert(1)"></svg>', 'utf8').toString('base64');
 
 describe('Stage 6A: BatonAskManager (bounded queue, strict sanitization, nonce verification & lifecycle)', () => {
-  it('locks exact 20 whitelisted GUEST_CALL_METHODS (Stage 6B +3 async ask methods)', () => {
-    assert.equal(GUEST_CALL_METHODS.length, 20);
+  it('locks exact 26 whitelisted GUEST_CALL_METHODS (Stage 6B +3 async ask, Stage 7 +6 bp.tree.* exploration/merge)', () => {
+    assert.equal(GUEST_CALL_METHODS.length, 26);
     assert.deepEqual([...GUEST_CALL_METHODS], [
       'bp.ping',
       'bp.status',
@@ -45,6 +45,12 @@ describe('Stage 6A: BatonAskManager (bounded queue, strict sanitization, nonce v
       'bp.ask_cancel',
       'bp.need_human',
       'bp.tree',
+      'bp.tree.fork_explore',
+      'bp.tree.list_slots',
+      'bp.tree.compare',
+      'bp.tree.propose_merge',
+      'bp.tree.merge_status',
+      'bp.tree.release_slot',
       'bp.milestone',
       'bp.relay.create',
       'bp.relay.list',

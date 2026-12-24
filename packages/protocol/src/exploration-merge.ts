@@ -1,0 +1,241 @@
+/**
+ * Stage 7 protocol contracts for:
+ * 1. Unified generation-monotonic VirtioFS Desired Mount Table (Codex REVIEW.md §1 P0 guardrails)
+ * 2. Multi-Node / Multi-Harness Parallel Exploration Slots (APFS CoW isolated slots + scoped leases)
+ * 3. Three-Layer Natural-Language Multi-Node Merge (File Assembly, Structured Deterministic, Agent Semantic Slot)
+ *
+ * Strictly zero external runtime dependencies and strictly zero expansion of the
+ * external 15-tool Host MCP surface.
+ */
+
+import type { AgentSessionIdentity } from './vm-agent.js';
+import type { FieldMergeDecisionConflict, FieldMergeItemPlan } from './landing.js';
+
+// ---------------------------------------------------------------------------
+// 1. Unified Generation-Monotonic Mount Table (Codex §1 P0)
+// ---------------------------------------------------------------------------
+
+export type DesiredMountKind =
+  | 'system_tools'
+  | 'system_inbox'
+  | 'user_share'
+  | 'explore_slot'
+  | 'merge_slot';
+
+export interface DesiredMountEntry {
+  /** Opaque short ASCII mount name exposed under `/Volumes/My Shared Files/<mountName>`. */
+  mountName: string;
+  /** Host-internal canonical directory path (strictly stripped before any Guest/MCP export). */
+  hostPath: string;
+  readOnly: boolean;
+  kind: DesiredMountKind;
+  /** Optional parent FolderGrant ID (for user_share / explore_slot / merge_slot provenance). */
+  grantId?: string;
+  /** Optional ProcessTreeBranch ID (for explore_slot). */
+  branchId?: string;
+  /** Optional opaque slot ID (never reused after release). */
+  slotId?: string;
+  /** Optional grant generation at the moment this entry was authorized. */
+  grantGeneration?: number;
+}
+
+export interface DesiredMountTableSnapshot {
+  mountGeneration: number;
+  grantGeneration: number;
+  entries: DesiredMountEntry[];
+  updatedAt: number;
+}
+
+export interface DesiredMountPublicEntry {
+  mountName: string;
+  guestPath: string;
+  readOnly: boolean;
+  kind: DesiredMountKind;
+  branchId?: string;
+  slotId?: string;
+}
+
+// ---------------------------------------------------------------------------
+// 2. Multi-Node / Multi-Harness Parallel Exploration Slots
+// ---------------------------------------------------------------------------
+
+export interface ExplorationPolicyConfig {
+  /** Host-controlled toggle enabling Harness-initiated exploration forks. */
+  enabled: boolean;
+  /** Maximum active concurrent CoW branch slots mounted into the VM (default 4). */
+  maxConcurrentSlots: number;
+  /** Maximum exploration branches created per task before requiring fresh human approval (default 8). */
+  maxBranchesPerTask: number;
+  /** Default lease TTL for an exploration slot (ms, default 2 hours). */
+  defaultSlotTtlMs: number;
+  /** Allows multiple distinct CLI/file Harnesses to hold different slots simultaneously. */
+  allowMultiHarnessParallel: boolean;
+}
+
+export type ExplorationSlotStatus = 'active' | 'sealed' | 'released' | 'revoked' | 'expired';
+
+/** Public sanitized view of an exploration slot (strictly zero hostPath). */
+export interface ExplorationSlotPublicView {
+  slotId: string;
+  slotLeaseId: string;
+  mountName: string;
+  guestPath: string;
+  branchId: string;
+  branchLabel: string;
+  sourceGrantId: string;
+  sourceMountName: string;
+  baseNodeId: string;
+  premise: string;
+  assignedHarness?: AgentSessionIdentity;
+  grantGeneration: number;
+  mountGeneration: number;
+  status: ExplorationSlotStatus;
+  lastSealedNodeId?: string;
+  changedFileCount: number;
+  createdAt: number;
+  updatedAt: number;
+  expiresAt: number;
+  releaseReason?: string;
+  /** Honest isolation disclaimer: protects against concurrent overwrites, NOT malicious same-VM snooping. */
+  isolationNotice: string;
+}
+
+/** Host-internal persisted exploration slot record (stored 0o600 under ~/.batonpass/exploration-slots/). */
+export interface ExplorationSlotRecord extends ExplorationSlotPublicView {
+  version: 1;
+  hostSlotDir: string;
+  baselineSnapshotId: string;
+  taskId?: string;
+}
+
+// ---------------------------------------------------------------------------
+// 3. Three-Layer Natural-Language Multi-Node Merge
+// ---------------------------------------------------------------------------
+
+export type MultiNodeMergeLayer =
+  | 'file_assembly'
+  | 'structured_deterministic'
+  | 'agent_semantic_slot';
+
+export type MultiNodeFileAction =
+  | 'take_from_node'
+  | 'structured_merge'
+  | 'agent_semantic_merge'
+  | 'keep_base'
+  | 'hold_conflict'
+  | 'skip_unchanged';
+
+export interface MultiNodeSelectedRef {
+  /** Short UI badge letter (`A`, `B`, `C`, ...). */
+  alias: string;
+  nodeId: string;
+  branchId: string;
+  branchLabel: string;
+  nodeLabel: string;
+  premise?: string;
+  harnessLabel?: string;
+}
+
+export interface ParsedMergeInstructionRule {
+  rawClause: string;
+  /** Matched node alias (`A`, `B`, ...) or nodeId, if resolved. */
+  targetNodeId?: string;
+  targetAlias?: string;
+  /** Action polarity (`keep` / `take` vs `exclude`). */
+  intent: 'prefer' | 'exclude' | 'note';
+  /** Matched relative file paths or filename keywords, if any. */
+  fileKeywords: string[];
+  /** Matched structured field/section keywords, if any. */
+  fieldKeywords: string[];
+  confidence: 'exact' | 'keyword' | 'fallback';
+}
+
+export interface StructuredSectionMergeItem {
+  sectionKey: string;
+  kind: 'json_key' | 'markdown_heading' | 'xlsx_cell';
+  baseValue: string;
+  nodeValues: Record<string, string>;
+  chosenNodeId?: string;
+  chosenValue?: string;
+  outcome: 'clean_apply' | 'hold_conflict' | 'skip_unchanged';
+  reason?: string;
+}
+
+export interface MultiNodeFilePlanItem {
+  relativePath: string;
+  layer: MultiNodeMergeLayer;
+  action: MultiNodeFileAction;
+  /** Node IDs that modified this file relative to LCA base. */
+  changedByNodeIds: string[];
+  /** Selected winner node ID for Layer 1 take_from_node (or primary base for Layer 2/3). */
+  chosenNodeId?: string;
+  chosenAlias?: string;
+  reason: string;
+  /** Whether included in the upcoming commit (user can toggle checkboxes in UI!). */
+  selected: boolean;
+  /** Structured cell-level items when file is `.xlsx`. */
+  xlsxCellPlans?: FieldMergeItemPlan[];
+  /** Structured key/section items when file is `.json` or `.md`. */
+  structuredSectionPlans?: StructuredSectionMergeItem[];
+  conflictCount: number;
+}
+
+export type MultiNodeMergeStatus =
+  | 'planned'
+  | 'conflict_hold'
+  | 'awaiting_agent_output'
+  | 'agent_submitted_ready'
+  | 'committed'
+  | 'cancelled';
+
+export interface AgentMergeStagingSlotPublicView {
+  mergeId: string;
+  slotId: string;
+  mountName: string;
+  guestRootPath: string;
+  /** Alias (`base`, `A`, `B`, ...) -> read-only guest path inside the merge staging slot. */
+  readOnlyInputPaths: Record<string, string>;
+  writableOutputGuestPath: string;
+  instruction: string;
+  mandatoryConstraints: string[];
+  expectedRelativeFiles: string[];
+  status: 'open' | 'agent_submitted' | 'verified_ready' | 'committed' | 'cancelled';
+  submittedBy?: AgentSessionIdentity;
+  submittedSummary?: string;
+  verificationSummary?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface MultiNodeMergePlan {
+  version: 1;
+  mergeId: string;
+  taskId?: string;
+  targetGrantId: string;
+  targetMountName: string;
+  targetBranchId: string;
+  targetHeadNodeId: string;
+  /** Lowest common ancestor sealed node across all selected nodes (null if disjoint root). */
+  baseNodeId: string | null;
+  selectedNodes: MultiNodeSelectedRef[];
+  /** Human natural-language merge instruction (verbatim). */
+  instruction: string;
+  parsedRules: ParsedMergeInstructionRule[];
+  filePlans: MultiNodeFilePlanItem[];
+  decisionConflicts: FieldMergeDecisionConflict[];
+  layerCounts: {
+    fileAssembly: number;
+    structuredDeterministic: number;
+    agentSemanticSlot: number;
+    conflicts: number;
+  };
+  requiresAgentSlot: boolean;
+  agentMergeSlot?: AgentMergeStagingSlotPublicView;
+  /** Host-internal private staging root (strictly stripped before Guest/MCP export). */
+  privateStagingDir?: string;
+  status: MultiNodeMergeStatus;
+  committedNodeId?: string;
+  committedTxId?: string;
+  createdAt: number;
+  updatedAt: number;
+}

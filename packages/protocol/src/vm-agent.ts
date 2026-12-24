@@ -595,15 +595,39 @@ export interface VmLiveActionState {
  */
 export type ProcessTreeNodeKind = 'marker' | 'sealed' | 'partial';
 
-export type ProcessTreeNodeTrigger = VmTimelineCheckpointTrigger | 'bookmark' | 'fork';
+export type ProcessTreeNodeTrigger =
+  | VmTimelineCheckpointTrigger
+  | 'bookmark'
+  | 'fork'
+  | 'merge'
+  | 'explore_slot'
+  | 'host_copy_handback'
+  | 'delivery';
+
+export type ProcessTreeNodeRole =
+  | 'normal'
+  | 'explore_slot'
+  | 'host_edit_handback'
+  | 'merge_commit'
+  | 'delivery_anchor';
 
 export interface ProcessTreeNode {
   nodeId: string;
   branchId: string;
   parentNodeId: string | null;
+  /** Additional parent node IDs merged into this node (true multi-parent DAG, Stage 7). */
+  mergeParentNodeIds?: string[];
   /** Nearest forkable `'sealed'` ancestor (or self when `kind === 'sealed'`), null if none yet. */
   fileBaseNodeId: string | null;
   kind: ProcessTreeNodeKind;
+  /** Semantic role of this node for unified Process Tree card rendering (Stage 7). */
+  nodeRole?: ProcessTreeNodeRole;
+  /** Optional exploration/merge slot ID associated with this node (Stage 7). */
+  slotId?: string;
+  /** Concise human-readable summary of a multi-node merge or host handback (Stage 7). */
+  mergeSummary?: string;
+  /** True when this node reflects an explicit human-verified handback or merge confirmation. */
+  humanVerified?: boolean;
   seq: number;
   timestamp: number;
   label: string;
@@ -641,6 +665,16 @@ export interface ProcessTreeBranch {
   /** Host-internal isolated CoW draft root directory; strictly stripped in sanitized exports. */
   draftRootPath?: string;
   status: ProcessTreeBranchStatus;
+  /** Declared premise / hypothesis for this branch (M0-4). */
+  premise?: string;
+  /** Explicit human rejection reason when archiving/discarding this branch (M0-4). */
+  rejectedReason?: string;
+  /** Active exploration slot ID when this branch is mounted for parallel Harness exploration (Stage 7). */
+  slotId?: string;
+  /** Sanitized identity of the Harness exploring this branch (Stage 7). */
+  assignedHarness?: AgentSessionIdentity;
+  /** Distinguishes single-file candidate vs full CoW directory exploration slot (Stage 7). */
+  exploreMode?: 'single_file_candidate' | 'directory_slot';
   createdAt: number;
 }
 
@@ -738,6 +772,12 @@ export const GUEST_CALL_METHODS = [
   'bp.ask_cancel',
   'bp.need_human',
   'bp.tree',
+  'bp.tree.fork_explore',
+  'bp.tree.list_slots',
+  'bp.tree.compare',
+  'bp.tree.propose_merge',
+  'bp.tree.merge_status',
+  'bp.tree.release_slot',
   'bp.milestone',
   'bp.relay.create',
   'bp.relay.list',
@@ -868,6 +908,7 @@ export type HumanDecisionScope =
 
 export type HumanDecisionStatus =
   | 'confirmed'
+  | 'observed'
   | 'received'
   | 'applied'
   | 'verified'
@@ -880,15 +921,35 @@ export interface HumanDecisionRecord {
   provenance: HumanDecisionProvenance;
   summary: string;
   targetObject?: string;
+  /** Stable domain object identifier (e.g., `visitId:companyId` or canonical object ID, M0-3). */
+  objectId?: string;
   value?: string;
+  /** Optional task identifier linking decisions across branches of the same task (M0-3). */
+  taskId?: string;
   branchId: string;
   anchorNodeId?: string | null;
   workspaceRevision?: number;
   scope: HumanDecisionScope;
   status: HumanDecisionStatus;
+  /** Explicit human rationale or exception reason (M0-3). */
+  reason?: string;
   evidence?: string;
+  /** Optional expiration timestamp in ms; expired records surface in `attentionRequired` (M0-3). */
+  expiresAt?: number;
+  /** Optional newer decisionId that superseded this record (M0-3). */
+  supersededBy?: string;
   createdAt: number;
   updatedAt: number;
+}
+
+/** Strictly separated decision buckets for host context & cross-harness handoff summaries (M0-2 / M0-3). */
+export interface GroupedHumanDecisions {
+  /** Strictly `provenance === 'human_verified'` with active confirmed status, unexpired, and unsuperseded. */
+  verifiedConfirmed: HumanDecisionRecord[];
+  /** System-observed edits (`provenance === 'system_observed'` or `status === 'observed'`), unexpired & unconflicted. */
+  observedOnly: HumanDecisionRecord[];
+  /** Conflicted, expired, or superseded decisions that require human/agent attention. */
+  attentionRequired: HumanDecisionRecord[];
 }
 
 /** Sanitized file/directory reference inside a cross-harness relay baton (strictly guestPath, NEVER hostPath). */
@@ -929,6 +990,10 @@ export interface BatonHandoffPackage {
   humanDecisions: string[];
   /** First-class provenance-verified human decisions (strictly separated from `agentNotes`). */
   verifiedDecisions?: HumanDecisionRecord[];
+  /** System-observed edits (strictly separated from `verifiedDecisions`, M0-3). */
+  observedDecisions?: HumanDecisionRecord[];
+  /** Conflicted, expired, or superseded decisions requiring attention (M0-3). */
+  attentionDecisions?: HumanDecisionRecord[];
   /** Agent-reported contextual notes (strictly separated from verified human decisions). */
   agentNotes?: string[];
   constraints: string[];
@@ -1012,7 +1077,11 @@ export interface BpContextPayload {
     createdAt: number;
   } | null;
   relays: BatonRelaySummary;
-  /** First-class provenance-verified human decisions active for the current branch (Stage 6B). */
+  /** First-class provenance-verified human decisions active for the current branch/task (M0-2/M0-3). */
   verifiedDecisions?: HumanDecisionRecord[];
+  /** System-observed edits active for the current branch/task (M0-2/M0-3). */
+  observedDecisions?: HumanDecisionRecord[];
+  /** Conflicted, expired, or superseded decisions requiring attention (M0-2/M0-3). */
+  attentionDecisions?: HumanDecisionRecord[];
   markdown: string;
 }

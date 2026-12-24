@@ -14,6 +14,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
+  GroupedHumanDecisions,
   HumanDecisionProvenance,
   HumanDecisionRecord,
   HumanDecisionScope,
@@ -49,11 +50,19 @@ const VALID_SCOPES = new Set<HumanDecisionScope>([
 ]);
 const VALID_STATUSES = new Set<HumanDecisionStatus>([
   'confirmed',
+  'observed',
   'received',
   'applied',
   'verified',
   'conflict',
   'retracted',
+]);
+
+const VERIFIED_ACTIVE_STATUSES = new Set<HumanDecisionStatus>([
+  'confirmed',
+  'received',
+  'applied',
+  'verified',
 ]);
 
 interface PersistedHumanDecisionsFile {
@@ -93,21 +102,36 @@ export interface RecordHumanDecisionInput {
   provenance?: HumanDecisionProvenance;
   summary: string;
   targetObject?: string;
+  objectId?: string;
   value?: string;
+  taskId?: string;
   branchId: string;
   anchorNodeId?: string | null;
   workspaceRevision?: number;
   scope?: HumanDecisionScope;
   status?: HumanDecisionStatus;
+  reason?: string;
   evidence?: string;
+  expiresAt?: number;
+  supersededBy?: string;
 }
 
 export interface ListHumanDecisionsFilter {
   branchId?: string;
+  taskId?: string;
+  objectId?: string;
   status?: HumanDecisionStatus;
   provenance?: HumanDecisionProvenance;
   scope?: HumanDecisionScope;
   includeRetracted?: boolean;
+  limit?: number;
+}
+
+export interface GetGroupedDecisionsOptions {
+  branchId: string;
+  taskId?: string;
+  includePermanent?: boolean;
+  now?: number;
   limit?: number;
 }
 
@@ -138,11 +162,17 @@ export function sanitizeHumanDecisionRecord(raw: unknown): HumanDecisionRecord |
     : 'this_branch';
   const status: HumanDecisionStatus = VALID_STATUSES.has(r.status as HumanDecisionStatus)
     ? (r.status as HumanDecisionStatus)
-    : 'confirmed';
+    : provenance === 'system_observed'
+      ? 'observed'
+      : 'confirmed';
 
   const targetObject = sanitizeTrajectoryText(r.targetObject, 160) || undefined;
+  const objectId = sanitizeTrajectoryText(r.objectId, 160) || undefined;
   const value = sanitizeTrajectoryText(r.value, 300) || undefined;
+  const taskId = sanitizeTrajectoryText(r.taskId, 96) || undefined;
+  const reason = sanitizeTrajectoryText(r.reason, 400) || undefined;
   const evidence = sanitizeTrajectoryText(r.evidence, 400) || undefined;
+  const supersededBy = sanitizeTrajectoryText(r.supersededBy, 96) || undefined;
   const anchorNodeId =
     r.anchorNodeId === null
       ? null
@@ -154,6 +184,10 @@ export function sanitizeHumanDecisionRecord(raw: unknown): HumanDecisionRecord |
     Number.isFinite(r.workspaceRevision) &&
     r.workspaceRevision >= 0
       ? Math.floor(r.workspaceRevision)
+      : undefined;
+  const expiresAt =
+    typeof r.expiresAt === 'number' && Number.isFinite(r.expiresAt) && r.expiresAt > 0
+      ? Math.floor(r.expiresAt)
       : undefined;
 
   const createdAt =
@@ -171,13 +205,18 @@ export function sanitizeHumanDecisionRecord(raw: unknown): HumanDecisionRecord |
     provenance,
     summary,
     ...(targetObject ? { targetObject } : {}),
+    ...(objectId ? { objectId } : {}),
     ...(value ? { value } : {}),
+    ...(taskId ? { taskId } : {}),
     branchId,
     ...(anchorNodeId !== undefined ? { anchorNodeId } : {}),
     ...(workspaceRevision !== undefined ? { workspaceRevision } : {}),
     scope,
     status,
+    ...(reason ? { reason } : {}),
     ...(evidence ? { evidence } : {}),
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
+    ...(supersededBy ? { supersededBy } : {}),
     createdAt,
     updatedAt,
   };
@@ -369,10 +408,19 @@ export class HumanDecisionStore {
         : source === 'human_edit'
           ? 'system_observed'
           : 'human_verified';
+    const cleanTaskId = sanitizeTrajectoryText(input.taskId, 96) || undefined;
     const scope: HumanDecisionScope =
-      input.scope && VALID_SCOPES.has(input.scope) ? input.scope : 'this_branch';
+      input.scope && VALID_SCOPES.has(input.scope)
+        ? input.scope
+        : cleanTaskId
+          ? 'this_task'
+          : 'this_branch';
     const status: HumanDecisionStatus =
-      input.status && VALID_STATUSES.has(input.status) ? input.status : 'confirmed';
+      input.status && VALID_STATUSES.has(input.status)
+        ? input.status
+        : provenance === 'system_observed'
+          ? 'observed'
+          : 'confirmed';
 
     const decisionId =
       sanitizeTrajectoryText(input.decisionId, 96) ||
@@ -383,13 +431,18 @@ export class HumanDecisionStore {
       provenance,
       summary: input.summary,
       targetObject: input.targetObject,
+      objectId: input.objectId,
       value: input.value,
+      taskId: cleanTaskId,
       branchId: input.branchId,
       anchorNodeId: input.anchorNodeId,
       workspaceRevision: input.workspaceRevision,
       scope,
       status,
+      reason: input.reason,
       evidence: input.evidence,
+      expiresAt: input.expiresAt,
+      supersededBy: input.supersededBy,
       createdAt: ts,
       updatedAt: ts,
     });
@@ -484,6 +537,48 @@ export class HumanDecisionStore {
     return this.transitionStatus(decisionId, 'retracted', evidence);
   }
 
+  /**
+   * Marks an existing non-retracted decision as superseded by a newer `supersededByDecisionId`
+   * (persists atomically via CoW; superseded records move out of `verifiedConfirmed` into `attentionRequired`).
+   */
+  markSuperseded(
+    decisionId: string,
+    supersededByDecisionId: string,
+    evidence?: string,
+  ): HumanDecisionRecord {
+    const existing = this.decisions.get(decisionId);
+    if (!existing) {
+      throw new HumanDecisionError(
+        'DECISION_NOT_FOUND',
+        `Human decision "${decisionId}" not found`,
+      );
+    }
+    if (existing.status === 'retracted') {
+      throw new HumanDecisionError(
+        'INVALID_TRANSITION',
+        `Retracted human decision "${decisionId}" is terminal and cannot be superseded`,
+      );
+    }
+    const cleanSupersededBy = sanitizeTrajectoryText(supersededByDecisionId, 96);
+    if (!cleanSupersededBy) {
+      throw new HumanDecisionError(
+        'INVALID_DECISION',
+        'supersededBy decisionId must be a non-empty string',
+      );
+    }
+    const cleanEvidence = sanitizeTrajectoryText(evidence, 400) || undefined;
+    const updated: HumanDecisionRecord = {
+      ...cloneDecision(existing),
+      supersededBy: cleanSupersededBy,
+      ...(cleanEvidence ? { evidence: cleanEvidence } : {}),
+      updatedAt: this.now(),
+    };
+    const nextDecisions = new Map<string, HumanDecisionRecord>(this.decisions);
+    nextDecisions.set(decisionId, updated);
+    this.commitCandidateState(nextDecisions, [...this.order]);
+    return cloneDecision(updated);
+  }
+
   listDecisions(filter?: ListHumanDecisionsFilter): HumanDecisionRecord[] {
     const includeRetracted = filter?.includeRetracted === true;
     const items: HumanDecisionRecord[] = [];
@@ -494,6 +589,8 @@ export class HumanDecisionStore {
         continue;
       }
       if (filter?.branchId && d.branchId !== filter.branchId) continue;
+      if (filter?.taskId && d.taskId !== filter.taskId) continue;
+      if (filter?.objectId && d.objectId !== filter.objectId) continue;
       if (filter?.status && d.status !== filter.status) continue;
       if (filter?.provenance && d.provenance !== filter.provenance) continue;
       if (filter?.scope && d.scope !== filter.scope) continue;
@@ -504,21 +601,128 @@ export class HumanDecisionStore {
   }
 
   /**
-   * Returns all non-retracted decisions active for `branchId`, plus (by default) global
-   * `'permanent_preference'` decisions, sorted newest-first.
+   * Determines whether decision `d` applies to `{ branchId, taskId, includePermanent }`:
+   * - `permanent_preference` applies globally when `includePermanent` is true.
+   * - If caller provides `taskId` AND `d` has a `taskId`:
+   *   - Mismatched `taskId` NEVER matches (isolates unrelated tasks even on the same branch).
+   *   - Matching `taskId` matches across branches when `d.scope === 'this_task'`, or on same `branchId` when `this_branch`.
+   * - Legacy records WITHOUT `d.taskId` strictly preserve their original `branchId` boundary
+   *   and NEVER leak across branches or tasks.
+   */
+  private matchesScope(
+    d: HumanDecisionRecord,
+    branchId: string,
+    taskId: string | undefined,
+    includePermanent: boolean,
+  ): boolean {
+    if (includePermanent && d.scope === 'permanent_preference') {
+      return true;
+    }
+    const cleanTaskId = taskId?.trim() || undefined;
+    if (cleanTaskId) {
+      if (d.taskId) {
+        if (d.taskId !== cleanTaskId) return false;
+        if (d.scope === 'this_branch') {
+          return d.branchId === branchId;
+        }
+        return true;
+      }
+      // Legacy record without taskId strictly stays bound to its original branchId!
+      return d.branchId === branchId;
+    }
+    return d.branchId === branchId;
+  }
+
+  /**
+   * M0-3 grouped context query strictly separating:
+   * - `verifiedConfirmed`: `provenance === 'human_verified'`, status in `confirmed|received|applied|verified`,
+   *   not expired (`!expiresAt || expiresAt > now`), and not superseded (`!supersededBy`).
+   * - `observedOnly`: `provenance === 'system_observed'` or `status === 'observed'`, not retracted/conflict/expired/superseded.
+   * - `attentionRequired`: `status === 'conflict'`, expired (`expiresAt <= now`), superseded (`supersededBy`),
+   *   or unverified `agent_reported` records.
+   */
+  getGroupedForContext(opts: GetGroupedDecisionsOptions): GroupedHumanDecisions {
+    const includePermanent = opts.includePermanent !== false;
+    const nowMs = typeof opts.now === 'number' && Number.isFinite(opts.now) ? opts.now : this.now();
+    const limit = typeof opts.limit === 'number' && opts.limit > 0 ? Math.floor(opts.limit) : undefined;
+
+    const verifiedConfirmed: HumanDecisionRecord[] = [];
+    const observedOnly: HumanDecisionRecord[] = [];
+    const attentionRequired: HumanDecisionRecord[] = [];
+
+    for (let i = this.order.length - 1; i >= 0; i -= 1) {
+      const d = this.decisions.get(this.order[i]!);
+      if (!d || d.status === 'retracted') continue;
+      if (!this.matchesScope(d, opts.branchId, opts.taskId, includePermanent)) continue;
+
+      const isExpired = typeof d.expiresAt === 'number' && d.expiresAt <= nowMs;
+      const isSuperseded = Boolean(d.supersededBy);
+      const isConflict = d.status === 'conflict';
+
+      if (isConflict || isExpired || isSuperseded) {
+        if (!limit || attentionRequired.length < limit) {
+          attentionRequired.push(cloneDecision(d));
+        }
+        continue;
+      }
+
+      if (d.provenance === 'human_verified' && VERIFIED_ACTIVE_STATUSES.has(d.status)) {
+        if (!limit || verifiedConfirmed.length < limit) {
+          verifiedConfirmed.push(cloneDecision(d));
+        }
+        continue;
+      }
+
+      if (d.provenance === 'system_observed' || d.status === 'observed') {
+        if (!limit || observedOnly.length < limit) {
+          observedOnly.push(cloneDecision(d));
+        }
+        continue;
+      }
+
+      // Unverified agent_reported or unrecognized provenance never upgrades into verifiedConfirmed
+      if (!limit || attentionRequired.length < limit) {
+        attentionRequired.push(cloneDecision(d));
+      }
+    }
+
+    return {
+      verifiedConfirmed,
+      observedOnly,
+      attentionRequired,
+    };
+  }
+
+  /**
+   * Returns non-retracted decisions active for `branchId` (and optional cross-branch `taskId`),
+   * plus (by default) global `'permanent_preference'` decisions, sorted newest-first.
+   * Pass `verifiedOnly: true` to return strictly `verifiedConfirmed` decisions only.
    */
   getActiveForBranch(
     branchId: string,
-    opts?: { includePermanent?: boolean; limit?: number },
+    opts?: {
+      taskId?: string;
+      verifiedOnly?: boolean;
+      includePermanent?: boolean;
+      now?: number;
+      limit?: number;
+    },
   ): HumanDecisionRecord[] {
+    if (opts?.verifiedOnly === true) {
+      return this.getGroupedForContext({
+        branchId,
+        taskId: opts.taskId,
+        includePermanent: opts.includePermanent,
+        now: opts.now,
+        limit: opts.limit,
+      }).verifiedConfirmed;
+    }
     const includePermanent = opts?.includePermanent !== false;
     const items: HumanDecisionRecord[] = [];
     for (let i = this.order.length - 1; i >= 0; i -= 1) {
       const d = this.decisions.get(this.order[i]!);
       if (!d || d.status === 'retracted') continue;
-      const matchesBranch = d.branchId === branchId;
-      const matchesPerm = includePermanent && d.scope === 'permanent_preference';
-      if (!matchesBranch && !matchesPerm) continue;
+      if (!this.matchesScope(d, branchId, opts?.taskId, includePermanent)) continue;
       items.push(cloneDecision(d));
       if (opts?.limit && opts.limit > 0 && items.length >= opts.limit) break;
     }
