@@ -34,6 +34,7 @@
   const treeSummaryPillEl = document.getElementById('tree-summary-pill');
   const treeRelayPillEl = document.getElementById('tree-relay-pill');
   const btnTreeExploreToggle = document.getElementById('btn-tree-explore-toggle');
+  const btnTreeMenuToggleExplore = document.getElementById('btn-tree-menu-toggle-explore');
   const btnTreeMergeMode = document.getElementById('btn-tree-merge-mode');
   const btnTreeHostEdit = document.getElementById('btn-tree-host-edit');
   const btnTreeForkRoute = document.getElementById('btn-tree-fork-route');
@@ -812,6 +813,12 @@
         ? `🤖 自主探索 (${activeSlotCount}/${maxSlots})`
         : `🤖 自主探索已关 (${activeSlotCount}/${maxSlots})`;
       btnTreeExploreToggle.disabled = treeActionBusy;
+    }
+    if (btnTreeMenuToggleExplore) {
+      btnTreeMenuToggleExplore.textContent = expPolicy.enabled
+        ? `🤖 自主探索：已开 (${activeSlotCount}/${maxSlots}) · 点击关闭`
+        : `🤖 自主探索：已关 (${activeSlotCount}/${maxSlots}) · 点击开启`;
+      btnTreeMenuToggleExplore.disabled = treeActionBusy;
     }
     if (btnTreeMergeMode) {
       btnTreeMergeMode.classList.toggle('active', treeMergeSelectMode);
@@ -3139,7 +3146,7 @@
     treeActiveDrawer = null;
     if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
   });
-  btnTreeExplorePolicyFlip?.addEventListener('click', async () => {
+  async function flipExplorationPolicy() {
     if (treeActionBusy || !latestVm) return;
     const curEnabled = Boolean(latestVm.explorationPolicy && latestVm.explorationPolicy.enabled);
     treeActionBusy = true;
@@ -3158,6 +3165,13 @@
       treeActionBusy = false;
       if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
     }
+  }
+  btnTreeExplorePolicyFlip?.addEventListener('click', () => {
+    void flipExplorationPolicy();
+  });
+  btnTreeMenuToggleExplore?.addEventListener('click', () => {
+    closeTreePopovers();
+    void flipExplorationPolicy();
   });
 
   btnTreeHostEdit?.addEventListener('click', async () => {
