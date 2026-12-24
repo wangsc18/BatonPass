@@ -311,6 +311,42 @@ contextBridge.exposeInMainWorld('__batonpassGlass', {
   vmTreeOpenDeliveryDrawer() {
     return ipcRenderer.invoke('batonpass:timeline:invoke', { action: 'open_delivery_drawer' });
   },
+  // Stage 7.1 (#385): Process Tree node edit, safe delete, branch pruning & redundant boot baseline cleanup
+  vmTreeUpdateNode(nodeId: string, patch: { label?: string; note?: string }) {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', {
+      action: 'update_node_metadata',
+      nodeId,
+      ...(typeof patch?.label === 'string' ? { label: patch.label.slice(0, 80) } : {}),
+      ...(typeof patch?.note === 'string' ? { note: patch.note.slice(0, 240) } : {}),
+    });
+  },
+  vmTreeUpdateBranch(branchId: string, patch: { premise?: string; rejectedReason?: string }) {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', {
+      action: 'update_branch_metadata',
+      branchId,
+      ...(typeof patch?.premise === 'string' ? { premise: patch.premise.slice(0, 240) } : {}),
+      ...(typeof patch?.rejectedReason === 'string'
+        ? { rejectedReason: patch.rejectedReason.slice(0, 240) }
+        : {}),
+    });
+  },
+  vmTreeDeleteNode(nodeId: string) {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', {
+      action: 'delete_node',
+      nodeId,
+    });
+  },
+  vmTreePruneBranch(branchId: string) {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', {
+      action: 'prune_branch',
+      branchId,
+    });
+  },
+  vmTreeCleanupBaselines() {
+    return ipcRenderer.invoke('batonpass:timeline:invoke', {
+      action: 'cleanup_boot_baselines',
+    });
+  },
   togglePin() {
     ipcRenderer.send('batonpass:glass:action', { action: 'toggle_pin' });
   },

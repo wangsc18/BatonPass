@@ -813,8 +813,13 @@ export class VmManager {
       try {
         return await this.handleTimelineInvoke(raw as Record<string, unknown> | null);
       } catch (err) {
+        const code =
+          err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+            ? (err as { code: string }).code
+            : undefined;
         return {
           ok: false,
+          ...(code ? { code } : {}),
           error: err instanceof Error ? err.message : String(err),
         };
       }
@@ -4810,9 +4815,202 @@ export class VmManager {
         return await this.handleTimelineMultiMergeAction(action, req);
       }
 
+      // ---- Stage 7.1 (#385): Node Quick-Edit, Safe Delete, Branch Pruning & Redundant Baseline Cleanup ----
+
+      case 'update_node_metadata': {
+        const nodeId = typeof req?.nodeId === 'string' ? req.nodeId.trim() : '';
+        if (!nodeId) {
+          return { ok: false, code: 'INVALID_INPUT', error: 'Missing nodeId' };
+        }
+        const patch: { label?: string; note?: string | null } = {};
+        if (typeof req?.label === 'string') {
+          patch.label = req.label.slice(0, 80);
+        }
+        if (typeof req?.note === 'string') {
+          patch.note = req.note.slice(0, 240);
+        } else if (req?.note === null) {
+          patch.note = null;
+        }
+        const node = this.processTree.updateNodeMetadata(nodeId, patch);
+        this.emitStateUpdate();
+        return { ok: true, node, payload: this.buildTimelineWindowPayload() };
+      }
+
+      case 'update_branch_metadata': {
+        const branchId = typeof req?.branchId === 'string' ? req.branchId.trim() : '';
+        if (!branchId) {
+          return { ok: false, code: 'INVALID_INPUT', error: 'Missing branchId' };
+        }
+        const patch: { premise?: string | null; rejectedReason?: string | null } = {};
+        if (typeof req?.premise === 'string') {
+          patch.premise = req.premise.slice(0, 240);
+        } else if (req?.premise === null) {
+          patch.premise = null;
+        }
+        if (typeof req?.rejectedReason === 'string') {
+          patch.rejectedReason = req.rejectedReason.slice(0, 240);
+        } else if (req?.rejectedReason === null) {
+          patch.rejectedReason = null;
+        }
+        const branch = this.processTree.updateBranchMetadata(branchId, patch);
+        this.emitStateUpdate();
+        return { ok: true, branch, payload: this.buildTimelineWindowPayload() };
+      }
+
+      case 'delete_node': {
+        const nodeId = typeof req?.nodeId === 'string' ? req.nodeId.trim() : '';
+        if (!nodeId) {
+          return { ok: false, code: 'INVALID_INPUT', error: 'Missing nodeId' };
+        }
+        if (this.workspaceCoordinator.isRecoveryRequired()) {
+          return {
+            ok: false,
+            code: 'RECOVERY_REQUIRED',
+            error: '当前处于工作区恢复锁定状态，请先完成恢复确认后再删除节点',
+          };
+        }
+        const { protectedNodeIds } = this.collectActiveProtectedTreeIds();
+        const result = this.processTree.deleteNode(nodeId, { protectedNodeIds });
+        this.setVmHandoffNotice(
+          result.reparentedChildIds.length > 0
+            ? `🗑 已安全删除节点，${result.reparentedChildIds.length} 个子节点已自动重接`
+            : '🗑 已安全删除过程树节点',
+          5_000,
+        );
+        this.emitStateUpdate();
+        return {
+          ok: true,
+          deletedNodeId: result.deletedNodeId,
+          reparentedChildIds: result.reparentedChildIds,
+          positions: result.positions,
+          payload: this.buildTimelineWindowPayload(),
+        };
+      }
+
+      case 'prune_branch': {
+        const branchId = typeof req?.branchId === 'string' ? req.branchId.trim() : '';
+        if (!branchId) {
+          return { ok: false, code: 'INVALID_INPUT', error: 'Missing branchId' };
+        }
+        if (this.workspaceCoordinator.isRecoveryRequired()) {
+          return {
+            ok: false,
+            code: 'RECOVERY_REQUIRED',
+            error: '当前处于工作区恢复锁定状态，请先完成恢复确认后再剪除分支',
+          };
+        }
+        const { protectedBranchIds, protectedNodeIds } = this.collectActiveProtectedTreeIds();
+        const result = this.processTree.pruneBranch(branchId, {
+          protectedBranchIds,
+          protectedNodeIds,
+        });
+        this.setVmHandoffNotice(
+          `✂️ 已剪除废弃分支（清理 ${result.deletedNodeIds.length} 个节点）`,
+          5_000,
+        );
+        this.emitStateUpdate();
+        return {
+          ok: true,
+          prunedBranchId: result.prunedBranchId,
+          deletedNodeIds: result.deletedNodeIds,
+          positions: result.positions,
+          payload: this.buildTimelineWindowPayload(),
+        };
+      }
+
+      case 'cleanup_boot_baselines': {
+        if (this.workspaceCoordinator.isRecoveryRequired()) {
+          return {
+            ok: false,
+            code: 'RECOVERY_REQUIRED',
+            error: '当前处于工作区恢复锁定状态，请先完成恢复确认后再清理基线',
+          };
+        }
+        const { protectedNodeIds } = this.collectActiveProtectedTreeIds();
+        const result = this.processTree.cleanupRedundantBootBaselines({ protectedNodeIds });
+        this.setVmHandoffNotice(
+          result.deletedNodeIds.length > 0
+            ? `🧹 已清理 ${result.deletedNodeIds.length} 个冗余旧基线节点`
+            : '🧹 当前没有需要清理的冗余旧基线节点',
+          5_000,
+        );
+        this.emitStateUpdate();
+        return {
+          ok: true,
+          deletedNodeIds: result.deletedNodeIds,
+          keptBaselineIds: result.keptBaselineIds,
+          positions: result.positions,
+          payload: this.buildTimelineWindowPayload(),
+        };
+      }
+
       default:
         return { ok: false, error: `Unknown Timeline action: "${action}"` };
     }
+  }
+
+  /**
+   * Collects all Process Tree node & branch IDs actively referenced by open exploration slots or
+   * in-progress multi-node merge plans so `delete_node` / `prune_branch` / `cleanup_boot_baselines`
+   * fail closed rather than breaking an active slot or merge.
+   */
+  private collectActiveProtectedTreeIds(): {
+    protectedNodeIds: Set<string>;
+    protectedBranchIds: Set<string>;
+  } {
+    const protectedNodeIds = new Set<string>();
+    const protectedBranchIds = new Set<string>();
+    const activeSlotIds = new Set<string>();
+
+    try {
+      const slots = this.explorationSlots.listSlots({ includeInactive: false });
+      for (const slot of slots) {
+        if (slot.status === 'active' || slot.status === 'sealed') {
+          activeSlotIds.add(slot.slotId);
+          if (slot.baseNodeId) protectedNodeIds.add(slot.baseNodeId);
+          if (slot.branchId) protectedBranchIds.add(slot.branchId);
+        }
+      }
+    } catch {}
+
+    try {
+      const plans = this.multiNodeMerge.listPlans();
+      for (const plan of plans) {
+        if (plan.status === 'committed' || plan.status === 'cancelled') continue;
+        if (plan.baseNodeId) protectedNodeIds.add(plan.baseNodeId);
+        if (plan.targetHeadNodeId) protectedNodeIds.add(plan.targetHeadNodeId);
+        if (plan.targetBranchId) protectedBranchIds.add(plan.targetBranchId);
+        if (plan.agentMergeSlot?.slotId) activeSlotIds.add(plan.agentMergeSlot.slotId);
+        for (const ref of plan.selectedNodes) {
+          if (ref.nodeId) protectedNodeIds.add(ref.nodeId);
+          if (ref.branchId) protectedBranchIds.add(ref.branchId);
+        }
+      }
+    } catch {}
+
+    if (activeSlotIds.size > 0) {
+      try {
+        const snap = this.processTree.toSanitizedState({
+          steps: [],
+          includeThumbnails: false,
+        });
+        for (const node of snap.nodes) {
+          if (node.slotId && activeSlotIds.has(node.slotId)) {
+            protectedNodeIds.add(node.nodeId);
+            protectedBranchIds.add(node.branchId);
+          }
+        }
+        for (const branch of snap.branches) {
+          if (branch.slotId && activeSlotIds.has(branch.slotId)) {
+            protectedBranchIds.add(branch.branchId);
+            if (branch.headNodeId) protectedNodeIds.add(branch.headNodeId);
+            if (branch.forkedFromNodeId) protectedNodeIds.add(branch.forkedFromNodeId);
+          }
+        }
+      } catch {}
+    }
+
+    return { protectedNodeIds, protectedBranchIds };
   }
 
   private stripExtraHostPathsForUi<T>(value: T): T {

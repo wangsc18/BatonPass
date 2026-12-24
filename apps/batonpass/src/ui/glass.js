@@ -85,6 +85,7 @@
   const btnTreeMore = document.getElementById('btn-tree-more');
   const treeMoreMenuEl = document.getElementById('tree-more-menu');
   const btnTreeSaveCp = document.getElementById('btn-tree-save-cp');
+  const btnTreeCleanupBaselines = document.getElementById('btn-tree-cleanup-baselines');
   const btnTreeToggleThumbs = document.getElementById('btn-tree-toggle-thumbs');
   const btnTreeToggleRec = document.getElementById('btn-tree-toggle-rec');
   const btnTreeExportJsonl = document.getElementById('btn-tree-export-jsonl');
@@ -118,8 +119,23 @@
   const btnTreePrimaryAction = document.getElementById('btn-tree-primary-action');
   const btnTreeNodeMore = document.getElementById('btn-tree-node-more');
   const treeNodeMoreMenuEl = document.getElementById('tree-node-more-menu');
+  const btnTreeNodeEdit = document.getElementById('btn-tree-node-edit');
   const btnTreeNodeStar = document.getElementById('btn-tree-node-star');
   const btnTreeNodeReject = document.getElementById('btn-tree-node-reject');
+  const btnTreeNodeDelete = document.getElementById('btn-tree-node-delete');
+  const btnTreeBranchPrune = document.getElementById('btn-tree-branch-prune');
+  const treeNodeEditBarEl = document.getElementById('tree-node-edit-bar');
+  const treeNodeEditTitleEl = document.getElementById('tree-node-edit-title');
+  const treeNodeEditLabelEl = document.getElementById('tree-node-edit-label');
+  const treeNodeEditNoteEl = document.getElementById('tree-node-edit-note');
+  const treeNodeEditPremiseLabelEl = document.getElementById('tree-node-edit-premise-label');
+  const treeNodeEditPremiseEl = document.getElementById('tree-node-edit-premise');
+  const btnTreeNodeEditSave = document.getElementById('btn-tree-node-edit-save');
+  const btnTreeNodeEditCancel = document.getElementById('btn-tree-node-edit-cancel');
+  const treeNodeConfirmBarEl = document.getElementById('tree-node-confirm-bar');
+  const treeNodeConfirmTextEl = document.getElementById('tree-node-confirm-text');
+  const btnTreeNodeConfirmGo = document.getElementById('btn-tree-node-confirm-go');
+  const btnTreeNodeConfirmCancel = document.getElementById('btn-tree-node-confirm-cancel');
   const macosCardIcon = document.getElementById('macos-card-icon');
   const macosCardTitle = document.getElementById('macos-card-title');
   const macosCardDesc = document.getElementById('macos-card-desc');
@@ -197,6 +213,9 @@
   let treeActiveDrawer = null; // 'explore' | 'host_edit' | 'fork_route' | null
   let treeMergePreviewOpen = false;
   let treeCurrentCardH = 148;
+  // Stage 7.1 inline node edit & delete/prune confirm state
+  let treeNodeEditState = null; // { nodeId, branchId, origLabel, origNote, origPremise } | null
+  let treeNodeConfirmState = null; // { kind: 'delete_node' | 'prune_branch', ... } | null
 
   const MERGE_ALIASES = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
   const TREE_ROLE_META = {
@@ -675,6 +694,10 @@
   function selectInlineTreeNode(nodeId) {
     if (!nodeId) return;
     selectedTreeNodeId = nodeId;
+    treeNodeConfirmState = null;
+    if (treeNodeEditState && treeNodeEditState.nodeId !== nodeId) {
+      treeNodeEditState = null;
+    }
     closeTreePopovers();
     if (latestVm && latestVm.processTreeOpen) {
       renderInlineProcessTree(latestVm);
@@ -762,6 +785,7 @@
     }
     if (btnTreeMarkHere) btnTreeMarkHere.disabled = treeActionBusy;
     if (btnTreeSaveCp) btnTreeSaveCp.disabled = treeActionBusy || !isRunningOrPaused || hasRecovery;
+    if (btnTreeCleanupBaselines) btnTreeCleanupBaselines.disabled = treeActionBusy || hasRecovery;
     if (btnTreeToggleThumbs) {
       const thumbsOn = vm?.treeThumbnailsEnabled === true;
       btnTreeToggleThumbs.textContent = thumbsOn
@@ -1156,6 +1180,12 @@
           }
           selectInlineTreeNode(n.nodeId);
         });
+        card.addEventListener('dblclick', (ev) => {
+          if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+          if (treeMergeSelectMode || treeActionBusy) return;
+          selectInlineTreeNode(n.nodeId);
+          openNodeQuickEdit(n, branch);
+        });
         card.addEventListener('mouseenter', () => {
           showTreeHoverPopover(n, branchLabel, coord.x, coord.y);
         });
@@ -1200,6 +1230,9 @@
       }
       treeAiInputEl?.classList.add('hidden');
       btnTreeNodeMore?.classList.add('hidden');
+      treeNodeEditState = null;
+      treeNodeConfirmState = null;
+      renderNodeEditAndConfirmBars(nodes, branchById, hasRecovery);
       if (btnTreePrimaryAction) {
         btnTreePrimaryAction.className = 'tree-primary-btn neutral-mode';
         btnTreePrimaryAction.textContent = isStale ? '⚠️ 请重新选择卡片' : '⤢ 返回桌面继续工作';
@@ -1228,10 +1261,24 @@
       requestAutoDiffForNode(selectedNode, gen);
     }
 
-    // Update node secondary menu (Star / Reject)
+    // Update node secondary menu (Edit / Star / Reject / Delete / Prune Branch)
+    const liveBranchNodeCount = nodes.filter((n) => n && n.branchId === pos.liveBranchId).length;
+    const isOnlyLiveBranchNode = isSameLiveBranch && liveBranchNodeCount <= 1;
+    const isSlotProtectedNode = expSlots.some(
+      (s) =>
+        s &&
+        s.status === 'active' &&
+        (s.baseNodeId === selectedNode.nodeId || s.lastSealedNodeId === selectedNode.nodeId),
+    );
+    const branchHasActiveSlot = expSlots.some(
+      (s) => s && s.status === 'active' && s.branchId === selectedNode.branchId,
+    );
     if (btnTreeNodeMore) {
       btnTreeNodeMore.classList.remove('hidden');
       btnTreeNodeMore.disabled = treeActionBusy;
+    }
+    if (btnTreeNodeEdit) {
+      btnTreeNodeEdit.disabled = treeActionBusy;
     }
     if (btnTreeNodeStar) {
       btnTreeNodeStar.textContent = selectedNode.starred ? '★ 取消星标' : '⭐ 星标保活';
@@ -1239,6 +1286,33 @@
     if (btnTreeNodeReject) {
       btnTreeNodeReject.textContent = selectedNode.rejected ? '🚫 取消否决' : '🚫 标记否决';
     }
+    if (btnTreeNodeDelete) {
+      const canDeleteNode =
+        !treeActionBusy && !hasRecovery && !isLiveHead && !isOnlyLiveBranchNode && !isSlotProtectedNode;
+      btnTreeNodeDelete.disabled = !canDeleteNode;
+      btnTreeNodeDelete.title = isLiveHead
+        ? '当前活跃头节点不可删除（请先切换分支或创建新节点）'
+        : isOnlyLiveBranchNode
+          ? '活跃分支仅剩最后一个节点，不可删除'
+          : isSlotProtectedNode
+            ? '该节点正被活跃探索槽引用，请先释放对应探索槽'
+            : hasRecovery
+              ? '待恢复核对锁定期间禁止删除节点'
+              : '安全删除此节点（子节点将自动重接到父节点）';
+    }
+    if (btnTreeBranchPrune) {
+      btnTreeBranchPrune.classList.toggle('hidden', isSameLiveBranch);
+      const canPruneBranch = !treeActionBusy && !hasRecovery && !isSameLiveBranch && !branchHasActiveSlot;
+      btnTreeBranchPrune.disabled = !canPruneBranch;
+      btnTreeBranchPrune.title = isSameLiveBranch
+        ? '当前活跃分支不可剪除'
+        : branchHasActiveSlot
+          ? '该分支仍有活跃探索槽占用，请先在「🤖 自主探索」释放槽位'
+          : hasRecovery
+            ? '待恢复核对锁定期间禁止剪除分支'
+            : `剪掉整条非活跃分支「${selBranchLabel}」（依赖分支自动重接到分叉点）`;
+    }
+    renderNodeEditAndConfirmBars(nodes, branchById, hasRecovery);
 
     // Diff display line
     if (treeActionDiffEl) {
@@ -1709,6 +1783,8 @@
       return;
     }
     macosTreeStage?.classList.add('hidden');
+    treeNodeEditState = null;
+    treeNodeConfirmState = null;
     hideTreeHoverPopover();
     closeTreePopovers();
 
@@ -2318,6 +2394,16 @@
     document.addEventListener('keydown', (e) => {
       if (!e || currentSurface !== 'macos' || !latestVm || !latestVm.processTreeOpen) return;
       if (e.key === 'Escape') {
+        if (treeNodeConfirmState) {
+          treeNodeConfirmState = null;
+          if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+          return;
+        }
+        if (treeNodeEditState) {
+          treeNodeEditState = null;
+          if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+          return;
+        }
         if (treeMergePreviewOpen) {
           treeMergePreviewOpen = false;
           if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
@@ -3359,6 +3445,353 @@
         setInlineTreeToast('🔀 已合入主线并在过程树生成汇聚 Merge 节点（原分支均完好保留）');
       } else {
         setInlineTreeToast(res?.error || '合入主线失败');
+      }
+    } catch (err) {
+      setInlineTreeToast(String(err));
+    } finally {
+      treeActionBusy = false;
+      if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Stage 7.1: Quick Inline Node Edit, Safe Delete, Prune Branch & Baseline Cleanup
+  // -------------------------------------------------------------------------
+
+  function syncTreeResponsePayload(res) {
+    if (!latestVm || !res || typeof res !== 'object') return;
+    if (res.payload && res.payload.processTree) {
+      latestVm.processTree = res.payload.processTree;
+    } else if (res.positions && latestVm.processTree && typeof latestVm.processTree === 'object') {
+      latestVm.processTree.positions = res.positions;
+    }
+  }
+
+  function renderNodeEditAndConfirmBars(nodes, branchById, hasRecovery) {
+    if (treeNodeEditState) {
+      const targetNode = nodes.find((n) => n && n.nodeId === treeNodeEditState.nodeId) || null;
+      if (!targetNode) {
+        treeNodeEditState = null;
+      }
+    }
+    if (treeNodeEditBarEl) {
+      const showEdit = Boolean(treeNodeEditState);
+      treeNodeEditBarEl.classList.toggle('hidden', !showEdit);
+      if (showEdit && treeNodeEditState) {
+        const br = branchById.get(treeNodeEditState.branchId) || null;
+        if (treeNodeEditTitleEl) {
+          treeNodeEditTitleEl.textContent = `✏️ 编辑节点「${treeNodeEditState.origLabel || treeNodeEditState.nodeId}」`;
+        }
+        if (treeNodeEditPremiseLabelEl) {
+          treeNodeEditPremiseLabelEl.textContent = br ? `分支「${br.label}」前提` : '分支前提';
+        }
+        if (btnTreeNodeEditSave) btnTreeNodeEditSave.disabled = treeActionBusy;
+        if (btnTreeNodeEditCancel) btnTreeNodeEditCancel.disabled = treeActionBusy;
+      }
+    }
+
+    if (treeNodeConfirmState) {
+      if (treeNodeConfirmState.kind === 'delete_node') {
+        const stillExists = nodes.some((n) => n && n.nodeId === treeNodeConfirmState.nodeId);
+        if (!stillExists) treeNodeConfirmState = null;
+      } else if (treeNodeConfirmState.kind === 'prune_branch') {
+        if (!branchById.has(treeNodeConfirmState.branchId)) treeNodeConfirmState = null;
+      }
+    }
+    if (treeNodeConfirmBarEl) {
+      const showConfirm = Boolean(treeNodeConfirmState);
+      treeNodeConfirmBarEl.classList.toggle('hidden', !showConfirm);
+      if (showConfirm && treeNodeConfirmState) {
+        if (treeNodeConfirmTextEl) {
+          treeNodeConfirmTextEl.textContent =
+            treeNodeConfirmState.kind === 'prune_branch'
+              ? `确认剪掉整条分支「${treeNodeConfirmState.branchLabel}」（共 ${treeNodeConfirmState.nodeCount} 个节点）？依赖分支将自动重接到分叉点`
+              : `确认删除「${treeNodeConfirmState.label}」？子节点将自动重接到父节点`;
+        }
+        if (btnTreeNodeConfirmGo) {
+          btnTreeNodeConfirmGo.textContent =
+            treeNodeConfirmState.kind === 'prune_branch' ? '确认剪除' : '确认删除';
+          btnTreeNodeConfirmGo.disabled = treeActionBusy || hasRecovery;
+        }
+        if (btnTreeNodeConfirmCancel) btnTreeNodeConfirmCancel.disabled = treeActionBusy;
+      }
+    }
+  }
+
+  function openNodeQuickEdit(node, branch) {
+    if (!node) return;
+    closeTreePopovers();
+    treeNodeConfirmState = null;
+    const origLabel = typeof node.label === 'string' ? node.label : '';
+    const origNote = typeof node.note === 'string' ? node.note : '';
+    const origPremise = branch && typeof branch.premise === 'string' ? branch.premise : '';
+    treeNodeEditState = {
+      nodeId: node.nodeId,
+      branchId: node.branchId,
+      origLabel,
+      origNote,
+      origPremise,
+    };
+    if (treeNodeEditLabelEl) treeNodeEditLabelEl.value = origLabel;
+    if (treeNodeEditNoteEl) treeNodeEditNoteEl.value = origNote;
+    if (treeNodeEditPremiseEl) treeNodeEditPremiseEl.value = origPremise;
+    if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+    if (treeNodeEditLabelEl && typeof treeNodeEditLabelEl.focus === 'function') {
+      treeNodeEditLabelEl.focus();
+    }
+  }
+
+  async function submitNodeQuickEdit() {
+    if (treeActionBusy || !treeNodeEditState) return;
+    const edit = treeNodeEditState;
+    const nextLabel = (treeNodeEditLabelEl?.value || '').trim();
+    const nextNote = (treeNodeEditNoteEl?.value || '').trim();
+    const nextPremise = (treeNodeEditPremiseEl?.value || '').trim();
+    if (!nextLabel) {
+      setInlineTreeToast('节点标题不能为空');
+      return;
+    }
+    const nodeChanged = nextLabel !== edit.origLabel || nextNote !== edit.origNote;
+    const branchChanged = nextPremise !== edit.origPremise;
+    if (!nodeChanged && !branchChanged) {
+      treeNodeEditState = null;
+      if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+      return;
+    }
+    treeActionBusy = true;
+    if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+    try {
+      const bridge = window.__batonpassGlass;
+      if (nodeChanged) {
+        const nodeRes =
+          typeof bridge?.vmTreeUpdateNode === 'function'
+            ? await bridge.vmTreeUpdateNode(edit.nodeId, { label: nextLabel, note: nextNote })
+            : await bridge?.vmTreeInvoke?.({
+                action: 'update_node_metadata',
+                nodeId: edit.nodeId,
+                label: nextLabel,
+                note: nextNote,
+              });
+        if (!nodeRes || !nodeRes.ok) {
+          setInlineTreeToast(nodeRes?.error || '更新节点标题与备注失败');
+          return;
+        }
+        syncTreeResponsePayload(nodeRes);
+      }
+      if (branchChanged && edit.branchId) {
+        const brRes =
+          typeof bridge?.vmTreeUpdateBranch === 'function'
+            ? await bridge.vmTreeUpdateBranch(edit.branchId, { premise: nextPremise })
+            : await bridge?.vmTreeInvoke?.({
+                action: 'update_branch_metadata',
+                branchId: edit.branchId,
+                premise: nextPremise,
+              });
+        if (!brRes || !brRes.ok) {
+          setInlineTreeToast(brRes?.error || '更新分支前提失败');
+          return;
+        }
+        syncTreeResponsePayload(brRes);
+      }
+      treeNodeEditState = null;
+      setInlineTreeToast(
+        nodeChanged && branchChanged
+          ? `✏️ 已更新节点「${nextLabel}」及分支前提`
+          : nodeChanged
+            ? `✏️ 已更新节点「${nextLabel}」`
+            : '✏️ 已更新分支前提',
+      );
+    } catch (err) {
+      setInlineTreeToast(String(err));
+    } finally {
+      treeActionBusy = false;
+      if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+    }
+  }
+
+  for (const editInput of [treeNodeEditLabelEl, treeNodeEditNoteEl, treeNodeEditPremiseEl]) {
+    editInput?.addEventListener('keydown', (e) => {
+      if (!e) return;
+      if (e.key === 'Enter' && !e.isComposing) {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        if (typeof e.stopPropagation === 'function') e.stopPropagation();
+        void submitNodeQuickEdit();
+      } else if (e.key === 'Escape') {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        if (typeof e.stopPropagation === 'function') e.stopPropagation();
+        treeNodeEditState = null;
+        if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+      }
+    });
+  }
+
+  btnTreeNodeEdit?.addEventListener('click', () => {
+    closeTreePopovers();
+    if (treeActionBusy || !selectedTreeNodeId || !latestVm || !latestVm.processTree) return;
+    const pt = latestVm.processTree;
+    const node = Array.isArray(pt.nodes)
+      ? pt.nodes.find((n) => n && n.nodeId === selectedTreeNodeId) || null
+      : null;
+    if (!node) return;
+    const branch = Array.isArray(pt.branches)
+      ? pt.branches.find((b) => b && b.branchId === node.branchId) || null
+      : null;
+    openNodeQuickEdit(node, branch);
+  });
+
+  btnTreeNodeEditSave?.addEventListener('click', () => {
+    void submitNodeQuickEdit();
+  });
+
+  btnTreeNodeEditCancel?.addEventListener('click', () => {
+    treeNodeEditState = null;
+    if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+  });
+
+  btnTreeNodeDelete?.addEventListener('click', () => {
+    closeTreePopovers();
+    if (treeActionBusy || btnTreeNodeDelete.disabled || !selectedTreeNodeId || !latestVm || !latestVm.processTree) {
+      return;
+    }
+    const pt = latestVm.processTree;
+    const node = Array.isArray(pt.nodes)
+      ? pt.nodes.find((n) => n && n.nodeId === selectedTreeNodeId) || null
+      : null;
+    if (!node) return;
+    treeNodeEditState = null;
+    treeNodeConfirmState = {
+      kind: 'delete_node',
+      nodeId: node.nodeId,
+      label: node.label || node.nodeId,
+    };
+    if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+  });
+
+  btnTreeBranchPrune?.addEventListener('click', () => {
+    closeTreePopovers();
+    if (treeActionBusy || btnTreeBranchPrune.disabled || !selectedTreeNodeId || !latestVm || !latestVm.processTree) {
+      return;
+    }
+    const pt = latestVm.processTree;
+    const nodes = Array.isArray(pt.nodes) ? pt.nodes : [];
+    const branches = Array.isArray(pt.branches) ? pt.branches : [];
+    const node = nodes.find((n) => n && n.nodeId === selectedTreeNodeId) || null;
+    if (!node) return;
+    const branch = branches.find((b) => b && b.branchId === node.branchId) || null;
+    const nodeCount = nodes.filter((n) => n && n.branchId === node.branchId).length;
+    treeNodeEditState = null;
+    treeNodeConfirmState = {
+      kind: 'prune_branch',
+      branchId: node.branchId,
+      branchLabel: (branch && branch.label) || node.branchId,
+      nodeCount,
+    };
+    if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+  });
+
+  btnTreeNodeConfirmCancel?.addEventListener('click', () => {
+    treeNodeConfirmState = null;
+    if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+  });
+
+  btnTreeNodeConfirmGo?.addEventListener('click', async () => {
+    if (treeActionBusy || !treeNodeConfirmState) return;
+    const pending = treeNodeConfirmState;
+    treeActionBusy = true;
+    if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+    try {
+      const bridge = window.__batonpassGlass;
+      if (pending.kind === 'delete_node') {
+        const res =
+          typeof bridge?.vmTreeDeleteNode === 'function'
+            ? await bridge.vmTreeDeleteNode(pending.nodeId)
+            : await bridge?.vmTreeInvoke?.({ action: 'delete_node', nodeId: pending.nodeId });
+        if (res && res.ok) {
+          syncTreeResponsePayload(res);
+          treeMergeSelectedIds = treeMergeSelectedIds.filter((id) => id !== pending.nodeId);
+          if (selectedTreeNodeId === pending.nodeId) {
+            selectedTreeNodeId =
+              (res.positions && (res.positions.viewNodeId || res.positions.liveHeadNodeId)) ||
+              (latestVm?.processTree?.positions &&
+                (latestVm.processTree.positions.viewNodeId ||
+                  latestVm.processTree.positions.liveHeadNodeId)) ||
+              null;
+          }
+          treeNodeConfirmState = null;
+          const reparented = Array.isArray(res.reparentedChildIds) ? res.reparentedChildIds.length : 0;
+          setInlineTreeToast(
+            reparented > 0
+              ? `🗑 已安全删除「${pending.label}」（${reparented} 个子节点已自动重接）`
+              : `🗑 已安全删除节点「${pending.label}」`,
+          );
+        } else {
+          setInlineTreeToast(res?.error || '删除节点失败');
+        }
+      } else if (pending.kind === 'prune_branch') {
+        const res =
+          typeof bridge?.vmTreePruneBranch === 'function'
+            ? await bridge.vmTreePruneBranch(pending.branchId)
+            : await bridge?.vmTreeInvoke?.({ action: 'prune_branch', branchId: pending.branchId });
+        if (res && res.ok) {
+          syncTreeResponsePayload(res);
+          const deletedSet = new Set(Array.isArray(res.deletedNodeIds) ? res.deletedNodeIds : []);
+          treeMergeSelectedIds = treeMergeSelectedIds.filter((id) => !deletedSet.has(id));
+          if (selectedTreeNodeId && deletedSet.has(selectedTreeNodeId)) {
+            selectedTreeNodeId =
+              (res.positions && (res.positions.viewNodeId || res.positions.liveHeadNodeId)) ||
+              (latestVm?.processTree?.positions &&
+                (latestVm.processTree.positions.viewNodeId ||
+                  latestVm.processTree.positions.liveHeadNodeId)) ||
+              null;
+          }
+          treeNodeConfirmState = null;
+          const count = deletedSet.size || pending.nodeCount;
+          setInlineTreeToast(`✂️ 已剪掉分支「${pending.branchLabel}」（清理 ${count} 个节点）`);
+        } else {
+          setInlineTreeToast(res?.error || '剪除分支失败');
+        }
+      }
+    } catch (err) {
+      setInlineTreeToast(String(err));
+    } finally {
+      treeActionBusy = false;
+      if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+    }
+  });
+
+  btnTreeCleanupBaselines?.addEventListener('click', async () => {
+    closeTreePopovers();
+    if (treeActionBusy || btnTreeCleanupBaselines.disabled) return;
+    treeActionBusy = true;
+    if (latestVm && latestVm.processTreeOpen) renderInlineProcessTree(latestVm);
+    try {
+      const bridge = window.__batonpassGlass;
+      const res =
+        typeof bridge?.vmTreeCleanupBaselines === 'function'
+          ? await bridge.vmTreeCleanupBaselines()
+          : await bridge?.vmTreeInvoke?.({ action: 'cleanup_boot_baselines' });
+      if (res && res.ok) {
+        syncTreeResponsePayload(res);
+        const deletedIds = Array.isArray(res.deletedNodeIds) ? res.deletedNodeIds : [];
+        const deletedSet = new Set(deletedIds);
+        if (deletedSet.size > 0) {
+          treeMergeSelectedIds = treeMergeSelectedIds.filter((id) => !deletedSet.has(id));
+          if (selectedTreeNodeId && deletedSet.has(selectedTreeNodeId)) {
+            selectedTreeNodeId =
+              (res.positions && (res.positions.viewNodeId || res.positions.liveHeadNodeId)) ||
+              (latestVm?.processTree?.positions &&
+                (latestVm.processTree.positions.viewNodeId ||
+                  latestVm.processTree.positions.liveHeadNodeId)) ||
+              null;
+          }
+        }
+        setInlineTreeToast(
+          deletedIds.length > 0
+            ? `🧹 已清理 ${deletedIds.length} 个冗余旧「VM 启动基线」节点`
+            : '🧹 当前没有多余的旧「VM 启动基线」可清理',
+        );
+      } else {
+        setInlineTreeToast(res?.error || '清理冗余旧基线失败');
       }
     } catch (err) {
       setInlineTreeToast(String(err));

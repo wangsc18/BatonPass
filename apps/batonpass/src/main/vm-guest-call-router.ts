@@ -27,6 +27,7 @@ import type {
   BatonContextAnchor,
   BatonHandoffStatus,
   BatonRelayTarget,
+  BpContextExplorationSummary,
   BpContextPayload,
   ExplorationPolicyConfig,
   ExplorationSlotPublicView,
@@ -626,8 +627,54 @@ export class VmGuestCallRouter {
             sharedFolderSnapshots: [],
           })),
         };
+        // Stage 7.1: Inject sanitized exploration policy & active slot status ONLY when unblinded
+        // (Codex P0-2 pre-check & post-check: strictly omitted during Human / TakingOver / Paused)
+        let exploration: BpContextExplorationSummary | undefined;
+        const floorBefore = this.deps.agentController.getFloorSnapshot();
+        const vmStateBefore = this.deps.getVmState();
+        const canExposeExploration = (
+          fl: { state: string; canAgentObserve: boolean },
+          vs: VmLifecycleState,
+        ) =>
+          fl.canAgentObserve &&
+          fl.state !== 'Human' &&
+          fl.state !== 'TakingOver' &&
+          fl.state !== 'Paused' &&
+          vs !== 'paused';
+        if (this.deps.explorationHandlers && canExposeExploration(floorBefore, vmStateBefore)) {
+          try {
+            const listed = await this.deps.explorationHandlers.listSlots({ includeReleased: false });
+            const floorAfter = this.deps.agentController.getFloorSnapshot();
+            const vmStateAfter = this.deps.getVmState();
+            if (canExposeExploration(floorAfter, vmStateAfter)) {
+              const activeSlotsRaw = (listed.slots ?? []).filter(
+                (s) => s.status === 'active' || s.status === 'sealed',
+              );
+              exploration = stripHostSecretsForGuest({
+                enabled: Boolean(listed.policy.enabled),
+                activeSlotCount: activeSlotsRaw.length,
+                maxConcurrentSlots: listed.policy.maxConcurrentSlots,
+                maxBranchesPerTask: listed.policy.maxBranchesPerTask,
+                allowMultiHarnessParallel: Boolean(listed.policy.allowMultiHarnessParallel),
+                activeSlots: activeSlotsRaw.map((s) => ({
+                  slotId: s.slotId,
+                  branchId: s.branchId,
+                  branchLabel: s.branchLabel,
+                  guestPath: s.guestPath,
+                  premise: s.premise,
+                  ...(s.assignedHarness
+                    ? { harness: s.assignedHarness.label || s.assignedHarness.harness }
+                    : {}),
+                })),
+              });
+            }
+          } catch {
+            // Optional exploration summary must never break bp.context
+          }
+        }
         return this.deps.agentController.handleGuestContext({
           processTree: treeForCtx,
+          ...(exploration ? { exploration } : {}),
           activeAsk: pendingAsk
             ? {
                 askId: pendingAsk.askId,

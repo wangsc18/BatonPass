@@ -1047,6 +1047,25 @@ export interface BatonSubLeaseState {
   expiresAt?: number;
 }
 
+/** Sanitized exploration policy & active slot summary injected into `bp.context` (omitted when blinded). */
+export interface BpContextExplorationSlotItem {
+  slotId: string;
+  branchId: string;
+  branchLabel: string;
+  guestPath: string;
+  premise: string;
+  harness?: string;
+}
+
+export interface BpContextExplorationSummary {
+  enabled: boolean;
+  activeSlotCount: number;
+  maxConcurrentSlots: number;
+  maxBranchesPerTask: number;
+  allowMultiHarnessParallel: boolean;
+  activeSlots: BpContextExplorationSlotItem[];
+}
+
 /** Complete sanitized context payload returned by `bp.context` (+ ready-to-read `markdown` summary). */
 export interface BpContextPayload {
   generatedAt: number;
@@ -1070,6 +1089,8 @@ export interface BpContextPayload {
     liveHeadNodeId: string | null;
     recentNodes: ProcessTreeNode[];
   };
+  /** Host exploration toggle & active parallel CoW slots (omitted while Human holds floor). */
+  exploration?: BpContextExplorationSummary;
   activeAsk?: {
     askId: string;
     kind: BatonAskKind;

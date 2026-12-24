@@ -5572,6 +5572,11 @@ test('Stage 7 (#367): listWorkspaceFilesInGrants, 26-method NDJSON whitelist, RW
       'vmTreeOpenAgentMergeSlot',
       'vmTreeVerifyAgentMergeSlot',
       'vmTreeOpenDeliveryDrawer',
+      'vmTreeUpdateNode',
+      'vmTreeUpdateBranch',
+      'vmTreeDeleteNode',
+      'vmTreePruneBranch',
+      'vmTreeCleanupBaselines',
     ]) {
       assert.ok(glassPreloadSrc.includes(`${fn}(`), `glass-preload.cts missing ${fn}`);
     }
@@ -5590,6 +5595,12 @@ test('Stage 7 (#367): listWorkspaceFilesInGrants, 26-method NDJSON whitelist, RW
     assert.match(vmMgrSrc, /case 'tree_commit_multi_merge':/);
     assert.match(vmMgrSrc, /case 'tree_open_agent_merge_slot':/);
     assert.match(vmMgrSrc, /case 'tree_verify_agent_merge_slot':/);
+    assert.match(vmMgrSrc, /case 'update_node_metadata':/);
+    assert.match(vmMgrSrc, /case 'update_branch_metadata':/);
+    assert.match(vmMgrSrc, /case 'delete_node':/);
+    assert.match(vmMgrSrc, /case 'prune_branch':/);
+    assert.match(vmMgrSrc, /case 'cleanup_boot_baselines':/);
+    assert.match(vmMgrSrc, /collectActiveProtectedTreeIds/);
 
     const seatMgrSrc = fs.readFileSync(path.join(appRoot, 'src', 'main', 'seat-manager.ts'), 'utf8');
     assert.ok(

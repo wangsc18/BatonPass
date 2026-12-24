@@ -4,6 +4,8 @@ import type {
   AgentSessionIdentity,
   ApprovalTransaction,
   BatonRelaySummary,
+  BpContextExplorationSlotItem,
+  BpContextExplorationSummary,
   BpContextPayload,
   FloorSnapshot,
   FolderChangeWatchItem,
@@ -4217,6 +4219,7 @@ export class VmAgentController {
 
   handleGuestContext(extras: {
     processTree?: BpContextPayload['processTree'];
+    exploration?: BpContextExplorationSummary;
     activeAsk?: BpContextPayload['activeAsk'];
     relays: BatonRelaySummary;
     verifiedDecisions?: HumanDecisionRecord[];
@@ -4227,7 +4230,7 @@ export class VmAgentController {
     const floor = this.getFloorSnapshot();
     const sharedFolders = toSanitizedSharedFolderViews(this.getEnabledFolders());
     const vmState = this.getVmState();
-    const canObserve = floor.canAgentObserve;
+    const canObserve = floor.canAgentObserve && vmState !== 'paused';
 
     if (!canObserve) {
       const emptyRelays: BatonRelaySummary = {
@@ -4350,10 +4353,57 @@ export class VmAgentController {
         `- **📥 Membrane**: ${pendingDropCount} pending drop(s), ${membrane.activeLocks.length} active host co-edit lock(s)`,
       );
     }
+    let safeExploration: BpContextExplorationSummary | undefined;
+    if (extras.exploration) {
+      const rawSlots = Array.isArray(extras.exploration.activeSlots)
+        ? extras.exploration.activeSlots
+        : [];
+      const activeSlots: BpContextExplorationSlotItem[] = rawSlots.slice(0, 16).map((s) => ({
+        slotId: sanitizeOverlayText(s.slotId, 80),
+        branchId: sanitizeOverlayText(s.branchId, 80),
+        branchLabel: sanitizeOverlayText(s.branchLabel, 80),
+        guestPath: sanitizeOverlayText(s.guestPath, 200),
+        premise: sanitizeOverlayText(s.premise, 240),
+        ...(s.harness ? { harness: sanitizeOverlayText(s.harness, 48) } : {}),
+      }));
+      safeExploration = {
+        enabled: Boolean(extras.exploration.enabled),
+        activeSlotCount: Math.max(0, Math.floor(Number(extras.exploration.activeSlotCount) || 0)),
+        maxConcurrentSlots: Math.max(
+          1,
+          Math.floor(Number(extras.exploration.maxConcurrentSlots) || 1),
+        ),
+        maxBranchesPerTask: Math.max(
+          1,
+          Math.floor(Number(extras.exploration.maxBranchesPerTask) || 1),
+        ),
+        allowMultiHarnessParallel: Boolean(extras.exploration.allowMultiHarnessParallel),
+        activeSlots,
+      };
+    }
+
     if (safeTree) {
       mdLines.push(
         `- **🌳 Process Tree**: branch \`${safeTree.liveBranchLabel ?? safeTree.liveBranchId}\` (${safeTree.recentNodes.length} recent nodes)`,
       );
+    }
+    if (safeExploration) {
+      if (safeExploration.enabled) {
+        mdLines.push(
+          `- **🌿 Parallel Exploration (ENABLED)**: ${safeExploration.activeSlotCount}/${safeExploration.maxConcurrentSlots} active slot(s) (budget: ${safeExploration.maxBranchesPerTask} branches/task) — call \`bp_tree_fork_explore\` / \`bp explore\` to branch in isolated CoW slots, \`bp_tree_compare\` to compare, \`bp_tree_propose_merge\` to propose merge.`,
+        );
+      } else {
+        mdLines.push(
+          `- **🌿 Parallel Exploration (OFF)**: Host toggle is off (${safeExploration.activeSlotCount}/${safeExploration.maxConcurrentSlots} active). Ask the human to enable「🤖 自主探索」in Process Tree before calling \`bp_tree_fork_explore\`.`,
+        );
+      }
+      for (const slot of safeExploration.activeSlots.slice(0, 8)) {
+        const harnessPart = slot.harness ? ` [${slot.harness}]` : '';
+        const premisePart = slot.premise ? ` — ${slot.premise}` : '';
+        mdLines.push(
+          `  - \`${slot.branchLabel}\`${harnessPart}: \`${slot.guestPath}\`${premisePart}`,
+        );
+      }
     }
     if (extras.activeAsk) {
       mdLines.push(`- **💬 Active Ask (\`${extras.activeAsk.askId}\`)**: ${extras.activeAsk.question}`);
@@ -4467,6 +4517,7 @@ export class VmAgentController {
       membrane,
       recentSteps,
       ...(safeTree ? { processTree: safeTree } : {}),
+      ...(safeExploration ? { exploration: safeExploration } : {}),
       activeAsk: extras.activeAsk ?? null,
       relays: extras.relays,
       verifiedDecisions,

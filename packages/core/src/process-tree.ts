@@ -259,6 +259,24 @@ export interface SanitizedStateOptions {
   includeThumbnails?: boolean;
 }
 
+export interface DeleteNodeResult {
+  deletedNodeId: string;
+  reparentedChildIds: string[];
+  positions: ProcessTreeThreePositions;
+}
+
+export interface PruneBranchResult {
+  prunedBranchId: string;
+  deletedNodeIds: string[];
+  positions: ProcessTreeThreePositions;
+}
+
+export interface CleanupBootBaselinesResult {
+  deletedNodeIds: string[];
+  keptBaselineIds: string[];
+  positions: ProcessTreeThreePositions;
+}
+
 export class ProcessTreeError extends Error {
   readonly code:
     | 'NODE_NOT_FOUND'
@@ -268,7 +286,12 @@ export class ProcessTreeError extends Error {
     | 'NO_VALID_SNAPSHOTS'
     | 'SNAPSHOT_MISSING'
     | 'INVALID_STORE'
-    | 'INVALID_OPERATION';
+    | 'INVALID_OPERATION'
+    | 'CANNOT_DELETE_LIVE_HEAD'
+    | 'NODE_REFERENCED_BY_ACTIVE_SLOT'
+    | 'CANNOT_DELETE_ONLY_NODE'
+    | 'CANNOT_PRUNE_LIVE_BRANCH'
+    | 'BRANCH_HAS_ACTIVE_SLOT';
   readonly fileBaseNodeId?: string | null;
 
   constructor(
@@ -2235,6 +2258,464 @@ export class ProcessTreeStore {
 
     this.persist();
     return clonePositions(this.positions);
+  }
+
+  /**
+   * Stage 7.1: Updates a node's display `label` (non-empty, <= 80 chars) and/or `note` (<= 240 chars;
+   * empty string or `null` clears `note`) atomically (`0o600` CoW persist with rollback).
+   */
+  updateNodeMetadata(
+    nodeId: string,
+    patch: { label?: string; note?: string | null },
+  ): ProcessTreeNode {
+    const node = this.nodes.get(nodeId);
+    if (!node) {
+      throw new ProcessTreeError('NODE_NOT_FOUND', `Process tree node not found: "${nodeId}"`);
+    }
+
+    const rollbackSnap = this.captureMemorySnapshot();
+    try {
+      if (patch.label !== undefined) {
+        const cleanLabel = sanitizeTrajectoryText(patch.label, 80);
+        if (!cleanLabel) {
+          throw new ProcessTreeError('INVALID_OPERATION', '节点标题不能为空');
+        }
+        node.label = cleanLabel;
+      }
+      if (patch.note !== undefined) {
+        if (patch.note === null || patch.note.trim() === '') {
+          delete node.note;
+        } else {
+          const cleanNote = sanitizeTrajectoryText(patch.note, 240);
+          if (cleanNote) {
+            node.note = cleanNote;
+          } else {
+            delete node.note;
+          }
+        }
+      }
+      if (node.trigger === 'bookmark' || node.trigger === 'manual') {
+        const parentNode = node.parentNodeId ? (this.nodes.get(node.parentNodeId) ?? null) : null;
+        const presentation = buildNodePresentation(node, parentNode, []);
+        node.coreEventSummary = presentation.coreEventSummary;
+      }
+      this.persist();
+    } catch (err) {
+      this.restoreMemorySnapshot(rollbackSnap);
+      throw err;
+    }
+    return this.materializeNodeCopy(node, true);
+  }
+
+  /**
+   * Internal in-memory DAG-safe single-node removal shared by `deleteNode` and
+   * `cleanupRedundantBootBaselines`. Callers MUST enforce safety gates, wrap with
+   * `captureMemorySnapshot()`/`restoreMemorySnapshot()`, persist atomically, and clean up
+   * sidecar thumbnails AFTER persistence succeeds.
+   */
+  private removeSingleNodeInMemory(nodeId: string): { reparentedChildIds: string[] } {
+    const target = this.nodes.get(nodeId)!;
+    const fallbackParentId =
+      target.parentNodeId && target.parentNodeId !== nodeId && this.nodes.has(target.parentNodeId)
+        ? target.parentNodeId
+        : null;
+
+    this.nodes.delete(nodeId);
+    const orderIdx = this.nodeOrder.indexOf(nodeId);
+    if (orderIdx !== -1) {
+      this.nodeOrder.splice(orderIdx, 1);
+    }
+
+    const reparentedChildIds: string[] = [];
+
+    // 1. Reparent all surviving direct children onto deleted.parentNodeId
+    for (const n of this.nodes.values()) {
+      if (n.parentNodeId === nodeId) {
+        n.parentNodeId = fallbackParentId;
+        reparentedChildIds.push(n.nodeId);
+      }
+    }
+
+    // 2. Replace deleted nodeId in surviving DAG mergeParentNodeIds (dedup & exclude self/parentNodeId)
+    for (const n of this.nodes.values()) {
+      if (!n.mergeParentNodeIds || !n.mergeParentNodeIds.includes(nodeId)) continue;
+      const nextParents: string[] = [];
+      const seen = new Set<string>();
+      for (const mp of n.mergeParentNodeIds) {
+        const candidate = mp === nodeId ? fallbackParentId : mp;
+        if (!candidate) continue;
+        if (candidate === n.nodeId || candidate === n.parentNodeId) continue;
+        if (!this.nodes.has(candidate) || seen.has(candidate)) continue;
+        seen.add(candidate);
+        nextParents.push(candidate);
+      }
+      if (nextParents.length > 0) {
+        n.mergeParentNodeIds = nextParents;
+      } else {
+        delete n.mergeParentNodeIds;
+      }
+    }
+
+    // 3. Re-anchor any surviving node whose fileBaseNodeId pointed to the deleted node
+    for (const n of this.nodes.values()) {
+      if (n.fileBaseNodeId !== nodeId) continue;
+      if (n.kind === 'sealed' && n.sharedFolderSnapshots.length > 0) {
+        n.fileBaseNodeId = n.nodeId;
+      } else {
+        n.fileBaseNodeId = this.findNearestSealedAncestorId(n.parentNodeId);
+      }
+    }
+
+    // 4. Update affected branches (`headNodeId` and `forkedFromNodeId`)
+    for (const branch of this.branches.values()) {
+      if (branch.forkedFromNodeId === nodeId) {
+        branch.forkedFromNodeId = fallbackParentId;
+      }
+      if (branch.headNodeId === nodeId) {
+        if (fallbackParentId && this.nodes.get(fallbackParentId)?.branchId === branch.branchId) {
+          branch.headNodeId = fallbackParentId;
+        } else {
+          let latestOnBranch: string | null = null;
+          for (let i = this.nodeOrder.length - 1; i >= 0; i -= 1) {
+            const candidateId = this.nodeOrder[i]!;
+            if (this.nodes.get(candidateId)?.branchId === branch.branchId) {
+              latestOnBranch = candidateId;
+              break;
+            }
+          }
+          branch.headNodeId = latestOnBranch;
+        }
+      }
+    }
+
+    // 5. Keep Three-Position anchors pointing to valid surviving nodes
+    if (this.positions.viewNodeId === nodeId) {
+      const nextViewId =
+        (fallbackParentId && this.nodes.has(fallbackParentId) ? fallbackParentId : null) ??
+        (this.positions.liveHeadNodeId && this.nodes.has(this.positions.liveHeadNodeId)
+          ? this.positions.liveHeadNodeId
+          : null);
+      this.positions.viewNodeId = nextViewId;
+      this.positions.viewBranchId = nextViewId
+        ? (this.nodes.get(nextViewId)?.branchId ?? null)
+        : null;
+    }
+    if (this.positions.candidateNodeId === nodeId) {
+      const candBranch = this.positions.candidateBranchId
+        ? this.branches.get(this.positions.candidateBranchId)
+        : undefined;
+      if (candBranch?.headNodeId && this.nodes.has(candBranch.headNodeId)) {
+        this.positions.candidateNodeId = candBranch.headNodeId;
+      } else {
+        this.positions.candidateBranchId = null;
+        this.positions.candidateNodeId = null;
+        this.positions.candidateStatus = 'none';
+      }
+    }
+
+    return { reparentedChildIds };
+  }
+
+  /**
+   * Stage 7.1: Safely deletes a single non-live, unprotected node with full DAG rewiring
+   * (children, `mergeParentNodeIds`, `fileBaseNodeId`, branch heads, positions) and CoW persistence.
+   * Sidecar thumbnail `<storeDir>/tree-thumbs/<nodeId>.jpg` is deleted ONLY after persistence succeeds.
+   */
+  deleteNode(
+    nodeId: string,
+    opts?: { protectedNodeIds?: Iterable<string> },
+  ): DeleteNodeResult {
+    const target = this.nodes.get(nodeId);
+    if (!target) {
+      throw new ProcessTreeError('NODE_NOT_FOUND', `Process tree node not found: "${nodeId}"`);
+    }
+    if (nodeId === this.positions.liveHeadNodeId) {
+      throw new ProcessTreeError(
+        'CANNOT_DELETE_LIVE_HEAD',
+        `无法删除当前活跃分支的头节点 "${nodeId}"`,
+      );
+    }
+    const protectedSet = new Set<string>(opts?.protectedNodeIds ?? []);
+    if (protectedSet.has(nodeId)) {
+      throw new ProcessTreeError(
+        'NODE_REFERENCED_BY_ACTIVE_SLOT',
+        `节点 "${nodeId}" 正被活跃探索槽或合并槽引用，无法删除`,
+      );
+    }
+    if (target.branchId === this.positions.liveBranchId) {
+      let liveBranchNodeCount = 0;
+      for (const n of this.nodes.values()) {
+        if (n.branchId === this.positions.liveBranchId) liveBranchNodeCount += 1;
+      }
+      if (liveBranchNodeCount <= 1) {
+        throw new ProcessTreeError(
+          'CANNOT_DELETE_ONLY_NODE',
+          `无法删除活跃分支 "${this.positions.liveBranchId}" 上唯一剩余的节点`,
+        );
+      }
+    }
+
+    const rollbackSnap = this.captureMemorySnapshot();
+    let reparentedChildIds: string[];
+    try {
+      const removed = this.removeSingleNodeInMemory(nodeId);
+      reparentedChildIds = removed.reparentedChildIds;
+      this.persist();
+    } catch (err) {
+      this.restoreMemorySnapshot(rollbackSnap);
+      throw err;
+    }
+
+    // Delete sidecar thumbnail only after durable store persistence succeeds
+    this.thumbCache.delete(nodeId);
+    this.thumbAccessSeq.delete(nodeId);
+    deleteSidecarThumbSafe(this.thumbsDir, nodeId);
+
+    return {
+      deletedNodeId: nodeId,
+      reparentedChildIds,
+      positions: clonePositions(this.positions),
+    };
+  }
+
+  /**
+   * Stage 7.1: Prunes an entire non-live, non-main, unprotected branch and its exclusive nodes,
+   * reparenting any external DAG references onto `branch.forkedFromNodeId` while keeping allocated
+   * branch IDs/slugs reserved against reuse.
+   */
+  pruneBranch(
+    branchId: string,
+    opts?: { protectedBranchIds?: Iterable<string>; protectedNodeIds?: Iterable<string> },
+  ): PruneBranchResult {
+    const branch = this.branches.get(branchId);
+    if (!branch) {
+      throw new ProcessTreeError('BRANCH_NOT_FOUND', `Process tree branch not found: "${branchId}"`);
+    }
+    if (branchId === this.positions.liveBranchId || branchId === MAIN_BRANCH_ID) {
+      throw new ProcessTreeError(
+        'CANNOT_PRUNE_LIVE_BRANCH',
+        `无法剪除当前活跃或主分支 "${branchId}"`,
+      );
+    }
+
+    const protectedBranchSet = new Set<string>(opts?.protectedBranchIds ?? []);
+    if (protectedBranchSet.has(branchId)) {
+      throw new ProcessTreeError(
+        'BRANCH_HAS_ACTIVE_SLOT',
+        `分支 "${branch.label}" 正被活跃探索槽或合并槽占用，无法剪除`,
+      );
+    }
+
+    const branchNodeIds = this.nodeOrder.filter((id) => this.nodes.get(id)?.branchId === branchId);
+    const branchNodeSet = new Set<string>(branchNodeIds);
+    const protectedNodeSet = new Set<string>(opts?.protectedNodeIds ?? []);
+    for (const nid of branchNodeIds) {
+      if (nid === this.positions.liveHeadNodeId) {
+        throw new ProcessTreeError(
+          'CANNOT_PRUNE_LIVE_BRANCH',
+          `分支 "${branch.label}" 包含当前活跃头节点，无法剪除`,
+        );
+      }
+      if (protectedNodeSet.has(nid)) {
+        throw new ProcessTreeError(
+          'BRANCH_HAS_ACTIVE_SLOT',
+          `分支 "${branch.label}" 中的节点 "${nid}" 正被活跃探索槽或合并槽引用，无法剪除`,
+        );
+      }
+    }
+
+    const rollbackSnap = this.captureMemorySnapshot();
+    try {
+      const fallbackAnchorId =
+        branch.forkedFromNodeId &&
+        !branchNodeSet.has(branch.forkedFromNodeId) &&
+        this.nodes.has(branch.forkedFromNodeId)
+          ? branch.forkedFromNodeId
+          : null;
+      const fallbackParentBranchId =
+        branch.parentBranchId &&
+        branch.parentBranchId !== branchId &&
+        this.branches.has(branch.parentBranchId)
+          ? branch.parentBranchId
+          : MAIN_BRANCH_ID;
+
+      // Remove branch and all its exclusive nodes (allocatedBranchIds / allocatedSlugs stay reserved!)
+      this.branches.delete(branchId);
+      for (const nid of branchNodeIds) {
+        this.nodes.delete(nid);
+      }
+      for (let i = this.nodeOrder.length - 1; i >= 0; i -= 1) {
+        if (branchNodeSet.has(this.nodeOrder[i]!)) {
+          this.nodeOrder.splice(i, 1);
+        }
+      }
+
+      // Rewire surviving child branches that forked from this branch
+      for (const other of this.branches.values()) {
+        if (other.parentBranchId === branchId) {
+          other.parentBranchId = fallbackParentBranchId;
+        }
+        if (other.forkedFromNodeId && branchNodeSet.has(other.forkedFromNodeId)) {
+          other.forkedFromNodeId = fallbackAnchorId;
+        }
+      }
+
+      // Rewire surviving nodes referencing any deleted branch node
+      for (const n of this.nodes.values()) {
+        if (n.parentNodeId && branchNodeSet.has(n.parentNodeId)) {
+          n.parentNodeId = fallbackAnchorId;
+        }
+        if (n.mergeParentNodeIds && n.mergeParentNodeIds.some((mp) => branchNodeSet.has(mp))) {
+          const nextParents: string[] = [];
+          const seen = new Set<string>();
+          for (const mp of n.mergeParentNodeIds) {
+            const candidate = branchNodeSet.has(mp) ? fallbackAnchorId : mp;
+            if (!candidate) continue;
+            if (candidate === n.nodeId || candidate === n.parentNodeId) continue;
+            if (!this.nodes.has(candidate) || seen.has(candidate)) continue;
+            seen.add(candidate);
+            nextParents.push(candidate);
+          }
+          if (nextParents.length > 0) {
+            n.mergeParentNodeIds = nextParents;
+          } else {
+            delete n.mergeParentNodeIds;
+          }
+        }
+        if (n.fileBaseNodeId && branchNodeSet.has(n.fileBaseNodeId)) {
+          n.fileBaseNodeId =
+            n.kind === 'sealed' && n.sharedFolderSnapshots.length > 0
+              ? n.nodeId
+              : this.findNearestSealedAncestorId(n.parentNodeId);
+        }
+      }
+
+      // Fallback view / candidate positions safely when pointing at pruned branch
+      if (
+        this.positions.viewBranchId === branchId ||
+        (this.positions.viewNodeId && branchNodeSet.has(this.positions.viewNodeId))
+      ) {
+        const safeLiveHead =
+          this.positions.liveHeadNodeId && this.nodes.has(this.positions.liveHeadNodeId)
+            ? this.positions.liveHeadNodeId
+            : null;
+        this.positions.viewNodeId = safeLiveHead;
+        this.positions.viewBranchId = safeLiveHead ? this.positions.liveBranchId : null;
+      }
+      if (
+        this.positions.candidateBranchId === branchId ||
+        (this.positions.candidateNodeId && branchNodeSet.has(this.positions.candidateNodeId))
+      ) {
+        this.positions.candidateBranchId = null;
+        this.positions.candidateNodeId = null;
+        this.positions.candidateStatus = 'none';
+      }
+
+      this.persist();
+    } catch (err) {
+      this.restoreMemorySnapshot(rollbackSnap);
+      throw err;
+    }
+
+    for (const nid of branchNodeIds) {
+      this.thumbCache.delete(nid);
+      this.thumbAccessSeq.delete(nid);
+      deleteSidecarThumbSafe(this.thumbsDir, nid);
+    }
+
+    return {
+      prunedBranchId: branchId,
+      deletedNodeIds: branchNodeIds,
+      positions: clonePositions(this.positions),
+    };
+  }
+
+  /**
+   * Stage 7.1: Batch-cleans redundant VM boot baseline nodes (`trigger === 'baseline' &&
+   * changedFileCount === 0 && !starred`) across all branches in a single atomic CoW write while
+   * preserving `liveHeadNodeId`, `protectedNodeIds`, starred baselines, and the newest baseline
+   * on each branch.
+   */
+  cleanupRedundantBootBaselines(
+    opts?: { protectedNodeIds?: Iterable<string> },
+  ): CleanupBootBaselinesResult {
+    const protectedSet = new Set<string>(opts?.protectedNodeIds ?? []);
+
+    // Group all zero-change boot baselines per branch in chronological nodeOrder
+    const baselinesByBranch = new Map<string, ProcessTreeNode[]>();
+    for (const id of this.nodeOrder) {
+      const node = this.nodes.get(id);
+      if (!node) continue;
+      if (node.trigger !== 'baseline' || node.changedFileCount !== 0) continue;
+      let list = baselinesByBranch.get(node.branchId);
+      if (!list) {
+        list = [];
+        baselinesByBranch.set(node.branchId, list);
+      }
+      list.push(node);
+    }
+
+    const keptBaselineIds: string[] = [];
+    const toDeleteIds: string[] = [];
+
+    for (const [branchId, list] of baselinesByBranch.entries()) {
+      if (list.length === 0) continue;
+      // Always keep the newest baseline on each branch
+      const newestId = list[list.length - 1]!.nodeId;
+      let survivingOnLiveBranch =
+        branchId === this.positions.liveBranchId
+          ? this.nodeOrder.filter((id) => this.nodes.get(id)?.branchId === branchId).length
+          : Number.POSITIVE_INFINITY;
+
+      for (const node of list) {
+        const mustKeep =
+          node.nodeId === newestId ||
+          node.starred === true ||
+          node.nodeId === this.positions.liveHeadNodeId ||
+          protectedSet.has(node.nodeId) ||
+          survivingOnLiveBranch <= 1;
+
+        if (mustKeep) {
+          keptBaselineIds.push(node.nodeId);
+        } else {
+          toDeleteIds.push(node.nodeId);
+          survivingOnLiveBranch -= 1;
+        }
+      }
+    }
+
+    if (toDeleteIds.length === 0) {
+      return {
+        deletedNodeIds: [],
+        keptBaselineIds,
+        positions: clonePositions(this.positions),
+      };
+    }
+
+    const rollbackSnap = this.captureMemorySnapshot();
+    try {
+      for (const nid of toDeleteIds) {
+        if (this.nodes.has(nid)) {
+          this.removeSingleNodeInMemory(nid);
+        }
+      }
+      this.persist();
+    } catch (err) {
+      this.restoreMemorySnapshot(rollbackSnap);
+      throw err;
+    }
+
+    for (const nid of toDeleteIds) {
+      this.thumbCache.delete(nid);
+      this.thumbAccessSeq.delete(nid);
+      deleteSidecarThumbSafe(this.thumbsDir, nid);
+    }
+
+    return {
+      deletedNodeIds: toDeleteIds,
+      keptBaselineIds,
+      positions: clonePositions(this.positions),
+    };
   }
 
   /**

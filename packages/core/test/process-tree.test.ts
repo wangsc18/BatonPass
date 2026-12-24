@@ -1535,4 +1535,246 @@ describe('Stage 5B: Collaborative Three-Position ProcessTreeStore & buildSemanti
       }
     });
   });
+
+  it('Stage 7.1: supports updateNodeMetadata, DAG-safe deleteNode (reparent, mergeParentNodeIds rewrite, sidecar cleanup, safety gates), pruneBranch, and cleanupRedundantBootBaselines', async () => {
+    await withTempTreeEnv(async ({ tmpRoot, homeDir, snapsDir, storePath, draftsDir }) => {
+      const repoDir = path.join(homeDir, 'Projects', 'stage71-mgmt');
+      fs.mkdirSync(repoDir, { recursive: true });
+      fs.writeFileSync(path.join(repoDir, 'doc.md'), '# boot\n');
+
+      const tm = new ApfsFolderTimeMachine({
+        snapshotsDir: snapsDir,
+        cloneBinaryPath: '/nonexistent/force-node',
+        homeDir,
+      });
+      const grant = makeGrant('g-s71', repoDir, 'MgmtDocs');
+      let clock = 1_760_300_000_000;
+      const store = new ProcessTreeStore({ storePath, draftsDir, now: () => (clock += 1_000) });
+
+      const makeSnapRef = (snapshotId: string, fileCount: number, method: 'apfs_clonefile' | 'copy_fallback') => [
+        {
+          grantId: grant.id,
+          mountName: grant.mountName,
+          guestPath: '/Volumes/MgmtDocs',
+          snapshotId,
+          fileCount,
+          method,
+        },
+      ];
+      const sampleThumb = 'D'.repeat(2_000);
+
+      try {
+        // 1. Build graph: boot1 -> boot2(starred) -> boot3(protected) -> work1 -> bm1 -> work2(liveHead)
+        const sBoot1 = await tm.createSnapshot(grant, 'boot1');
+        const boot1 = store.recordSealedCheckpoint(
+          {
+            ...makeCheckpoint('cp_boot1', 1, 'VM 启动基线', makeSnapRef(sBoot1.snapshotId, sBoot1.fileCount, sBoot1.method), { trigger: 'baseline' }),
+            changedFileCount: 0,
+            thumbnailBase64: sampleThumb,
+          },
+        );
+        const sBoot2 = await tm.createSnapshot(grant, 'boot2');
+        const boot2 = store.recordSealedCheckpoint(
+          {
+            ...makeCheckpoint('cp_boot2', 2, 'VM 启动基线', makeSnapRef(sBoot2.snapshotId, sBoot2.fileCount, sBoot2.method), { trigger: 'baseline' }),
+            changedFileCount: 0,
+            thumbnailBase64: sampleThumb,
+          },
+        );
+        store.toggleStar(boot2.nodeId);
+
+        const sBoot3 = await tm.createSnapshot(grant, 'boot3');
+        const boot3 = store.recordSealedCheckpoint(
+          {
+            ...makeCheckpoint('cp_boot3', 3, 'VM 启动基线', makeSnapRef(sBoot3.snapshotId, sBoot3.fileCount, sBoot3.method), { trigger: 'baseline' }),
+            changedFileCount: 0,
+          },
+        );
+
+        fs.writeFileSync(path.join(repoDir, 'doc.md'), '# work1\n');
+        const sWork1 = await tm.createSnapshot(grant, 'work1');
+        const work1 = store.recordSealedCheckpoint(
+          {
+            ...makeCheckpoint('cp_work1', 4, '初稿完成', makeSnapRef(sWork1.snapshotId, sWork1.fileCount, sWork1.method), { trigger: 'manual' }),
+            changedFileCount: 1,
+            thumbnailBase64: sampleThumb,
+          },
+        );
+
+        const bm1 = store.recordBookmark({
+          label: '原始书签',
+          note: '旧备注',
+          seq: 5,
+          thumbnailBase64: sampleThumb,
+        });
+
+        // 2. updateNodeMetadata: sanitizes label (<=80) & note (<=240), clears empty note, refreshes coreEventSummary, rejects blank label, CoW rollback on symlink!
+        const editedBm = store.updateNodeMetadata(bm1.nodeId, {
+          label: `精修阶段节点 /Users/alice/secret ${'L'.repeat(100)}`,
+          note: `已核对客户反馈 Bearer sk-ant-secret123456 ${'N'.repeat(300)}`,
+        });
+        assert.ok(editedBm.label.length <= 80);
+        assert.equal(editedBm.label.includes('/Users/alice'), false);
+        assert.ok((editedBm.note?.length ?? 0) <= 240);
+        assert.equal(editedBm.note?.includes('sk-ant-secret123456'), false);
+        assert.match(editedBm.coreEventSummary ?? '', /精修阶段节点/);
+
+        // Clearing note with empty string removes `note`
+        const clearedNote = store.updateNodeMetadata(bm1.nodeId, { note: '   ' });
+        assert.equal(clearedNote.note, undefined);
+
+        // Blank label rejected fail-closed without mutating memory
+        assert.throws(
+          () => store.updateNodeMetadata(bm1.nodeId, { label: '   ' }),
+          (err: unknown) => err instanceof ProcessTreeError && err.code === 'INVALID_OPERATION',
+        );
+        assert.equal(store.getNode(bm1.nodeId)?.label, editedBm.label);
+
+        // 3. Sprout exploration branch B from work1 -> advance B1 -> B2, and merge [bm1, B2] onto br_main (now liveHead = mergeNode)
+        const branchB = store.recordExploreSlotBranch({
+          baseNodeId: work1.nodeId,
+          label: '探索分支 B',
+          premise: '尝试简化结构',
+          slotId: 'bp-slot-s71',
+          exploreMode: 'directory_slot',
+          setAsCandidate: true,
+        });
+        fs.writeFileSync(path.join(repoDir, 'doc.md'), '# B1\n');
+        const sB1 = await tm.createSnapshot(grant, 'B1');
+        const nodeB1 = store.recordSealedCheckpoint(
+          {
+            ...makeCheckpoint('cp_b1', 6, 'B1 进展', makeSnapRef(sB1.snapshotId, sB1.fileCount, sB1.method)),
+            thumbnailBase64: sampleThumb,
+          },
+          { branchId: branchB.branch.branchId },
+        );
+        fs.writeFileSync(path.join(repoDir, 'doc.md'), '# B2\n');
+        const sB2 = await tm.createSnapshot(grant, 'B2');
+        const nodeB2 = store.recordSealedCheckpoint(
+          {
+            ...makeCheckpoint('cp_b2', 7, 'B2 进展', makeSnapRef(sB2.snapshotId, sB2.fileCount, sB2.method)),
+            thumbnailBase64: sampleThumb,
+          },
+          { branchId: branchB.branch.branchId },
+        );
+
+        const sMerge = await tm.createSnapshot(grant, 'Merge');
+        const mergeNode = store.recordMergeNode({
+          targetBranchId: MAIN_BRANCH_ID,
+          mergeParentNodeIds: [bm1.nodeId, nodeB2.nodeId],
+          checkpoint: makeCheckpoint('cp_merge', 8, '合入 B2', makeSnapRef(sMerge.snapshotId, sMerge.fileCount, sMerge.method)),
+          mergeSummary: '合入 B2 简化结构',
+        });
+
+        // Set viewNodeId onto bm1 before deleting bm1 to verify position fallback
+        store.setViewNode(bm1.nodeId);
+
+        // 4. deleteNode safety gates
+        assert.throws(
+          () => store.deleteNode(mergeNode.nodeId),
+          (err: unknown) => err instanceof ProcessTreeError && err.code === 'CANNOT_DELETE_LIVE_HEAD',
+        );
+        assert.throws(
+          () => store.deleteNode(bm1.nodeId, { protectedNodeIds: [bm1.nodeId] }),
+          (err: unknown) => err instanceof ProcessTreeError && err.code === 'NODE_REFERENCED_BY_ACTIVE_SLOT',
+        );
+
+        // CoW rollback on symlink failure: memory AND sidecar thumbnail must survive untouched!
+        const bmThumbFile = path.join(store.getThumbsDir(), `${bm1.nodeId}.jpg`);
+        assert.equal(fs.existsSync(bmThumbFile), true);
+        const decoy = path.join(tmpRoot, 'decoy-s71.json');
+        fs.writeFileSync(decoy, '{}', { mode: 0o600 });
+        fs.unlinkSync(storePath);
+        fs.symlinkSync(decoy, storePath);
+        assert.throws(() => store.deleteNode(bm1.nodeId), /symlink/i);
+        assert.ok(store.getNode(bm1.nodeId), 'Failed deleteNode persist MUST keep node in memory');
+        assert.equal(fs.existsSync(bmThumbFile), true, 'Failed deleteNode persist MUST NOT delete sidecar thumb');
+        fs.unlinkSync(storePath);
+
+        // 5. Real deleteNode on bm1 & nodeB2: reparents children, rewrites mergeParentNodeIds (dedup & exclude parentNodeId), deletes sidecar .jpg!
+        const delBm = store.deleteNode(bm1.nodeId);
+        assert.equal(delBm.deletedNodeId, bm1.nodeId);
+        assert.deepEqual(delBm.reparentedChildIds, [mergeNode.nodeId]);
+        assert.equal(store.getNode(bm1.nodeId), null);
+        assert.equal(fs.existsSync(bmThumbFile), false, 'Deleted node sidecar .jpg MUST be removed');
+        assert.equal(store.getNode(mergeNode.nodeId)?.parentNodeId, work1.nodeId);
+        // mergeParentNodeIds replaced bm1 -> work1, then excluded work1 because work1 === mergeNode.parentNodeId!
+        assert.deepEqual(store.getNode(mergeNode.nodeId)?.mergeParentNodeIds, [nodeB2.nodeId]);
+        assert.equal(store.getPositions().viewNodeId, work1.nodeId);
+
+        // Deleting nodeB2 rewrites mergeNode.mergeParentNodeIds [nodeB2] -> [nodeB1] and updates branchB.headNodeId -> nodeB1!
+        const b2ThumbFile = path.join(store.getThumbsDir(), `${nodeB2.nodeId}.jpg`);
+        assert.equal(fs.existsSync(b2ThumbFile), true);
+        store.deleteNode(nodeB2.nodeId);
+        assert.equal(fs.existsSync(b2ThumbFile), false);
+        assert.deepEqual(store.getNode(mergeNode.nodeId)?.mergeParentNodeIds, [nodeB1.nodeId]);
+        assert.equal(store.getBranch(branchB.branch.branchId)?.headNodeId, nodeB1.nodeId);
+
+        // 6. pruneBranch safety gates & full DAG cleanup
+        assert.throws(
+          () => store.pruneBranch(MAIN_BRANCH_ID),
+          (err: unknown) => err instanceof ProcessTreeError && err.code === 'CANNOT_PRUNE_LIVE_BRANCH',
+        );
+        assert.throws(
+          () => store.pruneBranch(branchB.branch.branchId, { protectedBranchIds: [branchB.branch.branchId] }),
+          (err: unknown) => err instanceof ProcessTreeError && err.code === 'BRANCH_HAS_ACTIVE_SLOT',
+        );
+        assert.throws(
+          () => store.pruneBranch(branchB.branch.branchId, { protectedNodeIds: [nodeB1.nodeId] }),
+          (err: unknown) => err instanceof ProcessTreeError && err.code === 'BRANCH_HAS_ACTIVE_SLOT',
+        );
+
+        store.setViewNode(nodeB1.nodeId);
+        const b1ThumbFile = path.join(store.getThumbsDir(), `${nodeB1.nodeId}.jpg`);
+        assert.equal(fs.existsSync(b1ThumbFile), true);
+        const pruned = store.pruneBranch(branchB.branch.branchId);
+        assert.equal(pruned.prunedBranchId, branchB.branch.branchId);
+        assert.deepEqual(pruned.deletedNodeIds.sort(), [branchB.rootNode.nodeId, nodeB1.nodeId].sort());
+        assert.equal(store.getBranch(branchB.branch.branchId), null);
+        assert.equal(fs.existsSync(b1ThumbFile), false);
+        // mergeNode's mergeParentNodeIds replaced nodeB1 -> work1, excluded because work1 === parentNodeId -> clean undefined!
+        assert.equal(store.getNode(mergeNode.nodeId)?.mergeParentNodeIds, undefined);
+        // viewNodeId & candidateBranchId fell back safely!
+        assert.equal(pruned.positions.viewNodeId, mergeNode.nodeId);
+        assert.equal(pruned.positions.candidateBranchId, null);
+        assert.equal(pruned.positions.candidateStatus, 'none');
+
+        // 7. cleanupRedundantBootBaselines: add a newer 4th boot baseline so boot1 is redundant while boot2(starred), boot3(protected), boot4(newest) are kept!
+        const sBoot4 = await tm.createSnapshot(grant, 'boot4');
+        const boot4 = store.recordSealedCheckpoint(
+          {
+            ...makeCheckpoint('cp_boot4', 9, 'VM 启动基线', makeSnapRef(sBoot4.snapshotId, sBoot4.fileCount, sBoot4.method), { trigger: 'baseline' }),
+            changedFileCount: 0,
+          },
+        );
+        const boot1ThumbFile = path.join(store.getThumbsDir(), `${boot1.nodeId}.jpg`);
+        assert.equal(fs.existsSync(boot1ThumbFile), true);
+
+        const cleanupRes = store.cleanupRedundantBootBaselines({
+          protectedNodeIds: [boot3.nodeId],
+        });
+        assert.deepEqual(cleanupRes.deletedNodeIds, [boot1.nodeId]);
+        assert.deepEqual(
+          cleanupRes.keptBaselineIds.sort(),
+          [boot2.nodeId, boot3.nodeId, boot4.nodeId].sort(),
+        );
+        assert.equal(store.getNode(boot1.nodeId), null);
+        assert.equal(fs.existsSync(boot1ThumbFile), false, 'Cleaned baseline sidecar thumb MUST be removed');
+        assert.equal(store.getNode(boot2.nodeId)?.parentNodeId, null, 'boot2 reparented cleanly to root');
+
+        // Second cleanup is a clean no-op
+        const secondCleanup = store.cleanupRedundantBootBaselines({ protectedNodeIds: [boot3.nodeId] });
+        assert.deepEqual(secondCleanup.deletedNodeIds, []);
+
+        // Fresh reload from disk succeeds cleanly with 0 corruption!
+        const reloaded = new ProcessTreeStore({ storePath, draftsDir });
+        assert.equal(reloaded.getBranch(branchB.branch.branchId), null);
+        assert.equal(reloaded.getNode(boot1.nodeId), null);
+        assert.ok(reloaded.getNode(boot2.nodeId)?.starred);
+        assert.equal(reloaded.getPositions().liveHeadNodeId, boot4.nodeId);
+      } finally {
+        tm.dispose();
+      }
+    });
+  });
 });

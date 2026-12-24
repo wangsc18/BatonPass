@@ -4951,3 +4951,206 @@ test('Stage 7 (#367): VmGuestCallRouter 26-method explore/merge RPCs, bp.tree ac
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('Stage 7.1 (#385): bp.context injects Parallel Exploration status (ENABLED/OFF + active slots) and blinds it completely on Human/Paused', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'batonpass-stage71-ctx-'));
+  const askManager = new BatonAskManager();
+  const relayStore = new BatonRelayStore({ storePath: path.join(tmpRoot, 'relays.json') });
+  const decisionStore = new HumanDecisionStore({ storePath: path.join(tmpRoot, 'decisions.json') });
+  const processTree = new ProcessTreeStore({
+    storePath: path.join(tmpRoot, 'tree.json'),
+    draftsDir: path.join(tmpRoot, 'drafts'),
+  });
+  let vmState: 'running' | 'paused' = 'running';
+  const h = makeTestHarness({
+    initialVmState: 'running',
+    holdTimeoutMs: 5_000,
+    ghostPreviewMs: 0,
+    callGuest: async () => ({ ok: true }),
+  });
+  let policyEnabled = true;
+  let listSlotsCalls = 0;
+  let router: VmGuestCallRouter | null = null;
+
+  try {
+    h.controller.onVmStartedFresh();
+    h.controller.handleGuestAgentEvent({
+      connected: true,
+      permissions: { accessibility: true, screenRecording: true },
+      displaySize: { width: 1440, height: 900, scale: 2 },
+    });
+
+    router = new VmGuestCallRouter({
+      agentController: h.controller,
+      askManager,
+      relayStore,
+      humanDecisionStore: decisionStore,
+      getVmState: () => vmState,
+      getProcessTreeSnapshot: () =>
+        processTree.toSanitizedState({
+          steps: [],
+          workspaceGeneration: 1,
+          controlOwner: h.controller.getFloorSnapshot().state,
+        }),
+      isRecoveryRequired: () => false,
+      onRequestTakeover: () => {},
+      explorationHandlers: {
+        forkExplore: async () => {
+          throw new Error('unused');
+        },
+        listSlots: async () => {
+          listSlotsCalls += 1;
+          return {
+            slots: [
+              {
+                slotId: 'slot_a1',
+                branchId: 'br_0001_a1',
+                branchLabel: '方案B（南门路线）',
+                baseNodeId: 'node_base',
+                mountName: 'bp-slot-a1',
+                guestPath: '/Volumes/My Shared Files/bp-slot-a1',
+                premise: '按南门访客入口排路',
+                assignedHarness: { agentId: 'dsh-1', harness: 'dsh', label: 'DSH' },
+                status: 'active',
+                createdAt: 1000,
+                updatedAt: 1000,
+                expiresAt: 8_200_000,
+                isolationNotice: 'isolated',
+                hostSlotDir: '/Users/secret/should-not-leak',
+              } as never,
+              {
+                slotId: 'slot_old',
+                branchId: 'br_0000_old',
+                branchLabel: '已释放方案',
+                baseNodeId: 'node_base',
+                mountName: 'bp-slot-old',
+                guestPath: '/Volumes/My Shared Files/bp-slot-old',
+                premise: '旧方案',
+                status: 'released',
+                createdAt: 500,
+                updatedAt: 600,
+                expiresAt: 900,
+                isolationNotice: 'isolated',
+              } as never,
+            ],
+            policy: {
+              enabled: policyEnabled,
+              maxConcurrentSlots: 4,
+              maxBranchesPerTask: 8,
+              defaultSlotTtlMs: 7_200_000,
+              allowMultiHarnessParallel: true,
+            },
+          };
+        },
+        compareNodes: async () => ({}),
+        proposeMerge: async () => ({ status: 'draft', requiresHumanConfirmation: true }),
+        getMergeStatus: async () => ({ plan: null, activePlans: [] }),
+        releaseSlot: async () => {
+          throw new Error('unused');
+        },
+      },
+    });
+
+    // 1. ENABLED state injects structured exploration summary + ENABLED markdown + active slot only
+    const enabledRes = await router.handleCall({
+      connId: 1,
+      guestReqId: 's71-ctx-on',
+      method: 'bp.context',
+      params: {},
+    });
+    assert.equal(enabledRes.ok, true);
+    const onPayload = enabledRes.result as {
+      exploration?: {
+        enabled: boolean;
+        activeSlotCount: number;
+        maxConcurrentSlots: number;
+        maxBranchesPerTask: number;
+        allowMultiHarnessParallel: boolean;
+        activeSlots: Array<{
+          slotId: string;
+          branchLabel: string;
+          guestPath: string;
+          premise: string;
+          harness?: string;
+        }>;
+      };
+      markdown: string;
+    };
+    assert.ok(onPayload.exploration);
+    assert.equal(onPayload.exploration.enabled, true);
+    assert.equal(onPayload.exploration.activeSlotCount, 1);
+    assert.equal(onPayload.exploration.maxConcurrentSlots, 4);
+    assert.equal(onPayload.exploration.maxBranchesPerTask, 8);
+    assert.equal(onPayload.exploration.activeSlots.length, 1);
+    assert.equal(onPayload.exploration.activeSlots[0]?.slotId, 'slot_a1');
+    assert.equal(onPayload.exploration.activeSlots[0]?.harness, 'DSH');
+    assert.ok(!JSON.stringify(onPayload.exploration).includes('hostSlotDir'));
+    assert.ok(
+      onPayload.markdown.includes(
+        '- **🌿 Parallel Exploration (ENABLED)**: 1/4 active slot(s) (budget: 8 branches/task)',
+      ),
+    );
+    assert.ok(onPayload.markdown.includes('方案B（南门路线）'));
+    assert.ok(onPayload.markdown.includes('/Volumes/My Shared Files/bp-slot-a1'));
+    assert.ok(onPayload.markdown.includes('按南门访客入口排路'));
+    assert.ok(!onPayload.markdown.includes('已释放方案'));
+
+    // 2. OFF state injects OFF markdown guiding human toggle
+    policyEnabled = false;
+    const offRes = await router.handleCall({
+      connId: 1,
+      guestReqId: 's71-ctx-off',
+      method: 'bp.context',
+      params: {},
+    });
+    assert.equal(offRes.ok, true);
+    const offPayload = offRes.result as {
+      exploration?: { enabled: boolean; activeSlotCount: number };
+      markdown: string;
+    };
+    assert.equal(offPayload.exploration?.enabled, false);
+    assert.ok(
+      offPayload.markdown.includes(
+        '- **🌿 Parallel Exploration (OFF)**: Host toggle is off (1/4 active). Ask the human to enable「🤖 自主探索」in Process Tree before calling `bp_tree_fork_explore`.',
+      ),
+    );
+
+    // 3. Human takeover MUST completely blind exploration & skip listSlots call
+    const callsBeforeHuman = listSlotsCalls;
+    h.controller.beginHumanTakeover();
+    const humanRes = await router.handleCall({
+      connId: 1,
+      guestReqId: 's71-ctx-human',
+      method: 'bp.context',
+      params: {},
+    });
+    assert.equal(humanRes.ok, true);
+    const humanPayload = humanRes.result as { exploration?: unknown; markdown: string };
+    assert.equal(humanPayload.exploration, undefined);
+    assert.equal(listSlotsCalls, callsBeforeHuman, 'listSlots MUST NOT run during Human blinding');
+    assert.ok(!humanPayload.markdown.includes('Parallel Exploration'));
+    assert.ok(!humanPayload.markdown.includes('bp-slot-a1'));
+    await h.controller.completeHumanHandoff();
+
+    // 4. Paused VM MUST completely blind exploration & skip listSlots call
+    const callsBeforePaused = listSlotsCalls;
+    vmState = 'paused';
+    h.controller.onVmPaused('paused_for_test');
+    const pausedRes = await router.handleCall({
+      connId: 1,
+      guestReqId: 's71-ctx-paused',
+      method: 'bp.context',
+      params: {},
+    });
+    assert.equal(pausedRes.ok, true);
+    const pausedPayload = pausedRes.result as { exploration?: unknown; markdown: string };
+    assert.equal(pausedPayload.exploration, undefined);
+    assert.equal(listSlotsCalls, callsBeforePaused, 'listSlots MUST NOT run while Paused');
+    assert.ok(!pausedPayload.markdown.includes('Parallel Exploration'));
+    assert.ok(!pausedPayload.markdown.includes('bp-slot-a1'));
+  } finally {
+    router?.cancelAll('test_cleanup');
+    askManager.dispose();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

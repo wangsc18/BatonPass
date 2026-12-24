@@ -123,6 +123,7 @@
                 <button class="tree-tiny-btn" id="btn-tree-more" type="button" aria-haspopup="menu" aria-expanded="false">⋯ 更多</button>
                 <div class="tree-popover-menu hidden" id="tree-more-menu" role="menu">
                   <button class="tree-menu-item" id="btn-tree-save-cp" type="button" role="menuitem">📸 手动保存节点</button>
+                  <button class="tree-menu-item" id="btn-tree-cleanup-baselines" type="button" role="menuitem">🧹 清理冗余旧基线</button>
                   <button class="tree-menu-item" id="btn-tree-toggle-thumbs" type="button" role="menuitem">🖼 节点桌面缩略图：已关</button>
                   <button class="tree-menu-item" id="btn-tree-toggle-rec" type="button" role="menuitem">⏸ 录制已关</button>
                   <button class="tree-menu-item" id="btn-tree-export-jsonl" type="button" role="menuitem">📄 导出 JSONL</button>
@@ -267,6 +268,65 @@
             </div>
           </div>
 
+          <!-- Stage 7.1: Quick Inline Node & Branch Metadata Micro-Form (Enter=save, Esc=cancel) -->
+          <div class="tree-node-edit-bar hidden" id="tree-node-edit-bar" role="region" aria-label="编辑节点标题、备注与分支前提">
+            <div class="tree-node-edit-head">
+              <span class="tree-node-edit-title" id="tree-node-edit-title">✏️ 编辑节点</span>
+              <span class="tree-drawer-note">按 Enter 保存 · Esc 取消</span>
+            </div>
+            <div class="tree-node-edit-fields">
+              <label class="tree-node-edit-field">
+                <span class="tree-node-edit-label">节点标题</span>
+                <input
+                  class="tree-inline-input"
+                  id="tree-node-edit-label"
+                  type="text"
+                  maxlength="80"
+                  spellcheck="false"
+                  autocomplete="off"
+                  placeholder="节点名称（必填）"
+                >
+              </label>
+              <label class="tree-node-edit-field">
+                <span class="tree-node-edit-label">节点备注</span>
+                <input
+                  class="tree-inline-input"
+                  id="tree-node-edit-note"
+                  type="text"
+                  maxlength="240"
+                  spellcheck="false"
+                  autocomplete="off"
+                  placeholder="补充说明（留空清除备注）"
+                >
+              </label>
+              <label class="tree-node-edit-field">
+                <span class="tree-node-edit-label" id="tree-node-edit-premise-label">分支前提</span>
+                <input
+                  class="tree-inline-input"
+                  id="tree-node-edit-premise"
+                  type="text"
+                  maxlength="240"
+                  spellcheck="false"
+                  autocomplete="off"
+                  placeholder="该分支探索前提（premise）"
+                >
+              </label>
+              <div class="tree-node-edit-actions">
+                <button class="tree-tiny-btn emerald" id="btn-tree-node-edit-save" type="button">✅ 保存</button>
+                <button class="tree-tiny-btn" id="btn-tree-node-edit-cancel" type="button">取消</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Stage 7.1: Lightweight Inline Confirmation Bar for Delete Node / Prune Branch -->
+          <div class="tree-node-confirm-bar hidden" id="tree-node-confirm-bar" role="alertdialog" aria-label="确认节点或分支删除操作">
+            <span class="tree-node-confirm-text" id="tree-node-confirm-text"></span>
+            <div class="tree-node-confirm-actions">
+              <button class="tree-tiny-btn danger" id="btn-tree-node-confirm-go" type="button">确认删除</button>
+              <button class="tree-tiny-btn" id="btn-tree-node-confirm-cancel" type="button">取消</button>
+            </div>
+          </div>
+
           <div class="tree-action-bar" id="tree-action-bar">
             <div class="tree-action-left">
               <div class="tree-action-status" id="tree-action-status">点击上方任意卡片预览差异或分叉切换</div>
@@ -284,10 +344,13 @@
               >
               <button class="tree-primary-btn" id="btn-tree-primary-action" type="button">⤢ 返回桌面继续工作</button>
               <div class="tree-popover-wrap">
-                <button class="tree-tiny-btn hidden" id="btn-tree-node-more" type="button" aria-haspopup="menu" aria-expanded="false" title="更多节点操作：星标或否决">⋯</button>
+                <button class="tree-tiny-btn hidden" id="btn-tree-node-more" type="button" aria-haspopup="menu" aria-expanded="false" title="更多节点操作：编辑、星标、否决、删除或剪除分支">⋯</button>
                 <div class="tree-popover-menu up hidden" id="tree-node-more-menu" role="menu">
+                  <button class="tree-menu-item" id="btn-tree-node-edit" type="button" role="menuitem">✏️ 编辑标题与备注</button>
                   <button class="tree-menu-item" id="btn-tree-node-star" type="button" role="menuitem">⭐ 星标保活</button>
                   <button class="tree-menu-item" id="btn-tree-node-reject" type="button" role="menuitem">🚫 标记否决</button>
+                  <button class="tree-menu-item danger-item" id="btn-tree-node-delete" type="button" role="menuitem">🗑 删除此节点</button>
+                  <button class="tree-menu-item danger-item hidden" id="btn-tree-branch-prune" type="button" role="menuitem">✂️ 剪掉整条分支</button>
                 </div>
               </div>
             </div>
